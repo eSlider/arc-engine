@@ -1,7 +1,11 @@
 # Upstream provenance
 
-`` vendors the `b70_engine` sources from
-[`steveseguin/b70-optimization-lab`](https://github.com/steveseguin/b70-optimization-lab).
+Public home: [`eSlider/arc-engine`](https://github.com/eSlider/arc-engine).
+
+This repository vendors the `b70_engine` sources from
+[`steveseguin/b70-optimization-lab`](https://github.com/steveseguin/b70-optimization-lab)
+and retargets the default AOT device from Arc Pro B70 (`bmg_g31`) to
+**Intel Arc B580** (`bmg_g21`).
 
 | field | value |
 |---|---|
