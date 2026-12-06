@@ -3,6 +3,9 @@
 [![License: Unlicense](https://img.shields.io/badge/license-Unlicense-blue.svg)](UNLICENSE)
 [![C++20 / SYCL](https://img.shields.io/badge/C%2B%2B20-SYCL%20%2F%20ESIMD-00599C.svg)](https://www.intel.com/content/www/us/en/developer/tools/oneapi/dpc-compiler.html)
 [![Target: Arc B580](https://img.shields.io/badge/GPU-Intel%20Arc%20B580%20(Xe2)-0071C5.svg)](#requirements)
+[![CI](https://github.com/eSlider/arc-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/eSlider/arc-engine/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/tag/eSlider/arc-engine?sort=semver&label=release)](https://github.com/eSlider/arc-engine/releases)
+[![GitHub Stars](https://img.shields.io/github/stars/eSlider/arc-engine?style=social)](https://github.com/eSlider/arc-engine/stargazers)
 
 **Run GGUF LLMs natively on Intel Arc B580** (Battlemage / Xe2, `intel_gpu_bmg_g21`).
 One C++/SYCL binary — **no llama.cpp**, no OpenCL shim.
@@ -21,30 +24,33 @@ speaks Level Zero / SYCL / ESIMD / XMX directly.
 | You have | You get |
 |----------|---------|
 | 1× Arc B580 (12 GB) | Single-card GGUF decode for Qwen3.6-14B, Gemma 4, Llama, Phi-3, … |
-| 2× Arc B580 | Tensor-parallel Qwen4-35B-A3B (`UD-IQ4_XS`) — **109 tok/s** MTP0, **129** MTP2, **136** MTP3-adaptive, **199** DFlash2 |
+| 2× Arc B580 | Qwen4-35B-A3B `UD-IQ4_XS` TP=2 — **109 → 199 tok/s** depending on draft path |
 | oneAPI 2026.2 on Linux | Reproducible AOT build via `scripts/build.sh` (pinned `ocloc` bootstrap) |
 
 ## Measured on 2× Arc B580 (2026-12-06)
 
-| Setup | Prefill | Decode |
-|-------|---------|--------|
-| Qwen4-35B-A3B `UD-IQ4_XS`, TP=2, `--mtp 0` | 884–888 tok/s | **109.0 tok/s** |
-| same, `--mtp 2` (lossless) | 884–888 tok/s | **128.9 tok/s** |
-| same, `--mtp 3 --mtp-adaptive` | 878 tok/s | **135.7 tok/s** (accept 98.9%) |
-| same, `--dflash <qwen4-dflash2> --spec 7` | 693–715 tok/s | **199.3 tok/s** (accept 87.2%, 7.06 tok/step) — preliminary, medians pending |
-| AOT binary size | — | **53 MB** |
+Qwen4-35B-A3B `UD-IQ4_XS`, TP=2, AOT binary **53 MB**.
 
-Known gap: IQ1 / IQ2 / IQ3 GGML types are not implemented yet, so
-`IQ2_XXS` / `IQ3_XXS` / GSQ `IQ3_S` models do not load. E2 adds them.
-`UD-IQ4_XS` fits 2×12 GB only up to ~8K context; the **128K target**
-needs an IQ3/IQ2 checkpoint plus a quantized KV cache.
+| Mode | Prefill | Decode | Notes |
+|------|---------|--------|-------|
+| `--mtp 0` | 884–888 tok/s | **109.0 tok/s** | baseline |
+| `--mtp 2` | 884–888 tok/s | **128.9 tok/s** | lossless |
+| `--mtp 3 --mtp-adaptive` | 878 tok/s | **135.7 tok/s** | accept 98.9% |
+| `--dflash <qwen4-dflash2> --spec 7` | 693–715 tok/s | **199.3 tok/s** | accept 87.2%, 7.06 tok/step · *preliminary* |
+
+### Limits
+
+- **IQ1 / IQ2 / IQ3** GGML types are not in `main` yet (`IQ2_XXS`, `IQ3_XXS`,
+  GSQ `IQ3_S` fail to load). WIP: [PR #2](https://git.produktor.io/vado/arc-engine/pulls/2).
+- `UD-IQ4_XS` on 2×12 GB fits about **~8K** context. A **128K** target needs a
+  denser IQ3/IQ2 checkpoint plus a quantized KV cache (`--kv q8_0` and friends).
 
 ## How it works
 
 - **Native Xe2 path** — SYCL + ESIMD + XMX DPAS, AOT for Battlemage G21.
 - **Standard GGUF** — BPE tokenizer in-process; FP16 or Q8_0 KV cache.
 - **Tensor parallel** — `--cards 0,1` (or 4) with Level Zero BCS∥CCS pipelining.
-- **Speculative decode** — `--mtp 0..7` draft tokens; optional adaptive gate.
+- **Speculative decode** — `--mtp 0..7` (+ adaptive gate) and DFlash2 (`--dflash`).
 - **Optional serve** — native C++ `--serve` / `--slots` continuous batching.
 
 ```mermaid
@@ -53,12 +59,13 @@ graph LR
     ENG --> AOT["AOT kernels<br/>intel_gpu_bmg_g21"]
     AOT --> GPU["Intel Arc B580<br/>Xe2 Battlemage"]
     ENG --> TP["TP=1 / 2 / 4<br/>Level Zero"]
+    ENG --> SPEC["MTP · DFlash2<br/>speculative decode"]
 ```
 
 ## Quick start
 
 ```bash
-git clone https://git.produktor.io/vado/arc-engine.git
+git clone https://github.com/eSlider/arc-engine.git
 cd arc-engine
 
 # Needs Intel oneAPI 2026.2 (icpx). Bootstraps pinned ocloc into .ocloc/.
@@ -78,7 +85,7 @@ build/b70_engine --model /path/Qwen3.6-14B-Q4_K_M.gguf --card 0 --ctx 4096 \
 ```
 
 `build/b70_engine --help` lists flags (`--serve`, `--slots`, `--kv q8_0`,
-`--spec`, `--draft`, `--vision`, TP, …).
+`--dflash`, `--spec`, `--draft`, `--vision`, TP, …).
 
 ## Requirements
 
@@ -98,7 +105,7 @@ Standard GGUF only (not committed; `*.gguf` is gitignored):
 
 - **Qwen4-35B-A3B** — merged GGUF + separate PLE ngram GGUF (`--ple`).
   ~20.5 GB weights → TP=2 on 12 GB cards.
-- Optional MTP draft GGUF for speculative decode.
+- Optional MTP / DFlash2 draft GGUF for speculative decode.
 - Smaller models (Qwen3.6-14B `Q4_K_M`, Gemma 4, Qwen2/3, Llama, Phi-3) fit
   on one B580.
 
@@ -116,7 +123,7 @@ Relative includes are preserved: `b70-engine/...` includes `../shared/...`.
 
 ## CI
 
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) (also used by Gitea Actions):
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) (mirrored under `.gitea/`):
 
 - **static** — always: shell syntax, vendored-tree integrity, no tracked
   models/binaries, host-only CPU tests (`shared/test_shared_cpu.cpp`).
@@ -127,7 +134,7 @@ Relative includes are preserved: `b70-engine/...` includes `../shared/...`.
 
 - Upstream lab: [steveseguin/b70-optimization-lab](https://github.com/steveseguin/b70-optimization-lab)
   (Arc Pro B70 / G31 focus, full experiment tree)
-- Work mirror: `https://git.produktor.io/vado/arc-engine`
+- Work mirror: [`vado/arc-engine`](https://git.produktor.io/vado/arc-engine) on Gitea
 
 ## License
 
