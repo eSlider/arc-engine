@@ -51,8 +51,9 @@ diverge (token 0); tracked in `vad/e2b-tiler#571`. Best lossless default is
 - **IQ1 / IQ2 / IQ3** GGML types are not in `main` yet (`IQ2_XXS`, `IQ3_XXS`,
   GSQ `IQ3_S` fail to load). WIP: [PR #2](https://git.produktor.io/vado/arc-engine/pulls/2).
 - `UD-IQ4_XS` on 2×12 GB fits about **~8K** context at f16 and **~64K** with
-  `--kv q8_0` + DFlash2. A **128K** target needs an IQ3/IQ2 checkpoint
-  (GSQ `IQ3_S` + `--kv q8_0` budgeted at 18.99 GiB).
+  `--kv q8_0` + DFlash2. **128K is verified** on GSQ `IQ3_S` + `--kv q8_0`:
+  17.68 GiB, 70.75 tok/s (MTP0), coherent output — first E2 run (generic IQ path;
+  load 238 s, fast kernels are E12).
 
 ## How it works
 
