@@ -8,7 +8,7 @@ obj/
 # models and large data — never committed
 *.gguf
 *.safetensors
-models/
+/models/
 
 # compiler leftovers
 *.o
