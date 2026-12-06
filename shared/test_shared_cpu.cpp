@@ -74,6 +74,284 @@ static void test_ggml_geometry_and_helpers() {
     std::printf("[PASS] GGML block geometry, NVFP4 UE4M3, and IQ4_NL LUT\n");
 }
 
+static void test_iq_types_dequant_and_dot() {
+    // Geometry (ids/block sizes cross-checked against llama.cpp ggml.h)
+    struct Geom { uint32_t t; size_t elems, bytes; const char* name; };
+    const Geom geoms[] = {
+        {b70::GGML_IQ2_XXS, 256, 66,  "IQ2_XXS"},
+        {b70::GGML_IQ2_XS,  256, 74,  "IQ2_XS"},
+        {b70::GGML_IQ3_XXS, 256, 98,  "IQ3_XXS"},
+        {b70::GGML_IQ3_S,   256, 110, "IQ3_S"},
+        {b70::GGML_IQ2_S,   256, 82,  "IQ2_S"},
+        {b70::GGML_IQ1_S,   256, 50,  "IQ1_S"},
+        {b70::GGML_IQ1_M,   256, 56,  "IQ1_M"},
+    };
+    for (const auto& g : geoms) {
+        assert(b70::ggml_block_elems(g.t) == g.elems);
+        assert(b70::ggml_block_bytes(g.t) == g.bytes);
+        assert(b70::ggml_row_bytes(g.t, 4096) == (4096 / 256) * g.bytes);
+        assert(std::strcmp(b70::ggml_type_name(g.t), g.name) == 0);
+        assert(b70::is_iq_type(g.t));
+    }
+
+    // Hand-computed all-zero block with d = 1.0 (grid index 0, zero signs):
+    //   IQ2_XXS: 0.5*0.25*8 = 1.0     IQ3_XXS: 0.5*0.5*4 = 1.0     IQ3_S: 1*1 = 1.0
+    //   IQ1_S/IQ1_M: int8 grid -1 + delta 0.125 = -0.875 at scale 1
+    auto zero_block = [](uint32_t t) {
+        std::vector<uint8_t> blk(b70::ggml_block_bytes(t), 0);
+        if (t == b70::GGML_IQ1_M) {
+            // scale_u16 = (sc0>>12) | ((sc1>>8)&0x00f0) | ((sc2>>4)&0x0f00) | (sc3&0xf000) = 0x3C00 (f16 1.0)
+            blk[52] = 0x00; blk[53] = 0xC0; // sc[2] = 0xC000
+            blk[54] = 0x00; blk[55] = 0x30; // sc[3] = 0x3000
+        } else {
+            blk[0] = 0x00; blk[1] = 0x3C; // f16 1.0
+        }
+        return blk;
+    };
+    {
+        std::vector<float> out(256);
+        const struct { uint32_t t; float want; } cases[] = {
+            {b70::GGML_IQ2_XXS, 1.0f}, {b70::GGML_IQ2_XS, 1.0f}, {b70::GGML_IQ2_S, 1.0f},
+            {b70::GGML_IQ3_XXS, 1.0f}, {b70::GGML_IQ3_S, 1.0f},
+            {b70::GGML_IQ1_S, -0.875f}, {b70::GGML_IQ1_M, -0.875f},
+        };
+        for (const auto& c : cases) {
+            auto blk = zero_block(c.t);
+            b70::dequant_row(c.t, blk.data(), out.data(), 256);
+            for (int i = 0; i < 256; ++i) {
+                assert(std::fabs(out[i] - c.want) < 1e-6f);
+            }
+        }
+    }
+
+    // Independent reference: packed structs + verbatim llama.cpp ggml-quants.c decode loops.
+    struct RefIq2Xxs { uint16_t d; uint16_t qs[32]; };
+    struct RefIq2Xs  { uint16_t d; uint16_t qs[32]; uint8_t scales[8]; };
+    struct RefIq2S   { uint16_t d; uint8_t qs[64]; uint8_t qh[8]; uint8_t scales[8]; };
+    struct RefIq3Xxs { uint16_t d; uint8_t qs[96]; };
+    struct RefIq3S   { uint16_t d; uint8_t qs[64]; uint8_t qh[8]; uint8_t signs[32]; uint8_t scales[4]; };
+    struct RefIq1S   { uint16_t d; uint8_t qs[32]; uint16_t qh[8]; };
+    struct RefIq1M   { uint8_t qs[32]; uint8_t qh[16]; uint8_t scales[8]; };
+    static_assert(sizeof(RefIq2Xxs) == 66 && sizeof(RefIq2Xs) == 74 && sizeof(RefIq2S) == 82);
+    static_assert(sizeof(RefIq3Xxs) == 98 && sizeof(RefIq3S) == 110);
+    static_assert(sizeof(RefIq1S) == 50 && sizeof(RefIq1M) == 56);
+
+    const float delta1s = 0.125f;
+    auto ref_decode = [&](uint32_t t, const uint8_t* src, float* y) {
+        if (t == b70::GGML_IQ2_XXS) {
+            const auto* x = reinterpret_cast<const RefIq2Xxs*>(src);
+            const float d = b70::f16_bits_to_f32(x->d);
+            uint32_t aux32[2];
+            const uint8_t* aux8 = reinterpret_cast<const uint8_t*>(aux32);
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                std::memcpy(aux32, x->qs + 4 * ib32, 2 * sizeof(uint32_t));
+                const float db = d * (0.5f + static_cast<float>(aux32[1] >> 28)) * 0.25f;
+                for (int l = 0; l < 4; ++l) {
+                    const uint8_t* grid = reinterpret_cast<const uint8_t*>(&b70::iq2xxs_grid[aux8[l]]);
+                    const uint8_t signs = b70::ksigns_iq2xs[(aux32[1] >> (7 * l)) & 127];
+                    for (int j = 0; j < 8; ++j) {
+                        y[j] = db * grid[j] * ((signs & b70::kmask_iq2xs[j]) ? -1.0f : 1.0f);
+                    }
+                    y += 8;
+                }
+            }
+        } else if (t == b70::GGML_IQ2_XS) {
+            const auto* x = reinterpret_cast<const RefIq2Xs*>(src);
+            const float d = b70::f16_bits_to_f32(x->d);
+            float db[2];
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                db[0] = d * (0.5f + (x->scales[ib32] & 0x0f)) * 0.25f;
+                db[1] = d * (0.5f + (x->scales[ib32] >> 4)) * 0.25f;
+                for (int l = 0; l < 4; ++l) {
+                    const uint8_t* grid = reinterpret_cast<const uint8_t*>(&b70::iq2xs_grid[x->qs[4 * ib32 + l] & 511]);
+                    const uint8_t signs = b70::ksigns_iq2xs[x->qs[4 * ib32 + l] >> 9];
+                    for (int j = 0; j < 8; ++j) {
+                        y[j] = db[l / 2] * grid[j] * ((signs & b70::kmask_iq2xs[j]) ? -1.0f : 1.0f);
+                    }
+                    y += 8;
+                }
+            }
+        } else if (t == b70::GGML_IQ2_S) {
+            const auto* x = reinterpret_cast<const RefIq2S*>(src);
+            const float d = b70::f16_bits_to_f32(x->d);
+            const uint8_t* qs = x->qs;
+            const uint8_t* qh = x->qh;
+            const uint8_t* signs = qs + 32;
+            float db[2];
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                db[0] = d * (0.5f + (x->scales[ib32] & 0x0f)) * 0.25f;
+                db[1] = d * (0.5f + (x->scales[ib32] >> 4)) * 0.25f;
+                for (int l = 0; l < 4; ++l) {
+                    const float dl = db[l / 2];
+                    const uint8_t* grid = reinterpret_cast<const uint8_t*>(
+                        &b70::iq2s_grid[qs[l] | (qh[ib32] << (8 - 2 * l) & 0x300)]);
+                    for (int j = 0; j < 8; ++j) {
+                        y[j] = dl * grid[j] * ((signs[l] & b70::kmask_iq2xs[j]) ? -1.0f : 1.0f);
+                    }
+                    y += 8;
+                }
+                qs += 4;
+                signs += 4;
+            }
+        } else if (t == b70::GGML_IQ3_XXS) {
+            const auto* x = reinterpret_cast<const RefIq3Xxs*>(src);
+            const float d = b70::f16_bits_to_f32(x->d);
+            const uint8_t* qs = x->qs;
+            const uint8_t* scales_and_signs = qs + 64;
+            uint32_t aux32;
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                std::memcpy(&aux32, scales_and_signs + 4 * ib32, sizeof(uint32_t));
+                const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
+                for (int l = 0; l < 4; ++l) {
+                    const uint8_t signs = b70::ksigns_iq2xs[(aux32 >> (7 * l)) & 127];
+                    const uint8_t* grid1 = reinterpret_cast<const uint8_t*>(&b70::iq3xxs_grid[qs[2 * l + 0]]);
+                    const uint8_t* grid2 = reinterpret_cast<const uint8_t*>(&b70::iq3xxs_grid[qs[2 * l + 1]]);
+                    for (int j = 0; j < 4; ++j) {
+                        y[j + 0] = db * grid1[j] * ((signs & b70::kmask_iq2xs[j + 0]) ? -1.0f : 1.0f);
+                        y[j + 4] = db * grid2[j] * ((signs & b70::kmask_iq2xs[j + 4]) ? -1.0f : 1.0f);
+                    }
+                    y += 8;
+                }
+                qs += 8;
+            }
+        } else if (t == b70::GGML_IQ3_S) {
+            const auto* x = reinterpret_cast<const RefIq3S*>(src);
+            const float d = b70::f16_bits_to_f32(x->d);
+            const uint8_t* qs = x->qs;
+            const uint8_t* qh = x->qh;
+            const uint8_t* signs = x->signs;
+            for (int ib32 = 0; ib32 < 8; ib32 += 2) {
+                const float db1 = d * (1 + 2 * (x->scales[ib32 / 2] & 0xf));
+                const float db2 = d * (1 + 2 * (x->scales[ib32 / 2] >> 4));
+                for (int h = 0; h < 2; ++h) {
+                    const float db = (h == 0) ? db1 : db2;
+                    for (int l = 0; l < 4; ++l) {
+                        const uint8_t* grid1 = reinterpret_cast<const uint8_t*>(
+                            &b70::iq3s_grid[qs[2 * l + 0] | ((qh[h] << (8 - 2 * l)) & 256)]);
+                        const uint8_t* grid2 = reinterpret_cast<const uint8_t*>(
+                            &b70::iq3s_grid[qs[2 * l + 1] | ((qh[h] << (7 - 2 * l)) & 256)]);
+                        for (int j = 0; j < 4; ++j) {
+                            y[j + 0] = db * grid1[j] * ((signs[l] & b70::kmask_iq2xs[j + 0]) ? -1.0f : 1.0f);
+                            y[j + 4] = db * grid2[j] * ((signs[l] & b70::kmask_iq2xs[j + 4]) ? -1.0f : 1.0f);
+                        }
+                        y += 8;
+                    }
+                    qs += 8;
+                    signs += 4;
+                }
+                qh += 2;
+            }
+        } else if (t == b70::GGML_IQ1_S) {
+            const auto* x = reinterpret_cast<const RefIq1S*>(src);
+            const float d = b70::f16_bits_to_f32(x->d);
+            const uint8_t* qs = x->qs;
+            const uint16_t* qh = x->qh;
+            for (int ib = 0; ib < 8; ++ib) {
+                const float dl = d * (2 * ((qh[ib] >> 12) & 7) + 1);
+                const float delta = qh[ib] & 0x8000 ? -delta1s : delta1s;
+                for (int l = 0; l < 4; ++l) {
+                    const int8_t* grid = reinterpret_cast<const int8_t*>(
+                        &b70::iq1s_grid[qs[l] | (((qh[ib] >> 3 * l) & 7) << 8)]);
+                    for (int j = 0; j < 8; ++j) {
+                        y[j] = dl * (grid[j] + delta);
+                    }
+                    y += 8;
+                }
+                qs += 4;
+            }
+        } else if (t == b70::GGML_IQ1_M) {
+            const auto* x = reinterpret_cast<const RefIq1M*>(src);
+            const uint16_t* sc = reinterpret_cast<const uint16_t*>(x->scales);
+            const uint16_t scale_u16 = static_cast<uint16_t>((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) |
+                                                             ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
+            const float d = b70::f16_bits_to_f32(scale_u16);
+            const uint8_t* qs = x->qs;
+            const uint8_t* qh = x->qh;
+            for (int ib = 0; ib < 8; ++ib) {
+                const float dl1 = d * (2 * ((sc[ib / 2] >> (6 * (ib % 2) + 0)) & 0x7) + 1);
+                const float dl2 = d * (2 * ((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 0x7) + 1);
+                uint16_t idx[4];
+                idx[0] = static_cast<uint16_t>(qs[0] | ((qh[0] << 8) & 0x700));
+                idx[1] = static_cast<uint16_t>(qs[1] | ((qh[0] << 4) & 0x700));
+                idx[2] = static_cast<uint16_t>(qs[2] | ((qh[1] << 8) & 0x700));
+                idx[3] = static_cast<uint16_t>(qs[3] | ((qh[1] << 4) & 0x700));
+                const float delta[4] = {qh[0] & 0x08 ? -delta1s : delta1s, qh[0] & 0x80 ? -delta1s : delta1s,
+                                        qh[1] & 0x08 ? -delta1s : delta1s, qh[1] & 0x80 ? -delta1s : delta1s};
+                for (int l = 0; l < 2; ++l) {
+                    const int8_t* grid = reinterpret_cast<const int8_t*>(&b70::iq1s_grid[idx[l]]);
+                    for (int j = 0; j < 8; ++j) y[j] = dl1 * (grid[j] + delta[l]);
+                    y += 8;
+                }
+                for (int l = 2; l < 4; ++l) {
+                    const int8_t* grid = reinterpret_cast<const int8_t*>(&b70::iq1s_grid[idx[l]]);
+                    for (int j = 0; j < 8; ++j) y[j] = dl2 * (grid[j] + delta[l]);
+                    y += 8;
+                }
+                qs += 4;
+                qh += 2;
+            }
+        } else {
+            assert(false);
+        }
+    };
+
+    std::mt19937 rng(554);
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::vector<float> got(256), want(256), xs(256);
+    std::uniform_real_distribution<float> xdist(-3.0f, 3.0f);
+    for (int i = 0; i < 256; ++i) xs[i] = xdist(rng);
+
+    for (const auto& g : geoms) {
+        for (int trial = 0; trial < 32; ++trial) {
+            std::vector<uint8_t> blk(g.bytes);
+            for (auto& b : blk) b = static_cast<uint8_t>(byte(rng));
+            if (g.t != b70::GGML_IQ1_M) {
+                // keep a finite, representative half scale
+                const uint16_t dh[4] = {0x3400, 0x3C00, 0x3800, 0x3000};
+                blk[0] = static_cast<uint8_t>(dh[trial & 3] & 0xFF);
+                blk[1] = static_cast<uint8_t>(dh[trial & 3] >> 8);
+            }
+            std::fill(want.begin(), want.end(), 0.0f);
+            ref_decode(g.t, blk.data(), want.data());
+            std::fill(got.begin(), got.end(), 0.0f);
+            b70::dequant_row(g.t, blk.data(), got.data(), 256);
+            for (int i = 0; i < 256; ++i) {
+                assert(std::isfinite(got[i]));
+                if (!(std::fabs(got[i] - want[i]) <= 1e-6f * (1.0f + std::fabs(want[i])))) {
+                    std::fprintf(stderr, "IQ MISMATCH type=%s trial=%d i=%d got=%g want=%g\n", g.name, trial, i, got[i], want[i]);
+                    assert(false);
+                }
+            }
+        }
+    }
+
+    // Block dot helper must equal the full dequant dot.
+    auto dot_check = [&](auto tag) {
+        constexpr uint32_t T = decltype(tag)::value;
+        const size_t bytes = b70::ggml_block_bytes(T);
+        std::vector<uint8_t> blk(bytes);
+        for (auto& b : blk) b = static_cast<uint8_t>(byte(rng));
+        blk[0] = 0x00; blk[1] = 0x3C;
+        std::vector<float> row(256);
+        b70::dequant_row(T, blk.data(), row.data(), 256);
+        float expect = 0.0f;
+        for (int i = 0; i < 256; ++i) expect += row[i] * xs[i];
+        const float got_dot = b70::iq_dot_block<T>(blk.data(), xs.data());
+        if (!(std::fabs(got_dot - expect) <= 1e-4f * (1.0f + std::fabs(expect)))) {
+            std::fprintf(stderr, "IQ DOT MISMATCH type=%u got=%g expect=%g\n", T, got_dot, expect);
+            assert(false);
+        }
+    };
+    dot_check(std::integral_constant<uint32_t, b70::GGML_IQ2_XXS>{});
+    dot_check(std::integral_constant<uint32_t, b70::GGML_IQ2_XS>{});
+    dot_check(std::integral_constant<uint32_t, b70::GGML_IQ2_S>{});
+    dot_check(std::integral_constant<uint32_t, b70::GGML_IQ3_XXS>{});
+    dot_check(std::integral_constant<uint32_t, b70::GGML_IQ3_S>{});
+    dot_check(std::integral_constant<uint32_t, b70::GGML_IQ1_S>{});
+    dot_check(std::integral_constant<uint32_t, b70::GGML_IQ1_M>{});
+    std::printf("[PASS] IQ1/IQ2/IQ3 geometry, hand-computed blocks, reference dequant parity & block dot\n");
+}
+
 static void test_tp_reduction_and_alignment() {
     b70::PageAlignedBuffer<float> p0, p1, p2, p3, out2, out4;
     const size_t N = 4096;
@@ -3549,6 +3827,7 @@ static void test_wave8j_speed_topk() {
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
+    test_iq_types_dequant_and_dot();
     test_planar_kquant_repack_and_dequant();
     test_tp_reduction_and_alignment();
     test_tp_q12_64_pack_and_reduce();

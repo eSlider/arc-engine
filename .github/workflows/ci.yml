@@ -40,6 +40,7 @@ jobs:
             b70-engine/src/models/qwen4_graph.hpp \
             shared/gguf.hpp shared/device.hpp shared/tokenizer.hpp \
             shared/xe2_ops.hpp shared/test_shared_cpu.cpp \
+            shared/iq_tables.hpp \
             .github/workflows/ci.yml
           do
             [ -s "$f" ] || { echo "missing or empty: $f" >&2; exit 1; }
