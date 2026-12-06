@@ -8650,6 +8650,52 @@ inline void launch_gdn_beta_alpha_fused(
     }
 }
 
+// Correctness-first generic GEMV for IQ2/IQ3/IQ1 types: one subgroup per (m, row),
+// lanes stride over 256-element blocks and compute each block dot by decoding the
+// codebook entry on the fly (no repack, no scratch). Used only while no native
+// Xe2 IQ kernel exists; the fast IQ4_XS / IQ4_NL paths are untouched.
+template <uint32_t WType>
+inline void launch_gemv_iq_generic(
+    sycl::queue& q,
+    const uint8_t* W,
+    const float* X,
+    float* Y,
+    int N, int K, int M,
+    const float* bias = nullptr,
+    bool add_to_y = false
+) {
+    const size_t row_bytes = ggml_row_bytes(WType, K);
+    const size_t blk_bytes = ggml_block_bytes(WType);
+    const int nb = K / 256;
+    constexpr int WG_SG = 8;
+    const int total = M * N;
+    const int num_wgs = (total + WG_SG - 1) / WG_SG;
+    prof_emit(q.parallel_for(
+        sycl::nd_range<1>(static_cast<size_t>(num_wgs) * WG_SG * B70_SG, WG_SG * B70_SG),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(B70_SG)]] {
+            auto sg = it.get_sub_group();
+            const int sg_id = static_cast<int>(sg.get_group_linear_id());
+            const int lane  = static_cast<int>(sg.get_local_linear_id());
+            const int job   = static_cast<int>(it.get_group(0)) * WG_SG + sg_id;
+            if (job >= total) return;
+            const int m   = job / N;
+            const int row = job - m * N;
+            const uint8_t* wrow = W + static_cast<size_t>(row) * row_bytes;
+            const float* xm = X + static_cast<size_t>(m) * K;
+            float acc = 0.0f;
+            for (int b = lane; b < nb; b += B70_SG) {
+                acc += iq_dot_block<WType>(wrow + static_cast<size_t>(b) * blk_bytes, xm + static_cast<size_t>(b) * 256);
+            }
+            const float tot = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+            if (lane == 0) {
+                const float bv = bias ? bias[row] : 0.0f;
+                if (add_to_y) Y[job] += tot + bv;
+                else          Y[job]  = tot + bv;
+            }
+        }
+    ));
+}
+
 inline void launch_gemm(
     sycl::queue& q,
     uint32_t wtype,
@@ -8936,6 +8982,27 @@ inline void launch_gemm(
         case GGML_Q6_K:   dispatch_m(std::integral_constant<uint32_t, GGML_Q6_K>{});   break;
         case GGML_IQ4_NL: dispatch_m(std::integral_constant<uint32_t, GGML_IQ4_NL>{}); break;
         case GGML_IQ4_XS: dispatch_m(std::integral_constant<uint32_t, GGML_IQ4_XS>{}); break;
+        case GGML_IQ2_XXS:
+            launch_gemv_iq_generic<GGML_IQ2_XXS>(q, W, X, Y, N, K, M, bias, add_to_y);
+            break;
+        case GGML_IQ2_XS:
+            launch_gemv_iq_generic<GGML_IQ2_XS>(q, W, X, Y, N, K, M, bias, add_to_y);
+            break;
+        case GGML_IQ2_S:
+            launch_gemv_iq_generic<GGML_IQ2_S>(q, W, X, Y, N, K, M, bias, add_to_y);
+            break;
+        case GGML_IQ3_XXS:
+            launch_gemv_iq_generic<GGML_IQ3_XXS>(q, W, X, Y, N, K, M, bias, add_to_y);
+            break;
+        case GGML_IQ3_S:
+            launch_gemv_iq_generic<GGML_IQ3_S>(q, W, X, Y, N, K, M, bias, add_to_y);
+            break;
+        case GGML_IQ1_S:
+            launch_gemv_iq_generic<GGML_IQ1_S>(q, W, X, Y, N, K, M, bias, add_to_y);
+            break;
+        case GGML_IQ1_M:
+            launch_gemv_iq_generic<GGML_IQ1_M>(q, W, X, Y, N, K, M, bias, add_to_y);
+            break;
         case GGML_NVFP4:  dispatch_m(std::integral_constant<uint32_t, GGML_NVFP4>{});  break;
         case GGML_F16:    dispatch_m(std::integral_constant<uint32_t, GGML_F16>{});    break;
         case GGML_BF16:   dispatch_m(std::integral_constant<uint32_t, GGML_BF16>{});   break;
@@ -9292,6 +9359,14 @@ inline float dot_row_sg(sycl::sub_group sg, int lane, const uint8_t* wrow, const
     } else if constexpr (WType == GGML_BF16) {
         const uint16_t* wp = reinterpret_cast<const uint16_t*>(wrow);
         for (int k = lane; k < K; k += B70_SG) acc = mac(acc, bf16_bits_to_f32(wp[k]), x[k]);
+    } else if constexpr (WType == GGML_IQ2_XXS || WType == GGML_IQ2_XS || WType == GGML_IQ2_S ||
+                         WType == GGML_IQ3_XXS || WType == GGML_IQ3_S ||
+                         WType == GGML_IQ1_S   || WType == GGML_IQ1_M) {
+        const int nb = K / 256;
+        const size_t bb = iq_block_bytes(WType);
+        for (int b = lane; b < nb; b += B70_SG) {
+            acc += iq_dot_block<WType>(wrow + static_cast<size_t>(b) * bb, x + static_cast<size_t>(b) * 256);
+        }
     } else if constexpr (WType == GGML_F16) {
         const uint16_t* wp = reinterpret_cast<const uint16_t*>(wrow);
         for (int k = lane; k < K; k += B70_SG) acc = mac(acc, f16_bits_to_f32(wp[k]), x[k]);
@@ -9724,6 +9799,13 @@ inline void launch_moe_gate_up_act_scalar(
         case GGML_Q6_K_P: run(std::integral_constant<uint32_t, GGML_Q6_K_P>{}); break;
         case GGML_IQ4_NL: run(std::integral_constant<uint32_t, GGML_IQ4_NL>{}); break;
         case GGML_IQ4_XS: run(std::integral_constant<uint32_t, GGML_IQ4_XS>{}); break;
+        case GGML_IQ2_XXS: run(std::integral_constant<uint32_t, GGML_IQ2_XXS>{}); break;
+        case GGML_IQ2_XS:  run(std::integral_constant<uint32_t, GGML_IQ2_XS>{});  break;
+        case GGML_IQ2_S:   run(std::integral_constant<uint32_t, GGML_IQ2_S>{});   break;
+        case GGML_IQ3_XXS: run(std::integral_constant<uint32_t, GGML_IQ3_XXS>{}); break;
+        case GGML_IQ3_S:   run(std::integral_constant<uint32_t, GGML_IQ3_S>{});   break;
+        case GGML_IQ1_S:   run(std::integral_constant<uint32_t, GGML_IQ1_S>{});   break;
+        case GGML_IQ1_M:   run(std::integral_constant<uint32_t, GGML_IQ1_M>{});   break;
         case GGML_BF16:   run(std::integral_constant<uint32_t, GGML_BF16>{});   break;
         case GGML_F16:    run(std::integral_constant<uint32_t, GGML_F16>{});    break;
         case GGML_F32:    run(std::integral_constant<uint32_t, GGML_F32>{});    break;
@@ -10068,6 +10150,13 @@ inline void launch_moe_down_reduce_scalar(
         case GGML_Q6_K_P: run(std::integral_constant<uint32_t, GGML_Q6_K_P>{}); break;
         case GGML_IQ4_NL: run(std::integral_constant<uint32_t, GGML_IQ4_NL>{}); break;
         case GGML_IQ4_XS: run(std::integral_constant<uint32_t, GGML_IQ4_XS>{}); break;
+        case GGML_IQ2_XXS: run(std::integral_constant<uint32_t, GGML_IQ2_XXS>{}); break;
+        case GGML_IQ2_XS:  run(std::integral_constant<uint32_t, GGML_IQ2_XS>{});  break;
+        case GGML_IQ2_S:   run(std::integral_constant<uint32_t, GGML_IQ2_S>{});   break;
+        case GGML_IQ3_XXS: run(std::integral_constant<uint32_t, GGML_IQ3_XXS>{}); break;
+        case GGML_IQ3_S:   run(std::integral_constant<uint32_t, GGML_IQ3_S>{});   break;
+        case GGML_IQ1_S:   run(std::integral_constant<uint32_t, GGML_IQ1_S>{});   break;
+        case GGML_IQ1_M:   run(std::integral_constant<uint32_t, GGML_IQ1_M>{});   break;
         case GGML_BF16:   run(std::integral_constant<uint32_t, GGML_BF16>{});   break;
         case GGML_F16:    run(std::integral_constant<uint32_t, GGML_F16>{});    break;
         case GGML_F32:    run(std::integral_constant<uint32_t, GGML_F32>{});    break;
