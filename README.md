@@ -27,7 +27,7 @@ speaks Level Zero / SYCL / ESIMD / XMX directly.
 | 2× Arc B580 | Tensor-parallel Qwen4-35B-A3B (`UD-IQ4_XS`) — **~109 tok/s** decode, **~129 tok/s** with MTP=2 |
 | oneAPI 2026.2 on Linux | Reproducible AOT build via `scripts/build.sh` (pinned `ocloc` bootstrap) |
 
-## Measured on 3× Arc B580 (E0, 2026-12-06)
+## Measured on 2× Arc B580 (E0, 2026-12-06)
 
 | Setup | Prefill | Decode |
 |-------|---------|--------|
