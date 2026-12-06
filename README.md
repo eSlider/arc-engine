@@ -1,85 +1,68 @@
-# arc-engine
+# arc-engine — Intel Arc B580 GGUF inference
 
-Fork of [`steveseguin/b70-optimization-lab`](https://github.com/steveseguin/b70-optimization-lab)
-`b70_engine` — a single C++/SYCL executable for Intel Arc B580 (Xe2, G21) that
-runs GGUF models natively (no llama.cpp). This repository is the vendored
-engine plus a reproducible build; upstream history is **not** imported (see
-[UPSTREAM.md](UPSTREAM.md)).
+[![License: Unlicense](https://img.shields.io/badge/license-Unlicense-blue.svg)](UNLICENSE)
+[![C++20 / SYCL](https://img.shields.io/badge/C%2B%2B20-SYCL%20%2F%20ESIMD-00599C.svg)](https://www.intel.com/content/www/us/en/developer/tools/oneapi/dpc-compiler.html)
+[![Target: Arc B580](https://img.shields.io/badge/GPU-Intel%20Arc%20B580%20(Xe2)-0071C5.svg)](#requirements)
+[![CI](https://github.com/eSlider/arc-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/eSlider/arc-engine/actions/workflows/ci.yml)
 
-Epic: `vad/e2b-tiler#551`, this step: `vad/e2b-tiler#553` (E1).
+**Run GGUF LLMs natively on Intel Arc B580** (Battlemage / Xe2, `intel_gpu_bmg_g21`).
+One C++/SYCL binary — **no llama.cpp**, no OpenCL shim.
 
-## Status
+Vendored and AOT-tuned fork of Steve Seguin’s
+[`b70_engine`](https://github.com/steveseguin/b70-optimization-lab)
+(upstream targets Arc Pro B70 / G31; this repo defaults to **B580 / G21**).
 
-- E0 (2026-12-06) on 3× Arc B580: G21 AOT build works, 53 MB binary.
-- Qwen4-35B-A3B `UD-IQ4_XS`, 2 cards: **109.0 tok/s** decode (`--mtp 0`),
-  **128.9 tok/s** (`--mtp 2`, lossless), prefill 884–888 tok/s.
-- Known blocker (E2): IQ1/IQ2/IQ3 GGML types are not implemented, so
-  `IQ2_XXS`/`IQ3_XXS` models do not load.
-- Full E0 report: `vad/e2b-tiler` PR #563,
-  `docs/reports/arc-engine-e0-2026-12-06.md`.
+## What it solves
 
-## Requirements
+Consumer Arc B580 cards are cheap Xe2 silicon, but most LLM stacks treat them
+as a second-class OpenCL/Vulkan backend. `arc-engine` compiles kernels
+**ahead-of-time for `intel_gpu_bmg_g21`**, loads standard GGUF weights, and
+speaks Level Zero / SYCL / ESIMD / XMX directly.
 
-- Linux x86-64, Intel Arc B580 (or another Xe2 `intel_gpu_bmg_g21` device).
-- Intel oneAPI **2026.2** DPC++ (`/opt/intel/oneapi/setvars.sh`).
-- `curl`, `sha256sum`, `dpkg-deb` for the ocloc bootstrap.
-- ≥ 5 GiB free host RAM during the AOT link (override with
-  `B70_MIN_FREE_GIB` only if you know the host can take it).
+| You have | You get |
+|----------|---------|
+| 1× Arc B580 (12 GB) | Single-card GGUF decode for Qwen3.6-14B, Gemma 4, Llama, Phi-3, … |
+| 2× Arc B580 | Tensor-parallel Qwen4-35B-A3B (`UD-IQ4_XS`) — **~109 tok/s** decode, **~129 tok/s** with MTP=2 |
+| oneAPI 2026.2 on Linux | Reproducible AOT build via `scripts/build.sh` (pinned `ocloc` bootstrap) |
 
-## Build
+## Measured on 3× Arc B580 (E0, 2026-12-06)
 
-oneAPI 2026.2 does **not** ship `ocloc`, which `icpx` needs for AOT. The
-bootstrap downloads the pinned `intel-ocloc 26.05.37020.3-1` package, verifies
-its SHA-256, unpacks it into `.ocloc/` and prints `PATH`/`LD_LIBRARY_PATH`
-exports. Nothing is installed system-wide.
+| Setup | Prefill | Decode |
+|-------|---------|--------|
+| Qwen4-35B-A3B `UD-IQ4_XS`, TP=2, `--mtp 0` | 884–888 tok/s | **109.0 tok/s** |
+| same, `--mtp 2` (lossless) | 884–888 tok/s | **128.9 tok/s** |
+| AOT binary size | — | **53 MB** |
 
-```sh
-git clone https://git.produktor.io/vado/arc-engine.git
+Known gap: IQ1 / IQ2 / IQ3 GGML types are not implemented yet, so
+`IQ2_XXS` / `IQ3_XXS` models do not load.
+
+## How it works
+
+- **Native Xe2 path** — SYCL + ESIMD + XMX DPAS, AOT for Battlemage G21.
+- **Standard GGUF** — BPE tokenizer in-process; FP16 or Q8_0 KV cache.
+- **Tensor parallel** — `--cards 0,1` (or 4) with Level Zero BCS∥CCS pipelining.
+- **Speculative decode** — `--mtp 0..7` draft tokens; optional adaptive gate.
+- **Optional serve** — native C++ `--serve` / `--slots` continuous batching.
+
+```mermaid
+graph LR
+    GGUF["GGUF weights<br/>Qwen · Gemma · Llama · …"] --> ENG["b70_engine<br/>C++20 / SYCL / ESIMD / XMX"]
+    ENG --> AOT["AOT kernels<br/>intel_gpu_bmg_g21"]
+    AOT --> GPU["Intel Arc B580<br/>Xe2 Battlemage"]
+    ENG --> TP["TP=1 / 2 / 4<br/>Level Zero"]
+```
+
+## Quick start
+
+```bash
+git clone https://github.com/eSlider/arc-engine.git
 cd arc-engine
 
-# AOT for Arc B580 (default target intel_gpu_bmg_g21)
-scripts/build.sh                     # automatically bootstraps ocloc if missing
-# -> build/b70_engine (+ build/arcane symlink)
+# Needs Intel oneAPI 2026.2 (icpx). Bootstraps pinned ocloc into .ocloc/.
+scripts/build.sh                 # AOT → build/b70_engine  (Arc B580 / G21)
+# scripts/build.sh --spirv       # fast JIT SPIR-V fallback (no AOT)
 
-# Explicit bootstrap (same thing, if you want the env in your shell):
-eval "$(scripts/bootstrap-ocloc.sh)"
-scripts/build.sh
-```
-
-JIT SPIR-V fallback (fast, no ocloc/AOT; kernels compile at first launch):
-
-```sh
-scripts/build.sh --spirv            # -> build/b70_engine
-```
-
-Options: `--out PATH`, `--target TARGET`, `--jobs N`, `--with-inkling`
-(needs an `inkling2/` tree, not vendored), `--no-inkling` (default).
-
-The build is deterministic in the inputs it controls: pinned upstream SHA,
-pinned ocloc version + checksum, fixed oneAPI 2026.2 flags
-(`-fp-model=precise -ffp-contract=off`, `intel_gpu_bmg_g21`). `b70-engine/scripts/build.sh`
-is the upstream compile driver, kept close to upstream; `scripts/build.sh` is
-this repository's entry point.
-
-## Models
-
-The engine consumes standard GGUF files:
-
-- **Qwen4-35B-A3B**: merged model GGUF plus the separate PLE ngram GGUF
-  (`--ple`). E0 used `Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` as
-  `--model` and the `ngram`/shard-2 GGUF as `--ple`; weights are ~20.5 GB, so
-  TP=2 is required on 12 GB cards.
-- Optional MTP draft GGUF (`--mtp 0..7`) for speculative decode.
-- Smaller models (Qwen3.6-14B `Q4_K_M`, Gemma 4, Qwen2/3, Llama, Phi-3) fit
-  on one card.
-
-Models are **not** part of this repository and are not committed
-(`*.gguf` is ignored).
-
-## Run
-
-```sh
-# Qwen4 on two cards, 4K context, MTP=2
+# Two-card Qwen4 (weights not in this repo)
 build/b70_engine \
   --model /path/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --ple   /path/Qwen4-35B-A3B-ngram-IQ4_NL.gguf \
@@ -91,35 +74,59 @@ build/b70_engine --model /path/Qwen3.6-14B-Q4_K_M.gguf --card 0 --ctx 4096 \
   --prompt "Hello"
 ```
 
-`--help` lists all flags (`--serve`, `--slots`, `--kv q8_0`, `--spec`,
-`--draft`, `--vision`, TP=1/2/4, etc.).
+`build/b70_engine --help` lists flags (`--serve`, `--slots`, `--kv q8_0`,
+`--spec`, `--draft`, `--vision`, TP, …).
+
+## Requirements
+
+- Linux x86-64
+- **Intel Arc B580** (or another Xe2 `intel_gpu_bmg_g21` device)
+- Intel oneAPI **2026.2** DPC++ (`/opt/intel/oneapi/setvars.sh`)
+- `curl`, `sha256sum`, `dpkg-deb` (for the pinned ocloc bootstrap)
+- ≥ 5 GiB free host RAM during the AOT link (`B70_MIN_FREE_GIB` to override)
+
+oneAPI 2026.2 does **not** ship `ocloc`. `scripts/bootstrap-ocloc.sh`
+downloads pinned `intel-ocloc 26.05.37020.3-1`, verifies SHA-256, and unpacks
+into `.ocloc/` — nothing is installed system-wide.
+
+## Models
+
+Standard GGUF only (not committed; `*.gguf` is gitignored):
+
+- **Qwen4-35B-A3B** — merged GGUF + separate PLE ngram GGUF (`--ple`).
+  ~20.5 GB weights → TP=2 on 12 GB cards.
+- Optional MTP draft GGUF for speculative decode.
+- Smaller models (Qwen3.6-14B `Q4_K_M`, Gemma 4, Qwen2/3, Llama, Phi-3) fit
+  on one B580.
 
 ## Layout
 
-```
-b70-engine/     vendored engine sources (upstream experiments/own-xpu-runtime/b70-engine)
-shared/         vendored shared Xe2 headers (upstream experiments/own-xpu-runtime/shared)
-scripts/build.sh            build entry point (G21 default, --spirv fallback)
-scripts/bootstrap-ocloc.sh  pinned ocloc fetch/unpack into .ocloc/
-UPSTREAM.md     upstream URL, SHA, license, local patches
-UNLICENSE       upstream Unlicense text
-```
+| Path | Role |
+|------|------|
+| `b70-engine/` | Vendored engine sources (upstream `experiments/own-xpu-runtime/b70-engine`) |
+| `shared/` | Vendored Xe2 headers / host-only tests |
+| `scripts/build.sh` | Repo entry point — G21 AOT default, `--spirv` fallback |
+| `scripts/bootstrap-ocloc.sh` | Pinned ocloc fetch into `.ocloc/` |
+| [UPSTREAM.md](UPSTREAM.md) | Upstream URL, SHA, local patches, re-vendor recipe |
 
 Relative includes are preserved: `b70-engine/...` includes `../shared/...`.
 
 ## CI
 
-`.gitea/workflows/ci.yml` runs on Gitea Actions:
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) (also used by Gitea Actions):
 
-- **static** (always): shell syntax of all scripts, presence/integrity of the
-  vendored tree and license, tracked-artifact check, and the upstream
-  host-only CPU test suite (`shared/test_shared_cpu.cpp`, no GPU/SYCL needed).
-- **build** (only when the runner has oneAPI `icpx`): full G21 AOT build with
-  the pinned ocloc bootstrap. If the runner has no toolchain the job is
-  reported as **skipped**, never as a passed build.
+- **static** — always: shell syntax, vendored-tree integrity, no tracked
+  models/binaries, host-only CPU tests (`shared/test_shared_cpu.cpp`).
+- **build** — full G21 AOT only when the runner has `icpx`; otherwise
+  **skipped** (never reported as a green build).
+
+## Related
+
+- Upstream lab: [steveseguin/b70-optimization-lab](https://github.com/steveseguin/b70-optimization-lab)
+  (Arc Pro B70 / G31 focus, full experiment tree)
+- Work mirror: `https://git.produktor.io/vado/arc-engine`
 
 ## License
 
-Upstream is released under the [Unlicense](UNLICENSE) (public domain). The
-vendored files keep that license; see [UPSTREAM.md](UPSTREAM.md) for
-attribution and update instructions.
+Upstream is released under the [Unlicense](UNLICENSE) (public domain).
+Vendored sources keep that license; see [UPSTREAM.md](UPSTREAM.md).

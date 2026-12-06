@@ -1,0 +1,100 @@
+# CI for eSlider/arc-engine (GitHub Actions) and vado/arc-engine (Gitea).
+# Gitea Actions also reads .gitea/workflows/; keep that copy in sync.
+#
+# Two independent gates:
+#   static — always runs, no GPU / SYCL needed (shell, provenance, host-only tests)
+#   build  — runs ONLY when the runner actually has Intel oneAPI; otherwise it is
+#            reported as skipped. A skipped build is never claimed as a pass.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static:
+    name: static / provenance / host-only tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Shell syntax
+        run: bash -n scripts/*.sh b70-engine/scripts/*.sh
+
+      - name: Vendored tree and provenance
+        run: |
+          set -eu
+          for f in \
+            README.md UPSTREAM.md UNLICENSE .gitignore \
+            scripts/build.sh scripts/bootstrap-ocloc.sh \
+            b70-engine/tools/b70_engine.cpp b70-engine/src/engine.hpp \
+            b70-engine/src/models/qwen4_graph.hpp \
+            shared/gguf.hpp shared/device.hpp shared/tokenizer.hpp \
+            shared/xe2_ops.hpp shared/test_shared_cpu.cpp \
+            .github/workflows/ci.yml
+          do
+            [ -s "$f" ] || { echo "missing or empty: $f" >&2; exit 1; }
+          done
+          grep -q 'f401114fdf09447c74338951a444f638d3df02fd' UPSTREAM.md
+          grep -qi 'unlicense' UNLICENSE
+          grep -qi 'intel arc b580' README.md
+          echo "vendored tree and provenance OK"
+
+      - name: No committed build artifacts, models or binaries
+        run: |
+          set -eu
+          hit=$(git ls-files | grep -E '(^|/)(build|obj|\.ocloc)/|\.(gguf|safetensors|deb|o|so)$' || true)
+          if [ -n "$hit" ]; then
+            echo "tracked artifacts/models are not allowed:" >&2
+            echo "$hit" >&2
+            exit 1
+          fi
+
+      - name: Host-only CPU test suite (no GPU, no SYCL)
+        run: |
+          g++ -std=c++20 -O2 -DB70_SHARED_HOST_ONLY shared/test_shared_cpu.cpp -o /tmp/test_shared_cpu
+          /tmp/test_shared_cpu
+
+  toolchain:
+    name: detect oneAPI
+    runs-on: ubuntu-latest
+    outputs:
+      available: ${{ steps.detect.outputs.available }}
+    steps:
+      - id: detect
+        run: |
+          if [ -f /opt/intel/oneapi/setvars.sh ] && command -v icpx >/dev/null 2>&1; then
+            echo "available=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=no" >> "$GITHUB_OUTPUT"
+            echo "Intel oneAPI (icpx) is not available on this runner: the AOT build job will be skipped."
+          fi
+
+  build:
+    name: G21 AOT build
+    needs: toolchain
+    if: needs.toolchain.outputs.available == 'yes'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build (bootstraps pinned ocloc)
+        run: |
+          scripts/build.sh
+          file build/b70_engine
+          ldd build/b70_engine | tee /tmp/ldd.txt
+          ! grep -q 'not found' /tmp/ldd.txt
+
+      - name: AOT target embedded
+        run: |
+          test -x build/b70_engine
+          strings build/b70_engine | grep -q 'bmg_g21'
