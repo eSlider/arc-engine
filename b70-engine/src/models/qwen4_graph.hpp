@@ -495,6 +495,12 @@ public:
     std::vector<int> df2_tap_of_layer;   // per trunk layer: tap slot 0..4 or -1
     bool df2_stats = false;
     float df2_pmin = 0.0f;
+    // First prompt position the DFlash-2 drafter can still attend (prompt_total - WIN + 1). Rows before it
+    // are masked out of the drafter's sliding window, so their tap capture / context inject is unnecessary.
+    // -1 = no hint (behave as before: capture + inject every prefilled row).
+    int df2_ctx_lo = -1;
+    // Let prefill chunks that lie entirely before df2_ctx_lo use the TP pipelined path (no taps needed).
+    bool df2_prefill_pipe = true;
     long long df2_steps = 0, df2_drafted = 0, df2_accepted = 0, df2_emitted = 0;
     long long df2_tot_steps = 0, df2_tot_drafted = 0, df2_tot_accepted = 0, df2_tot_emitted = 0;
     std::array<long long, qdf2::MAX_DRAFT> df2_slot_drafted{};    // per draft slot: times drafted / accepted
@@ -3188,6 +3194,7 @@ private:
         }
         df2_stats = df2_stats || env_flag("B70_DF2_STATS", false);
         df2_adaptive = env_flag("B70_DF2_ADAPTIVE", true);
+        df2_prefill_pipe = env_flag("B70_DF2_PREFILL_PIPE", true);
         lookup.configure(env_int("B70_LOOKUP_N", 4));
         spec_max_attached = spec_max;
         // Wave-8I DDTree: needs DC-GDN (deferred SSM commit + replay), the conv / PLE state rings (1 + spec slabs),
@@ -3444,6 +3451,7 @@ public:
             speed_topk_pending = false;
         }
         df2_acc_ewma = 4.0f;  // Wave-8C: every request starts at full draft depth
+        df2_ctx_lo = -1;      // E9: no prefill-total hint until the next prefill() call
         lookup.clear();       // Wave-8G: the n-gram index follows slot_token_history[0]
         lk_shadow.reset();
         lk_yield = qdf2::kLookupYieldInit;
@@ -3478,6 +3486,11 @@ public:
         size_t s = 0; for (const auto& d : devs) s += d.total_vram_bytes; return s;
     }
     int max_prefill_chunk() const override { return prefill_chunk_cap; }
+    // Engine prefill hint: the drafter only attends the newest qdf2::WIN positions, so rows older than
+    // prompt_total - WIN + 1 never need a tap capture or a drafter-context inject.
+    void notify_prefill_total(int total) override {
+        df2_ctx_lo = (df2 && total > 0) ? std::max(0, total - qdf2::WIN + 1) : -1;
+    }
 
     // DFlash-2 drives the same speculative decode entry point (decode_step_mtp dispatches to decode_step_dflash).
     bool supports_mtp() const override { return mtp_draft > 0 || spec_max > 0; }
@@ -3616,14 +3629,24 @@ public:
     int slot_ctx_limit() const override { return slot_ctx; }
 
 private:
-    bool prefill_pipeline_available() const {
+    bool prefill_pipeline_available(int pos0 = 0, int M = 1) const {
         // DFlash-2 taps rk.d_cur per micro-batch inside the flat trunk loop; the pipelined path is not tapped.
-        if (df2 || spec_max > 0) return false;
+        // E9: a chunk that lies entirely before the drafter's sliding window needs no taps at all, so it may
+        // still use the faster pipelined path (the rows it computes are never injected into the drafter).
+        if (df2 || spec_max > 0) {
+            if (!(df2 && df2_prefill_pipe && df2_ctx_lo >= 0 && pos0 + M <= df2_ctx_lo)) return false;
+        }
         if (!pipelined_prefill_enabled || q_copy.size() != devs.size()) return false;
 #if defined(B70_HAS_L0_BCS_INTEROP)
         if (!active_prof && bcs_pipe.ready()) return true;
 #endif
         return std::none_of(devs.begin(), devs.end(), [](const DeviceContext& d) { return d.discard_events; });
+    }
+
+    // E9: prompt rows older than the drafter's sliding window are masked out of its attention, so their tap
+    // capture and context inject are dead work. df2_ctx_lo < 0 keeps the old capture-everything behaviour.
+    bool df2_tap_needed(int pos0, int M) const noexcept {
+        return df2_ctx_lo < 0 || pos0 + M > df2_ctx_lo;
     }
 
     inline ProfAccum* prof_for_rank(int r) const {
@@ -6050,7 +6073,7 @@ private:
         }
 
         static const int pipe_min_m = env_int("B70_TP_PIPE_MIN_M", 256);
-        if (M >= 2 && !wide && !save_snaps && (M > prefill_mb_cap || M >= pipe_min_m) && prefill_pipeline_available()) {
+        if (M >= 2 && !wide && !save_snaps && (M > prefill_mb_cap || M >= pipe_min_m) && prefill_pipeline_available(pos0, M)) {
             run_trunk_layers_pipelined_rank(r, M, pos0, defer_ple_to_l0, async_ple_inflight,
                                             ple_rows, ple_already_prefetched, ple_row_start);
             return;
@@ -6136,7 +6159,7 @@ private:
             attn_norm_done = false;
             attn_xn_p_ready = false;
             // Wave-8B DFlash-2 tap: layer target+1's attention-mix input is the hidden state layer `target` produced.
-            if (df2 && !wide) {
+            if (df2 && !wide && df2_tap_needed(pos0, M)) {
                 const int tj = df2_tap_of_layer[static_cast<size_t>(l)];
                 if (tj >= 0) df2->capture_rank(r, q, rk.d_cur, M, tj);
             }
@@ -6306,7 +6329,7 @@ public:
         } prefill_wire_guard(in_prefill_chunk, in_prefill_chunk || (M > 1) || !compute_logits || (cur_pos == 0));
 
         // Split at the graph boundary so each subchunk advances PLE, KV, MTP and history together.
-        if (M > prefill_mb_cap && !prefill_pipeline_available()) {
+        if (M > prefill_mb_cap && !prefill_pipeline_available(cur_pos, M)) {
             int32_t last = -1;
             for (int off = 0; off < M; off += prefill_mb_cap) {
                 const int rows = std::min(prefill_mb_cap, M - off);
@@ -6429,7 +6452,7 @@ public:
                 if (r == 0) next_tok = tok_r;
             }
             // DFlash-2 context: every committed row's taps -> drafter K/V ring at pos0 .. pos0 + M - 1.
-            if (df2) df2->inject_rows_rank(r, devs[r].q, pos0, 0, M, prof_for_rank(r));
+            if (df2 && df2_tap_needed(pos0, M)) df2->inject_rows_rank(r, devs[r].q, pos0, 0, M, prof_for_rank(r));
         });
 
         slot_token_history[0].resize(static_cast<size_t>(pos0 + M));
