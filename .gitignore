@@ -1,0 +1,16 @@
+# build artifacts
+build/
+obj/
+
+# ocloc bootstrap (downloaded .deb + unpacked tree)
+.ocloc/
+
+# models and large data — never committed
+*.gguf
+*.safetensors
+models/
+
+# compiler leftovers
+*.o
+*.deb
+*.log
