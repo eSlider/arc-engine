@@ -18,6 +18,9 @@ public:
     virtual int current_pos() const = 0;
     virtual size_t total_vram_bytes() const = 0;
     virtual int max_prefill_chunk() const { return 256; }
+    // Optional hint: total tokens about to be prefilled. Graphs with a sliding-window drafter use it to skip
+    // context work for prompt rows the drafter can never attend; default keeps the previous behaviour.
+    virtual void notify_prefill_total(int /*total*/) {}
 
     // Optional built-in Multi-Token Prediction (MTP) speculative decoding (e.g. Qwen4 blk.40)
     virtual bool supports_mtp() const { return false; }

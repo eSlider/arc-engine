@@ -248,6 +248,7 @@ public:
 
     int32_t prefill(const std::vector<int32_t>& toks) {
         if (toks.empty()) return -1;
+        if (graph) graph->notify_prefill_total(static_cast<int>(toks.size()));
         const int g_max = graph ? graph->max_prefill_chunk() : MAX_PREFILL_CHUNK;
         const int max_chunk = std::max(1, std::min(g_max, env_int("B70_PREFILL_CHUNK", g_max)));
         size_t off = 0;
