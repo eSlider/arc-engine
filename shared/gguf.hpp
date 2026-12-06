@@ -6,6 +6,7 @@
 // Bit-identical type IDs, block sizes, and scalar helpers to inkling2/src/{gguf,formats,bfsplit}.hpp.
 
 #include "platform.hpp"
+#include "iq_tables.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -99,6 +100,13 @@ inline size_t ggml_block_elems(uint32_t t) {
         case GGML_Q6_K_P: return 256;
         case GGML_IQ4_NL: return 32;
         case GGML_IQ4_XS: return 256;
+        case GGML_IQ2_XXS: return 256;
+        case GGML_IQ2_XS:  return 256;
+        case GGML_IQ2_S:   return 256;
+        case GGML_IQ3_XXS: return 256;
+        case GGML_IQ3_S:   return 256;
+        case GGML_IQ1_S:   return 256;
+        case GGML_IQ1_M:   return 256;
         case GGML_NVFP4:  return 64;
         case GGML_XEBIT4: return 64;
         case GGML_PLE_INT8_BF16: return 128;
@@ -126,6 +134,13 @@ inline size_t ggml_block_bytes(uint32_t t) {
         case GGML_Q6_K_P: return 210;
         case GGML_IQ4_NL: return 18;
         case GGML_IQ4_XS: return 136;
+        case GGML_IQ2_XXS: return 66;
+        case GGML_IQ2_XS:  return 74;
+        case GGML_IQ2_S:   return 82;
+        case GGML_IQ3_XXS: return 98;
+        case GGML_IQ3_S:   return 110;
+        case GGML_IQ1_S:   return 50;
+        case GGML_IQ1_M:   return 56;
         case GGML_NVFP4:  return 36;
         case GGML_XEBIT4: return 34; // 32B q_pack + 2B u_pack per 64 elems (excluding 4B/row d_row)
         case GGML_PLE_INT8_BF16: return 130;
@@ -163,6 +178,13 @@ inline const char* ggml_type_name(uint32_t t) {
         case GGML_Q6_K_P: return "Q6_K_P";
         case GGML_IQ4_NL: return "IQ4_NL";
         case GGML_IQ4_XS: return "IQ4_XS";
+        case GGML_IQ2_XXS: return "IQ2_XXS";
+        case GGML_IQ2_XS:  return "IQ2_XS";
+        case GGML_IQ2_S:   return "IQ2_S";
+        case GGML_IQ3_XXS: return "IQ3_XXS";
+        case GGML_IQ3_S:   return "IQ3_S";
+        case GGML_IQ1_S:   return "IQ1_S";
+        case GGML_IQ1_M:   return "IQ1_M";
         case GGML_NVFP4:  return "NVFP4";
         case GGML_XEBIT4: return "XEBIT4";
         case GGML_PLE_INT8_BF16: return "PLE_INT8_BF16";
@@ -298,7 +320,220 @@ inline float ue4m3_to_f32(uint8_t x) {
     return raw * 0.5f;
 }
 
+// -----------------------------------------------------------------------------
+// IQ1/IQ2/IQ3 block decoders — transcription of llama.cpp ggml-quants.c reference
+// (MIT License, Copyright (c) 2023-2026 The ggml authors; see shared/iq_tables.hpp).
+// Each decoder walks one 256-element block and calls store(i, value) with i in [0,256).
+// -----------------------------------------------------------------------------
+inline uint32_t iq_rd_u32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+template <typename Store>
+inline void iq_decode_iq2_xxs(const uint8_t* blk, Store&& store) {
+    const float d = f16_bits_to_f32(rd_u16(blk));
+    const uint8_t* qs = blk + 2;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const uint32_t a0 = iq_rd_u32(qs + 8 * ib32);
+        const uint32_t a1 = iq_rd_u32(qs + 8 * ib32 + 4);
+        const float db = d * (0.5f + static_cast<float>(a1 >> 28)) * 0.25f;
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t grid = iq2xxs_grid[(a0 >> (8 * l)) & 0xFFu];
+            const uint8_t  signs = ksigns_iq2xs[(a1 >> (7 * l)) & 127u];
+            for (int j = 0; j < 8; ++j) {
+                const float g = static_cast<float>((grid >> (8 * j)) & 0xFFu);
+                store(ib32 * 32 + l * 8 + j, db * g * ((signs & kmask_iq2xs[j]) ? -1.0f : 1.0f));
+            }
+        }
+    }
+}
+
+template <typename Store>
+inline void iq_decode_iq2_xs(const uint8_t* blk, Store&& store) {
+    const float d = f16_bits_to_f32(rd_u16(blk));
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const uint8_t sc = blk[66 + ib32];
+        const float db[2] = {d * (0.5f + static_cast<float>(sc & 0x0F)) * 0.25f,
+                             d * (0.5f + static_cast<float>(sc >> 4))   * 0.25f};
+        for (int l = 0; l < 4; ++l) {
+            const uint16_t q = rd_u16(blk + 2 + 2 * (4 * ib32 + l));
+            const uint64_t grid = iq2xs_grid[q & 511u];
+            const uint8_t  signs = ksigns_iq2xs[q >> 9];
+            for (int j = 0; j < 8; ++j) {
+                const float g = static_cast<float>((grid >> (8 * j)) & 0xFFu);
+                store(ib32 * 32 + l * 8 + j, db[l / 2] * g * ((signs & kmask_iq2xs[j]) ? -1.0f : 1.0f));
+            }
+        }
+    }
+}
+
+template <typename Store>
+inline void iq_decode_iq2_s(const uint8_t* blk, Store&& store) {
+    const float d = f16_bits_to_f32(rd_u16(blk));
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const uint8_t sc = blk[74 + ib32];
+        const uint8_t qh = blk[66 + ib32];
+        const float db[2] = {d * (0.5f + static_cast<float>(sc & 0x0F)) * 0.25f,
+                             d * (0.5f + static_cast<float>(sc >> 4))   * 0.25f};
+        for (int l = 0; l < 4; ++l) {
+            const int idx = static_cast<int>(blk[2 + 4 * ib32 + l]) | ((qh << (8 - 2 * l)) & 0x300);
+            const uint64_t grid = iq2s_grid[idx];
+            const uint8_t  signs = blk[34 + 4 * ib32 + l];
+            for (int j = 0; j < 8; ++j) {
+                const float g = static_cast<float>((grid >> (8 * j)) & 0xFFu);
+                store(ib32 * 32 + l * 8 + j, db[l / 2] * g * ((signs & kmask_iq2xs[j]) ? -1.0f : 1.0f));
+            }
+        }
+    }
+}
+
+template <typename Store>
+inline void iq_decode_iq3_xxs(const uint8_t* blk, Store&& store) {
+    const float d = f16_bits_to_f32(rd_u16(blk));
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const uint32_t aux = iq_rd_u32(blk + 66 + 4 * ib32);
+        const float db = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+        const uint8_t* q8 = blk + 2 + 8 * ib32;
+        for (int l = 0; l < 4; ++l) {
+            const uint8_t signs = ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+            const uint32_t g1 = iq3xxs_grid[q8[2 * l + 0]];
+            const uint32_t g2 = iq3xxs_grid[q8[2 * l + 1]];
+            for (int j = 0; j < 4; ++j) {
+                const float a = static_cast<float>((g1 >> (8 * j)) & 0xFFu);
+                const float b = static_cast<float>((g2 >> (8 * j)) & 0xFFu);
+                store(ib32 * 32 + l * 8 + j,     db * a * ((signs & kmask_iq2xs[j])     ? -1.0f : 1.0f));
+                store(ib32 * 32 + l * 8 + j + 4, db * b * ((signs & kmask_iq2xs[j + 4]) ? -1.0f : 1.0f));
+            }
+        }
+    }
+}
+
+template <typename Store>
+inline void iq_decode_iq3_s(const uint8_t* blk, Store&& store) {
+    const float d = f16_bits_to_f32(rd_u16(blk));
+    for (int p = 0; p < 4; ++p) {
+        const uint8_t sc = blk[106 + p];
+        const float db[2] = {d * (1.0f + 2.0f * static_cast<float>(sc & 0x0F)),
+                             d * (1.0f + 2.0f * static_cast<float>(sc >> 4))};
+        for (int h = 0; h < 2; ++h) {
+            const uint8_t qh = blk[66 + 2 * p + h];
+            const uint8_t* qb = blk + 2 + 16 * p + 8 * h;
+            const uint8_t* sb = blk + 74 + 8 * p + 4 * h;
+            const int base = (2 * p + h) * 32;
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t i1 = static_cast<uint32_t>(qb[2 * l + 0]) | (((qh >> (2 * l))     & 1u) << 8);
+                const uint32_t i2 = static_cast<uint32_t>(qb[2 * l + 1]) | (((qh >> (2 * l + 1)) & 1u) << 8);
+                const uint32_t g1 = iq3s_grid[i1];
+                const uint32_t g2 = iq3s_grid[i2];
+                const uint8_t signs = sb[l];
+                for (int j = 0; j < 4; ++j) {
+                    const float a = static_cast<float>((g1 >> (8 * j)) & 0xFFu);
+                    const float b = static_cast<float>((g2 >> (8 * j)) & 0xFFu);
+                    store(base + l * 8 + j,     db[h] * a * ((signs & kmask_iq2xs[j])     ? -1.0f : 1.0f));
+                    store(base + l * 8 + j + 4, db[h] * b * ((signs & kmask_iq2xs[j + 4]) ? -1.0f : 1.0f));
+                }
+            }
+        }
+    }
+}
+
+constexpr float kIq1sDelta = 0.125f;
+
+template <typename Store>
+inline void iq_decode_iq1_s(const uint8_t* blk, Store&& store) {
+    const float d = f16_bits_to_f32(rd_u16(blk));
+    for (int ib = 0; ib < 8; ++ib) {
+        const uint16_t qh = rd_u16(blk + 34 + 2 * ib);
+        const float dl = d * (2.0f * static_cast<float>((qh >> 12) & 7) + 1.0f);
+        const float delta = (qh & 0x8000) ? -kIq1sDelta : kIq1sDelta;
+        for (int l = 0; l < 4; ++l) {
+            const int idx = static_cast<int>(blk[2 + 4 * ib + l]) | (static_cast<int>((qh >> (3 * l)) & 7) << 8);
+            const uint64_t grid = iq1s_grid[idx];
+            for (int j = 0; j < 8; ++j) {
+                const int8_t g = static_cast<int8_t>((grid >> (8 * j)) & 0xFFu);
+                store(ib * 32 + l * 8 + j, dl * (static_cast<float>(g) + delta));
+            }
+        }
+    }
+}
+
+template <typename Store>
+inline void iq_decode_iq1_m(const uint8_t* blk, Store&& store) {
+    const uint16_t sc[4] = {rd_u16(blk + 48), rd_u16(blk + 50), rd_u16(blk + 52), rd_u16(blk + 54)};
+    const uint16_t scale_u16 = static_cast<uint16_t>((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) |
+                                                     ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000));
+    const float d = f16_bits_to_f32(scale_u16);
+    for (int ib = 0; ib < 8; ++ib) {
+        const uint8_t* qs = blk + 4 * ib;
+        const uint8_t* qh = blk + 32 + 2 * ib;
+        const uint16_t s = sc[ib / 2];
+        const int sh = 6 * (ib % 2);
+        const float dl1 = d * (2.0f * static_cast<float>((s >> (sh + 0)) & 7) + 1.0f);
+        const float dl2 = d * (2.0f * static_cast<float>((s >> (sh + 3)) & 7) + 1.0f);
+        const int idx[4] = {static_cast<int>(qs[0]) | ((qh[0] << 8) & 0x700),
+                            static_cast<int>(qs[1]) | ((qh[0] << 4) & 0x700),
+                            static_cast<int>(qs[2]) | ((qh[1] << 8) & 0x700),
+                            static_cast<int>(qs[3]) | ((qh[1] << 4) & 0x700)};
+        const float delta[4] = {(qh[0] & 0x08) ? -kIq1sDelta : kIq1sDelta,
+                                (qh[0] & 0x80) ? -kIq1sDelta : kIq1sDelta,
+                                (qh[1] & 0x08) ? -kIq1sDelta : kIq1sDelta,
+                                (qh[1] & 0x80) ? -kIq1sDelta : kIq1sDelta};
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t grid = iq1s_grid[idx[l]];
+            const float dl = (l < 2) ? dl1 : dl2;
+            for (int j = 0; j < 8; ++j) {
+                const int8_t g = static_cast<int8_t>((grid >> (8 * j)) & 0xFFu);
+                store(ib * 32 + l * 8 + j, dl * (static_cast<float>(g) + delta[l]));
+            }
+        }
+    }
+}
+
+// Host/device per-block helpers: full 256-element dequant and 256-element dot product.
+inline void iq_dequant_block(uint32_t wtype, const uint8_t* blk, float* dst) {
+    auto store = [dst](int i, float v) { dst[i] = v; };
+    switch (wtype) {
+        case GGML_IQ2_XXS: iq_decode_iq2_xxs(blk, store); break;
+        case GGML_IQ2_XS:  iq_decode_iq2_xs(blk, store);  break;
+        case GGML_IQ2_S:   iq_decode_iq2_s(blk, store);   break;
+        case GGML_IQ3_XXS: iq_decode_iq3_xxs(blk, store); break;
+        case GGML_IQ3_S:   iq_decode_iq3_s(blk, store);   break;
+        case GGML_IQ1_S:   iq_decode_iq1_s(blk, store);   break;
+        case GGML_IQ1_M:   iq_decode_iq1_m(blk, store);   break;
+        default: throw std::runtime_error("iq_dequant_block unsupported type: " + std::to_string(wtype));
+    }
+}
+
+template <uint32_t WType>
+inline float iq_dot_block(const uint8_t* blk, const float* x) {
+    float acc = 0.0f;
+    auto store = [&acc, x](int i, float v) { acc = mac(acc, v, x[i]); };
+    if constexpr (WType == GGML_IQ2_XXS)      iq_decode_iq2_xxs(blk, store);
+    else if constexpr (WType == GGML_IQ2_XS)  iq_decode_iq2_xs(blk, store);
+    else if constexpr (WType == GGML_IQ2_S)   iq_decode_iq2_s(blk, store);
+    else if constexpr (WType == GGML_IQ3_XXS) iq_decode_iq3_xxs(blk, store);
+    else if constexpr (WType == GGML_IQ3_S)   iq_decode_iq3_s(blk, store);
+    else if constexpr (WType == GGML_IQ1_S)   iq_decode_iq1_s(blk, store);
+    else if constexpr (WType == GGML_IQ1_M)   iq_decode_iq1_m(blk, store);
+    else static_assert(WType == GGML_IQ2_XXS, "iq_dot_block: unsupported IQ type");
+    return acc;
+}
+
+inline bool is_iq_type(uint32_t t) {
+    return t == GGML_IQ2_XXS || t == GGML_IQ2_XS || t == GGML_IQ2_S || t == GGML_IQ3_XXS ||
+           t == GGML_IQ3_S || t == GGML_IQ1_S || t == GGML_IQ1_M;
+}
+
+// constexpr block byte size for device code (ggml_block_bytes throws on unknown).
+constexpr size_t iq_block_bytes(uint32_t t) {
+    return t == GGML_IQ2_XXS ? 66 : t == GGML_IQ2_XS ? 74 : t == GGML_IQ2_S ? 82 :
+           t == GGML_IQ3_XXS ? 98 : t == GGML_IQ3_S ? 110 : t == GGML_IQ1_S ? 50 :
+           t == GGML_IQ1_M ? 56 : 0;
+}
+
 // Host/device row dequantizers for lazy-mmap PLE lookup (IQ4_NL primary, plus generic fallback)
+
 inline void dequant_iq4_nl_row(const uint8_t* src, float* dst, int n) {
     const int nb = n / 32;
     for (int b = 0; b < nb; ++b) {
@@ -440,6 +675,14 @@ inline void dequant_row(uint32_t wtype, const uint8_t* src, float* dst, int n) {
                     ho[l + 96] = d * sc[is + 6] * q4;
                 }
             }
+        }
+        return;
+    }
+    if (is_iq_type(wtype)) {
+        const int nb = n / 256;
+        const size_t bb = ggml_block_bytes(wtype);
+        for (int b = 0; b < nb; ++b) {
+            iq_dequant_block(wtype, src + static_cast<size_t>(b) * bb, dst + static_cast<size_t>(b) * 256);
         }
         return;
     }
