@@ -24,26 +24,35 @@ speaks Level Zero / SYCL / ESIMD / XMX directly.
 | You have | You get |
 |----------|---------|
 | 1× Arc B580 (12 GB) | Single-card GGUF decode for Qwen3.6-14B, Gemma 4, Llama, Phi-3, … |
-| 2× Arc B580 | Qwen4-35B-A3B `UD-IQ4_XS` TP=2 — **109 → 199 tok/s** depending on draft path |
+| 2× Arc B580 | Qwen4-35B-A3B `UD-IQ4_XS` TP=2 — **109 → 208 tok/s** depending on draft path and context |
 | oneAPI 2026.2 on Linux | Reproducible AOT build via `scripts/build.sh` (pinned `ocloc` bootstrap) |
 
 ## Measured on 2× Arc B580 (2026-12-06)
 
 Qwen4-35B-A3B `UD-IQ4_XS`, TP=2, AOT binary **53 MB**.
 
-| Mode | Prefill | Decode | Notes |
-|------|---------|--------|-------|
-| `--mtp 0` | 884–888 tok/s | **109.0 tok/s** | baseline |
-| `--mtp 2` | 884–888 tok/s | **128.9 tok/s** | lossless |
-| `--mtp 3 --mtp-adaptive` | 878 tok/s | **135.7 tok/s** | accept 98.9% |
-| `--dflash <qwen4-dflash2> --spec 7` | 693–715 tok/s | **199.3 tok/s** | accept 87.2%, 7.06 tok/step · *preliminary* |
+| Mode | Prefill | Decode (repeat 766) | Decode (natural 1695) |
+|------|---------|---------------------|-----------------------|
+| `--mtp 0` | 884–888 tok/s | **109.2 tok/s** | 87.1 tok/s |
+| `--mtp 1` | 884–888 tok/s | **168.5 tok/s** | **147.3 tok/s** |
+| `--mtp 2` | 884–888 tok/s | 129.8 tok/s | 99.8 tok/s |
+| `--mtp 3 --mtp-adaptive` | 878 tok/s | 119.8 tok/s | 84.0 tok/s |
+| `--dflash <qwen4-dflash2> --spec 7` | 727 tok/s | **190.7 tok/s** | 110.3 tok/s |
+| DFlash2 `--spec 7`, 32K `--kv f16` | — | 184.7 tok/s | — |
+| DFlash2 `--spec 7`, 64K `--kv q8_0` | — | **208.4 tok/s** | — |
+
+DFlash2 is bit-exact against `--mtp 0` on natural text (128/128 tokens, md5 match).
+On a degenerate repeating prompt the prefill numerics with the drafter attached
+diverge (token 0); tracked in `vad/e2b-tiler#571`. Best lossless default is
+`--mtp 1`; DFlash2 wins on long context.
 
 ### Limits
 
 - **IQ1 / IQ2 / IQ3** GGML types are not in `main` yet (`IQ2_XXS`, `IQ3_XXS`,
   GSQ `IQ3_S` fail to load). WIP: [PR #2](https://git.produktor.io/vado/arc-engine/pulls/2).
-- `UD-IQ4_XS` on 2×12 GB fits about **~8K** context. A **128K** target needs a
-  denser IQ3/IQ2 checkpoint plus a quantized KV cache (`--kv q8_0` and friends).
+- `UD-IQ4_XS` on 2×12 GB fits about **~8K** context at f16 and **~64K** with
+  `--kv q8_0` + DFlash2. A **128K** target needs an IQ3/IQ2 checkpoint
+  (GSQ `IQ3_S` + `--kv q8_0` budgeted at 18.99 GiB).
 
 ## How it works
 
