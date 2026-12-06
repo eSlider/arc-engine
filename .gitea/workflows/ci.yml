@@ -24,6 +24,10 @@ jobs:
   static:
     name: static / provenance / host-only tests
     runs-on: ubuntu-latest
+    # Pin the image: the default act_runner fallback is node:16-bullseye (GCC 10,
+    # no C++20 std::bit_cast) and fails the host-only suite. The runner image
+    # below ships a modern GCC and matches the successful ubuntu-latest runs.
+    container: docker.gitea.com/runner-images:ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -40,6 +44,7 @@ jobs:
             b70-engine/src/models/qwen4_graph.hpp \
             shared/gguf.hpp shared/device.hpp shared/tokenizer.hpp \
             shared/xe2_ops.hpp shared/test_shared_cpu.cpp \
+            shared/iq_tables.hpp \
             .github/workflows/ci.yml
           do
             [ -s "$f" ] || { echo "missing or empty: $f" >&2; exit 1; }

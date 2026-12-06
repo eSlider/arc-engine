@@ -59,8 +59,30 @@ a degenerate repeating prompt can diverge at token 0 when the drafter is attache
 | GSQ `IQ3_S` | `--kv q8_0` | 17.68 GiB | **70.75 tok/s** | verified, coherent output |
 
 `UD-IQ4_XS` tops out around **~8K** at f16 KV and **~64K** with `--kv q8_0` + DFlash2
-on 2×12 GB. The 128K run used the generic IQ path (load ~238 s); fast IQ kernels
-are still WIP — see [PR #2](https://git.produktor.io/vado/arc-engine/pulls/2).
+on 2×12 GB. The 128K run used the generic IQ path (cold load ~238 s, warm ~15 s);
+fast IQ kernels are a follow-up.
+
+### IQ1 / IQ2 / IQ3 checkpoints
+
+Native support for `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ1_S`,
+`IQ1_M` (geometry, CPU dequant reference, correctness-first GEMV in the MoE
+scalar path; the fast IQ4_XS/IQ4_NL kernels are unchanged). Measured on
+2× Arc B580, greedy, `--mtp 0`:
+
+| Checkpoint | Cards | ctx / KV | VRAM | Decode |
+|---|---|---:|---:|---:|
+| GSQ-RCO `IQ3_S` | 2 | 4K / q8_0 | 16.5 GiB | 70.7–71.3 tok/s |
+| GSQ-RCO `IQ3_S` | 2 | 32K / q8_0 | 16.5 GiB | 71.2 tok/s |
+| GSQ-RCO `IQ3_S` | 2 | 64K / q8_0 | 16.9 GiB | 70.7 tok/s |
+| Unsloth `UD-IQ2_XXS` | 1 | 1K / q8_0 | 11.1 GiB | 55.0 tok/s |
+
+- Greedy parity with llama.cpp on the same `IQ3_S`: 32/32 tokens on two of
+  three prompts; the third is a near-tie between two repetitive continuations.
+- `UD-IQ2_XXS` on one 12 GB card sits at the limit: `B70_MEM_RESERVE_MB=128`
+  and ctx ≤ 1K; a 256 MiB reserve over-allocates by ~50 MiB and fails loudly.
+- `--kv q4_0` is **not implemented** yet and silently means f16 — use `q8_0`.
+- Weights load in ~15 s warm / up to ~4 min on a cold page cache; a native Xe2
+  IQ kernel is a follow-up.
 
 ## How it works
 
@@ -125,8 +147,8 @@ Standard GGUF only (not committed; `*.gguf` is gitignored):
 - Optional MTP / DFlash2 draft GGUF for speculative decode.
 - Smaller models (Qwen3.6-14B `Q4_K_M`, Gemma 4, Qwen2/3, Llama, Phi-3) fit
   on one B580.
-- **IQ1 / IQ2 / IQ3** loaders are landing in
-  [PR #2](https://git.produktor.io/vado/arc-engine/pulls/2) (not on `main` yet).
+- **IQ1 / IQ2 / IQ3** checkpoints (GSQ `IQ3_S`, Unsloth `IQ2_XXS`, …) load
+  through the correctness-first path — see «IQ1 / IQ2 / IQ3 checkpoints» above.
 
 ## Layout
 
