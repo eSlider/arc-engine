@@ -663,7 +663,17 @@ int main(int argc, char** argv) {
         else if (a == "--wide-bench" && i + 1 < argc) wide_bench = std::atoi(argv[++i]);
         else if (a == "--kv" && i + 1 < argc) {
             std::string kv = argv[++i];
-            q8_kv = (kv == "q8" || kv == "q8_0" || kv == "balanced");
+            if (kv == "q8" || kv == "q8_0" || kv == "balanced") {
+                q8_kv = true;
+            } else if (kv == "f16" || kv == "fp16") {
+                q8_kv = false;
+            } else {
+                // Before the guard, an unknown value (e.g. q4_0) silently meant f16, which
+                // made a memory/context experiment report the wrong KV footprint.
+                std::fprintf(stderr, "ERROR: --kv %s: expected f16 or q8_0 (q4_0 KV is not implemented)\n",
+                             kv.c_str());
+                return 2;
+            }
             kv_explicit = true;
         }
         else if ((a == "--mode" || a == "--quality") && i + 1 < argc) {
