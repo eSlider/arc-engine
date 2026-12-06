@@ -51,9 +51,14 @@ repository keeps only what the engine needs to build:
    - the free-RAM gate accepts `B70_MIN_FREE_GIB` (default stays 5 GiB).
 2. `shared/gguf.hpp`
    - unsupported-tensor errors include tensor name, GGML type id and file path
-     (diagnostic added during E0; behaviour unchanged).
+     (diagnostic added during E0).
+   - native IQ1 / IQ2 / IQ3 block geometry, CPU dequant, and generic GEMV hooks
+     (E2); see also `shared/iq_tables.hpp` and `shared/xe2_gemv.hpp`.
+3. `shared/iq_tables.hpp` — new file; IQ grids attributed MIT from
+   llama.cpp `ggml-common.h`.
 
-Everything else matches the pinned commit byte-for-byte.
+Vendored sources otherwise track the pinned commit; the IQ path is a local
+extension on top of that snapshot.
 
 ## Updating upstream
 

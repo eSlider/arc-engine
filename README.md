@@ -18,20 +18,21 @@ Vendored and AOT-tuned fork of Steve Seguin’s
 
 Most LLM stacks treat Arc as a second-class OpenCL/Vulkan backend.
 `arc-engine` compiles kernels **ahead-of-time for `intel_gpu_bmg_g21`**,
-loads standard GGUF weights, and speaks Level Zero / SYCL / ESIMD / XMX directly.
+loads standard GGUF weights (including IQ1/IQ2/IQ3), and speaks Level Zero /
+SYCL / ESIMD / XMX directly.
 
 | You have | You get |
 |----------|---------|
-| 1× Arc B580 (12 GB) | Single-card GGUF decode for Qwen3.6-14B, Gemma 4, Llama, Phi-3, … |
-| 2× Arc B580 | Qwen4-35B-A3B — **~147 tok/s** lossless (`--mtp 1`), **~208 tok/s** DFlash2 @ 64K |
+| 1× Arc B580 (12 GB) | Single-card GGUF — Qwen3.6-14B, Gemma 4, Llama, Phi-3, or Qwen4 `IQ2_XXS` |
+| 2× Arc B580 | Qwen4-35B — **~147 tok/s** lossless (`--mtp 1`), **~208 tok/s** DFlash2 @ 64K, **128K** on `IQ3_S` |
 | oneAPI 2026.2 on Linux | Reproducible AOT build via `scripts/build.sh` (pinned `ocloc` bootstrap) |
 
 ## Measured on 2× Arc B580 (2026-12-06)
 
-Qwen4-35B-A3B `UD-IQ4_XS`, TP=2, AOT binary **53 MB**.
+Unless noted: Qwen4-35B-A3B `UD-IQ4_XS`, TP=2, AOT binary **53 MB**.
 Decode columns are medians on a repeating prompt (766 tok) vs natural text (1695 tok).
 
-### Speculative decode
+### Speculative decode (`UD-IQ4_XS`)
 
 | Mode | Prefill | Decode (repeat) | Decode (natural) |
 |------|---------|-----------------|------------------|
@@ -45,56 +46,54 @@ Decode columns are medians on a repeating prompt (766 tok) vs natural text (1695
 DFlash2 is bit-exact vs `--mtp 0` on natural prompts (128/128, md5 match);
 a degenerate repeating prompt can diverge at token 0 when the drafter is attached.
 
-### Long context (DFlash2)
+### Long context — DFlash2 (`UD-IQ4_XS`)
 
 | Setup | Decode (repeat) |
 |-------|-----------------|
-| DFlash2 `--spec 7`, 32K, `--kv f16` | 184.7 tok/s |
-| DFlash2 `--spec 7`, 64K, `--kv q8_0` | **208.4 tok/s** |
+| `--spec 7`, 32K, `--kv f16` | 184.7 tok/s |
+| `--spec 7`, 64K, `--kv q8_0` | **208.4 tok/s** |
 
-### 128K context
+`UD-IQ4_XS` on 2×12 GB tops out around **~8K** at f16 KV and **~64K** with
+`--kv q8_0` + DFlash2.
 
-| Quant | KV | VRAM | Decode (MTP0) | Status |
-|-------|----|------|---------------|--------|
-| GSQ `IQ3_S` | `--kv q8_0` | 17.68 GiB | **70.75 tok/s** | verified, coherent output |
+### Low-bit IQ checkpoints (now on `main`)
 
-`UD-IQ4_XS` tops out around **~8K** at f16 KV and **~64K** with `--kv q8_0` + DFlash2
-on 2×12 GB. The 128K run used the generic IQ path (cold load ~238 s, warm ~15 s);
-fast IQ kernels are a follow-up.
+Native `IQ2_XXS` / `IQ2_XS` / `IQ2_S` / `IQ3_XXS` / `IQ3_S` / `IQ1_S` / `IQ1_M`
+(geometry, CPU dequant, correctness-first GEMV). Fast IQ4_XS/IQ4_NL kernels
+are unchanged; a native Xe2 IQ kernel is a follow-up.
 
-### IQ1 / IQ2 / IQ3 checkpoints
-
-Native support for `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ1_S`,
-`IQ1_M` (geometry, CPU dequant reference, correctness-first GEMV in the MoE
-scalar path; the fast IQ4_XS/IQ4_NL kernels are unchanged). Measured on
-2× Arc B580, greedy, `--mtp 0`:
+Greedy, `--mtp 0`:
 
 | Checkpoint | Cards | ctx / KV | VRAM | Decode |
-|---|---|---:|---:|---:|
+|------------|------:|----------|-----:|-------:|
 | GSQ-RCO `IQ3_S` | 2 | 4K / q8_0 | 16.5 GiB | 70.7–71.3 tok/s |
 | GSQ-RCO `IQ3_S` | 2 | 32K / q8_0 | 16.5 GiB | 71.2 tok/s |
 | GSQ-RCO `IQ3_S` | 2 | 64K / q8_0 | 16.9 GiB | 70.7 tok/s |
+| GSQ-RCO `IQ3_S` | 2 | **128K** / q8_0 | **17.68 GiB** | **70.75 tok/s** |
 | Unsloth `UD-IQ2_XXS` | 1 | 1K / q8_0 | 11.1 GiB | 55.0 tok/s |
 
-- Greedy parity with llama.cpp on the same `IQ3_S`: 32/32 tokens on two of
-  three prompts; the third is a near-tie between two repetitive continuations.
-- `UD-IQ2_XXS` on one 12 GB card sits at the limit: `B70_MEM_RESERVE_MB=128`
-  and ctx ≤ 1K; a 256 MiB reserve over-allocates by ~50 MiB and fails loudly.
-- `--kv q4_0` is **not implemented** yet and silently means f16 — use `q8_0`.
-- Weights load in ~15 s warm / up to ~4 min on a cold page cache; a native Xe2
-  IQ kernel is a follow-up.
+Notes:
+
+- llama.cpp greedy parity on the same `IQ3_S`: 32/32 tokens on two of three
+  prompts; the third is a near-tie between two repetitive continuations.
+- `UD-IQ2_XXS` on one 12 GB card is tight: `B70_MEM_RESERVE_MB=128` and
+  ctx ≤ 1K (256 MiB reserve over-allocates by ~50 MiB).
+- `--kv q4_0` is **not implemented** and silently means f16 — use `q8_0`.
+- Weight load ~15 s warm / up to ~4 min cold page cache (~238 s on the first
+  128K `IQ3_S` run).
 
 ## How it works
 
 - **Native Xe2 path** — SYCL + ESIMD + XMX DPAS, AOT for Battlemage G21.
-- **Standard GGUF** — BPE tokenizer in-process; FP16 or Q8_0 KV cache.
+- **Standard GGUF** — BPE tokenizer in-process; FP16 or Q8_0 KV cache;
+  IQ1/IQ2/IQ3 + IQ4 family.
 - **Tensor parallel** — `--cards 0,1` (or 4) with Level Zero BCS∥CCS pipelining.
 - **Speculative decode** — `--mtp 0..7` (+ adaptive gate) and DFlash2 (`--dflash`).
 - **Optional serve** — native C++ `--serve` / `--slots` continuous batching.
 
 ```mermaid
 graph LR
-    GGUF["GGUF weights<br/>Qwen · Gemma · Llama · …"] --> ENG["b70_engine<br/>C++20 / SYCL / ESIMD / XMX"]
+    GGUF["GGUF weights<br/>IQ1–4 · Qwen · Gemma · …"] --> ENG["b70_engine<br/>C++20 / SYCL / ESIMD / XMX"]
     ENG --> AOT["AOT kernels<br/>intel_gpu_bmg_g21"]
     AOT --> GPU["Intel Arc B580<br/>Xe2 Battlemage"]
     ENG --> TP["TP=1 / 2 / 4<br/>Level Zero"]
@@ -111,12 +110,18 @@ cd arc-engine
 scripts/build.sh                 # AOT → build/b70_engine  (Arc B580 / G21)
 # scripts/build.sh --spirv       # fast JIT SPIR-V fallback (no AOT)
 
-# Two-card Qwen4 (weights not in this repo) — --mtp 1 is the sweet spot
+# Two-card Qwen4 — --mtp 1 is the sweet spot
 build/b70_engine \
   --model /path/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --ple   /path/Qwen4-35B-A3B-ngram-IQ4_NL.gguf \
   --cards 0,1 --ctx 4096 --mtp 1 \
   --prompt "Explain what a GPU is in one paragraph."
+
+# 128K on denser IQ3 (2×12 GB)
+build/b70_engine \
+  --model /path/Qwen4-*-IQ3_S.gguf \
+  --cards 0,1 --ctx 131072 --kv q8_0 --mtp 0 \
+  --prompt "Hello"
 
 # One-card model
 build/b70_engine --model /path/Qwen3.6-14B-Q4_K_M.gguf --card 0 --ctx 4096 \
@@ -142,20 +147,18 @@ into `.ocloc/` — nothing is installed system-wide.
 
 Standard GGUF only (not committed; `*.gguf` is gitignored):
 
-- **Qwen4-35B-A3B** — merged GGUF + separate PLE ngram GGUF (`--ple`).
-  `UD-IQ4_XS` (~20.5 GB) → TP=2 on 12 GB cards; GSQ `IQ3_S` for 128K.
+- **Qwen4-35B-A3B** — merged GGUF + PLE ngram GGUF (`--ple`).
+  `UD-IQ4_XS` (~20.5 GB) → TP=2; GSQ `IQ3_S` for 64K–128K; `IQ2_XXS` can fit one card.
 - Optional MTP / DFlash2 draft GGUF for speculative decode.
 - Smaller models (Qwen3.6-14B `Q4_K_M`, Gemma 4, Qwen2/3, Llama, Phi-3) fit
   on one B580.
-- **IQ1 / IQ2 / IQ3** checkpoints (GSQ `IQ3_S`, Unsloth `IQ2_XXS`, …) load
-  through the correctness-first path — see «IQ1 / IQ2 / IQ3 checkpoints» above.
 
 ## Layout
 
 | Path | Role |
 |------|------|
 | `b70-engine/` | Vendored engine sources (upstream `experiments/own-xpu-runtime/b70-engine`) |
-| `shared/` | Vendored Xe2 headers / host-only tests |
+| `shared/` | Xe2 headers, IQ tables, host-only tests |
 | `scripts/build.sh` | Repo entry point — G21 AOT default, `--spirv` fallback |
 | `scripts/bootstrap-ocloc.sh` | Pinned ocloc fetch into `.ocloc/` |
 | [UPSTREAM.md](UPSTREAM.md) | Upstream URL, SHA, local patches, re-vendor recipe |
@@ -166,8 +169,9 @@ Relative includes are preserved: `b70-engine/...` includes `../shared/...`.
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (mirrored under `.gitea/`):
 
-- **static** — always: shell syntax, vendored-tree integrity, no tracked
-  models/binaries, host-only CPU tests (`shared/test_shared_cpu.cpp`).
+- **static** — always: shell syntax, vendored-tree integrity (incl. `iq_tables.hpp`),
+  host-only CPU tests. Gitea runners use the `ubuntu-latest` container image
+  (needs C++20 `std::bit_cast`).
 - **build** — full G21 AOT only when the runner has `icpx`; otherwise
   **skipped** (never reported as a green build).
 
@@ -181,3 +185,5 @@ Relative includes are preserved: `b70-engine/...` includes `../shared/...`.
 
 Upstream is released under the [Unlicense](UNLICENSE) (public domain).
 Vendored sources keep that license; see [UPSTREAM.md](UPSTREAM.md).
+IQ lookup tables in `shared/iq_tables.hpp` carry MIT attribution from
+llama.cpp `ggml-common.h`.
