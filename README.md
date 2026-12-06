@@ -16,44 +16,51 @@ Vendored and AOT-tuned fork of Steve Seguin’s
 
 ## What it solves
 
-Consumer Arc B580 cards are cheap Xe2 silicon, but most LLM stacks treat them
-as a second-class OpenCL/Vulkan backend. `arc-engine` compiles kernels
-**ahead-of-time for `intel_gpu_bmg_g21`**, loads standard GGUF weights, and
-speaks Level Zero / SYCL / ESIMD / XMX directly.
+Most LLM stacks treat Arc as a second-class OpenCL/Vulkan backend.
+`arc-engine` compiles kernels **ahead-of-time for `intel_gpu_bmg_g21`**,
+loads standard GGUF weights, and speaks Level Zero / SYCL / ESIMD / XMX directly.
 
 | You have | You get |
 |----------|---------|
 | 1× Arc B580 (12 GB) | Single-card GGUF decode for Qwen3.6-14B, Gemma 4, Llama, Phi-3, … |
-| 2× Arc B580 | Qwen4-35B-A3B `UD-IQ4_XS` TP=2 — **109 → 208 tok/s** depending on draft path and context |
+| 2× Arc B580 | Qwen4-35B-A3B — **~147 tok/s** lossless (`--mtp 1`), **~208 tok/s** DFlash2 @ 64K |
 | oneAPI 2026.2 on Linux | Reproducible AOT build via `scripts/build.sh` (pinned `ocloc` bootstrap) |
 
 ## Measured on 2× Arc B580 (2026-12-06)
 
 Qwen4-35B-A3B `UD-IQ4_XS`, TP=2, AOT binary **53 MB**.
+Decode columns are medians on a repeating prompt (766 tok) vs natural text (1695 tok).
 
-| Mode | Prefill | Decode (repeat 766) | Decode (natural 1695) |
-|------|---------|---------------------|-----------------------|
-| `--mtp 0` | 884–888 tok/s | **109.2 tok/s** | 87.1 tok/s |
+### Speculative decode
+
+| Mode | Prefill | Decode (repeat) | Decode (natural) |
+|------|---------|-----------------|------------------|
+| `--mtp 0` | 884–888 tok/s | 109.2 tok/s | 87.1 tok/s |
 | `--mtp 1` | 884–888 tok/s | **168.5 tok/s** | **147.3 tok/s** |
 | `--mtp 2` | 884–888 tok/s | 129.8 tok/s | 99.8 tok/s |
 | `--mtp 3 --mtp-adaptive` | 878 tok/s | 119.8 tok/s | 84.0 tok/s |
 | `--dflash <qwen4-dflash2> --spec 7` | 727 tok/s | **190.7 tok/s** | 110.3 tok/s |
-| DFlash2 `--spec 7`, 32K `--kv f16` | — | 184.7 tok/s | — |
-| DFlash2 `--spec 7`, 64K `--kv q8_0` | — | **208.4 tok/s** | — |
 
-DFlash2 is bit-exact against `--mtp 0` on natural text (128/128 tokens, md5 match).
-On a degenerate repeating prompt the prefill numerics with the drafter attached
-diverge (token 0); tracked in `vad/e2b-tiler#571`. Best lossless default is
-`--mtp 1`; DFlash2 wins on long context.
+**Default:** `--mtp 1` — best lossless speed on natural text.
+DFlash2 is bit-exact vs `--mtp 0` on natural prompts (128/128, md5 match);
+a degenerate repeating prompt can diverge at token 0 when the drafter is attached.
 
-### Limits
+### Long context (DFlash2)
 
-- **IQ1 / IQ2 / IQ3** GGML types are not in `main` yet (`IQ2_XXS`, `IQ3_XXS`,
-  GSQ `IQ3_S` fail to load). WIP: [PR #2](https://git.produktor.io/vado/arc-engine/pulls/2).
-- `UD-IQ4_XS` on 2×12 GB fits about **~8K** context at f16 and **~64K** with
-  `--kv q8_0` + DFlash2. **128K is verified** on GSQ `IQ3_S` + `--kv q8_0`:
-  17.68 GiB, 70.75 tok/s (MTP0), coherent output — first E2 run (generic IQ path;
-  load 238 s, fast kernels are E12).
+| Setup | Decode (repeat) |
+|-------|-----------------|
+| DFlash2 `--spec 7`, 32K, `--kv f16` | 184.7 tok/s |
+| DFlash2 `--spec 7`, 64K, `--kv q8_0` | **208.4 tok/s** |
+
+### 128K context
+
+| Quant | KV | VRAM | Decode (MTP0) | Status |
+|-------|----|------|---------------|--------|
+| GSQ `IQ3_S` | `--kv q8_0` | 17.68 GiB | **70.75 tok/s** | verified, coherent output |
+
+`UD-IQ4_XS` tops out around **~8K** at f16 KV and **~64K** with `--kv q8_0` + DFlash2
+on 2×12 GB. The 128K run used the generic IQ path (load ~238 s); fast IQ kernels
+are still WIP — see [PR #2](https://git.produktor.io/vado/arc-engine/pulls/2).
 
 ## How it works
 
@@ -82,11 +89,11 @@ cd arc-engine
 scripts/build.sh                 # AOT → build/b70_engine  (Arc B580 / G21)
 # scripts/build.sh --spirv       # fast JIT SPIR-V fallback (no AOT)
 
-# Two-card Qwen4 (weights not in this repo)
+# Two-card Qwen4 (weights not in this repo) — --mtp 1 is the sweet spot
 build/b70_engine \
   --model /path/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --ple   /path/Qwen4-35B-A3B-ngram-IQ4_NL.gguf \
-  --cards 0,1 --ctx 4096 --mtp 2 \
+  --cards 0,1 --ctx 4096 --mtp 1 \
   --prompt "Explain what a GPU is in one paragraph."
 
 # One-card model
@@ -114,10 +121,12 @@ into `.ocloc/` — nothing is installed system-wide.
 Standard GGUF only (not committed; `*.gguf` is gitignored):
 
 - **Qwen4-35B-A3B** — merged GGUF + separate PLE ngram GGUF (`--ple`).
-  ~20.5 GB weights → TP=2 on 12 GB cards.
+  `UD-IQ4_XS` (~20.5 GB) → TP=2 on 12 GB cards; GSQ `IQ3_S` for 128K.
 - Optional MTP / DFlash2 draft GGUF for speculative decode.
 - Smaller models (Qwen3.6-14B `Q4_K_M`, Gemma 4, Qwen2/3, Llama, Phi-3) fit
   on one B580.
+- **IQ1 / IQ2 / IQ3** loaders are landing in
+  [PR #2](https://git.produktor.io/vado/arc-engine/pulls/2) (not on `main` yet).
 
 ## Layout
 
