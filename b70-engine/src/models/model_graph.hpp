@@ -43,6 +43,15 @@ public:
     virtual float active_speed_delta() const { return 0.0f; } // 0 = exact greedy acceptance
     // Wave-8G: TP decode allreduce wire currently in force ("f32" everywhere except Qwen4's BF16 wire).
     virtual const char* decode_wire_active() const { return "f32"; }
+
+    // #582: running-state checkpoints for --serve (Qwen4 only). save copies the running state at the
+    // graph's current position; restore rewinds to a saved point (positional KV stays in place). ids
+    // are assigned by the protocol; 0 is the pinned root. Graphs without support report 0 slots.
+    virtual bool supports_checkpoints() const { return false; }
+    virtual int checkpoint_slots() const { return 0; }
+    virtual bool checkpoint_save(int /*id*/, int* /*pos*/, size_t* /*bytes*/, int* /*evicted*/) { return false; }
+    virtual bool checkpoint_restore(int /*id*/, int* /*pos*/, size_t* /*bytes*/) { return false; }
+    virtual bool checkpoint_drop(int /*id*/) { return false; }
     virtual void decode_step_mtp(
         int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
         int* out_drafted = nullptr, int* out_accepted = nullptr,

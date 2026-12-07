@@ -78,10 +78,11 @@ static std::vector<int> parse_csv_cards(const std::string& s) {
 static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* tok) {
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
-    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s %s%s\n",
+    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s ckpt=%d %s%s\n",
                 eng.cfg.arch.c_str(), eng.max_ctx, eng.kv_name(),
                 eng.cfg.vocab_size, eng.cfg.eos_id, eng.cards.size(), eng.wide_slots,
                 eng.mtp_draft_count(), eng.mtp_is_adaptive() ? 1 : 0, tok ? 1 : 0, eng.spec_kind(),
+                eng.checkpoint_slots(),
                 eng.quality_desc(" ").c_str(), eng.wire_desc(" ").c_str());
     std::fflush(stdout);
 
@@ -150,6 +151,82 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
             eng.reset();
             pending_tok = -1;
             std::printf("@@OK\n");
+            std::fflush(stdout);
+        } else if (cmd == "T") {
+            int32_t total = -1;
+            if (!(iss >> total) || total < 0) {
+                std::printf("@@ERR bad_total\n");
+            } else {
+                eng.set_prefill_total_hint(total);
+                std::printf("@@OK\n");
+            }
+            std::fflush(stdout);
+        } else if (cmd == "S") {
+            int32_t cid = -1;
+            if (!(iss >> cid) || cid < 0) {
+                std::printf("@@ERR bad_ckpt_id\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if (eng.checkpoint_slots() <= 0) {
+                std::printf("@@ERR ckpt_unsupported\n");
+                std::fflush(stdout);
+                continue;
+            }
+            auto t0 = std::chrono::steady_clock::now();
+            int32_t pos = 0;
+            size_t bytes = 0;
+            int32_t evicted = -1;
+            bool ok = false;
+            try {
+                ok = eng.checkpoint_save(cid, &pos, &bytes, &evicted);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[b70_engine] checkpoint save %d failed: %s\n", cid, e.what());
+                ok = false;
+            }
+            auto t1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            if (ok) {
+                if (evicted >= 0) std::printf("@@SAVED %d %d %zu %.2f evicted=%d\n", cid, pos, bytes, ms, evicted);
+                else std::printf("@@SAVED %d %d %zu %.2f evicted=-\n", cid, pos, bytes, ms);
+            } else {
+                std::printf("@@ERR ckpt_failed\n");
+            }
+            std::fflush(stdout);
+        } else if (cmd == "L") {
+            int32_t cid = -1;
+            if (!(iss >> cid) || cid < 0) {
+                std::printf("@@ERR bad_ckpt_id\n");
+                std::fflush(stdout);
+                continue;
+            }
+            auto t0 = std::chrono::steady_clock::now();
+            int32_t pos = 0;
+            size_t bytes = 0;
+            bool ok = false;
+            try {
+                ok = eng.checkpoint_restore(cid, &pos, &bytes);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[b70_engine] checkpoint restore %d failed: %s\n", cid, e.what());
+                ok = false;
+            }
+            auto t1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            if (ok) {
+                pending_tok = -1;   // the restored point has no pending token: the next F produces one
+                std::printf("@@LOADED %d %d %.2f\n", cid, pos, ms);
+            } else {
+                std::printf("@@ERR ckpt_unknown\n");
+            }
+            std::fflush(stdout);
+        } else if (cmd == "U") {
+            int32_t cid = -1;
+            if (!(iss >> cid) || cid < 0) {
+                std::printf("@@ERR bad_ckpt_id\n");
+            } else {
+                eng.checkpoint_drop(cid);   // idempotent: an already-gone id is not an error
+                std::printf("@@OK\n");
+            }
             std::fflush(stdout);
         } else if (cmd == "F") {
             std::vector<int32_t> toks;
@@ -603,6 +680,7 @@ int main(int argc, char** argv) {
     int wide_bench = 0;
     bool q8_kv = false;
     bool kv_explicit = false;
+    int ckpt_slots = 4;   // #582: --serve running-state checkpoints in host RAM (0 = off)
     // Wave-8E quality/speed mode: --mode/--quality (default lossless, or B70_MODE), --speed-topk, --speed-delta.
     b70::QualityMode quality = b70::QualityMode::Lossless;
     bool mode_explicit = false;
@@ -661,6 +739,13 @@ int main(int argc, char** argv) {
         else if ((a == "-c" || a == "--ctx") && i + 1 < argc) max_ctx = std::atoi(argv[++i]);
         else if (a == "--slots" && i + 1 < argc) slots = std::atoi(argv[++i]);
         else if (a == "--wide-bench" && i + 1 < argc) wide_bench = std::atoi(argv[++i]);
+        else if (a == "--ckpt-slots" && i + 1 < argc) {
+            ckpt_slots = std::atoi(argv[++i]);
+            if (ckpt_slots < 0 || ckpt_slots > 16) {
+                std::fprintf(stderr, "ERROR: --ckpt-slots %d: expected 0..16\n", ckpt_slots);
+                return 2;
+            }
+        }
         else if (a == "--kv" && i + 1 < argc) {
             std::string kv = argv[++i];
             if (kv == "q8" || kv == "q8_0" || kv == "balanced") {
@@ -732,6 +817,8 @@ int main(int argc, char** argv) {
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1, no --mtp > 0)\n"
                 "                  [--mtp 0..7] [--mtp-adaptive] [--mtp-min-nd <n>] [--mtp-tau <f>] [--mtp-tau-cum <f>]\n"
                 "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64] [--wide] [--kv f16|q8_0]\n"
+                "                  [--ckpt-slots 0..16]  --serve: Qwen4 running-state checkpoints kept in host RAM\n"
+                "                                        (default 4, 0 off; the KV stays positional and is not copied)\n"
                 "                  [--mode|--quality lossless|balanced|speed] [--speed-topk <n>] [--speed-delta <nats>]\n"
                 "                    lossless (default, B70_MODE): FP16 KV, exact greedy output (MTP=0 == MTP == DFlash-2)\n"
                 "                    balanced: Q8_0 KV + ESIMD hc_up prefill (near-lossless)\n"
@@ -1009,7 +1096,7 @@ int main(int argc, char** argv) {
 
         b70::UniversalEngine eng(model_path, cards, max_ctx, q8_kv, slots, ple_path, mtp_draft, mtp_adaptive,
                                  dflash_dir, dflash_dir.empty() ? -1 : spec_k,
-                                 quality, speed_topk_cfg, speed_delta_cfg, decode_wire);
+                                 quality, speed_topk_cfg, speed_delta_cfg, decode_wire, ckpt_slots);
         if (serve) {
             eng.set_spec_stats(true);  // per-request DFlash-2 AL / acceptance lines on stderr
             run_serve_loop(eng, tok.get());
