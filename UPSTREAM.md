@@ -49,16 +49,20 @@ repository keeps only what the engine needs to build:
      `B70_SYCL_TARGETS`; `scripts/build.sh --spirv` selects `spir64`.
    - `B70_NO_INKLING=1` is the default when `../inkling2` is absent.
    - the free-RAM gate accepts `B70_MIN_FREE_GIB` (default stays 5 GiB).
-2. `shared/gguf.hpp`
-   - unsupported-tensor errors include tensor name, GGML type id and file path
-     (diagnostic added during E0).
-   - native IQ1 / IQ2 / IQ3 block geometry, CPU dequant, and generic GEMV hooks
-     (E2); see also `shared/iq_tables.hpp` and `shared/xe2_gemv.hpp`.
+2. `shared/gguf.hpp` / `shared/xe2_gemv.hpp` / `shared/device.hpp`
+   - unsupported-tensor errors include tensor name, GGML type id and file path.
+   - native IQ1 / IQ2 / IQ3 geometry + fused 8-group GEMV + pinned USM staging
+     for weight upload; see also `shared/iq_tables.hpp`.
 3. `shared/iq_tables.hpp` — new file; IQ grids attributed MIT from
    llama.cpp `ggml-common.h`.
+4. `b70-engine/tools/b70_engine.cpp` — unknown `--kv` values exit with an
+   error instead of silently falling back to f16.
+5. `b70-engine/src/models/qwen4_{graph,dflash2}.hpp` — DFlash-2 prefills on the
+   same TP pipeline as plain decode (bit-exact vs `--mtp 0`);
+   `b70-engine/scripts/parity-df2.sh` is the regression harness.
 
-Vendored sources otherwise track the pinned commit; the IQ path is a local
-extension on top of that snapshot.
+Vendored sources otherwise track the pinned commit; the items above are local
+extensions on top of that snapshot.
 
 ## Updating upstream
 
