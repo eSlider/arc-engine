@@ -30,7 +30,7 @@ Qwen4-35B-A3B, TP=2. Repeat-prompt peaks are **not** claims. Full tables:
 | `UD-IQ4_XS` DFlash2 `--spec 7` @ 4K | **110.3 tok/s** (bit-exact vs MTP0; slower than MTP1 here) |
 | `GSQ IQ3_S` DFlash2 Go / prose @ 4K | **84.5 / 101.9 tok/s** (accept 51% / 68%) |
 | `GSQ IQ3_S` DFlash2 agent ~18K | **50–75 tok/s** (accept 35–45%) |
-| `GSQ IQ3_S` prefill E14 | **765.1 / 744.8 / 633.1 tok/s** @ 11 501 / 29 835 / 185 480 |
+| `GSQ IQ3_S` prefill E14 | **765.1 / 744.8 / 633.1 tok/s** @ 11.5K / 30K / 185K |
 | Long ctx on 2×12 GB | 64K `IQ4` / 128K–262K `IQ3`; filled long-prompt natural decode `not measured` |
 
 Default on natural English: `--mtp 1`. DFlash2 wins on repetitive text.
