@@ -7,21 +7,21 @@
 [![CI](https://github.com/eSlider/arc-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/eSlider/arc-engine/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/tag/eSlider/arc-engine?sort=semver&label=release)](https://github.com/eSlider/arc-engine/releases)
 
-**Native GGUF for Intel Arc B580** (Xe2 / `intel_gpu_bmg_g21`) — one C++/SYCL
-AOT binary, no llama.cpp / OpenCL / Vulkan shim on B580.
+**Native GGUF inference for Intel Arc B580** (Xe2, `intel_gpu_bmg_g21`).
+One C++/SYCL AOT binary. No llama.cpp, OpenCL, or Vulkan shim on B580.
 
 Fork of Steve Seguin’s [`b70_engine`](https://github.com/steveseguin/b70-optimization-lab)
 (B70/G31 upstream; this repo defaults to **B580/G21**). Latest release:
 **[v0.9.0](https://github.com/eSlider/arc-engine/releases/tag/v0.9.0)**
 (AOT G21, **55.3 MiB**, 17 device markers).
 
-**DG2 / A770M:** these kernels do not run on Xe-HPG — use
+**DG2 / A770M:** Xe-HPG cannot run these kernels. Use
 [docs/llama-sycl-dg2.md](docs/llama-sycl-dg2.md) (Vulkan **26–31** tok/s decode,
 **400–435** prefill @ `-ub 2048`, `IQ2_S` / 128K).
 
 ## Headline (2× B580, natural text)
 
-Qwen4-35B-A3B, TP=2. Repeat-prompt peaks are **not** claims — full tables in
+Qwen4-35B-A3B, TP=2. Repeat-prompt peaks are **not** claims. Full tables:
 [docs/benches.md](docs/benches.md).
 
 | Setup | Result |
