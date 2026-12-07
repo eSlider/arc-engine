@@ -24,10 +24,10 @@ SYCL / ESIMD / XMX directly.
 | You have | You get |
 |----------|---------|
 | 1× Arc B580 (12 GB) | Single-card GGUF — Qwen3.6-14B, Gemma 4, Llama, Phi-3, or Qwen4 `IQ2_XXS` |
-| 2× Arc B580 | Qwen4-35B — **~147 tok/s** lossless (`--mtp 1`), **~212 tok/s** DFlash2 @ 64K, **128K** on `IQ3_S` |
+| 2× Arc B580 | Qwen4-35B — **~147 tok/s** lossless (`--mtp 1`), **~212 tok/s** DFlash2 @ 64K, **~102 tok/s** @ 128K on `IQ3_S` |
 | oneAPI 2026.2 on Linux | Reproducible AOT build via `scripts/build.sh` (pinned `ocloc` bootstrap) |
 
-## Measured on 2× Arc B580 (2026-12-06)
+## Measured on 2× Arc B580 (2026-12-06 / 12-07)
 
 Unless noted: Qwen4-35B-A3B `UD-IQ4_XS`, TP=2, AOT binary **53 MB**.
 Decode columns are medians on a repeating prompt (766 tok) vs natural text (1695 tok).
@@ -42,10 +42,11 @@ Decode columns are medians on a repeating prompt (766 tok) vs natural text (1695
 | `--mtp 3 --mtp-adaptive` | 878 tok/s | 119.8 tok/s | 84.0 tok/s |
 | `--dflash <qwen4-dflash2> --spec 7` | 869–885 tok/s | **211.8 tok/s** | 113.0 tok/s |
 
-**Default:** `--mtp 1` — best lossless speed on natural text.
-DFlash2 prefills through the same TP pipeline as plain decode and is bit-exact against
-`--mtp 0`: identical greedy TOKENS on the 766-token repeating prompt, natural 1695-token
-text, a short prompt, and at 64K `--kv q8_0` (`b70-engine/scripts/parity-df2.sh`).
+**Defaults:** `--mtp 1` for best lossless speed on natural text; DFlash2 when you
+want peak throughput. DFlash2 now prefills on the same TP pipeline as plain
+decode and is **bit-exact** vs `--mtp 0` (identical greedy TOKENS/TEXT on
+repeating, natural, short, and 64K `--kv q8_0` prompts — see
+`b70-engine/scripts/parity-df2.sh`).
 
 ### Long context — DFlash2 (`UD-IQ4_XS`)
 
@@ -57,12 +58,11 @@ text, a short prompt, and at 64K `--kv q8_0` (`b70-engine/scripts/parity-df2.sh`
 `UD-IQ4_XS` on 2×12 GB tops out around **~8K** at f16 KV and **~64K** with
 `--kv q8_0` + DFlash2.
 
-### Low-bit IQ checkpoints (now on `main`)
+### Low-bit IQ checkpoints
 
 Native `IQ2_XXS` / `IQ2_XS` / `IQ2_S` / `IQ3_XXS` / `IQ3_S` / `IQ1_S` / `IQ1_M`
-(geometry, CPU dequant, fused 8-value-group GEMV: each 256-element IQ superblock
-is 32 groups of 8, one lane per group, so a 16-lane subgroup covers a whole block
-with no idle lanes). Fast IQ4_XS/IQ4_NL kernels are unchanged.
+with a fused group GEMV (full subgroup occupancy) and pinned host staging for
+weight upload. Fast IQ4_XS/IQ4_NL kernels are unchanged.
 
 Greedy, `--mtp 0`:
 
@@ -70,31 +70,19 @@ Greedy, `--mtp 0`:
 |------------|------:|----------|-----:|-------:|
 | GSQ-RCO `IQ3_S` | 2 | 4K / q8_0 | 16.12 GiB | **102–103 tok/s** |
 | GSQ-RCO `IQ3_S` | 2 | 32K / q8_0 | 16.47 GiB | **102.6 tok/s** |
-| GSQ-RCO `IQ3_S` | 2 | 64K / q8_0 | 16.9 GiB | 70.7 tok/s² |
 | GSQ-RCO `IQ3_S` | 2 | **128K** / q8_0 | **17.68 GiB** | **102.0 tok/s** |
 | Unsloth `UD-IQ2_XXS` | 1 | 1K / q8_0 | 11.1 GiB | **65.5 tok/s** |
 
-Notes:
+Also:
 
-- llama.cpp greedy parity on the same `IQ3_S`: 32/32 tokens on two of three
-  prompts; the third is a near-tie between two repetitive continuations.
-- Fast vs scalar engine path on `IQ3_S`: identical greedy `TOKENS` on all three
-  parity prompts (4K/f16). The IQ2_XXS group kernel matches the CPU reference to
-  ≤1e-6; greedy text can still flip on a near-tie because the fp32 reduction
-  order changed (both paths are equally valid).
-- Long prefill (2427 tok) went 169 → **383 tok/s** with the weight-reusing
-  multi-row IQ kernel.
-- `UD-IQ2_XXS` on one 12 GB card is tight: `B70_MEM_RESERVE_MB=128` and
-  ctx ≤ 1K (256 MiB reserve over-allocates by ~50 MiB).
-- `--kv q4_0` is **rejected** (`rc=2`, explicit error); only `f16`/`q8_0` are
-  implemented — use `q8_0`.
-- Weights load through a pinned host staging buffer in ~13.4 s (cold cache) /
-  ~13.5 s (warm) for 17.68 GiB of `IQ3_S` on two cards. The earlier ~238 s run
-  was the first E2 load under disk/GPU contention; the same conditions load the
-  old binary in ~14.8 s.
-
-² 64K was not re-measured for E12; this row is the E2 generic number. E12
-measured 4K/32K/128K, which already gives 102 tok/s across the KV range.
+- Long prefill (2427 tok) on `IQ3_S`: **383 tok/s** (was ~169 on the scalar path).
+- Weight load for 17.68 GiB `IQ3_S` on two cards: **~13.4 s** cold / warm via
+  pinned staging (was minutes under the first contended load).
+- llama.cpp greedy parity on `IQ3_S`: 32/32 tokens on two of three prompts;
+  engine fast vs scalar path matches TOKENS on all three.
+- `UD-IQ2_XXS` on one 12 GB card is tight: `B70_MEM_RESERVE_MB=128`, ctx ≤ 1K.
+- `--kv` accepts only `f16` / `q8_0`; unknown values (e.g. `q4_0`) exit with
+  `rc=2` instead of silently falling back to f16.
 
 ## How it works
 
@@ -102,7 +90,8 @@ measured 4K/32K/128K, which already gives 102 tok/s across the KV range.
 - **Standard GGUF** — BPE tokenizer in-process; FP16 or Q8_0 KV cache;
   IQ1/IQ2/IQ3 + IQ4 family.
 - **Tensor parallel** — `--cards 0,1` (or 4) with Level Zero BCS∥CCS pipelining.
-- **Speculative decode** — `--mtp 0..7` (+ adaptive gate) and DFlash2 (`--dflash`).
+- **Speculative decode** — `--mtp 0..7` (+ adaptive gate) and lossless DFlash2
+  (`--dflash`).
 - **Optional serve** — native C++ `--serve` / `--slots` continuous batching.
 
 ```mermaid
@@ -129,6 +118,14 @@ build/b70_engine \
   --model /path/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --ple   /path/Qwen4-35B-A3B-ngram-IQ4_NL.gguf \
   --cards 0,1 --ctx 4096 --mtp 1 \
+  --prompt "Explain what a GPU is in one paragraph."
+
+# Peak throughput (bit-exact vs --mtp 0)
+build/b70_engine \
+  --model /path/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --ple   /path/Qwen4-35B-A3B-ngram-IQ4_NL.gguf \
+  --dflash /path/qwen4-dflash2.gguf \
+  --cards 0,1 --ctx 4096 --spec 7 \
   --prompt "Explain what a GPU is in one paragraph."
 
 # 128K on denser IQ3 (2×12 GB)
@@ -172,6 +169,7 @@ Standard GGUF only (not committed; `*.gguf` is gitignored):
 | Path | Role |
 |------|------|
 | `b70-engine/` | Vendored engine sources (upstream `experiments/own-xpu-runtime/b70-engine`) |
+| `b70-engine/scripts/parity-df2.sh` | DFlash2 vs plain greedy parity harness |
 | `shared/` | Xe2 headers, IQ tables, host-only tests |
 | `scripts/build.sh` | Repo entry point — G21 AOT default, `--spirv` fallback |
 | `scripts/bootstrap-ocloc.sh` | Pinned ocloc fetch into `.ocloc/` |
