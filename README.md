@@ -13,8 +13,9 @@ One C++/SYCL binary — **no llama.cpp**, no OpenCL/Vulkan shim.
 Vendored, AOT-tuned fork of Steve Seguin’s
 [`b70_engine`](https://github.com/steveseguin/b70-optimization-lab)
 (upstream targets Arc Pro B70 / G31; this repo defaults to **B580 / G21**).
-Release packages from **v0.3.3+** are **AOT G21** (no SPIR-V/JIT fallback);
-latest is **v0.4.0** (checkpoints). E14 MoE prefill lands with this change.
+Release packages from **v0.3.3+** are **AOT G21** (no SPIR-V/JIT fallback).
+Latest: **v0.4.1** — MIT license, `--serve` checkpoints (#582), E14 IQ MoE
+prefill (~2× on `GSQ IQ3_S`).
 
 ### Headline (2× Arc B580, measured)
 
@@ -26,7 +27,7 @@ Natural / agent text only. Repeat-prompt peaks (~2× higher acceptance) are
 | `UD-IQ4_XS`, `--mtp 1`, natural English @ 4K | **147.3 tok/s** decode (best default; +69% vs `--mtp 0` 87.1) |
 | `UD-IQ4_XS`, DFlash2 `--spec 7`, same prompt | **110.3 tok/s** (bit-exact vs `--mtp 0`; slower than MTP1 here) |
 | `GSQ IQ3_S`, DFlash2, Go code / long prose @ 4K | **84.5 / 101.9 tok/s** decode (accept 51% / 68%) |
-| `GSQ IQ3_S` prefill (q8_0, E14 grouped MoE) | **765 / 745 / 633 tok/s** at 11.5K / 29.8K / 185K (was 371 / 365 / 337) |
+| `GSQ IQ3_S` prefill (q8_0, E14; medians) | **765.1 / 744.8 / 633.1 tok/s** @ 11 501 / 29 835 / 185 480 (was 370.8 / 365.3 / 336.6) |
 | Long context on 2×12 GB | Capacity: 64K `UD-IQ4_XS` (`q8_0`); 128K–262K `GSQ IQ3_S` — systematic natural decode at those lengths **not measured** |
 
 1× B580 still runs smaller GGUFs (Qwen / Gemma / Llama / Phi) or Qwen4
@@ -45,8 +46,8 @@ for long context — without waiting for llama.cpp’s Arc path to catch up.
 
 ## Measured on 2× Arc B580 (2026-12-06 / 12-07)
 
-Unless noted: Qwen4-35B-A3B, TP=2, AOT binary **~54 MiB** (v0.3.3+ images
-embed `intel_gpu_bmg_g21`).
+Unless noted: Qwen4-35B-A3B, TP=2, AOT binary **~54 MiB** (`ghcr.io/eslider/arc-engine:v0.4.1`
+embeds `intel_gpu_bmg_g21`, marker count 17).
 
 **Methodology:** an earlier round used a repeating 766-token prompt.
 Repeat-text DFlash2 acceptance (~96%) overstates real throughput by ~2×, so
