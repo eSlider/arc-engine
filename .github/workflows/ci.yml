@@ -36,19 +36,32 @@ jobs:
           for f in \
             README.md UPSTREAM.md UNLICENSE .gitignore \
             scripts/build.sh scripts/bootstrap-ocloc.sh \
+            scripts/changelog.sh scripts/next-version.sh \
+            scripts/package-release.sh scripts/install-run.sh \
             b70-engine/tools/b70_engine.cpp b70-engine/src/engine.hpp \
             b70-engine/src/models/qwen4_graph.hpp \
             shared/gguf.hpp shared/device.hpp shared/tokenizer.hpp \
             shared/xe2_ops.hpp shared/test_shared_cpu.cpp \
             shared/iq_tables.hpp \
-            .github/workflows/ci.yml
+            .github/workflows/ci.yml .github/workflows/release.yml
           do
             [ -s "$f" ] || { echo "missing or empty: $f" >&2; exit 1; }
           done
           grep -q 'f401114fdf09447c74338951a444f638d3df02fd' UPSTREAM.md
           grep -qi 'unlicense' UNLICENSE
           grep -qi 'intel arc b580' README.md
+          grep -q 'install-run.sh' README.md
           echo "vendored tree and provenance OK"
+
+      - name: Changelog determinism
+        run: |
+          set -eu
+          chmod +x scripts/changelog.sh scripts/next-version.sh
+          a=$(scripts/changelog.sh v0.1.0 v0.2.0)
+          b=$(scripts/changelog.sh v0.1.0 v0.2.0)
+          [ "$a" = "$b" ] || { echo "changelog not deterministic" >&2; exit 1; }
+          scripts/next-version.sh >/tmp/ver.txt || true
+          echo "next-version probe: $(cat /tmp/ver.txt)"
 
       - name: No committed build artifacts, models or binaries
         run: |
