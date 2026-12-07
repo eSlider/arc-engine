@@ -75,6 +75,12 @@ Balanced mode, DFlash2 `--spec 7`, gen 512–900:
 | Go code | 84.5 tok/s | 51.3% |
 | long prose | 101.9 tok/s | 67.5% |
 | Go code on `UD-IQ4_XS` | 93.5 tok/s | 50.6% |
+| long free-form agent answer (700+ tok, ~18K ctx) | **50–75 tok/s** | 35–45% |
+
+Context size does not change decode: the same 900-token prompt at ctx 4 096,
+32 768, 65 536, 131 072 and 262 144 gave 69.5 / 73.8 / 73.2 / 73.2 / 73.9 tok/s
+with the same 42.2% acceptance. Through `arc-engine-serve` (chat template,
+761 generated tokens) the same request ran at 63 tok/s.
 
 DFlash2 wins on highly repetitive text (acceptance ~96%). On the
 natural-English benchmark above, `--mtp 1` is both faster and the practical
