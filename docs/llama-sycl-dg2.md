@@ -21,27 +21,31 @@ Porting them to DG2 is a separate project. The A770M runs llama.cpp instead, and
 
 SYCL on this box is CPU-bound by kernel submission: while decoding, the process
 spends ~330 ms of CPU per token (40% of it in the kernel, ~800 launches/token)
-and the GPU idles. 330 ms of CPU → 3-4 tok/s no matter how good the kernels are.
+and the GPU idles. 330 ms of CPU → 3–4 tok/s no matter how good the kernels are.
 Vulkan batches the whole graph into command buffers, so the same model decodes
-at 26-28 tok/s.
+around **26–31 tok/s**.
 
 | Backend | Startup | Prefill | Decode |
 |---|---|---|---|
 | SYCL JIT `spir64` | ~4.5 min (kernel JIT) | 84 tok/s (4K) | 3.3 tok/s |
-| SYCL AOT `dg2` | ~4 s | 200 tok/s (4K), 130 tok/s (10K) | 3.8-4.3 tok/s |
-| **Vulkan** | ~16 s (shader compile) | **287-330 tok/s** | **26-28 tok/s** |
+| SYCL AOT `dg2` | ~4 s | 200 tok/s (4K), 130 tok/s (10K) | 3.8–4.3 tok/s |
+| Vulkan (lower `-ub`) | ~16 s (shader compile) | **287–330 tok/s** | **26–28 tok/s** |
+| **Vulkan serve default** (`-ub`/`-b` 2048) | ~16 s | **400–435 tok/s** | **26–31 tok/s** |
 
-Measured on IQ2_S, 128K ctx, q8_0 KV, one slot, `--reasoning-effort off`.
+All rows: Qwen4-35B-A3B **IQ2_S**, ctx **128K**, KV **q8_0**, one slot,
+`--reasoning-effort off`, A770M. The serve script defaults to `-ub 2048`
+/`-b 2048` (the bottom row). The 287–330 band matches the opencode2 e2e run
+below and earlier lower-`-ub` sweeps.
 
 MTP speculative decoding **hurts** on Vulkan (acceptance ~21%): decode drops
-from 28 to 17-26 tok/s, so `ARC_SPEC` defaults to `none`. On SYCL it helped a
-little (3.8 → 4.3).
+from ~28 into the **17–26 tok/s** band, so `ARC_SPEC` defaults to `none`. On
+SYCL it helped a little (3.8 → 4.3).
 
 ## End-to-end with opencode2
 
 One `opencode2 run` that reads a file and answers:
 
-- first turn: 10,126 prompt tokens, **35 s** of prefill (287 tok/s);
+- first turn: 10 126 prompt tokens, **35 s** of prefill (**287 tok/s**);
 - decode: 32 tokens at **26.3 tok/s**;
 - next turn after the tool result: 38 new prompt tokens, **0.74 s** (prefix cache);
 - whole run: **40 s**.
@@ -57,18 +61,18 @@ Two ideas from `arc-engine` are worth having on the llama.cpp path:
 1. **Running-state checkpoints / prompt cache.** `arc-engine` snapshots the
    recurrent state so a compaction or session switch does not re-prefill.
    llama.cpp has the same machinery (`--cache-ram`, `--ctx-checkpoints`,
-   `--checkpoint-min-step`); our serve script now sets 16 GiB / 16 / 2048.
-   Verified A -> B -> A on two 9K prompts: 23 s, 21 s, then **0.4 s** with
+   `--checkpoint-min-step`); our serve script sets **16 GiB / 16 / 2048**.
+   Verified A → B → A on two 9K prompts: 23 s, 21 s, then **0.4 s** with
    `cache_n=9028`.
 2. **Grouped MoE prefill ("weight once").** arc-engine's E14 groups tokens per
-   expert so each expert's weights are read once per batch. This is exactly
-   where llama.cpp Vulkan is weak on DG2: prefill is ~400-550 tok/s while
-   OpenVINO reaches ~4850 tok/s on an 8B dense model. Porting the grouping into
-   llama.cpp's Vulkan MoE shader is the only idea here with a large payoff.
-   Not done.
+   expert so each expert's weights are read once per batch. On this DG2
+   Vulkan path, MoE prefill tops out around **400–435 tok/s** at `-ub 2048`
+   (IQ2_S). That is still far from dense-model OpenVINO figures on the same
+   GPU class; porting the grouping into llama.cpp's Vulkan MoE shader is the
+   only idea here with a large payoff. Not done.
 
 Not worth porting: the PLE `io_uring`/row-cache machinery (measured ~330 minor
-page faults per token, ~0.3-0.7 ms of a 33 ms step, ~2%) and the Xe2 quant
+page faults per token, ~0.3–0.7 ms of a 33 ms step, ~2%) and the Xe2 quant
 layouts (SYCL-only).
 
 ## What is built
@@ -80,11 +84,12 @@ layouts (SYCL-only).
   `LLAMA_VULKAN=1` → `build-vk/` (default for serving),
   `LLAMA_AOT=dg2` → `build-dg2/` (SYCL AOT).
 - `scripts/llama-serve.sh` — `llama-server` on 127.0.0.1:18081 plus the Go
-  gateway on 127.0.0.1:18080. `--stop` stops both.
+  gateway on 127.0.0.1:18080. `--stop` stops both. Override host paths with
+  `ARC_MODELS_DIR` / `LLAMA_BIN_DIR` (defaults point at a local lab layout).
 - `gateway/` — Go OpenAI front door: stable model id, `max_tokens`
   normalisation, unbuffered SSE, `/health`, `/metrics`, warm-up, thinking fix-up.
 
-## The two image bugs that matter (SYCL path)
+## Image / build pitfalls (SYCL path)
 
 1. `libze_intel_gpu.so.1` dlopens **`libigc.so.2` / `libigdfcl.so.2`**. The
    `libigc1`/`libigdfcl1` (IGC 1.x) packages are the wrong major version: every
@@ -115,13 +120,15 @@ opencode2 uses the `arc` provider in `~/.config/opencode/opencode.jsonc`
 
 | Env | Default | Meaning |
 |---|---|---|
-| `ARC_BACKEND` | vulkan | `vulkan` or `sycl` |
-| `ARC_DEVICE` | Vulkan1 | `Vulkan1` is the A770M, `Vulkan0` the Iris Xe |
-| `ARC_CTX` | 131072 | context window |
-| `ARC_KV` | q8_0 | KV cache type for K and V |
-| `ARC_SPEC` | none | `none`, `draft-mtp`, `ngram-mod`, comma-chained |
-| `ARC_UB` | 512 | prefill micro-batch (1024 fits, not faster) |
-| `ARC_EFFORT` | off | `off`, `low`, `high`, `xhigh` (thinking mode) |
+| `ARC_BACKEND` | `vulkan` | `vulkan` or `sycl` |
+| `ARC_DEVICE` | `Vulkan1` | `Vulkan1` is the A770M, `Vulkan0` the Iris Xe |
+| `ARC_CTX` | `131072` | context window |
+| `ARC_KV` | `q8_0` | KV cache type for K and V |
+| `ARC_SPEC` | `none` | `none`, `draft-mtp`, `ngram-mod`, comma-chained |
+| `ARC_UB` / `ARC_BATCH` | `2048` | prefill micro-batch / batch (serve default) |
+| `ARC_EFFORT` | `off` | `off`, `low`, `high`, `xhigh` (thinking mode) |
+| `ARC_MODELS_DIR` | lab path | host directory mounted at `/models` |
+| `LLAMA_BIN_DIR` | lab `build-vk/bin` | directory with `llama-server` |
 
 ## Known limits
 

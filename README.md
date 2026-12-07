@@ -8,7 +8,9 @@
 [![Latest Release](https://img.shields.io/github/v/tag/eSlider/arc-engine?sort=semver&label=release)](https://github.com/eSlider/arc-engine/releases)
 
 **Native GGUF inference for Intel Arc B580** (Battlemage / Xe2, `intel_gpu_bmg_g21`).
-One C++/SYCL binary — **no llama.cpp**, no OpenCL/Vulkan shim.
+One C++/SYCL binary for Xe2 — no OpenCL/Vulkan shim on B580. DG2 (Arc A770M)
+does not run these kernels; use the separate llama.cpp Vulkan path in
+[docs/llama-sycl-dg2.md](docs/llama-sycl-dg2.md).
 
 Vendored, AOT-tuned fork of Steve Seguin’s
 [`b70_engine`](https://github.com/steveseguin/b70-optimization-lab)
@@ -264,10 +266,12 @@ b70_engine \
 ## Requirements
 
 > **DG2 / Arc A770M users:** this engine's kernels are Xe2-shaped
-> (`joint_matrix` bf16 16x16, 256-GRF, 2D block loads) and do not run on
+> (`joint_matrix` bf16 16×16, 256-GRF, 2D block loads) and do not run on
 > Xe-HPG. Use the llama.cpp path instead — see
-> [docs/llama-sycl-dg2.md](docs/llama-sycl-dg2.md) (Vulkan backend: ~28 tok/s
-> decode, ~300 tok/s prefill on the A770M).
+> [docs/llama-sycl-dg2.md](docs/llama-sycl-dg2.md). Measured on A770M,
+> Qwen4-35B-A3B `IQ2_S`, ctx 128K, `q8_0` KV: Vulkan decode **26–31 tok/s**,
+> prefill **400–435 tok/s** at serve default `-ub 2048` (lower `-ub` band
+> 287–330 / 26–28; SYCL decode stays ~3–4 tok/s).
 
 **Run (Docker / release):** Linux x86-64, **Intel Arc B580** (or other Xe2
 `bmg_g21`), `/dev/dri` visible, glibc ≥ 2.43 (Ubuntu 26.04 image), a GGUF.
@@ -306,6 +310,7 @@ Build, layout, CI, semver releases, upstream patches:
 
 - Upstream lab: [steveseguin/b70-optimization-lab](https://github.com/steveseguin/b70-optimization-lab)
 - Work mirror: [`vado/arc-engine`](https://git.produktor.io/vado/arc-engine)
+- DG2 / A770M llama.cpp path: [docs/llama-sycl-dg2.md](docs/llama-sycl-dg2.md)
 
 ## License
 
