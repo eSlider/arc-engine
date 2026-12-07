@@ -39,8 +39,11 @@ COMMON_FLAGS=(
 )
 # DG2 (Arc A-series / A770M) profile: 128 GRF, 8-lane XMX, 64 KB SLM, no 2D loads.
 case "$SYCL_TARGETS" in
-  *acm*|*dg2*|*DG2*) COMMON_FLAGS+=(-DB70_ARCH_DG2=1) ;;
+  *acm*|*dg2*|*DG2*) B70_ARCH_DG2_BUILD=1 ;;
 esac
+# JIT builds can target DG2 too: B70_ARCH=dg2 forces the DG2 profile with spir64.
+[ "${B70_ARCH:-}" = "dg2" ] && B70_ARCH_DG2_BUILD=1
+[ "${B70_ARCH_DG2_BUILD:-0}" = "1" ] && COMMON_FLAGS+=(-DB70_ARCH_DG2=1)
 # Local fork: the vendored tree has no ../inkling2, so build without it unless
 # the directory exists or the caller explicitly asks for it.
 if [ ! -d "$HERE/../inkling2" ]; then
