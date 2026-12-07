@@ -14,8 +14,8 @@ Vendored, AOT-tuned fork of Steve Seguin’s
 [`b70_engine`](https://github.com/steveseguin/b70-optimization-lab)
 (upstream targets Arc Pro B70 / G31; this repo defaults to **B580 / G21**).
 Release packages from **v0.3.3+** are **AOT G21** (no SPIR-V/JIT fallback).
-Latest: **v0.4.1** — MIT license, `--serve` checkpoints (#582), E14 IQ MoE
-prefill (~2× on `GSQ IQ3_S`).
+Latest: **v0.5.0** — MIT, `--serve` checkpoints with `--ckpt-budget-mb` (#582),
+E14 IQ MoE prefill (~2× on `GSQ IQ3_S`).
 
 ### Headline (2× Arc B580, measured)
 
@@ -47,7 +47,7 @@ for long context — without waiting for llama.cpp’s Arc path to catch up.
 
 ## Measured on 2× Arc B580 (2026-12-06 / 12-07)
 
-Unless noted: Qwen4-35B-A3B, TP=2, AOT binary **~54 MiB** (`ghcr.io/eslider/arc-engine:v0.4.1`
+Unless noted: Qwen4-35B-A3B, TP=2, AOT binary **~58 MiB** (`ghcr.io/eslider/arc-engine:v0.5.0`
 embeds `intel_gpu_bmg_g21`, marker count 17).
 
 **Methodology:** an earlier round used a repeating 766-token prompt.
@@ -209,8 +209,10 @@ base).
 docker run --rm -it --device /dev/dri \
   -v "$PWD/models:/models" \
   -e ARC_ENGINE_CARDS=0 \
-  ghcr.io/eslider/arc-engine:latest
+  ghcr.io/eslider/arc-engine:v0.5.0
 ```
+
+`:latest` tracks the newest release tag.
 
 No `.gguf` under `/models`? The entrypoint downloads a small default
 (Qwen2.5-3B Q4_K_M). Override with `-e ARC_ENGINE_MODEL=/models/your.gguf`.
