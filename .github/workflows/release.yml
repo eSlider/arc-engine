@@ -1,0 +1,162 @@
+# Semver release: bump from conventional commits, deterministic changelog,
+# linux-x86_64 binary (oneAPI AOT G21, SPIR-V fallback), GitHub Release assets.
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      force_patch:
+        description: "Force a patch bump even for docs/chore-only commits"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  decide:
+    name: next version
+    # GitHub public home only (Gitea mirror also reads .github/ and must not publish).
+    if: github.repository == 'eSlider/arc-engine'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      skip: ${{ steps.ver.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute semver
+        id: ver
+        run: |
+          set -euo pipefail
+          chmod +x scripts/next-version.sh scripts/changelog.sh
+          if git describe --exact-match HEAD >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "version=" >> "$GITHUB_OUTPUT"
+            echo "HEAD is already tagged; skipping"
+            exit 0
+          fi
+          args=()
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force_patch }}" = "true" ]; then
+            args+=(--force-patch)
+          fi
+          if ver=$(scripts/next-version.sh "${args[@]+"${args[@]}"}"); then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "version=$ver" >> "$GITHUB_OUTPUT"
+            echo "Next version: $ver"
+            scripts/changelog.sh --version "$ver" | tee /tmp/notes.md
+          else
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "version=" >> "$GITHUB_OUTPUT"
+            echo "No releasable conventional commits; skipping"
+          fi
+
+  build:
+    name: linux-x86_64 binary
+    needs: decide
+    if: needs.decide.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Intel oneAPI DPC++ (x64)
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y curl gnupg ca-certificates
+          curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+            | gpg --dearmor | sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg >/dev/null
+          echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
+            | sudo tee /etc/apt/sources.list.d/oneAPI.list
+          sudo apt-get update
+          # Compiler package name tracks the Intel channel; install the metapackage.
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            intel-oneapi-compiler-dpcpp-cpp \
+            intel-oneapi-compiler-dpcpp-cpp-runtime \
+            intel-oneapi-compiler-shared-runtime \
+            intel-oneapi-tbb-runtime \
+            || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y intel-oneapi-compiler-dpcpp-cpp
+
+      - name: Build (AOT G21, SPIR-V fallback)
+        run: |
+          set -euo pipefail
+          set +u
+          # shellcheck disable=SC1091
+          source /opt/intel/oneapi/setvars.sh
+          set -u
+          command -v icpx
+          chmod +x scripts/*.sh b70-engine/scripts/*.sh
+          if scripts/build.sh; then
+            echo "build_mode=aot-g21" >> "$GITHUB_ENV"
+          else
+            echo "AOT failed; falling back to --spirv" >&2
+            scripts/build.sh --spirv
+            echo "build_mode=spirv" >> "$GITHUB_ENV"
+          fi
+          file build/b70_engine
+          ldd build/b70_engine | tee /tmp/ldd.txt
+          ! grep -q 'not found' /tmp/ldd.txt
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          set +u
+          # shellcheck disable=SC1091
+          source /opt/intel/oneapi/setvars.sh
+          set -u
+          chmod +x scripts/package-release.sh
+          scripts/package-release.sh "${{ needs.decide.outputs.version }}"
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arc-engine-linux-x86_64
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  publish:
+    name: tag + GitHub Release
+    needs: [decide, build]
+    if: needs.decide.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: arc-engine-linux-x86_64
+          path: dist
+
+      - name: Notes + tag + release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.decide.outputs.version }}
+        run: |
+          set -euo pipefail
+          chmod +x scripts/changelog.sh
+          scripts/changelog.sh --version "$VERSION" > /tmp/notes.md
+          cat /tmp/notes.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$VERSION" -m "Release $VERSION"
+          git push origin "refs/tags/$VERSION"
+          asset=$(ls dist/arc-engine-*-linux-x86_64.tar.gz | head -n1)
+          sum="${asset}.sha256"
+          gh release create "$VERSION" \
+            --title "$VERSION" \
+            --notes-file /tmp/notes.md \
+            "$asset" "$sum"

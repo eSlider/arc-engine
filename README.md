@@ -107,6 +107,39 @@ graph LR
 
 ## Quick start
 
+### Curl install + serve (linux-x86_64)
+
+Downloads the latest GitHub Release binary (and a small default GGUF if you
+have none), then starts the native `--serve` worker:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/eSlider/arc-engine/main/scripts/install-run.sh | bash
+```
+
+Useful env vars:
+
+| Env | Default | Meaning |
+|-----|---------|---------|
+| `ARC_ENGINE_HOME` | `~/.local/share/arc-engine` | install root |
+| `ARC_ENGINE_MODEL` | _(empty)_ | existing `.gguf` path (skips download) |
+| `ARC_ENGINE_MODEL_URL` | Qwen2.5-3B Q4_K_M (HF) | GGUF URL if local model missing |
+| `ARC_ENGINE_CARDS` | `0` | `--card` / `--cards` (e.g. `0,1`) |
+| `ARC_ENGINE_CTX` | `4096` | context length |
+| `ARC_ENGINE_KV` | `q8_0` | `f16` or `q8_0` |
+| `ARC_ENGINE_SKIP_RUN` | `0` | `1` = install only |
+
+```bash
+# Install only, then run Qwen4 yourself
+ARC_ENGINE_SKIP_RUN=1 curl -fsSL https://raw.githubusercontent.com/eSlider/arc-engine/main/scripts/install-run.sh | bash
+ARC_ENGINE_MODEL=/path/Qwen4-*.gguf ARC_ENGINE_CARDS=0,1 \
+  ~/.local/share/arc-engine/bin/arc-engine --model "$ARC_ENGINE_MODEL" --cards 0,1 --ctx 4096 --mtp 1 --serve
+```
+
+Needs an Arc GPU + Level Zero / oneAPI-compatible runtime on the host. The
+release tarball bundles non-system SYCL `.so` files next to the binary.
+
+### Build from source
+
 ```bash
 git clone https://github.com/eSlider/arc-engine.git
 cd arc-engine
@@ -175,19 +208,34 @@ Standard GGUF only (not committed; `*.gguf` is gitignored):
 | `shared/` | Xe2 headers, IQ tables, host-only tests |
 | `scripts/build.sh` | Repo entry point — G21 AOT default, `--spirv` fallback |
 | `scripts/bootstrap-ocloc.sh` | Pinned ocloc fetch into `.ocloc/` |
+| `scripts/install-run.sh` | Curl-install latest release + model + `--serve` |
+| `scripts/changelog.sh` | Deterministic notes from `git log` |
+| `scripts/next-version.sh` | Semver bump from conventional commits |
+| `scripts/package-release.sh` | linux-x86_64 tarball + `.sha256` |
 | [UPSTREAM.md](UPSTREAM.md) | Upstream URL, SHA, local patches, re-vendor recipe |
 
 Relative includes are preserved: `b70-engine/...` includes `../shared/...`.
 
-## CI
+## CI / CD
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (mirrored under `.gitea/`):
 
 - **static** — always: shell syntax, vendored-tree integrity (incl. `iq_tables.hpp`),
-  host-only CPU tests. Gitea runners use the `ubuntu-latest` container image
-  (needs C++20 `std::bit_cast`).
+  deterministic changelog self-check, host-only CPU tests. Gitea runners use the
+  `ubuntu-latest` container image (needs C++20 `std::bit_cast`).
 - **build** — full G21 AOT only when the runner has `icpx`; otherwise
   **skipped** (never reported as a green build).
+
+[`.github/workflows/release.yml`](.github/workflows/release.yml) (GitHub only):
+
+- On each `main` push, `scripts/next-version.sh` reads conventional commits since
+  the latest `v*` tag (`feat` → minor, `fix`/`perf` → patch, `BREAKING`/`type!:` →
+  major; docs/chore/ci-only → skip).
+- `scripts/changelog.sh` writes **deterministic** notes from that commit range
+  (no dates/authors; same range → same bytes).
+- linux-x86_64 job installs Intel oneAPI DPC++, builds AOT G21 (SPIR-V fallback),
+  packs `dist/arc-engine-<ver>-linux-x86_64.tar.gz` + `.sha256`, tags `vX.Y.Z`,
+  and publishes a GitHub Release with those assets.
 
 ## Related
 

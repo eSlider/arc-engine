@@ -1,6 +1,7 @@
 # build artifacts
 build/
 obj/
+dist/
 
 # ocloc bootstrap (downloaded .deb + unpacked tree)
 .ocloc/
