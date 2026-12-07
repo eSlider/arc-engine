@@ -1,0 +1,30 @@
+NOTICE — third-party components
+===============================
+
+b70_engine control vector (`--cvec`, `--cvec-layers`, project mode)
+------------------------------------------------------------------
+The control-vector kernel, loader shape and `project` mode in
+`shared/cvec.hpp` and `shared/xe2_ops.hpp` (`launch_hc_cvec_project` and the
+control-vector branch of `HcPostCombineAndNorm2048Kernel`) adapt the design of:
+
+  alesha-pro/Strata
+  engine/include/strata/kernels/cvec.hpp
+  engine/src/kernels/cuda/cvec.cu
+  engine/src/kernels/cuda/cvec.dp.cpp
+  engine/src/kernels/cvec_parity.cpp
+  engine/src/program/generate.cpp (`load_control_vectors`)
+  Copyright (c) 2026 Niko1221 and the Strata contributors
+  Licensed under the MIT License.
+
+Changes for arc-engine:
+  - the host loader lives in `shared/cvec.hpp`: GGUF `direction.<layer>` f32
+    tensors, project mode (unit v_l, s_l = coefficient * |d_l|);
+  - the projection is fused into the Qwen4 hyper-connection combine + norm pass
+    and written for the Xe2 SYCL backend (no CUDA, no dpct runtime);
+  - no per-request switch and no multi-device replicate: the option is fixed at
+    start and the table is mirrored to every TP rank;
+  - the upstream parity test is re-expressed as host CPU tests in
+    `shared/test_shared_cpu.cpp` and a GPU harness
+    (`b70-engine/scripts/parity-cvec.sh`).
+
+The MIT license text is in LICENSE.
