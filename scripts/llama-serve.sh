@@ -2,9 +2,9 @@
 # llama-serve.sh — llama.cpp on the Arc A770M (DG2) plus the Go OpenAI gateway
 # on 127.0.0.1:18080 (the address opencode2 is configured with).
 #
-# Vulkan is the default backend: on this DG2 setup it decodes ~6x faster than
-# the SYCL backend (24 vs 4 tok/s) because command buffers amortise the kernel
-# submission cost that dominates SYCL on Arc.
+# Vulkan is the default backend: on this DG2 setup it decodes ~6–8x faster than
+# the SYCL backend (~26–31 vs ~3.8–4.3 tok/s) because command buffers amortise
+# the kernel submission cost that dominates SYCL on Arc.
 #
 #   scripts/llama-serve.sh                 # start both, follow gateway logs
 #   scripts/llama-serve.sh --stop          # stop both
