@@ -25,7 +25,7 @@ Most LLM stacks treat Arc as a second-class OpenCL/Vulkan backend.
 loads standard GGUF (including IQ1/IQ2/IQ3), and speaks Level Zero / SYCL /
 ESIMD / XMX directly.
 
-**Purpose:** make a pair of $B580s a serious local Qwen4-35B box — fast
+**Purpose:** make a pair of Arc B580s a serious local Qwen4-35B box — fast
 lossless decode, optional bit-exact speculative decoding, and 128K context on
 denser IQ weights — without waiting for llama.cpp’s Arc path to catch up.
 
@@ -71,10 +71,13 @@ prompts (see `b70-engine/scripts/parity-df2.sh`). On a degenerate repeating
 prompt the first argmax can flip because attaching the drafter changes prefill
 numerics; the verify step itself stays exact.
 
-MTP stays greedy-equal to `--mtp 0` where it matters: on GSQ `IQ3_S` (2 cards,
-ctx 4096, `--kv q8_0`, 256 tokens) MTP0/MTP1/MTP2 share one md5 after the
-`VerifyScope` revert; that wrap made MTP1≠MTP2 at token 197 and did not help
-speed.
+MTP parity vs `--mtp 0` is prompt-sensitive. On GSQ `IQ3_S` (2 cards, ctx 4096,
+`--kv q8_0`, 256 greedy tokens) the **repeating** 766-token prompt keeps
+MTP0/MTP1/MTP2 on one md5 after the `VerifyScope` revert (that wrap made
+MTP1≠MTP2 at token 197 and did not help speed). On a **natural Go** prompt the
+same setup can keep MTP1/MTP2/MTP3 agreeing with each other while differing
+from MTP0 (near-tie flips); do not read the repeating-prompt md5 as a general
+guarantee.
 
 Prefill on the 1 695-token natural prompt: ~867–869 tok/s on `UD-IQ4_XS`;
 ~371–401 tok/s on `GSQ IQ3_S` (IQ MoE prefill is still scalar).

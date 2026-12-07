@@ -64,7 +64,8 @@ repository keeps only what the engine needs to build:
    `model_graph.hpp`) — skip DFlash-2 tap/inject for prompt rows outside the
    drafter window (`notify_prefill_total` / `df2_tap_needed`). An earlier
    MTP-verify `VerifyScope` wrap was **reverted**: on GSQ `IQ3_S` it made
-   MTP1≠MTP2 (token 197) with no speed gain; without it MTP0/MTP1/MTP2 match.
+   MTP1≠MTP2 (token 197) with no speed gain; without it MTP0/MTP1/MTP2 match
+   on the repeating prompt (natural text can still near-tie-flip vs MTP0).
 
 Vendored sources otherwise track the pinned commit; the items above are local
 extensions on top of that snapshot.

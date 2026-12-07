@@ -71,7 +71,12 @@ if [ "$TARGET" != "spir64" ] && [ "$TARGET" != "spir64_x86_64" ]; then
   # bootstrap puts its bin/ and lib/ first on PATH/LD_LIBRARY_PATH.
   echo "build: bootstrapping/using pinned intel-ocloc + libigc2 from .ocloc/" >&2
   eval "$("$ROOT/scripts/bootstrap-ocloc.sh")"
-  ocloc >/dev/null 2>&1 || { echo "build: bootstrapped ocloc still not runnable" >&2; exit 2; }
+  if ! ocloc >/dev/null 2>&1; then
+    echo "build: bootstrapped ocloc still not runnable" >&2
+    echo "build: pinned libigc2 needs glibc >= 2.43 (Ubuntu 26.04+)." >&2
+    echo "build: on older hosts use: scripts/build.sh --spirv" >&2
+    exit 2
+  fi
 fi
 
 echo "build: target=$TARGET no_inkling=$NO_INKLING out=$OUT jobs=$JOBS"
