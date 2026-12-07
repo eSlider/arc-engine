@@ -13,6 +13,7 @@
 
 #include "model_graph.hpp"
 #include "qwen4_dflash2.hpp"
+#include "../../../shared/cvec.hpp"
 #include "../../../shared/device.hpp"
 #include "../../../shared/dispatch_m.hpp"
 #include "../../../shared/safetensors.hpp"
@@ -177,6 +178,7 @@ public:
         uint32_t* d_draft_prob = nullptr;    // [4]: packed (best_id, max_logit, sum_exp, pad) for 12B single-D2H!
         float* d_emb = nullptr;           // [MAX_PREFILL_CHUNK, E]
         float* d_res_hc = nullptr;        // [MAX_PREFILL_CHUNK, hc_dim]
+        float* d_cvec_dir = nullptr;      // control vector [n_trunk * E] unit directions (null = off)
         float* d_hc_xn = nullptr;         // [MAX_PREFILL_CHUNK, hc_dim]
         float* d_hc_lo_inj = nullptr;     // [MAX_PREFILL_CHUNK, hc_lr + hc]
         float* d_hc_lo = nullptr;         // [MAX_PREFILL_CHUNK, hc_lr]
@@ -586,6 +588,8 @@ public:
     size_t conv_snap_stride = 0;
     size_t ssm_snap_stride = 0;
     size_t gdn_replay_layer_stride = 0;
+    CvecOptions cvec_req;   // --cvec (loaded in finish_init_runtime_buffers)
+    CvecTable cvec;         // host table; empty = off. Applied after each steered layer's FFN write.
     int tp = 1;
     int cur_pos = 0;
     int mtp_pos = 0;
@@ -1090,10 +1094,11 @@ public:
     Qwen4Graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv,
                int req_mtp_draft = -1, int num_slots = 1, const AdaptiveMtpConfig& req_mtp_adaptive = {},
                const std::string& req_dflash_dir = "", int req_spec_k = -1, int req_ckpt_slots = 0,
-               int req_ckpt_budget_mb = 1536)
+               int req_ckpt_budget_mb = 1536, const CvecOptions& req_cvec = {})
         : cfg(gguf.cfg), q8_kv(use_q8_kv), tp(static_cast<int>(cards.size())),
           ckpt_slots_req(req_ckpt_slots),
           ckpt_budget_bytes(req_ckpt_budget_mb > 0 ? static_cast<size_t>(req_ckpt_budget_mb) << 20 : 0),
+          cvec_req(req_cvec),
           prof_on(b70_prof_enabled()),
           prof_prefill("prefill", prof_on),
           prof_decode("decode", prof_on) {
@@ -2123,10 +2128,11 @@ public:
     Qwen4Graph(const SafetensorsSet& sf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv,
                int req_mtp_draft = -1, int num_slots = 1, const AdaptiveMtpConfig& req_mtp_adaptive = {},
                const std::string& req_dflash_dir = "", int req_spec_k = -1, int req_ckpt_slots = 0,
-               int req_ckpt_budget_mb = 1536)
+               int req_ckpt_budget_mb = 1536, const CvecOptions& req_cvec = {})
         : cfg(sf.cfg), q8_kv(use_q8_kv), tp(static_cast<int>(cards.size())),
           ckpt_slots_req(req_ckpt_slots),
           ckpt_budget_bytes(req_ckpt_budget_mb > 0 ? static_cast<size_t>(req_ckpt_budget_mb) << 20 : 0),
+          cvec_req(req_cvec),
           prof_on(b70_prof_enabled()),
           prof_prefill("prefill", prof_on),
           prof_decode("decode", prof_on) {
@@ -3331,6 +3337,14 @@ private:
     void finish_init_runtime_buffers(int total_layers_to_load) {
         const int q_dim_loc  = h_local * cfg.head_dim;
         const int kv_dim_loc = kv_local * cfg.head_dim;
+        // --cvec: load the control vector once on the host (fail-closed) and mirror the table to every rank.
+        if (cvec_req.enabled()) {
+            std::string cvec_err;
+            if (!load_cvec_gguf(cvec_req, cfg.n_embd, n_trunk, cfg.arch, cvec, cvec_err))
+                throw std::runtime_error("--cvec: " + cvec_err);
+            std::fprintf(stderr, "[b70_engine] control vector %s -> %s (coef %.3f, E=%d)\n",
+                         cvec_req.path.c_str(), cvec.summary().c_str(), cvec_req.coef, cfg.n_embd);
+        }
         // Allocate contiguous zero-copy GDN recurrent state ring pools per rank [n_state_slabs, n_rec_layers, ...]
         // Commit & rollback are pure integer slab index rotations (0 bytes copied, 0.000 ms!)
         n_rec_layers = 0;
@@ -3381,6 +3395,10 @@ private:
             devs[r].q.memset(rk.d_draft_prob + 3, 0, sizeof(uint32_t));
             rk.d_emb        = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_cap) * cfg.n_embd);
             rk.d_res_hc     = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_cap) * hc_dim);
+            if (cvec.loaded()) {
+                rk.d_cvec_dir = devs[r].alloc_dev<float>(cvec.dir.size());
+                devs[r].q.memcpy(rk.d_cvec_dir, cvec.dir.data(), cvec.dir.size() * sizeof(float));
+            }
             rk.d_hc_xn      = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_cap) * hc_dim);
             rk.d_hc_lo_inj  = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * (hc_lr + hc));
             rk.d_hc_lo      = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * hc_lr);
@@ -6015,6 +6033,9 @@ private:
 
         auto run_hc_combine_ffn = [&](int l, int s, bool& norm_done, bool& xn_p_ready, bool allow_p16) {
             const int mh = M_mb[s];
+            // --cvec: after layer l's FFN write, before the next layer's norm (opt-in; null when off).
+            const float cvec_s_l = cvec.covers(l) ? cvec.scale[static_cast<size_t>(l)] : 0.0f;
+            const float* cvec_v_l = cvec_s_l != 0.0f ? rk.d_cvec_dir : nullptr;
             if (l + 1 < n_trunk && !rk.layers[l + 1].is_ple) {
                 const HcXnScratch next_p = allow_p16 ? acquire_hc_xn_p_mb(mh, rk.layers[l + 1].hc_attn) : HcXnScratch{};
                 xn_p_ready = next_p.ready();
@@ -6023,11 +6044,13 @@ private:
                 ScopedProfSink _(pr, "hc_combine", static_cast<double>(mh) * (3.0 * hc_dim + cfg.n_embd) * 4.0 + extra_b);
                 launch_hc_post_combine_and_norm(q, res_hc_mb(s), partial_mb(s), hc_inj_mb(s),
                                                 rk.layers[l + 1].hc_attn.norm, hc_xn_mb(s), mh, hc, cfg.n_embd, cfg.rms_eps,
-                                                next_p.fp16, next_p.bf16, next_p.bf16_plane);
+                                                next_p.fp16, next_p.bf16, next_p.bf16_plane,
+                                                cvec_v_l, cvec_s_l, l);
                 norm_done = true;
             } else {
                 ScopedProfSink _(pr, "hc_combine", static_cast<double>(mh) * (2.0 * hc_dim + cfg.n_embd) * 4.0);
-                launch_hc_post_combine(q, res_hc_mb(s), partial_mb(s), hc_inj_mb(s), mh, hc, cfg.n_embd);
+                launch_hc_post_combine(q, res_hc_mb(s), partial_mb(s), hc_inj_mb(s), mh, hc, cfg.n_embd,
+                                       cvec_v_l, cvec_s_l, l);
                 norm_done = false;
                 xn_p_ready = false;
             }
@@ -6468,6 +6491,8 @@ private:
             run_ffn_block_rank(r, lw, M, nullptr, ffn_cur_p_ready, nullptr, wide);
             if (tp > 1) prof_allreduce_rank(r, "tp_allreduce_moe", rk.d_partial, x_elems);
 
+            const float cvec_s_l = cvec.covers(l) ? cvec.scale[static_cast<size_t>(l)] : 0.0f;
+            const float* cvec_v_l = cvec_s_l != 0.0f ? rk.d_cvec_dir : nullptr;
             if (l + 1 < n_trunk && !rk.layers[l + 1].is_ple) {
                 const HcXnScratchFlat next_p = acquire_hc_xn_p(rk.layers[l + 1].hc_attn);
                 attn_xn_p_ready = next_p.ready();
@@ -6476,11 +6501,13 @@ private:
                 ScopedProfSink _(pr, "hc_combine", static_cast<double>(M) * (3.0 * hc_dim + cfg.n_embd) * 4.0 + extra_b);
                 launch_hc_post_combine_and_norm(q, rk.d_res_hc, rk.d_partial, rk.d_hc_inject,
                                                 rk.layers[l + 1].hc_attn.norm, rk.d_hc_xn, M, hc, cfg.n_embd, cfg.rms_eps,
-                                                next_p.fp16, next_p.bf16, next_p.bf16_plane);
+                                                next_p.fp16, next_p.bf16, next_p.bf16_plane,
+                                                cvec_v_l, cvec_s_l, l);
                 attn_norm_done = true;
             } else {
                 ScopedProfSink _(pr, "hc_combine", static_cast<double>(M) * (2.0 * hc_dim + cfg.n_embd) * 4.0);
-                launch_hc_post_combine(q, rk.d_res_hc, rk.d_partial, rk.d_hc_inject, M, hc, cfg.n_embd);
+                launch_hc_post_combine(q, rk.d_res_hc, rk.d_partial, rk.d_hc_inject, M, hc, cfg.n_embd,
+                                       cvec_v_l, cvec_s_l, l);
                 attn_xn_p_ready = false;
             }
 
