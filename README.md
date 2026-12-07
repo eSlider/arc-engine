@@ -16,8 +16,8 @@ Vendored, AOT-tuned fork of Steve Seguin’s
 [`b70_engine`](https://github.com/steveseguin/b70-optimization-lab)
 (upstream targets Arc Pro B70 / G31; this repo defaults to **B580 / G21**).
 Release packages from **v0.3.3+** are **AOT G21** (no SPIR-V/JIT fallback).
-Latest: **v0.5.0** — MIT, `--serve` checkpoints with `--ckpt-budget-mb` (#582),
-E14 IQ MoE prefill (~2× on `GSQ IQ3_S`).
+Latest: **v0.6.0** — MIT, DG2/A770M llama.cpp Vulkan path, `--serve` checkpoints
+with `--ckpt-budget-mb` (#582), E14 IQ MoE prefill (~2× on `GSQ IQ3_S`).
 
 ### Headline (2× Arc B580, measured)
 
@@ -49,7 +49,7 @@ for long context — without waiting for llama.cpp’s Arc path to catch up.
 
 ## Measured on 2× Arc B580 (2026-12-06 / 12-07)
 
-Unless noted: Qwen4-35B-A3B, TP=2, AOT binary **55.2 MiB** (`ghcr.io/eslider/arc-engine:v0.5.0`
+Unless noted: Qwen4-35B-A3B, TP=2, AOT binary **55.2 MiB** (`ghcr.io/eslider/arc-engine:v0.6.0`
 embeds `intel_gpu_bmg_g21`, marker count 17).
 
 **Methodology:** an earlier round used a repeating 766-token prompt.
@@ -213,7 +213,7 @@ base).
 docker run --rm -it --device /dev/dri \
   -v "$PWD/models:/models" \
   -e ARC_ENGINE_CARDS=0 \
-  ghcr.io/eslider/arc-engine:v0.5.0
+  ghcr.io/eslider/arc-engine:v0.6.0
 ```
 
 `:latest` tracks the newest release tag.
@@ -271,7 +271,9 @@ b70_engine \
 > [docs/llama-sycl-dg2.md](docs/llama-sycl-dg2.md). Measured on A770M,
 > Qwen4-35B-A3B `IQ2_S`, ctx 128K, `q8_0` KV: Vulkan decode **26–31 tok/s**,
 > prefill **400–435 tok/s** at serve default `-ub 2048` (lower `-ub` band
-> 287–330 / 26–28; SYCL decode stays ~3–4 tok/s).
+> 287–330 / 26–28; SYCL decode stays ~3–4 tok/s). Why IQ prefill stays far
+> below OpenVINO on the same card:
+> [docs/llama-vulkan-iq-prefill.md](docs/llama-vulkan-iq-prefill.md).
 
 **Run (Docker / release):** Linux x86-64, **Intel Arc B580** (or other Xe2
 `bmg_g21`), `/dev/dri` visible, glibc ≥ 2.43 (Ubuntu 26.04 image), a GGUF.
@@ -311,6 +313,7 @@ Build, layout, CI, semver releases, upstream patches:
 - Upstream lab: [steveseguin/b70-optimization-lab](https://github.com/steveseguin/b70-optimization-lab)
 - Work mirror: [`vado/arc-engine`](https://git.produktor.io/vado/arc-engine)
 - DG2 / A770M llama.cpp path: [docs/llama-sycl-dg2.md](docs/llama-sycl-dg2.md)
+- Why Vulkan IQ prefill is slow (MMQ gates): [docs/llama-vulkan-iq-prefill.md](docs/llama-vulkan-iq-prefill.md)
 
 ## License
 

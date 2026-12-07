@@ -64,12 +64,14 @@ Two ideas from `arc-engine` are worth having on the llama.cpp path:
    `--checkpoint-min-step`); our serve script sets **16 GiB / 16 / 2048**.
    Verified A → B → A on two 9K prompts: 23 s, 21 s, then **0.4 s** with
    `cache_n=9028`.
-2. **Grouped MoE prefill ("weight once").** arc-engine's E14 groups tokens per
-   expert so each expert's weights are read once per batch. On this DG2
-   Vulkan path, MoE prefill tops out around **400–435 tok/s** at `-ub 2048`
-   (IQ2_S). That is still far from dense-model OpenVINO figures on the same
-   GPU class; porting the grouping into llama.cpp's Vulkan MoE shader is the
-   only idea here with a large payoff. Not done.
+2. **Grouped MoE prefill ("weight once") / IQ MMQ.** On this DG2 Vulkan path,
+   MoE prefill tops out around **400–435 tok/s** at `-ub 2048` (IQ2_S). Same
+   card, Qwen3-8B Q4_K_M Vulkan is **547 tok/s** prefill vs OpenVINO int4
+   **4852 tok/s** (~9×). Root cause for our IQ2_S build: llama.cpp only puts
+   IQ3_S/IQ4_* on the integer `mul_mmq` path; IQ1/IQ2 codebook experts stay on
+   fp16 SIMT LUT decode — see
+   [llama-vulkan-iq-prefill.md](llama-vulkan-iq-prefill.md). Grouped MoE and
+   LUT-on-MMQ are both unported.
 
 Not worth porting: the PLE `io_uring`/row-cache machinery (measured ~330 minor
 page faults per token, ~0.3–0.7 ms of a 33 ms step, ~2%) and the Xe2 quant
