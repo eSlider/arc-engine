@@ -16,8 +16,9 @@ Vendored, AOT-tuned fork of Steve Seguin’s
 [`b70_engine`](https://github.com/steveseguin/b70-optimization-lab)
 (upstream targets Arc Pro B70 / G31; this repo defaults to **B580 / G21**).
 Release packages from **v0.3.3+** are **AOT G21** (no SPIR-V/JIT fallback).
-Latest: **v0.6.0** — MIT, DG2/A770M llama.cpp Vulkan path, `--serve` checkpoints
-with `--ckpt-budget-mb` (#582), E14 IQ MoE prefill (~2× on `GSQ IQ3_S`).
+Latest: **v0.7.1** — adaptive DFlash-2 draft depth (E16 #594), opt-in `--cvec`
+(E19 #601), DG2/A770M llama.cpp path, `--serve` checkpoints (#582), E14 IQ MoE
+prefill (~2× on `GSQ IQ3_S`).
 
 ### Headline (2× Arc B580, measured)
 
@@ -31,6 +32,7 @@ Natural / agent text only. Repeat-prompt peaks (~2× higher acceptance) are
 | `GSQ IQ3_S`, DFlash2, Go code / long prose @ 4K | **84.5 / 101.9 tok/s** decode (accept 51% / 68%) |
 | `GSQ IQ3_S`, DFlash2, free-form agent (~18K ctx) | **50–75 tok/s** decode (accept 35–45%; 700+ gen) |
 | `GSQ IQ3_S` prefill (q8_0, E14; medians) | **765.1 / 744.8 / 633.1 tok/s** @ 11 501 / 29 835 / 185 480 (was 370.8 / 365.3 / 336.6) |
+| DFlash2 adaptive depth (E16, prose @ 32K) | Default EWMA; window-8 opt-in **+3.2%** @ 256 tok (**89.93** vs 87.13), **−3.3%** @ 768 — keep EWMA |
 | Long context on 2×12 GB | Capacity: 64K `UD-IQ4_XS` (`q8_0`); 128K–262K `GSQ IQ3_S`. Fixed 900-tok DFlash2 decode stays ~70–74 tok/s from ctx 4K–262K; filled long-prompt natural decode beyond the agent case above is **not measured** |
 
 1× B580 still runs smaller GGUFs (Qwen / Gemma / Llama / Phi) or Qwen4
@@ -49,7 +51,7 @@ for long context — without waiting for llama.cpp’s Arc path to catch up.
 
 ## Measured on 2× Arc B580 (2026-12-06 / 12-07)
 
-Unless noted: Qwen4-35B-A3B, TP=2, AOT binary **55.2 MiB** (`ghcr.io/eslider/arc-engine:v0.6.0`
+Unless noted: Qwen4-35B-A3B, TP=2, AOT binary **55.2 MiB** (`ghcr.io/eslider/arc-engine:v0.7.1`
 embeds `intel_gpu_bmg_g21`, marker count 17).
 
 **Methodology:** an earlier round used a repeating 766-token prompt.
@@ -115,8 +117,9 @@ hysteresis band (`B70_DF2_DEPTH_HYST`, default 0.35 accepted tokens);
 nothing. Lossless by construction: the depth only changes how many drafts a step
 proposes, and in f16 every policy and depth stays bit-identical to `--mtp 0`.
 
-Measured (`GSQ IQ3_S`, 2 cards, balanced, `q8_0`, ctx 32 768, prose prompt,
-medians of 3 x 256 / 2 x 768 generated):
+Measured (`GSQ IQ3_S`, 2 cards, balanced, `q8_0`, ctx 32 768, prose prompt,
+medians of 3×256 / 2×768 generated). These 32K figures are **not** the 4K
+DFlash2 Go/prose table above.
 
 | policy | 256 tok | accept | nd | 768 tok | accept | nd |
 |--------|--------:|-------:|---:|--------:|-------:|---:|
@@ -125,13 +128,13 @@ medians of 3 x 256 / 2 x 768 generated):
 | window 16 | 88.10 tok/s | 51.9% | 4.37 | 75.81 tok/s | 45.6% | 3.90 |
 
 On repetitive 11.5K text the three policies are 137.28 / 137.58 / 137.97 tok/s
-(77.9 / 78.5 / 78.5 % acceptance): no effect. The window is at most +3.2 % and
-loses up to 8 % on a long answer, so the default stays the EWMA. The per-slot
-acceptance (0.84, 0.62, 0.52, 0.52, 0.44, 0.32, 0.27) says why: a shallower
-verify is ~12 % cheaper per step at nd 4.5 vs 5.7, but slots 5–7 return only
-0.44 / 0.32 / 0.27, so the table still errs deep on natural text (fixed
-`--spec 3` is +5.8 % there). The next lever is the depth from the marginal slot
-acceptance, not a wider window.
+(77.9 / 78.5 / 78.5% acceptance): no effect. Window-8 is at most **+3.2%** at
+256 tokens and loses up to **~8%** at 768, so the default stays EWMA
+(`B70_DF2_DEPTH_WINDOW=0`). Per-slot acceptance (0.84, 0.62, 0.52, 0.52, 0.44,
+0.32, 0.27): a shallower verify is ~12% cheaper per step at nd 4.5 vs 5.7, but
+slots 5–7 return only 0.44 / 0.32 / 0.27, so the table still errs deep on
+natural text (fixed `--spec 3` is +5.8% there). Next lever: depth from marginal
+slot acceptance, not a wider window.
 
 ### Parity (greedy)
 
@@ -226,6 +229,8 @@ ctx ≤ 1K; `--kv` only `f16` / `q8_0` (unknown → `rc=2`).
 - **Speculative decode** — `--mtp 0..7` (+ adaptive gate) and DFlash2 (`--dflash`).
 - **Optional serve** — native C++ `--serve` / `--slots`; Qwen4 running-state
   checkpoints via `--ckpt-slots` / `--ckpt-budget-mb` (see Agent section).
+- **Optional control vector** — `--cvec` / `--cvec-layers` project-mode residual
+  steering for `qwen4exp` (default off; see [docs/control-vector.md](docs/control-vector.md)).
 
 ```mermaid
 graph LR
@@ -248,7 +253,7 @@ base).
 docker run --rm -it --device /dev/dri \
   -v "$PWD/models:/models" \
   -e ARC_ENGINE_CARDS=0 \
-  ghcr.io/eslider/arc-engine:v0.6.0
+  ghcr.io/eslider/arc-engine:v0.7.1
 ```
 
 `:latest` tracks the newest release tag.
@@ -350,6 +355,7 @@ Build, layout, CI, semver releases, upstream patches:
 - DG2 / A770M llama.cpp path: [docs/llama-sycl-dg2.md](docs/llama-sycl-dg2.md)
 - Why Vulkan IQ prefill is slow (MMQ gates): [docs/llama-vulkan-iq-prefill.md](docs/llama-vulkan-iq-prefill.md)
 - Native DG2 engine port status (not usable yet): [docs/dg2-engine-port-notes.md](docs/dg2-engine-port-notes.md)
+- Control vector (`--cvec`): [docs/control-vector.md](docs/control-vector.md)
 
 ## License
 
