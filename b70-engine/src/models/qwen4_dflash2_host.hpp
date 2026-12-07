@@ -814,6 +814,115 @@ inline bool df2_shortlist_layout(const Df2Shortlist& sl, int N, int K, bool plan
     return need <= static_cast<size_t>(N);
 }
 
+// ---- Wave-8K adaptive spec depth: windowed acceptance + hysteresis (host only; B70_DF2_DEPTH_WINDOW / _HYST) ----
+// The depth only decides how many drafts one DFlash-2 step proposes. The emitted tokens are always the target's
+// greedy tokens under VerifyScope, so any depth policy is lossless; it moves speed, never output.
+//
+// Estimator of "accepted drafts per DFlash-2 step", from which the depth is picked:
+//   * window == 0 (default): the Wave-8C EWMA (ewma = 0.70 * ewma + 0.30 * accepted, start 4.0) and its fixed
+//     table. Byte-for-byte the pre-Wave-8K behaviour, so an unflagged rollout changes nothing.
+//   * window > 0: the arithmetic mean of the last `window` steps. A short window reacts to a prompt switch in
+//     a few steps instead of the ~10-step EWMA time constant.
+// Hysteresis (window mode only, B70_DF2_DEPTH_HYST, default 0.35 accepted tokens): the depth may move only when
+// the mean clears the raise / lower boundary by that much, so one lucky (or unlucky) step cannot flip it and the
+// depth does not oscillate around a table edge. Both knobs are validated fail-closed at attach. They refine
+// B70_DF2_ADAPTIVE (default on); B70_DF2_ADAPTIVE=0 still pins the depth to spec_max and ignores the window.
+inline constexpr int kDepthWindowMax = 64;
+inline constexpr float kDepthEwmaOld = 0.70f;
+inline constexpr float kDepthEwmaNew = 0.30f;
+inline constexpr float kDepthStart = 4.0f;          // every request starts at full draft depth
+inline constexpr float kDepthHystDefault = 0.35f;
+
+class Df2DepthPolicy {
+public:
+    // Smallest mean that maps to depth d (the Wave-8C table, kept verbatim: depth 6 is never chosen).
+    static float level(int d) noexcept {
+        switch (d) {
+            case 2: return 0.0f;
+            case 3: return 0.85f;
+            case 4: return 1.55f;
+            case 5: return 2.35f;
+            default: return 3.15f;   // spec_max (7, or 6 / 5 on a shorter --spec)
+        }
+    }
+
+    // window in [0, kDepthWindowMax]; hyst finite and >= 0. Throws std::invalid_argument otherwise.
+    void configure(int window, float hyst) {
+        if (window < 0 || window > kDepthWindowMax)
+            throw std::invalid_argument("qdf2: B70_DF2_DEPTH_WINDOW must be 0.." + std::to_string(kDepthWindowMax));
+        if (!std::isfinite(hyst) || hyst < 0.0f)
+            throw std::invalid_argument("qdf2: B70_DF2_DEPTH_HYST must be a finite value >= 0");
+        window_ = window;
+        hyst_ = hyst;
+        fill_ = 0;
+        pos_ = 0;
+    }
+
+    // Per-request start: full depth, empty window (also used on rewind / checkpoint restore).
+    void reset() noexcept {
+        ewma_ = kDepthStart;
+        cur_ = 0;
+        fill_ = 0;
+        pos_ = 0;
+        ring_.fill(0);
+    }
+
+    // One DFlash-2 step: `accepted` drafts were committed (final_k - 1).
+    void observe(int accepted) noexcept {
+        ewma_ = kDepthEwmaOld * ewma_ + kDepthEwmaNew * static_cast<float>(accepted);
+        if (window_ <= 0) return;
+        ring_[static_cast<size_t>(pos_)] = accepted;
+        pos_ = (pos_ + 1) % window_;
+        if (fill_ < window_) ++fill_;
+    }
+
+    // Mean accepted drafts per step over the window (window mode) or the EWMA (default mode).
+    float mean() const noexcept {
+        if (window_ <= 0 || fill_ <= 0) return ewma_;
+        long long sum = 0;
+        for (int i = 0; i < fill_; ++i) sum += ring_[static_cast<size_t>(i)];
+        return static_cast<float>(sum) / static_cast<float>(fill_);
+    }
+
+    // Depth for the next step, clamped to [2, spec_max]; advances the hysteresis state.
+    int depth(int spec_max) noexcept {
+        const float e = mean();
+        int d = map(e, spec_max);
+        if (window_ > 0 && hyst_ > 0.0f && cur_ > 0 && d != cur_) {
+            if (d > cur_) {
+                const int next = std::min((cur_ == 5) ? 7 : cur_ + 1, spec_max);   // the table skips depth 6
+                if (e < level(next) + hyst_) d = cur_;
+            } else if (e > level(cur_) - hyst_) {
+                d = cur_;
+            }
+        }
+        cur_ = d;
+        return d;
+    }
+
+    // The Wave-8C table: accepted-drafts mean -> depth (thresholds sit between integer means, one source in level()).
+    static int map(float e, int spec_max) noexcept {
+        int d = 2;
+        for (const int x : {3, 4, 5, 7})
+            if (e >= level(x)) d = x;
+        return std::min(d, spec_max);
+    }
+
+    int window() const noexcept { return window_; }
+    float hyst() const noexcept { return hyst_; }
+    int current() const noexcept { return cur_; }
+    float ewma() const noexcept { return ewma_; }
+
+private:
+    int window_ = 0;
+    float hyst_ = kDepthHystDefault;
+    float ewma_ = kDepthStart;
+    int cur_ = 0;
+    int pos_ = 0;
+    int fill_ = 0;
+    std::array<int, kDepthWindowMax> ring_{};
+};
+
 // ---- Wave-8G prompt-lookup n-gram drafter (host only; B70_LOOKUP_N, `O lookup_n`) ----
 // Lossless by construction: it only proposes tokens. The target verifies them under VerifyScope exactly like
 // DFlash-2 drafts, so the committed tokens are those of plain greedy decode whatever the proposal.
