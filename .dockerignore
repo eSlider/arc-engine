@@ -7,6 +7,5 @@ dist
 models
 *.gguf
 *.safetensors
-agent-transcripts
-docker/rootfs/opt
-!docker/rootfs/.gitkeep
+# Keep docker/rootfs/opt in the build context — CI stages the release
+# binary there via scripts/docker-stage.sh right before `docker build`.

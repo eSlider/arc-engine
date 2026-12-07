@@ -79,9 +79,12 @@ for `eSlider/arc-engine` only (the Gitea mirror must not publish):
 3. Install oneAPI DPC++ on `ubuntu-latest`, build AOT G21 (SPIR-V fallback).
 4. `scripts/package-release.sh` → `dist/arc-engine-<ver>-linux-x86_64.tar.gz`.
 5. Tag, GitHub Release (tarball + `.sha256`), and push
-   `ghcr.io/eslider/arc-engine:<ver>` + `:latest`.
+   `ghcr.io/eslider/arc-engine:<ver>` + `:latest` (package set public).
 
 Manual: **Actions → Release → Run workflow** (optional force patch).
+
+To rebuild/push only the container from an existing release (no new tag):
+**Actions → Docker publish → Run workflow** with tag `vX.Y.Z`.
 
 ### Local package / image
 
