@@ -3992,6 +3992,128 @@ static void test_wave8j_speed_topk() {
                 "prune, O dflash re-resolves only on an empty sequence, fail-closed on a non-empty one\n");
 }
 
+// Wave-8K: adaptive spec depth — windowed mean, hysteresis band, exact Wave-8C EWMA parity in the default mode,
+// and fail-closed env validation. The depth only picks how many drafts a step proposes, so this is a speed knob.
+namespace wave8k {
+namespace q = b70::qdf2;
+
+static void test_depth_policy_contract() {
+    // The pre-Wave-8K code path, verbatim: the reference the default mode must reproduce.
+    struct Legacy {
+        float ewma = q::kDepthStart;
+        void observe(int accepted) { ewma = 0.70f * ewma + 0.30f * static_cast<float>(accepted); }
+        int depth(int spec_max) const {
+            const float e = ewma;
+            if (e < 0.85f) return std::min(2, spec_max);
+            if (e < 1.55f) return std::min(3, spec_max);
+            if (e < 2.35f) return std::min(4, spec_max);
+            if (e < 3.15f) return std::min(5, spec_max);
+            return spec_max;
+        }
+    };
+
+    // 1. Default mode (window 0) is bit-identical to Wave-8C, and a configured hysteresis is inert there.
+    for (const float hyst : {0.0f, q::kDepthHystDefault, 0.9f}) {
+        for (const int spec : {1, 3, 5, 7}) {
+            q::Df2DepthPolicy p;
+            p.configure(0, hyst);
+            p.reset();
+            Legacy ref;
+            assert(p.depth(spec) == ref.depth(spec) && p.depth(spec) == std::min(7, std::max(1, spec)));
+            // A long mixed run: 0..7 accepted drafts per step covers every table edge several times.
+            for (int i = 0; i < 400; ++i) {
+                const int acc = (i * 7 + i / 3) % 8;
+                p.observe(acc);
+                ref.observe(acc);
+                const int got = p.depth(spec), want = ref.depth(spec);
+                assert(got == want);
+                assert(got >= std::min(2, spec) && got <= spec);
+                assert(std::fabs(p.mean() - ref.ewma) == 0.0f);   // same float expression, same bits
+            }
+        }
+    }
+
+    // 2. Window mode: mean of exactly the last N steps; reset/addressing wrap correctly.
+    {
+        q::Df2DepthPolicy p;
+        p.configure(4, 0.0f);
+        p.reset();
+        assert(p.mean() == q::kDepthStart);   // empty window = full depth
+        for (int i = 0; i < 10; ++i) p.observe(1);   // more than one lap of the ring
+        assert(p.mean() == 1.0f);
+        p.observe(6);
+        assert(std::fabs(p.mean() - (1.0f * 3 + 6.0f) / 4.0f) < 1e-6f);
+        p.reset();
+        assert(p.mean() == q::kDepthStart && p.current() == 0);
+    }
+
+    // 3. Hysteresis: the depth moves only when the mean clears the raise / lower boundary by `hyst`; a mean that
+    //    maps to another depth while still inside the band leaves it alone. spec_max 7, window 8, hyst 0.35:
+    //    boundaries L4 = 1.55, L5 = 2.35, L7 = 3.15; leave 7 below 2.80, raise out of 4 from 2.70.
+    {
+        q::Df2DepthPolicy p;
+        p.configure(8, q::kDepthHystDefault);
+        p.reset();
+        assert(p.depth(7) == 7);                        // start at full depth
+        for (int i = 0; i < 8; ++i) p.observe(3);       // mean 3.0 -> table 5, inside the band: stays 7
+        assert(p.mean() == 3.0f && p.depth(7) == 7);
+        for (int i = 0; i < 8; ++i) p.observe(2);       // mean 2.0 -> table 4, below 2.80: lowers
+        assert(p.mean() == 2.0f && p.depth(7) == 4);
+        p.observe(7);                                   // mean 2.625 -> table 5, below 2.70: stays 4
+        assert(std::fabs(p.mean() - 2.625f) < 1e-6f && p.depth(7) == 4);
+        for (int i = 0; i < 7; ++i) p.observe(7);       // mean 7.0: raises
+        assert(p.depth(7) == 7);
+        for (int i = 0; i < 8; ++i) p.observe(3);       // mean 3.0 again: one band's worth, stays 7
+        assert(p.mean() == 3.0f && p.depth(7) == 7);
+        // A single lucky step cannot lift a lowered depth out of its band, and one bad step cannot drop it back.
+        for (int i = 0; i < 8; ++i) p.observe(2);
+        assert(p.depth(7) == 4);
+        p.observe(7);
+        assert(std::fabs(p.mean() - 2.625f) < 1e-6f && p.depth(7) == 4);
+    }
+
+    // 4. Floor 2 / ceiling spec_max regardless of the mean and the hysteresis.
+    {
+        q::Df2DepthPolicy p;
+        p.configure(2, 0.0f);
+        p.reset();
+        p.observe(0);
+        p.observe(0);
+        assert(p.depth(7) == 2 && p.depth(3) == 2 && p.depth(1) == 1);
+        p.observe(7);
+        p.observe(7);
+        assert(p.depth(7) == 7 && p.depth(3) == 3 && p.depth(5) == 5);
+    }
+
+    // 5. Fail closed: out-of-range window / non-finite or negative hysteresis.
+    auto throws_inv = [](auto&& fn) {
+        try { fn(); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    {
+        q::Df2DepthPolicy p;
+        assert(throws_inv([&] { p.configure(-1, 0.0f); }));
+        assert(throws_inv([&] { p.configure(q::kDepthWindowMax + 1, 0.0f); }));
+        assert(throws_inv([&] { p.configure(4, -0.01f); }));
+        assert(throws_inv([&] { p.configure(4, std::numeric_limits<float>::quiet_NaN()); }));
+        p.configure(q::kDepthWindowMax, 0.0f);   // the bounds themselves are valid
+        p.configure(0, 0.0f);
+    }
+}
+
+static void test_depth_policy_report() {
+    std::printf("[PASS] Wave-8K adaptive spec depth: window-0 bit-identical to the Wave-8C EWMA (400 mixed steps x "
+                "spec 1/3/5/7, 3 hysteresis values), sliding-window mean with ring wrap, hysteresis keeps the depth "
+                "inside the +-0.35 accepted-token band (a single lucky/unlucky step cannot move it), floor 2 / "
+                "ceiling spec_max, fail-closed window and hysteresis parsing\n");
+}
+} // namespace wave8k
+
+static void test_wave8k_df2_depth_policy() {
+    wave8k::test_depth_policy_contract();
+    wave8k::test_depth_policy_report();
+}
+
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
@@ -4024,6 +4146,7 @@ int main() {
     test_wave8h_df2_shortlist();
     test_wave8i_ddtree();
     test_wave8j_speed_topk();
+    test_wave8k_df2_depth_policy();
     test_live_gguf_headers_readonly();
     test_ple_sharded_bf16_mapping();
     test_tiktoken_model_loader();
