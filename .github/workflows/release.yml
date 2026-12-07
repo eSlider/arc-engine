@@ -181,6 +181,14 @@ jobs:
           chmod +x scripts/docker-stage.sh
           tgz=$(ls dist/arc-engine-*-linux-x86_64.tar.gz | head -n1)
           scripts/docker-stage.sh "$tgz"
+          test -x docker/rootfs/opt/arc-engine/bin/b70_engine
+          # Guard against regressing .dockerignore (must NOT exclude staged rootfs).
+          if grep -E '(^|/)docker/rootfs/opt' .dockerignore >/dev/null 2>&1; then
+            echo "ERROR: .dockerignore excludes docker/rootfs/opt — docker build would be empty" >&2
+            exit 1
+          fi
+          du -sh docker/rootfs/opt/arc-engine
+          ls -la docker/rootfs/opt/arc-engine/bin/
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
@@ -204,3 +212,13 @@ jobs:
           docker push "${img}:${VERSION}"
           docker push "${img}:${ver_num}"
           docker push "${img}:latest"
+
+      - name: Make package public
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh api --method PUT \
+            "/user/packages/container/arc-engine/visibility" \
+            -f visibility=public \
+            || echo "WARN: set visibility via GitHub UI if pull is still denied"

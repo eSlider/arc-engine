@@ -45,7 +45,8 @@ jobs:
             shared/gguf.hpp shared/device.hpp shared/tokenizer.hpp \
             shared/xe2_ops.hpp shared/test_shared_cpu.cpp \
             shared/iq_tables.hpp \
-            .github/workflows/ci.yml .github/workflows/release.yml
+            .github/workflows/ci.yml .github/workflows/release.yml \
+            .github/workflows/docker-publish.yml
           do
             [ -s "$f" ] || { echo "missing or empty: $f" >&2; exit 1; }
           done
@@ -55,6 +56,7 @@ jobs:
           grep -q 'ghcr.io/eslider/arc-engine' README.md
           grep -q 'release.yml' CONTRIBUTING.md
           ! grep -q '## CI / CD' README.md
+          ! grep -E '(^|/)docker/rootfs/opt' .dockerignore
           echo "vendored tree and provenance OK"
 
       - name: Changelog determinism
