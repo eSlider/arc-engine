@@ -10,6 +10,7 @@
 //   4. Fused 3D MoE Expert GEMV/GEMM (Gate+Up+GeGLU/SwiGLU & Deterministic Weighted Down-Reduce).
 //   5. GPU Embedding Lookup (with optional scale) & Deterministic Argmax.
 
+#include "arch_config.hpp"
 #include "device.hpp"
 #include "gguf.hpp"
 #include "xe2_xebit4.hpp"
@@ -2575,6 +2576,10 @@ inline XmxScratchPool& xmx_scratch_pool() {
 }
 
 constexpr bool xmx_wtype_uses_fp16(uint32_t wt) {
+    // NOTE: forcing fp16 for BF16/F32 weights is not enough on DG2: the XMX kernels that
+    // split f32 into bf16 parts hard-code `bf` in joint_matrix_apply, and DG2's XMX tile is
+    // 8x8x16 at sub-group 8, not the 16-wide tile used here. DG2 runs the non-XMX path
+    // instead (B70_HAS_XMX=false); see arch_config.hpp.
     return wt == GGML_Q8_0_P || wt == GGML_Q8_0 || wt == GGML_Q4_K || wt == GGML_Q5_K || wt == GGML_Q6_K ||
            wt == GGML_Q4_K_P || wt == GGML_Q5_K_P || wt == GGML_Q6_K_P;
 }

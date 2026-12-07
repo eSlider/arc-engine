@@ -37,6 +37,10 @@ COMMON_FLAGS=(
   -Wno-overriding-option
   -fsycl-targets="$SYCL_TARGETS"
 )
+# DG2 (Arc A-series / A770M) profile: 128 GRF, 8-lane XMX, 64 KB SLM, no 2D loads.
+case "$SYCL_TARGETS" in
+  *acm*|*dg2*|*DG2*) COMMON_FLAGS+=(-DB70_ARCH_DG2=1) ;;
+esac
 # Local fork: the vendored tree has no ../inkling2, so build without it unless
 # the directory exists or the caller explicitly asks for it.
 if [ ! -d "$HERE/../inkling2" ]; then

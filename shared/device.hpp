@@ -409,6 +409,67 @@ struct XeBit4MetaRegistry {
     }
 };
 
+// --------------------------------------------------------------------------------------
+// Device capability profile: Xe2 (Battlemage) vs DG2 (Xe-HPG, Arc A-series).
+//
+// The kernels in shared/xe2_* are written for Xe2: 256 GRF, bf16 XMX B-tiles of
+// 16x16 with a 16-lane sub-group, 128 KB SLM and 2D block loads. DG2 offers
+// 128 GRF, 64 KB SLM, an 8-lane XMX sub-group and rejects bf16 16x16 B-tiles, so
+// every one of those choices has to be gated at runtime.
+//
+// Detection is name-based (the same source B70_DEVICE_NAME filters on) with a
+// B70_ARCH=dg2|xe2 override for testing and for cards we have not seen yet.
+// --------------------------------------------------------------------------------------
+struct DeviceCaps {
+    std::string arch = "xe2";
+    bool is_dg2 = false;
+    int  xmx_sg = 16;    // sub-group size of one XMX tile (8 on DG2)
+    int  grf_max = 256;  // registers per thread (128 on DG2)
+    int  slm_kb = 128;   // SLM per work-group (64 on DG2)
+    bool load_2d = true; // lsc_load_2d block loads (Xe2 only)
+};
+
+inline DeviceCaps detect_device_caps(const sycl::device& d) {
+    DeviceCaps caps;
+    std::string name;
+    try { name = d.get_info<sycl::info::device::name>(); } catch (...) {}
+    std::string lower(name);
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    auto has = [&](const char* s) { return lower.find(s) != std::string::npos; };
+    bool dg2 = has("a310") || has("a380") || has("a580") || has("a750") || has("a770") ||
+               has("dg2")  || has("arc(tm) a");
+    bool xe2 = has("b580") || has("b570") || has("b770") || has("bmg") || has("xe2");
+
+    const char* want = std::getenv("B70_ARCH");
+    if (want && *want) {
+        std::string w(want);
+        std::transform(w.begin(), w.end(), w.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (w == "dg2") { dg2 = true; xe2 = false; }
+        else if (w == "xe2") { dg2 = false; xe2 = true; }
+    } else if (dg2 && xe2) {
+        dg2 = false;  // a name that mentions both is a Xe2 part
+    }
+
+    if (dg2) {
+        caps.arch = "dg2";
+        caps.is_dg2 = true;
+        caps.xmx_sg = 8;
+        caps.grf_max = 128;
+        caps.slm_kb = 64;
+        caps.load_2d = false;
+    }
+    return caps;
+}
+
+// Process-wide profile of the primary card. Set once from the first DeviceContext so
+// kernel templates and launchers can pick DG2-safe variants without threading a caps
+// argument through every graph.
+inline DeviceCaps& mutable_caps() { static DeviceCaps caps; return caps; }
+inline const DeviceCaps& caps() { return mutable_caps(); }
+
 struct DeviceContext {
     int card_idx = 0;
     bool prof_enabled = false;
@@ -416,6 +477,7 @@ struct DeviceContext {
     sycl::device dev;
     sycl::context ctx;
     sycl::queue q;
+    DeviceCaps caps;
     size_t total_vram_bytes = 0;
     std::vector<void*> allocs;
     // Pinned (host USM) staging buffer for weight uploads: the DMA engine can read
@@ -450,7 +512,8 @@ struct DeviceContext {
     explicit DeviceContext(const sycl::device& d, int idx, bool discard_ev = false)
         : card_idx(idx), prof_enabled(b70_prof_enabled()),
           discard_events(!prof_enabled && discard_ev), dev(d), ctx(d),
-          q(ctx, d, make_queue_props(prof_enabled, discard_events)) {
+          q(ctx, d, make_queue_props(prof_enabled, discard_events)),
+          caps(detect_device_caps(d)) {
         // Always print which physical GPU a rank landed on: a silent iGPU fallback is the
         // failure mode this guard exists to prevent.
         std::string name;
@@ -459,6 +522,10 @@ struct DeviceContext {
         try { mem = d.get_info<sycl::info::device::global_mem_size>(); } catch (...) {}
         std::fprintf(stderr, "[b70] card %d: %s (%.1f GiB)\n", idx, name.c_str(),
                      static_cast<double>(mem) / 1073741824.0);
+        std::fprintf(stderr, "[b70] caps: arch=%s xmx_sg=%d grf_max=%d slm=%dK load_2d=%d\n",
+                     caps.arch.c_str(), caps.xmx_sg, caps.grf_max, caps.slm_kb,
+                     caps.load_2d ? 1 : 0);
+        if (idx == 0) mutable_caps() = caps;
         std::fflush(stderr);
     }
 
@@ -466,7 +533,7 @@ struct DeviceContext {
     DeviceContext& operator=(const DeviceContext&) = delete;
     DeviceContext(DeviceContext&& o) noexcept
         : card_idx(o.card_idx), prof_enabled(o.prof_enabled), discard_events(o.discard_events),
-          dev(std::move(o.dev)), ctx(std::move(o.ctx)), q(std::move(o.q)),
+          dev(std::move(o.dev)), ctx(std::move(o.ctx)), q(std::move(o.q)), caps(o.caps),
           total_vram_bytes(o.total_vram_bytes), allocs(std::move(o.allocs)),
           upload_stage(o.upload_stage), upload_stage_bytes(o.upload_stage_bytes) {
         o.allocs.clear();
@@ -483,6 +550,7 @@ struct DeviceContext {
             }
             card_idx = o.card_idx;
             prof_enabled = o.prof_enabled;
+            caps = o.caps;
             discard_events = o.discard_events;
             dev = std::move(o.dev);
             ctx = std::move(o.ctx);
