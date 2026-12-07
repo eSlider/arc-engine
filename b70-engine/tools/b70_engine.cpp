@@ -687,6 +687,8 @@ int main(int argc, char** argv) {
     bool kv_explicit = false;
     int ckpt_slots = 4;          // #582: --serve running-state checkpoints in host RAM (0 = off)
     int ckpt_budget_mb = 1536;   // #582: byte budget for those checkpoints (0 = only the slot count)
+    // E19: --cvec <file>[:coef] residual-stream control vector (opt-in, default off; qwen4exp only).
+    b70::CvecOptions cvec_opts;
     // Wave-8E quality/speed mode: --mode/--quality (default lossless, or B70_MODE), --speed-topk, --speed-delta.
     b70::QualityMode quality = b70::QualityMode::Lossless;
     bool mode_explicit = false;
@@ -802,6 +804,32 @@ int main(int argc, char** argv) {
             if (!(speed_delta_cli >= 0.0f)) speed_delta_cli = 0.0f;  // clamp >= 0 (NaN -> 0)
             speed_delta_set = true;
         }
+        else if (a == "--cvec" && i + 1 < argc) {
+            std::string spec = argv[++i];
+            // <file>[:<coef>]: the coefficient is the last ':'-separated field only when it parses as a float.
+            const size_t colon = spec.rfind(':');
+            if (colon != std::string::npos && colon + 1 < spec.size()) {
+                char* end = nullptr;
+                const float coef = std::strtof(spec.c_str() + colon + 1, &end);
+                if (end != nullptr && *end == '\0') {
+                    cvec_opts.coef = coef;
+                    spec.resize(colon);
+                }
+            }
+            if (spec.empty()) {
+                std::fprintf(stderr, "ERROR: --cvec expects <file.gguf>[:<coefficient>]\n");
+                return 2;
+            }
+            cvec_opts.path = spec;
+        }
+        else if (a == "--cvec-layers") {
+            if (i + 2 >= argc) {
+                std::fprintf(stderr, "ERROR: --cvec-layers expects two layer indices (a b)\n");
+                return 2;
+            }
+            cvec_opts.first = std::atoi(argv[++i]);
+            cvec_opts.last  = std::atoi(argv[++i]);
+        }
         else if (a == "--serve") serve = true;
         else if (a == "--tokenize-only") tokenize_only = true;
         else if ((a == "-p" || a == "--prompt") && i + 1 < argc) { prompt_text = argv[++i]; has_prompt = true; }
@@ -834,6 +862,8 @@ int main(int argc, char** argv) {
                 "                  [--ckpt-slots 0..16]  --serve: Qwen4 running-state checkpoints kept in host RAM\n"
                 "                                        (default 4, 0 off; the KV stays positional and is not copied)\n"
                 "                  [--ckpt-budget-mb N]  --serve: host RAM cap for those checkpoints (default 1536, 0 off)\n"
+                "                  [--cvec <cvec.gguf>[:coef]] [--cvec-layers a b]  qwen4exp residual-stream control\n"
+                "                    vector (project mode, opt-in, default off; layers default 1..n_trunk-1)\n"
                 "                  [--mode|--quality lossless|balanced|speed] [--speed-topk <n>] [--speed-delta <nats>]\n"
                 "                    lossless (default, B70_MODE): FP16 KV, exact greedy output (MTP=0 == MTP == DFlash-2)\n"
                 "                    balanced: Q8_0 KV + ESIMD hc_up prefill (near-lossless)\n"
@@ -1112,7 +1142,7 @@ int main(int argc, char** argv) {
         b70::UniversalEngine eng(model_path, cards, max_ctx, q8_kv, slots, ple_path, mtp_draft, mtp_adaptive,
                                  dflash_dir, dflash_dir.empty() ? -1 : spec_k,
                                  quality, speed_topk_cfg, speed_delta_cfg, decode_wire, ckpt_slots,
-                                 ckpt_budget_mb);
+                                 ckpt_budget_mb, cvec_opts);
         if (serve) {
             eng.set_spec_stats(true);  // per-request DFlash-2 AL / acceptance lines on stderr
             run_serve_loop(eng, tok.get());
