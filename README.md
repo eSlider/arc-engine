@@ -1,6 +1,6 @@
 # arc-engine — Intel Arc B580 GGUF inference
 
-[![License: Unlicense](https://img.shields.io/badge/license-Unlicense-blue.svg)](UNLICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![C++20 / SYCL](https://img.shields.io/badge/C%2B%2B20-SYCL%20%2F%20ESIMD-00599C.svg)](https://www.intel.com/content/www/us/en/developer/tools/oneapi/dpc-compiler.html)
 [![GPU: Arc B580](https://img.shields.io/badge/GPU-Intel%20Arc%20B580%20(Xe2)-0071C5.svg)](#requirements)
 [![GHCR](https://img.shields.io/badge/ghcr.io-eSlider%2Farc--engine-blue)](https://github.com/eSlider/arc-engine/pkgs/container/arc-engine)
@@ -267,6 +267,8 @@ Build, layout, CI, semver releases, upstream patches:
 
 ## License
 
-[Unlicense](UNLICENSE) (public domain). Upstream
-[`b70_engine`](https://github.com/steveseguin/b70-optimization-lab);
-IQ tables carry MIT attribution from llama.cpp.
+[MIT](LICENSE) — Copyright (c) 2026 Andriy Oblivantsev.
+
+Upstream [`b70_engine`](https://github.com/steveseguin/b70-optimization-lab)
+was released into the public domain (Unlicense); this fork is MIT-licensed.
+IQ tables in `shared/iq_tables.hpp` keep MIT attribution from llama.cpp.
