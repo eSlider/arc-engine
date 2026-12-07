@@ -14,7 +14,8 @@ and retargets the default AOT device from Arc Pro B70 (`bmg_g31`) to
 | Commit | `f401114fdf09447c74338951a444f638d3df02fd` |
 | Commit date | 2026-12-06 11:21:12 -0500 |
 | Commit subject | Wave-8J: Cooperative-SLM XeBit4 XMX V2 (+12.7% P2048), Speed DFlash-2 Auto-TopK (+10%), hc_up M>=33 & Backlog |
-| License | Unlicense (public domain), upstream root `LICENSE`, copied here as [`UNLICENSE`](UNLICENSE) |
+| Upstream license | Unlicense (public domain) at upstream root `LICENSE` |
+| This fork | [MIT](LICENSE) — Copyright (c) 2026 Andriy Oblivantsev |
 | Vendored on | 2026-12-06 |
 
 ## What is vendored

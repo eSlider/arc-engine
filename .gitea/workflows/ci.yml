@@ -53,7 +53,7 @@ jobs:
         run: |
           set -eu
           for f in \
-            README.md CONTRIBUTING.md UPSTREAM.md UNLICENSE .gitignore \
+            README.md CONTRIBUTING.md UPSTREAM.md LICENSE .gitignore \
             Dockerfile docker-compose.yml docker/entrypoint.sh \
             scripts/build.sh scripts/bootstrap-ocloc.sh \
             scripts/changelog.sh scripts/next-version.sh \
@@ -69,7 +69,8 @@ jobs:
             [ -s "$f" ] || { echo "missing or empty: $f" >&2; exit 1; }
           done
           grep -q 'f401114fdf09447c74338951a444f638d3df02fd' UPSTREAM.md
-          grep -qi 'unlicense' UNLICENSE
+          grep -qi 'MIT License' LICENSE
+          grep -q 'Andriy Oblivantsev' LICENSE
           grep -qi 'intel arc b580' README.md
           grep -q 'ghcr.io/eslider/arc-engine' README.md
           grep -q 'release.yml' CONTRIBUTING.md
