@@ -55,7 +55,7 @@ exec "${HERE}/b70_engine" "$@"
 EOF
 chmod 755 "$STAGE/bin/arc-engine"
 
-cp -a "$ROOT/UNLICENSE" "$STAGE/share/UNLICENSE"
+cp -a "$ROOT/LICENSE" "$STAGE/share/LICENSE"
 printf '%s\n' "$VERSION" >"$STAGE/share/VERSION"
 uname -m >"$STAGE/share/ARCH"
 {
