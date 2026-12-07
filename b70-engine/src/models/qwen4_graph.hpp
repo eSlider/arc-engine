@@ -6864,15 +6864,6 @@ public:
                 }
             };
 
-            int32_t pred_toks[MAX_MTP_DRAFT + 1]{};
-            float best_vals[MAX_MTP_DRAFT + 1]{};
-            float draft_vals[MAX_MTP_DRAFT + 1]{};
-            const bool relax = (delta > 0.0f) && (cur_nd > 0);
-            // E9: run the MTP verify trunk in the same VerifyScope the DFlash-2 path uses, so kernel-family
-            // selection is the M=1 family (bit-identical to serial decode) while the launchers still take the
-            // real M_ver_cur rows. Without it M=3..8 verify fell onto M-selected families and cost ~2.4x M=1.
-            {
-            ::b70::VerifyScope vs;
             if (use_uring_mtp) {
                 run_trunk_layers_rank_impl(0, ver_toks, M_ver_cur, pos0, /*save_snaps=*/(cur_nd > 0),
                                            nullptr, /*ple_already_prefetched=*/true,
@@ -6897,12 +6888,15 @@ public:
                                            /*async_ple_inflight=*/false, []() noexcept {});
             }
 
+            int32_t pred_toks[MAX_MTP_DRAFT + 1]{};
+            float best_vals[MAX_MTP_DRAFT + 1]{};
+            float draft_vals[MAX_MTP_DRAFT + 1]{};
+            const bool relax = (delta > 0.0f) && (cur_nd > 0);
             if (relax) {
                 run_lm_head_argmax_rank(0, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks, /*wide=*/false,
                                         ver_toks + 1, cur_nd, best_vals, draft_vals);
             } else {
                 run_lm_head_argmax_rank(0, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks);
-            }
             }
             ple_ev_valid[0] = 0; // In-order queue synced at argmax -> Layer-0 PLE upload is guaranteed complete!
             if (pr) pr->add_host("mtp_verify", (now_s() - ver_t0) * 1e3);
@@ -7032,24 +7026,20 @@ public:
                 if (has_ple && (!pre_dequant_ple || ple_start_row < M_ver_cur * cfg.ple_n_heads)) {
                     compute_ple_rows_window(pos0, ver_toks, M_ver_cur, local_ple_ptr);
                 }
-                int32_t pred_toks[MAX_MTP_DRAFT + 1]{};
-                float best_vals[MAX_MTP_DRAFT + 1]{};
-                float draft_vals[MAX_MTP_DRAFT + 1]{};
-                const bool relax = (delta > 0.0f) && (cur_nd > 0);
-                {
-                // E9: same VerifyScope as the DFlash-2 verify, so M=3..8 MTP verify uses the M=1 kernel families.
-                ::b70::VerifyScope vs;
                 run_trunk_layers_rank(r, ver_toks, M_ver_cur, pos0, /*save_snaps=*/(cur_nd > 0),
                                       local_ple_ptr, /*ple_already_prefetched=*/false,
                                       /*async_ple_inflight=*/false, nullptr, nullptr, false,
                                       /*ple_row_start=*/ple_start_row);
 
+                int32_t pred_toks[MAX_MTP_DRAFT + 1]{};
+                float best_vals[MAX_MTP_DRAFT + 1]{};
+                float draft_vals[MAX_MTP_DRAFT + 1]{};
+                const bool relax = (delta > 0.0f) && (cur_nd > 0);
                 if (relax) {
                     run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks, /*wide=*/false,
                                             ver_toks + 1, cur_nd, best_vals, draft_vals);
                 } else {
                     run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks);
-                }
                 }
                 if (pr) pr->add_host("mtp_verify", (now_s() - ver_t0) * 1e3);
 
