@@ -24,7 +24,7 @@ SYCL / ESIMD / XMX directly.
 | You have | You get |
 |----------|---------|
 | 1× Arc B580 (12 GB) | Single-card GGUF — Qwen3.6-14B, Gemma 4, Llama, Phi-3, or Qwen4 `IQ2_XXS` |
-| 2× Arc B580 | Qwen4-35B — **~147 tok/s** lossless (`--mtp 1`), **~208 tok/s** DFlash2 @ 64K, **128K** on `IQ3_S` |
+| 2× Arc B580 | Qwen4-35B — **~147 tok/s** lossless (`--mtp 1`), **~212 tok/s** DFlash2 @ 64K, **128K** on `IQ3_S` |
 | oneAPI 2026.2 on Linux | Reproducible AOT build via `scripts/build.sh` (pinned `ocloc` bootstrap) |
 
 ## Measured on 2× Arc B580 (2026-12-06)
@@ -40,18 +40,19 @@ Decode columns are medians on a repeating prompt (766 tok) vs natural text (1695
 | `--mtp 1` | 884–888 tok/s | **168.5 tok/s** | **147.3 tok/s** |
 | `--mtp 2` | 884–888 tok/s | 129.8 tok/s | 99.8 tok/s |
 | `--mtp 3 --mtp-adaptive` | 878 tok/s | 119.8 tok/s | 84.0 tok/s |
-| `--dflash <qwen4-dflash2> --spec 7` | 727 tok/s | **190.7 tok/s** | 110.3 tok/s |
+| `--dflash <qwen4-dflash2> --spec 7` | 869–885 tok/s | **211.8 tok/s** | 113.0 tok/s |
 
 **Default:** `--mtp 1` — best lossless speed on natural text.
-DFlash2 is bit-exact vs `--mtp 0` on natural prompts (128/128, md5 match);
-a degenerate repeating prompt can diverge at token 0 when the drafter is attached.
+DFlash2 prefills through the same TP pipeline as plain decode and is bit-exact against
+`--mtp 0`: identical greedy TOKENS on the 766-token repeating prompt, natural 1695-token
+text, a short prompt, and at 64K `--kv q8_0` (`b70-engine/scripts/parity-df2.sh`).
 
 ### Long context — DFlash2 (`UD-IQ4_XS`)
 
 | Setup | Decode (repeat) |
 |-------|-----------------|
-| `--spec 7`, 32K, `--kv f16` | 184.7 tok/s |
-| `--spec 7`, 64K, `--kv q8_0` | **208.4 tok/s** |
+| `--spec 7`, 32K, `--kv f16` | 201.2 tok/s |
+| `--spec 7`, 64K, `--kv q8_0` | **212.3 tok/s** |
 
 `UD-IQ4_XS` on 2×12 GB tops out around **~8K** at f16 KV and **~64K** with
 `--kv q8_0` + DFlash2.

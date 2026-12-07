@@ -3168,7 +3168,9 @@ private:
             const int v = df2_lm_slice(r).v_cnt;
             lm_rows[static_cast<size_t>(r)] = df2_mtp_widenable() ? std::max(v, ranks[r].v_count) : v;
         }
-        const int rows = std::max(prefill_mb_cap, MV_MAX);
+        // The tap staging block is sized later (allocate_tap_staging, once the whole budget is known) up to one
+        // prefill chunk; the drafter only needs at least one verify block.
+        const int rows = std::max(prefill_chunk_cap, MV_MAX);
         df2 = std::make_unique<qdf2::Qwen4DFlash2>(dflash_dir, devs, rows, lm_rows, cfg.vocab_size, cfg.n_embd);
         if (df2->max_tap_layer() >= n_trunk)
             throw std::runtime_error("Qwen4Graph: DFlash-2 tap layer " + std::to_string(df2->max_tap_layer()) +
@@ -3617,13 +3619,38 @@ public:
 
 private:
     bool prefill_pipeline_available() const {
-        // DFlash-2 taps rk.d_cur per micro-batch inside the flat trunk loop; the pipelined path is not tapped.
-        if (df2 || spec_max > 0) return false;
         if (!pipelined_prefill_enabled || q_copy.size() != devs.size()) return false;
 #if defined(B70_HAS_L0_BCS_INTEROP)
         if (!active_prof && bcs_pipe.ready()) return true;
 #endif
         return std::none_of(devs.begin(), devs.end(), [](const DeviceContext& d) { return d.discard_events; });
+    }
+
+    // DFlash-2 tap staging is sized on the first real forward pass, when every weight, prefill scratch buffer and the
+    // prewarm XMX/MoE pools are already resident, so the free-VRAM decision is made on the true budget. A block that
+    // holds the whole prefill chunk lets one chunk be injected into the drafter in one call (the flat path's shape);
+    // when the card cannot spare it the block stays at the micro-batch floor and the TP pipeline injects each
+    // micro-batch at the last tap layer instead (same context values, smaller GEMM batch).
+    void allocate_df2_tap_staging() {
+        if (!df2 || df2->tap_rows() > 0) return;
+        const int want = std::max(prefill_chunk_cap, MV_MAX);
+        const int floor_rows = std::max(prefill_mb_cap, MV_MAX);
+        const size_t per_row = sizeof(float) * (static_cast<size_t>(qdf2::FCAT) +
+                                                static_cast<size_t>(cfg.n_embd) + static_cast<size_t>(qdf2::KVS));
+        size_t free_min = devs.empty() ? 0 : devs[0].vram_limit();
+        for (const auto& d : devs) {
+            free_min = std::min(free_min, d.vram_limit() > d.total_vram_bytes
+                                             ? d.vram_limit() - d.total_vram_bytes : size_t{0});
+        }
+        const size_t margin = size_t{16} << 20;   // leaves room for the tokenizer/mmap tail of the loader
+        const size_t need_full = static_cast<size_t>(want) * per_row + margin;
+        const size_t need_floor = static_cast<size_t>(floor_rows) * per_row + margin;
+        const int rows = (free_min >= need_full) ? want : floor_rows;
+        if (free_min < need_floor)
+            std::fprintf(stderr, "[b70_engine] WARN: DFlash-2 tap staging needs %.0f MiB per rank, %.0f MiB free\n",
+                         static_cast<double>(need_floor) / (1024.0 * 1024.0),
+                         static_cast<double>(free_min) / (1024.0 * 1024.0));
+        df2->allocate_tap_staging(rows, devs);
     }
 
     inline ProfAccum* prof_for_rank(int r) const {
@@ -5598,7 +5625,8 @@ private:
     // BCS worker threads (TPAsyncBcsEngine) execute hardware BCS D2H -> 4-core AVX-512 reduce -> H2D
     // synchronized directly on GPU via Level Zero hardware events (0.000 ms CPU stall, 0 bubble at S >= 3!).
     void run_trunk_layers_pipelined_rank(int r, int M, int pos0, bool defer_ple_to_l0, bool async_ple_inflight,
-                                         const int32_t* ple_rows, bool ple_already_prefetched, int ple_row_start) {
+                                         const int32_t* ple_rows, bool ple_already_prefetched, int ple_row_start,
+                                         bool& df2_taps_injected) {
         auto& q = devs[r].q;
         auto& qc = q_copy[r];
         auto& rk = ranks[r];
@@ -5639,6 +5667,10 @@ private:
 
         const int n_ple_rows = has_ple ? (M * cfg.ple_n_heads) : 0;
         const size_t ple_bytes = has_ple ? (static_cast<size_t>(M) * ple_emb_dim * sizeof(float)) : 0u;
+
+        // One whole chunk can be tapped into the staging block (inject once at the end of the trunk); otherwise the
+        // per-micro-batch capture + inject path is used. See the tap staging sizing in the graph constructor.
+        const bool df2_tap_full = df2 && df2->tap_rows() >= M;
 
         auto res_hc_mb  = [&](int s) -> float* { return rk.d_res_hc    + static_cast<size_t>(off_mb[s]) * hc_dim; };
         auto hc_xn_mb   = [&](int s) -> float* { return rk.d_hc_xn     + static_cast<size_t>(off_mb[s]) * hc_dim; };
@@ -5708,6 +5740,22 @@ private:
                 r, res_hc_mb(s), lw.hc_attn, mh, true, nullptr,
                 /*skip_norm=*/skip_norm, /*reuse_xn_p=*/xn_p_ready, /*emit_cur_fp16=*/true,
                 hc_xn_mb(s), hc_inj_mb(s));
+            // DFlash-2 tap, at the same point as the flat trunk loop: the attention hc-mix input of layer l is the
+            // hidden state layer `target` produced, and d_cur holds this micro-batch. With a tap block that spans the
+            // whole chunk the capture lands at the chunk row of this micro-batch and the context is injected once at
+            // the end of forward_chunk; a micro-batch-sized block injects as soon as the last tap layer has filled it.
+            const int tap_j = (df2 && df2->tap_rows() > 0) ? df2_tap_of_layer[static_cast<size_t>(l)] : -1;
+            if (tap_j >= 0) {
+                if (df2_tap_full) {
+                    df2->capture_rows_rank(r, q, rk.d_cur, off_mb[s], mh, tap_j);
+                } else {
+                    df2->capture_rank(r, q, rk.d_cur, mh, tap_j);
+                    if (l == df2->max_tap_layer()) {
+                        df2->inject_rows_rank(r, q, pos0 + off_mb[s], 0, mh, prof_for_rank(r));
+                        df2_taps_injected = true;
+                    }
+                }
+            }
             if (lw.is_recurrent) {
                 run_gdn_block_rank(r, lw, mh, /*save_snaps=*/false, /*wide=*/false, attn_cur_p_ready, partial_mb(s));
             } else {
@@ -5990,7 +6038,8 @@ private:
                                     const int32_t* ple_rows, bool ple_already_prefetched,
                                     bool async_ple_inflight, AfterL0Fn&& after_l0_hook,
                                     const int32_t* slots = nullptr, const int32_t* pos_arr = nullptr,
-                                    bool wide = false, int ple_row_start = 0) {
+                                    bool wide = false, int ple_row_start = 0,
+                                    bool* df2_taps_out = nullptr) {
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         ProfAccum* pr = prof_for_rank(r);
@@ -6051,8 +6100,10 @@ private:
 
         static const int pipe_min_m = env_int("B70_TP_PIPE_MIN_M", 256);
         if (M >= 2 && !wide && !save_snaps && (M > prefill_mb_cap || M >= pipe_min_m) && prefill_pipeline_available()) {
+            bool df2_taps_injected = false;
             run_trunk_layers_pipelined_rank(r, M, pos0, defer_ple_to_l0, async_ple_inflight,
-                                            ple_rows, ple_already_prefetched, ple_row_start);
+                                            ple_rows, ple_already_prefetched, ple_row_start, df2_taps_injected);
+            if (df2_taps_out) *df2_taps_out = df2_taps_injected;
             return;
         }
 
@@ -6136,7 +6187,7 @@ private:
             attn_norm_done = false;
             attn_xn_p_ready = false;
             // Wave-8B DFlash-2 tap: layer target+1's attention-mix input is the hidden state layer `target` produced.
-            if (df2 && !wide) {
+            if (df2 && !wide && df2->tap_rows() > 0) {
                 const int tj = df2_tap_of_layer[static_cast<size_t>(l)];
                 if (tj >= 0) df2->capture_rank(r, q, rk.d_cur, M, tj);
             }
@@ -6247,9 +6298,10 @@ private:
                                const int32_t* ple_rows, bool ple_already_prefetched,
                                bool async_ple_inflight = false,
                                const int32_t* slots = nullptr, const int32_t* pos_arr = nullptr,
-                               bool wide = false, int ple_row_start = 0) {
+                               bool wide = false, int ple_row_start = 0, bool* df2_taps_out = nullptr) {
         run_trunk_layers_rank_impl(r, tokens, M, pos0, save_snaps, ple_rows, ple_already_prefetched,
-                                   async_ple_inflight, []() noexcept {}, slots, pos_arr, wide, ple_row_start);
+                                   async_ple_inflight, []() noexcept {}, slots, pos_arr, wide, ple_row_start,
+                                   df2_taps_out);
     }
 
     // Zero-copy commit/rollback of GDN + PLE recurrent states on rank r after MTP verify (M_ver tokens, k_accept kept).
@@ -6305,6 +6357,8 @@ public:
             ~PrefillWireGuard() noexcept { flag = prev; }
         } prefill_wire_guard(in_prefill_chunk, in_prefill_chunk || (M > 1) || !compute_logits || (cur_pos == 0));
 
+        allocate_df2_tap_staging();
+
         // Split at the graph boundary so each subchunk advances PLE, KV, MTP and history together.
         if (M > prefill_mb_cap && !prefill_pipeline_available()) {
             int32_t last = -1;
@@ -6347,6 +6401,8 @@ public:
 
         int32_t next_tok = -1;
         allreduce.run_parallel([&](int r) {
+            // Set by the TP prefill pipeline when it injected the DFlash-2 context per micro-batch itself.
+            bool df2_pipe_taps_injected = false;
             if (use_uring_l0) {
                 auto& q = devs[0].q;
                 auto& rk = ranks[0];
@@ -6381,7 +6437,8 @@ public:
                 run_trunk_layers_rank(r, tokens, M, pos0, /*save_snaps=*/false,
                                       has_ple ? ple_rows_buf.data() : nullptr,
                                       /*ple_already_prefetched=*/!async_ple_started,
-                                      /*async_ple_inflight=*/async_ple_started);
+                                      /*async_ple_inflight=*/async_ple_started,
+                                      nullptr, nullptr, /*wide=*/false, 0, &df2_pipe_taps_injected);
             }
 
             // Keep Layer-40 MTP KV cache synchronized (exact llama.cpp/common/speculative.cpp:2036, 2155 alignment):
@@ -6429,7 +6486,8 @@ public:
                 if (r == 0) next_tok = tok_r;
             }
             // DFlash-2 context: every committed row's taps -> drafter K/V ring at pos0 .. pos0 + M - 1.
-            if (df2) df2->inject_rows_rank(r, devs[r].q, pos0, 0, M, prof_for_rank(r));
+            // The TP prefill pipeline already injected its micro-batches at the last tap layer.
+            if (df2 && df2->tap_rows() > 0 && !df2_pipe_taps_injected) df2->inject_rows_rank(r, devs[r].q, pos0, 0, M, prof_for_rank(r));
         });
 
         slot_token_history[0].resize(static_cast<size_t>(pos0 + M));
