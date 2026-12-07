@@ -65,7 +65,7 @@ sub-groups.
    `UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS=1`.
 4. **Expect the win to come from non-XMX code quality** (ESIMD/DP4a GEMV, grouped MoE,
    cache-friendly layouts), not from tensor cores. Compare against llama.cpp Vulkan
-   (26-31 tok/s decode, 400-435 tok/s prefill) before investing in XMX.
+   (**26–31 tok/s** decode, **400–435 tok/s** prefill) before investing in XMX.
 5. **Do not chase SG8 matvec** (hang on A770). SG8 DPAS for attention is the one SG8 path
    with a published win.
 
@@ -73,4 +73,14 @@ sub-groups.
 
 - `shared/arch_config.hpp` + `DeviceCaps` (`shared/device.hpp`) exist; `B70_ARCH_DG2`
   is defined by `scripts/build.sh` for `intel_gpu_acm_g10`.
-- AOT DG2 build compiles the current tree; runtime XMX paths are the next thing to gate.
+- **XMX launch sites are compile-time gated** (`if constexpr (B70_HAS_XMX)` in
+  `xe2_gemv` / `xe2_ops` / `xe2_xebit4`); DG2 AOT no longer instantiates the Xe2
+  `joint_matrix` tiles.
+- **Standalone DPAS on A770M** (`tools/xmx_test.cpp`): correctness hf **4.8e-08**,
+  bf16 **3.2e-08**, s8 exact; naive throughput **5.8–6.0 TFLOPS** (tiling does not
+  help). Same-card oneDNN f16 GEMM (`tools/dnn_gemm_bench.cpp`): **39.9–56.2 TFLOPS**
+  — a hand-rolled dense GEMM is not worth chasing vs oneDNN.
+- **DG2 AOT link still fails** in IGC with a floating-point exception on several
+  modules even after the XMX gates (so the crash was not only `joint_matrix`).
+  The DG2 runtime path is **not usable yet**; keep serving A770M via llama.cpp
+  Vulkan ([llama-sycl-dg2.md](llama-sycl-dg2.md)).
