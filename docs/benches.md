@@ -48,13 +48,14 @@ MTP on `IQ3_S` / other `--spec` / MTP on `IQ2`:** `not measured`.
 
 ## Prefill — `GSQ IQ3_S` (q8_0, E14; medians)
 
-| Prompt tokens | Prefill | Was |
-|-------------:|--------:|----:|
-| 11 501 | **765.1 tok/s** | 370.8 |
-| 29 835 | **744.8** | 365.3 |
-| 185 480 | **633.1** (551 s → 293 s) | 336.6 |
+| Prompt length | Prefill | Was |
+|---------------|--------:|----:|
+| 11.5K | **765.1 tok/s** | 370.8 |
+| 30K | **744.8** | 365.3 |
+| 185K | **633.1** (551 s → 293 s) | 336.6 |
 
-Goal ≥700 at 11.5K/30K is met; at 185K leftover is attention, not MoE.
+Exact prompt sizes in that run: 11501 / 29835 / 185480 tokens. Goal ≥700 at
+11.5K/30K is met; at 185K leftover is attention, not MoE.
 
 ## Adaptive draft depth (E16)
 
