@@ -14,9 +14,9 @@ Vendored, AOT-tuned fork of Steve Seguin’s
 [`b70_engine`](https://github.com/steveseguin/b70-optimization-lab)
 (upstream targets Arc Pro B70 / G31; this repo defaults to **B580 / G21**).
 
-| 1× B580 (12 GB) | 2× B580 · lossless (natural, 4K) | 2× B580 · agent/natural (4K) | 2× B580 · long context |
-|-----------------|-----------------------------------|------------------------------|-------------------------|
-| Qwen / Gemma / Llama / Phi, or Qwen4 `IQ2_XXS`; natural-text speed **not measured here** | **~147 tok/s** (`--mtp 1`, `UD-IQ4_XS`) | `UD-IQ4_XS` + DFlash2: **~110 tok/s**; `GSQ IQ3_S`: ~85–102 tok/s (Go code / prose) | 64K `q8_0` on `UD-IQ4_XS`; 128K / 262K on `GSQ IQ3_S` — capacity, not a throughput claim |
+| 1× B580 (12 GB) | 2× B580 · natural text (4K) | 2× B580 · agent/code (4K) | 2× B580 · long context |
+|-----------------|------------------------------|----------------------------|-------------------------|
+| Qwen / Gemma / Llama / Phi, or Qwen4 `IQ2_XXS`; natural-text speed **not measured here** | **~147 tok/s** (`--mtp 1`, `UD-IQ4_XS`); DFlash2 110 | `GSQ IQ3_S`: 84.5 Go / 101.9 prose (DFlash2); `UD-IQ4_XS` Go: 93.5 (DFlash2); MTP1 on code: **not measured** | 64K `q8_0` on `UD-IQ4_XS`; 128K / 262K on `GSQ IQ3_S` — capacity, not a throughput claim |
 
 ## Why this exists
 
@@ -31,7 +31,7 @@ denser IQ weights — without waiting for llama.cpp’s Arc path to catch up.
 
 ## Measured on 2× Arc B580 (2026-12-06 / 12-07)
 
-Unless noted: Qwen4-35B-A3B, TP=2, AOT binary **53 MB**.
+Unless noted: Qwen4-35B-A3B, TP=2, AOT binary **~54 MiB**.
 
 **Methodology:** an earlier benchmark round used a repeating 766-token prompt.
 Repeat-text acceptance (~96%) overstates real throughput by ~2×, so repeat
@@ -60,10 +60,11 @@ Prompt: 1 695 tokens of natural English; greedy, `--gen 128`; medians of 2–3 r
 | long prose | 101.9 tok/s | 67.5% |
 | Go code on `UD-IQ4_XS` | 93.5 tok/s | 50.6% |
 
-DFlash2 wins only on highly repetitive text (acceptance ~96%). On natural and
-code text `--mtp 1` is both faster and lossless (147 vs 110 tok/s for DFlash2,
-87 base). Other combinations — MTP on `IQ3_S`, DFlash2 at other depths, MTP on
-`IQ2` — are `not measured`.
+DFlash2 wins only on highly repetitive text (acceptance ~96%). On the
+natural-English benchmark `--mtp 1` is both faster and lossless (147 vs 110
+tok/s for DFlash2, 87 base). MTP1 on code is **not measured**; DFlash2 on code
+gave 84.5 (`IQ3_S`) / 93.5 (`IQ4_XS`). Other combinations — MTP on `IQ3_S`,
+DFlash2 at other depths, MTP on `IQ2` — are `not measured`.
 
 DFlash2 is bit-exact vs `--mtp 0` on natural, short, and 64K `--kv q8_0`
 prompts (see `b70-engine/scripts/parity-df2.sh`). On a degenerate repeating
@@ -195,7 +196,7 @@ b70_engine \
   --cards 0,1 --ctx 4096 --mtp 1 \
   --prompt "Explain what a GPU is in one paragraph."
 
-# DFlash2 speculative decode (repeat-text / long-context mode)
+# DFlash2 speculative decode (only wins on repeat text; not the agent default)
 b70_engine \
   --model /path/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --ple   /path/Qwen4-35B-A3B-ngram-IQ4_NL.gguf \
