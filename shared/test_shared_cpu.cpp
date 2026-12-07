@@ -15,6 +15,7 @@
 #include "tp_allreduce.hpp"
 #include "xe2_ops.hpp"
 #include "dispatch_m.hpp"
+#include "checkpoint.hpp"
 #include "../b70-engine/src/models/qwen4_dflash2_host.hpp"
 
 #include <unistd.h>
@@ -2359,6 +2360,83 @@ static void test_dflash2_and_verify_scope() {
 // index math shared by launch_kv_write_q8, the fused QSA Q8 prep (lane layout) and the Q8 FA tile stager.
 // Wave-8G prompt-lookup n-gram drafter: index/match/collision logic + the decode-step history contract
 // (slot_token_history[0] holds positions 0 .. pos0 - 1, cur_tok sits at pos0 and is NOT in the history).
+static void test_checkpoint_store_and_layout() {
+    // A Qwen4-shaped layout: 36 recurrent layers, 11 QSA layers, 1 PLE layer, TP=2.
+    b70::RunningStateLayout L;
+    L.tp = 2;
+    L.conv_bytes = 36u * 8192u * 3u * 4u;
+    L.ssm_bytes = 36u * 32u * 128u * 128u * 4u;
+    L.ple_bytes = 8192u * 9u * 4u;
+    L.idx_layers = 11;
+    L.idx_layer_bytes = 3u * 128u * 4u;   // kpool-1 raw rows
+    L.last_h_bytes = 0;
+
+    assert(L.per_rank() == L.conv_bytes + L.ssm_bytes + L.ple_bytes + L.idx_tail_bytes());
+    assert(L.total() == L.per_rank() * 2u);
+    // The per-rank regions must partition [0, per_rank) without overlap.
+    for (int r = 0; r < L.tp; ++r) {
+        assert(L.conv_off(r) == L.rank_off(r));
+        assert(L.ssm_off(r) == L.conv_off(r) + L.conv_bytes);
+        assert(L.ple_off(r) == L.ssm_off(r) + L.ssm_bytes);
+        assert(L.idx_off(r) == L.ple_off(r) + L.ple_bytes);
+        assert(L.last_h_off(r) == L.idx_off(r) + L.idx_tail_bytes());
+        assert(L.last_h_off(r) + L.last_h_bytes == L.rank_off(r + 1) || r + 1 == L.tp);
+        assert(L.idx_layer_off(r, L.idx_layers) == L.idx_off(r) + L.idx_tail_bytes());
+    }
+
+    b70::CheckpointStore st(3, L);
+    assert(st.layout_bytes() == L.total());
+    assert(st.bytes() == 0);
+
+    int evicted = -1;
+    b70::RunningState* root = st.put(0, &evicted);
+    assert(root != nullptr && evicted == -1);
+    assert(root->bytes.size() == L.total());
+    // Fill every region for both ranks with its own offset pattern, then verify a second checkpoint
+    // does not alias it.
+    auto fill = [&](b70::RunningState* s, uint8_t seed) {
+        for (std::size_t i = 0; i < s->bytes.size(); ++i) s->bytes[i] = static_cast<uint8_t>(seed + i);
+    };
+    auto verify = [&](const b70::RunningState* s, uint8_t seed) {
+        for (std::size_t i = 0; i < s->bytes.size(); ++i) assert(s->bytes[i] == static_cast<uint8_t>(seed + i));
+    };
+    root->pos = 17627;
+    root->history.assign(static_cast<std::size_t>(root->pos), 7);
+    fill(root, 0x10);
+
+    b70::RunningState* a = st.put(1, &evicted);
+    assert(a != nullptr && evicted == -1);
+    a->pos = 32768;
+    a->history.assign(static_cast<std::size_t>(a->pos), 9);
+    fill(a, 0x80);
+
+    b70::RunningState* b = st.put(2, &evicted);
+    assert(b != nullptr && evicted == -1);
+    b->pos = 49152;
+    fill(b, 0x40);
+
+    // Full: a fourth checkpoint evicts the least recently used non-root (id 1), never the root.
+    b70::RunningState* c = st.put(3, &evicted);
+    assert(c != nullptr && evicted == 1);
+    assert(st.peek(1) == nullptr);
+    assert(st.peek(0) != nullptr && st.peek(0)->pos == 17627 && st.peek(0)->history.size() == 17627u);
+    verify(st.peek(0), 0x10);
+    verify(st.peek(2), 0x40);
+    b70::RunningState* touched = st.find(0);   // touching the root does not make it evictable
+    assert(touched != nullptr);
+    assert(st.drop(3));
+    assert(!st.drop(3));
+    assert(st.put(4, &evicted) != nullptr && evicted == -1);
+    // Replacing an id reuses its buffer and keeps the count.
+    int before = st.size();
+    b70::RunningState* again = st.put(4, &evicted);
+    assert(again != nullptr && st.size() == before && evicted == -1);
+    // Deriving the raw-key tail offset per QSA layer stays inside the rank block.
+    assert(L.idx_layer_off(1, 10) + L.idx_layer_bytes == L.last_h_off(1));
+    std::printf("[PASS] checkpoint layout (%zu MiB/ckpt, TP=2) and LRU store (root pinned)\n",
+                L.total() / (1024u * 1024u));
+}
+
 static int lookup_brute_force(const std::vector<int32_t>& hist, int len, int32_t cur, int n, int max_out,
                               int32_t* out) {
     if (n <= 0 || max_out <= 0 || len < n - 1) return 0;
@@ -3900,6 +3978,7 @@ int main() {
     test_tp_reduction_and_alignment();
     test_tp_q12_64_pack_and_reduce();
     test_tp_worker_pool_and_simd_bit_exact();
+    test_checkpoint_store_and_layout();
     test_moe_router_determinism();
     test_moe_grouping_tile_bounds();
     test_qwen4_ple_ngram_hash();

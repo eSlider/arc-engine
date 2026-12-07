@@ -19,6 +19,7 @@
 #include "../../../shared/tp_allreduce.hpp"
 #include "../../../shared/xe2_gemv.hpp"
 #include "../../../shared/xe2_ops.hpp"
+#include "../../../shared/checkpoint.hpp"
 
 #include <algorithm>
 #include <array>
@@ -587,6 +588,14 @@ public:
     int cur_pos = 0;
     int mtp_pos = 0;
 
+    // #582: host-side running-state checkpoints for --serve (Qwen4 only, single sequence). The KV and
+    // every pooled/drafter ring stay in place; a checkpoint copies conv/ssm/PLE histories, the QSA raw
+    // tail and the MTP pending hidden state. See shared/checkpoint.hpp.
+    int ckpt_slots_req = 0;
+    std::unique_ptr<CheckpointStore> ckpts;
+    std::vector<int> ckpt_ple_layers;   // layer indices with a PLE conv history
+    std::vector<int> ckpt_idx_layers;   // layer indices with a QSA raw-key ring
+
     int hc = 4;
     int hc_dim = 8192;
     int hc_lr = 256;
@@ -1077,8 +1086,9 @@ public:
 
     Qwen4Graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv,
                int req_mtp_draft = -1, int num_slots = 1, const AdaptiveMtpConfig& req_mtp_adaptive = {},
-               const std::string& req_dflash_dir = "", int req_spec_k = -1)
+               const std::string& req_dflash_dir = "", int req_spec_k = -1, int req_ckpt_slots = 0)
         : cfg(gguf.cfg), q8_kv(use_q8_kv), tp(static_cast<int>(cards.size())),
+          ckpt_slots_req(req_ckpt_slots),
           prof_on(b70_prof_enabled()),
           prof_prefill("prefill", prof_on),
           prof_decode("decode", prof_on) {
@@ -2107,8 +2117,9 @@ public:
     //   - Pure Lossless Native BF16 (direct 128-shard BF16 PLE + 4-way n_ff MoE + fast 1-pass loader, 1x / 2x / 4x TP)
     Qwen4Graph(const SafetensorsSet& sf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv,
                int req_mtp_draft = -1, int num_slots = 1, const AdaptiveMtpConfig& req_mtp_adaptive = {},
-               const std::string& req_dflash_dir = "", int req_spec_k = -1)
+               const std::string& req_dflash_dir = "", int req_spec_k = -1, int req_ckpt_slots = 0)
         : cfg(sf.cfg), q8_kv(use_q8_kv), tp(static_cast<int>(cards.size())),
+          ckpt_slots_req(req_ckpt_slots),
           prof_on(b70_prof_enabled()),
           prof_prefill("prefill", prof_on),
           prof_decode("decode", prof_on) {
@@ -3106,6 +3117,39 @@ private:
         n_ssm_slabs = dcgdn_on ? 2 : n_state_slabs;
     }
 
+    // #582: size the running-state checkpoint layout once, from the allocated slabs and the layer list.
+    // Only the *active* slab of each ring is copied: the next speculative verify writes the others before
+    // reading them, exactly as reset() relies on.
+    void init_checkpoints() {
+        if (ckpts || !supports_checkpoints()) return;
+        ckpt_ple_layers.clear();
+        ckpt_idx_layers.clear();
+        for (int l = 0; l < static_cast<int>(ranks[0].layers.size()); ++l) {
+            const auto& lw = ranks[0].layers[static_cast<size_t>(l)];
+            if (lw.is_ple && lw.ple_conv_state) ckpt_ple_layers.push_back(l);
+            if (lw.idx_k_raw_ring) ckpt_idx_layers.push_back(l);
+        }
+        RunningStateLayout L;
+        L.tp = tp;
+        L.conv_bytes = conv_snap_stride * sizeof(float);
+        L.ssm_bytes  = ssm_snap_stride * sizeof(float);
+        L.ple_bytes  = static_cast<size_t>(hc_dim) * 9u * sizeof(float) *
+                       static_cast<size_t>(ckpt_ple_layers.size());
+        L.idx_layers = static_cast<int>(ckpt_idx_layers.size());
+        const int tail_rows = (kpool > 1) ? (kpool - 1) : 1;
+        L.idx_layer_bytes = static_cast<size_t>(tail_rows) * static_cast<size_t>(idx_dim) * sizeof(float);
+        L.last_h_bytes = (mtp_draft > 0) ? static_cast<size_t>(hc_dim) * sizeof(float) : 0;
+        ckpts = std::make_unique<CheckpointStore>(ckpt_slots_req, L);
+        std::fprintf(stderr,
+                     "[b70_engine] checkpoints: slots=%d state=%.1f MiB/ckpt (%.1f MiB host when full) "
+                     "conv=%.1f ssm=%.1f ple=%.1f idx=%d layers\n",
+                     ckpt_slots_req, static_cast<double>(L.total()) / 1048576.0,
+                     static_cast<double>(ckpt_slots_req) * static_cast<double>(L.total()) / 1048576.0,
+                     static_cast<double>(L.conv_bytes) * tp / 1048576.0,
+                     static_cast<double>(L.ssm_bytes) * tp / 1048576.0,
+                     static_cast<double>(L.ple_bytes) * tp / 1048576.0, L.idx_layers);
+    }
+
     // Wave-8I: the drafter scores the compact MTP shortlist head and may widen off it (membership table present).
     bool df2_mtp_widenable() const noexcept { return !mtp_shortlist_in_vocab.empty(); }
 
@@ -3493,6 +3537,134 @@ public:
     void notify_prefill_total(int total) override {
         df2_ctx_lo = (df2 && total > 0) ? std::max(0, total - qdf2::WIN + 1) : -1;
     }
+
+    // ---- #582 running-state checkpoints -------------------------------------------------------------
+    // The KV, the pooled QSA blocks and the drafter ring are positional and stay in place; a checkpoint
+    // copies only the state that cannot be rewound. Restore puts that state into slab 0 and sets the
+    // position, so the server may feed any token sequence whose prefix is the checkpoint's.
+    bool supports_checkpoints() const override {
+        return ckpt_slots_req > 0 && wide_slots == 1 && n_rec_layers > 0;
+    }
+    int checkpoint_slots() const override { return supports_checkpoints() ? ckpt_slots_req : 0; }
+
+    bool checkpoint_save(int id, int* pos, size_t* bytes, int* evicted) override {
+        if (!supports_checkpoints() || cur_pos <= 0) return false;
+        try {
+            init_checkpoints();
+        } catch (const std::exception&) {
+            ckpts.reset();
+            return false;
+        }
+        if (!ckpts) return false;
+        RunningState* st = nullptr;
+        try {
+            st = ckpts->put(id, evicted);
+        } catch (const std::exception&) {
+            return false;   // host OOM: a checkpoint is an optimization, never fatal
+        }
+        if (st == nullptr) return false;
+        const RunningStateLayout& L = ckpts->layout();
+        st->pos = cur_pos;
+        st->history.assign(slot_token_history[0].begin(), slot_token_history[0].begin() + cur_pos);
+        const int tail_rows = (kpool > 1) ? (kpool - 1) : 1;
+        const size_t ple_layer_bytes = static_cast<size_t>(hc_dim) * 9u * sizeof(float);
+        for (int r = 0; r < tp; ++r) {
+            sycl::queue& q = devs[r].q;
+            RankState& rk = ranks[r];
+            q.memcpy(st->bytes.data() + L.conv_off(r),
+                     rk.d_conv_state_slab + static_cast<size_t>(rk.active_conv_slab) * conv_snap_stride,
+                     L.conv_bytes);
+            q.memcpy(st->bytes.data() + L.ssm_off(r),
+                     rk.d_ssm_state_slab + static_cast<size_t>(rk.active_ssm_slab) * ssm_snap_stride,
+                     L.ssm_bytes);
+            for (size_t j = 0; j < ckpt_ple_layers.size(); ++j) {
+                const LayerShard& lw = rk.layers[static_cast<size_t>(ckpt_ple_layers[j])];
+                q.memcpy(st->bytes.data() + L.ple_off(r) + j * ple_layer_bytes,
+                         lw.ple_conv_state + static_cast<size_t>(rk.active_ple_slab) * hc_dim * 9,
+                         ple_layer_bytes);
+            }
+            for (size_t j = 0; j < ckpt_idx_layers.size(); ++j) {
+                const LayerShard& lw = rk.layers[static_cast<size_t>(ckpt_idx_layers[j])];
+                uint8_t* dst = st->bytes.data() + L.idx_layer_off(r, static_cast<int>(j));
+                for (int t = 0; t < tail_rows; ++t) {
+                    const int p = cur_pos - tail_rows + t;
+                    if (p < 0) continue;
+                    const int slot = ((p % raw_ring_cap) + raw_ring_cap) % raw_ring_cap;
+                    q.memcpy(dst + static_cast<size_t>(t) * static_cast<size_t>(idx_dim) * sizeof(float),
+                             lw.idx_k_raw_ring + static_cast<size_t>(slot) * static_cast<size_t>(idx_dim),
+                             static_cast<size_t>(idx_dim) * sizeof(float));
+                }
+            }
+            if (L.last_h_bytes > 0 && rk.d_last_h) {
+                q.memcpy(st->bytes.data() + L.last_h_off(r), rk.d_last_h, L.last_h_bytes);
+            }
+            q.wait_and_throw();
+        }
+        if (pos) *pos = st->pos;
+        if (bytes) *bytes = st->bytes.size();
+        return true;
+    }
+
+    bool checkpoint_restore(int id, int* pos, size_t* bytes) override {
+        RunningState* st = ckpts ? ckpts->find(id) : nullptr;
+        if (st == nullptr || st->pos <= 0 || st->pos > max_ctx) return false;
+        if (st->bytes.size() != ckpts->layout_bytes()) return false;
+        if (st->history.size() != static_cast<size_t>(st->pos)) return false;
+        const RunningStateLayout& L = ckpts->layout();
+        const size_t ple_layer_bytes = static_cast<size_t>(hc_dim) * 9u * sizeof(float);
+        const int tail_rows = (kpool > 1) ? (kpool - 1) : 1;
+        for (int r = 0; r < tp; ++r) {
+            sycl::queue& q = devs[r].q;
+            RankState& rk = ranks[r];
+            q.memcpy(rk.d_conv_state_slab, st->bytes.data() + L.conv_off(r), L.conv_bytes);
+            q.memcpy(rk.d_ssm_state_slab,  st->bytes.data() + L.ssm_off(r),  L.ssm_bytes);
+            for (size_t j = 0; j < ckpt_ple_layers.size(); ++j) {
+                const LayerShard& lw = rk.layers[static_cast<size_t>(ckpt_ple_layers[j])];
+                q.memcpy(lw.ple_conv_state, st->bytes.data() + L.ple_off(r) + j * ple_layer_bytes, ple_layer_bytes);
+            }
+            for (size_t j = 0; j < ckpt_idx_layers.size(); ++j) {
+                const LayerShard& lw = rk.layers[static_cast<size_t>(ckpt_idx_layers[j])];
+                const uint8_t* src = st->bytes.data() + L.idx_layer_off(r, static_cast<int>(j));
+                for (int t = 0; t < tail_rows; ++t) {
+                    const int p = st->pos - tail_rows + t;
+                    if (p < 0) continue;
+                    const int slot = ((p % raw_ring_cap) + raw_ring_cap) % raw_ring_cap;
+                    q.memcpy(lw.idx_k_raw_ring + static_cast<size_t>(slot) * static_cast<size_t>(idx_dim),
+                             src + static_cast<size_t>(t) * static_cast<size_t>(idx_dim) * sizeof(float),
+                             static_cast<size_t>(idx_dim) * sizeof(float));
+                }
+            }
+            if (L.last_h_bytes > 0 && rk.d_last_h) {
+                q.memcpy(rk.d_last_h, st->bytes.data() + L.last_h_off(r), L.last_h_bytes);
+            }
+            q.wait_and_throw();
+            rk.active_conv_slab = 0;
+            rk.active_ssm_slab  = 0;
+            rk.active_ple_slab  = 0;
+            rk.dc_used = false;
+        }
+        cur_pos = st->pos;
+        mtp_pos = st->pos;
+        slot_token_history[0] = st->history;
+        for (size_t s = 1; s < slot_token_history.size(); ++s) slot_token_history[s].clear();
+        // Everything derived from "what the sequence has seen so far" is rebuilt from the restored history;
+        // the drafter's proposals stay verified exactly, so this changes speed, never the emitted tokens.
+        lookup.clear();
+        lk_shadow.reset();
+        lk_yield = qdf2::kLookupYieldInit;
+        df2_yield = qdf2::kDf2YieldInit;
+        df2_widen.reset();
+        df2_sl_scanned = 0;
+        df2_shortlist_widened = false;
+        df2_ctx_lo = -1;
+        df2_acc_ewma = 4.0f;
+        wide_state_dirty = false;
+        if (pos) *pos = st->pos;
+        if (bytes) *bytes = st->bytes.size();
+        return true;
+    }
+
+    bool checkpoint_drop(int id) override { return ckpts && ckpts->drop(id); }
 
     // DFlash-2 drives the same speculative decode entry point (decode_step_mtp dispatches to decode_step_dflash).
     bool supports_mtp() const override { return mtp_draft > 0 || spec_max > 0; }
