@@ -10,6 +10,7 @@
 #define B70_SHARED_HOST_ONLY 1
 #include "platform.hpp"
 #include "gguf.hpp"
+#include "cvec.hpp"
 #include "safetensors.hpp"
 #include "tokenizer.hpp"
 #include "tp_allreduce.hpp"
@@ -528,6 +529,129 @@ static void test_moe_grouping_tile_bounds() {
         }
     }
     std::printf("[PASS] MoE grouping static max_tiles bound & slot<->pos bijection (%d cases)\n", checked);
+}
+
+static void test_cvec_loader_and_project() {
+    const std::string dir = std::filesystem::temp_directory_path().string();
+    const std::string good = dir + "/b70_cvec_test_" + std::to_string(::getpid()) + ".gguf";
+    const std::string bad_arch = dir + "/b70_cvec_bad_arch_" + std::to_string(::getpid()) + ".gguf";
+    const std::string one_layer = dir + "/b70_cvec_one_" + std::to_string(::getpid()) + ".gguf";
+    const std::string truncated = dir + "/b70_cvec_trunc_" + std::to_string(::getpid()) + ".gguf";
+
+    const int N = 8, L = 4;
+    // direction.1 = e0, direction.2 = e1, direction.3 = 2*e0 (norm 2) -> project removes/reflects e0.
+    std::vector<std::vector<float>> directions;
+    {
+        std::vector<float> d1(N, 0.0f); d1[0] = 1.0f;
+        std::vector<float> d2(N, 0.0f); d2[1] = 1.0f;
+        std::vector<float> d3(N, 0.0f); d3[0] = 2.0f;
+        directions = {d1, d2, d3};
+    }
+    auto write_cvec = [&](const std::string& path, const std::vector<std::vector<float>>& dirs,
+                          const std::string& arch, const std::string& hint, bool truncate) {
+        std::vector<uint8_t> b;
+        auto u32 = [&](uint32_t v) { b.insert(b.end(), reinterpret_cast<const uint8_t*>(&v), reinterpret_cast<const uint8_t*>(&v) + 4); };
+        auto u64 = [&](uint64_t v) { b.insert(b.end(), reinterpret_cast<const uint8_t*>(&v), reinterpret_cast<const uint8_t*>(&v) + 8); };
+        auto str = [&](const std::string& s) { u64(s.size()); b.insert(b.end(), s.begin(), s.end()); };
+        b.insert(b.end(), {'G', 'G', 'U', 'F'});
+        u32(3); u64(dirs.size()); u64(3);
+        str("general.architecture"); u32(8); str(arch);
+        str("controlvector.model_hint"); u32(8); str(hint);
+        str("controlvector.layers"); u32(4); u32(static_cast<uint32_t>(dirs.size()));
+        uint64_t off = 0;
+        for (size_t i = 0; i < dirs.size(); ++i) {
+            str("direction." + std::to_string(i + 1));
+            u32(1); u64(static_cast<uint64_t>(N)); u32(0); u64(off);
+            off += static_cast<uint64_t>(N) * 4u;
+        }
+        while (b.size() % 32u) b.push_back(0);
+        for (const auto& d : dirs)
+            b.insert(b.end(), reinterpret_cast<const uint8_t*>(d.data()),
+                     reinterpret_cast<const uint8_t*>(d.data()) + d.size() * sizeof(float));
+        if (truncate) b.resize(b.size() - static_cast<size_t>(N) * 4u * dirs.size() / 2u);
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+    };
+    write_cvec(good, directions, "controlvector", "qwen4exp", false);
+    write_cvec(bad_arch, directions, "llama", "qwen4exp", false);
+    write_cvec(one_layer, {directions[1]}, "controlvector", "qwen4exp", false);
+    write_cvec(truncated, directions, "controlvector", "qwen4exp", true);
+
+    b70::CvecTable t;
+    std::string err;
+    b70::CvecOptions o;
+    o.path = good;
+    assert(b70::load_cvec_gguf(o, N, L, "qwen4exp", t, err));
+    assert(t.loaded() && t.n_layers == L && t.n_embd == N && t.first == 1 && t.last == L - 1 && t.steered == 3);
+    assert(t.covers(1) && t.covers(2) && t.covers(3) && !t.covers(0));
+    assert(std::fabs(t.scale[1] - 1.0f) < 1e-6f && std::fabs(t.scale[3] - 2.0f) < 1e-6f);
+    assert(std::fabs(t.dir[1 * N + 0] - 1.0f) < 1e-6f);
+    assert(std::fabs(t.dir[3 * N + 0] - 1.0f) < 1e-6f);   // unit v = 2 e0 / 2
+
+    // project: s = |d|; h <- h - s (h . v) v. e0 is removed exactly (s = 1) or reflected (s = 2).
+    {
+        std::vector<float> h = {3.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        b70::cvec_project_ref(h.data(), t.dir.data() + 1 * N, t.scale[1], N);
+        assert(std::fabs(h[0]) < 1e-5f && std::fabs(h[1] - 4.0f) < 1e-5f);
+    }
+    {
+        std::vector<float> h = {3.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        b70::cvec_project_ref(h.data(), t.dir.data() + 3 * N, t.scale[3], N);
+        assert(std::fabs(h[0] + 3.0f) < 1e-5f && std::fabs(h[1] - 4.0f) < 1e-5f);
+    }
+    // a layer without a direction and an s = 0 row are untouched
+    {
+        std::vector<float> h = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f};
+        const auto before = h;
+        b70::cvec_project_ref(h.data(), t.dir.data() + 0 * N, t.scale[0], N);
+        assert(h == before);
+    }
+    // coef 0.5 halves the scale; layer range limits which rows are steered
+    o.coef = 0.5f;
+    o.first = 2;
+    o.last = 2;
+    assert(b70::load_cvec_gguf(o, N, L, "qwen4exp", t, err));
+    assert(t.steered == 1 && t.covers(2) && !t.covers(1) && std::fabs(t.scale[2] - 0.5f) < 1e-6f);
+
+    // off: not an error, nothing loaded
+    b70::CvecOptions off;
+    assert(b70::load_cvec_gguf(off, N, L, "qwen4exp", t, err) && !t.loaded());
+
+    // fail-closed: missing file, wrong architecture, no direction in range, wrong n_embd, truncated, coef 0.
+    {
+        b70::CvecOptions bad;
+        bad.path = dir + "/b70_cvec_missing_" + std::to_string(::getpid()) + ".gguf";
+        assert(!b70::load_cvec_gguf(bad, N, L, "qwen4exp", t, err) && !err.empty() && !t.loaded());
+        bad.path = bad_arch;
+        assert(!b70::load_cvec_gguf(bad, N, L, "qwen4exp", t, err));
+        bad.path = one_layer;
+        bad.first = 2; bad.last = 3;
+        assert(!b70::load_cvec_gguf(bad, N, L, "qwen4exp", t, err));
+        bad.path = good; bad.first = -1; bad.last = -1;
+        assert(!b70::load_cvec_gguf(bad, N + 1, L, "qwen4exp", t, err));
+        bad.path = truncated;
+        assert(!b70::load_cvec_gguf(bad, N, L, "qwen4exp", t, err));
+        bad.path = good; bad.coef = 0.0f;
+        assert(!b70::load_cvec_gguf(bad, N, L, "qwen4exp", t, err));
+    }
+    std::filesystem::remove(good);
+    std::filesystem::remove(bad_arch);
+    std::filesystem::remove(one_layer);
+    std::filesystem::remove(truncated);
+
+    // the published file, when present: 39 unit directions for a 40-layer trunk
+    const std::string real = "/mnt/2TB/projects/models/qwen4-gsq/qwen4-35b-a3b-cvec-nht.gguf";
+    if (std::filesystem::exists(real)) {
+        b70::CvecOptions ro;
+        ro.path = real;
+        b70::CvecTable rt;
+        assert(b70::load_cvec_gguf(ro, 2048, 40, "qwen4exp", rt, err));
+        assert(rt.steered == 39 && rt.first == 1 && rt.last == 39);
+        for (int l = 1; l < 40; ++l) assert(std::fabs(rt.scale[l] - 1.0f) < 1e-5f);
+        std::printf("[PASS] Real control vector: qwen4-35b-a3b-cvec-nht.gguf (39 unit directions, layers 1..39)\n");
+    }
+    std::printf("[PASS] control vector loader + project: unit/layer tables, s=|d| removal/reflection, off is a "
+                "no-op, fail-closed on missing/wrong-arch/wrong-range/wrong-E/truncated/zero-coef\n");
 }
 
 static void test_live_gguf_headers_readonly() {
@@ -4147,6 +4271,7 @@ int main() {
     test_wave8i_ddtree();
     test_wave8j_speed_topk();
     test_wave8k_df2_depth_policy();
+    test_cvec_loader_and_project();
     test_live_gguf_headers_readonly();
     test_ple_sharded_bf16_mapping();
     test_tiktoken_model_loader();
