@@ -4,13 +4,15 @@
 # scripts/package-release.sh and staged into docker/rootfs/ by CI
 # (or locally: scripts/docker-stage.sh).
 #
-# Base is Debian slim (glibc) — Alpine/musl cannot load oneAPI SYCL .so files.
-# The image stays near-empty: ca-certificates + curl + the release binary/libs.
+# Base matches GitHub Actions ubuntu-latest (24.04 / glibc 2.39). Bookworm's
+# glibc 2.36 cannot load the CI-built binary (needs GLIBC_2.38 + GLIBCXX_3.4.32).
+# Alpine/musl cannot load oneAPI SYCL .so files either.
 
-FROM debian:bookworm-slim
+FROM ubuntu:24.04
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates curl \
+  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+       ca-certificates curl \
   && rm -rf /var/lib/apt/lists/*
 
 COPY docker/rootfs/opt/arc-engine /opt/arc-engine

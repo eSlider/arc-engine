@@ -94,8 +94,9 @@ scripts/package-release.sh v0.0.0-dev
 docker build -t arc-engine:dev .
 ```
 
-Why not Alpine? Bundled oneAPI / SYCL `.so` are **glibc**. The image uses a
-minimal Debian slim base and copies only the release binary + non-system libs
+Why not Alpine? Bundled oneAPI / SYCL `.so` are **glibc**. The image uses
+`ubuntu:24.04` (same glibc generation as Actions `ubuntu-latest`) and copies
+only the release binary + non-system libs
 (near-empty runtime, not a full oneAPI toolkit).
 
 ## Models
