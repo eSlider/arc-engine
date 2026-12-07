@@ -60,6 +60,10 @@ repository keeps only what the engine needs to build:
 5. `b70-engine/src/models/qwen4_{graph,dflash2}.hpp` — DFlash-2 prefills on the
    same TP pipeline as plain decode (bit-exact vs `--mtp 0`);
    `b70-engine/scripts/parity-df2.sh` is the regression harness.
+6. `b70-engine/src/models/qwen4_graph.hpp` (+ `engine.hpp` /
+   `model_graph.hpp`) — skip DFlash-2 tap/inject for prompt rows outside the
+   drafter window (`notify_prefill_total` / `df2_tap_needed`); MTP verify under
+   `VerifyScope` so M>1 verify keeps M=1 kernel families.
 
 Vendored sources otherwise track the pinned commit; the items above are local
 extensions on top of that snapshot.
