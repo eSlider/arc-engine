@@ -13,6 +13,7 @@
 #include <vector>
 
 #ifndef B70_SHARED_HOST_ONLY
+  #include "arch_config.hpp"
   #include "device.hpp"
   #include <sycl/sycl.hpp>
   #include <sycl/ext/intel/esimd.hpp>
@@ -6461,6 +6462,7 @@ inline void launch_qsa_sparse_attn_256(
                 return true;
             }();
             const size_t total_wg = static_cast<size_t>(M) * static_cast<size_t>(n_kv_heads);
+            if constexpr (B70_HAS_XMX) {
             if (use_xmx_sparse) {
                 using KType = GqaSparseAttn256Gqa8FastXmxKernel;
                 prof_emit(q.submit([&](sycl::handler& h) {
@@ -6477,6 +6479,7 @@ inline void launch_qsa_sparse_attn_256(
                 }));
                 return;
             }
+            }  // B70_HAS_XMX
             using KType = GqaSparseAttn256Gqa8Kernel;
             prof_emit(q.submit([&](sycl::handler& h) {
                 sycl::local_accessor<sycl::half, 1> k_slm(KType::BK * KType::HD, h);
