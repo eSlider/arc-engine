@@ -835,7 +835,8 @@ public:
     DFlash2Config cfg;
     std::string dir;
     WeightMode weight_mode = WeightMode::Q4;
-    int fcat_rows = 0;
+    int fcat_rows = 0;      // tap staging rows actually allocated (0 until allocate_tap_staging)
+    int tap_rows_cap = 0;   // upper bound requested by the graph (one prefill chunk)
     std::vector<RankBufs> rb;
     size_t vram_bytes = 0;
 
@@ -843,7 +844,7 @@ public:
     // the selector projection live on rank 0 only. lm_rows[r] = the rank's target LM-head slice width.
     Qwen4DFlash2(const std::string& model_dir, std::vector<::b70::DeviceContext>& devs, int max_fcat_rows,
                  const std::vector<int>& lm_rows, int target_vocab, int target_embd)
-        : dir(model_dir), fcat_rows(max_fcat_rows) {
+        : dir(model_dir), tap_rows_cap(max_fcat_rows) {
         if (devs.empty() || lm_rows.size() != devs.size())
             throw std::invalid_argument("qdf2: device / LM-slice count mismatch");
         if (max_fcat_rows < B) throw std::invalid_argument("qdf2: tap buffer must hold at least one verify block");
@@ -935,9 +936,9 @@ public:
                 d.q.memset(p, 0, n * sizeof(float));
                 return p;
             };
-            b.fcat = zalloc(static_cast<size_t>(fcat_rows) * FCAT);
-            b.hfc = zalloc(static_cast<size_t>(fcat_rows) * E);
-            b.kvc = zalloc(static_cast<size_t>(fcat_rows) * KVS);
+            b.fcat = nullptr;   // tap staging: allocated by allocate_tap_staging() once the caller knows the budget
+            b.hfc = nullptr;
+            b.kvc = nullptr;
             b.x = zalloc(static_cast<size_t>(B) * E);
             b.hh = zalloc(static_cast<size_t>(B) * E);
             b.xc = zalloc(static_cast<size_t>(B) * E);
@@ -971,13 +972,36 @@ public:
         std::vector<uint8_t>().swap(stage);
         std::fprintf(stderr,
                      "[b70_engine] DFlash-2 drafter %s: %zu tensors, %llu params, weights=%s, codebooks=q8_0 (rank 0), "
-                     "taps=[%d,%d,%d,%d,%d]+1, tap rows=%d, VRAM=%.2f GiB over %d rank(s)\n",
+                     "taps=[%d,%d,%d,%d,%d]+1, tap rows cap=%d, VRAM=%.2f GiB over %d rank(s)\n",
                      model_dir.c_str(), cfg.n_tensors, static_cast<unsigned long long>(cfg.n_params),
                      weight_mode == WeightMode::Q4 ? "q4_0_p" : (weight_mode == WeightMode::Q8 ? "q8_0_p" : "bf16"),
                      cfg.target_layer_ids[0], cfg.target_layer_ids[1], cfg.target_layer_ids[2],
-                     cfg.target_layer_ids[3], cfg.target_layer_ids[4], fcat_rows,
+                     cfg.target_layer_ids[3], cfg.target_layer_ids[4], tap_rows_cap,
                      static_cast<double>(vram_bytes) / (1024.0 * 1024.0 * 1024.0), tp);
     }
+
+    // Size the tap staging to hold `rows` prompt rows per rank (<= tap_rows_cap). Called once by the graph after
+    // every trunk/drafter allocation, so the free-VRAM decision is made on the final budget. Holding a whole
+    // prefill chunk lets one chunk be injected into the drafter in one call; a smaller block means the TP pipeline
+    // injects per micro-batch instead (same drafter context, different GEMM batch). Returns the rows allocated.
+    int allocate_tap_staging(int rows, std::vector<::b70::DeviceContext>& devs) {
+        if (rows < B) rows = B;
+        if (rows > tap_rows_cap) rows = tap_rows_cap;
+        for (size_t r = 0; r < rb.size(); ++r) {
+            auto& d = devs[r];
+            auto& b = rb[r];
+            b.fcat = d.alloc_dev<float>(static_cast<size_t>(rows) * FCAT);
+            b.hfc  = d.alloc_dev<float>(static_cast<size_t>(rows) * E);
+            b.kvc  = d.alloc_dev<float>(static_cast<size_t>(rows) * KVS);
+        }
+        for (size_t r = 0; r < rb.size(); ++r) devs[r].q.memset(rb[r].fcat, 0, sizeof(float) * static_cast<size_t>(rows) * FCAT);
+        fcat_rows = rows;
+        std::fprintf(stderr, "[b70_engine] DFlash-2 tap staging: %d rows x (fcat %d + hfc %d + kvc %d) floats/rank\n",
+                     rows, FCAT, E, KVS);
+        return rows;
+    }
+
+    int tap_rows() const noexcept { return fcat_rows; }
 
     Qwen4DFlash2(const Qwen4DFlash2&) = delete;
     Qwen4DFlash2& operator=(const Qwen4DFlash2&) = delete;
@@ -991,13 +1015,22 @@ public:
 
     int max_tap_layer() const noexcept { return cfg.target_layer_ids.back() + 1; }
 
-    // Copy the trunk's [M][E] hidden rows (rk.d_cur after the attention hc-mix of layer target+1) into tap slot j.
-    void capture_rank(int r, sycl::queue& q, const float* d_cur, int M, int j) {
-        if (M <= 0 || M > fcat_rows || j < 0 || j >= NTAP) throw std::out_of_range("qdf2: invalid tap capture");
+    // Copy the trunk's [M][E] hidden rows (rk.d_cur after the attention hc-mix of layer target+1) into tap slot j,
+    // at tap rows [row0, row0 + M). The row offset is for the TP prefill pipeline, whose d_cur scratch holds one
+    // micro-batch at offset 0 while the tap block can span the whole chunk.
+    void capture_rows_rank(int r, sycl::queue& q, const float* d_cur, int row0, int M, int j) {
+        if (M <= 0 || row0 < 0 || row0 + M > fcat_rows || j < 0 || j >= NTAP)
+            throw std::out_of_range("qdf2: invalid tap capture");
         auto& b = rb[static_cast<size_t>(r)];
         const size_t total = static_cast<size_t>(M) * E;
         const size_t nwg = (total + TapCopyK::WG - 1) / TapCopyK::WG;
-        ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(nwg * TapCopyK::WG, TapCopyK::WG), TapCopyK{d_cur, b.fcat, M, j}));
+        ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(nwg * TapCopyK::WG, TapCopyK::WG),
+                                       TapCopyK{d_cur, b.fcat + static_cast<size_t>(row0) * FCAT, M, j}));
+    }
+
+    // Copy the trunk's [M][E] hidden rows (rk.d_cur after the attention hc-mix of layer target+1) into tap slot j.
+    void capture_rank(int r, sycl::queue& q, const float* d_cur, int M, int j) {
+        capture_rows_rank(r, q, d_cur, 0, M, j);
     }
 
     // Context injection for tap rows [row0, row0 + n) at positions pos0 .. pos0 + n - 1:
