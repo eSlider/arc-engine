@@ -49,7 +49,7 @@ public:
     // are assigned by the protocol; 0 is the pinned root. Graphs without support report 0 slots.
     virtual bool supports_checkpoints() const { return false; }
     virtual int checkpoint_slots() const { return 0; }
-    virtual bool checkpoint_save(int /*id*/, int* /*pos*/, size_t* /*bytes*/, int* /*evicted*/) { return false; }
+    virtual bool checkpoint_save(int /*id*/, int* /*pos*/, size_t* /*bytes*/, std::vector<int>* /*evicted*/) { return false; }
     virtual bool checkpoint_restore(int /*id*/, int* /*pos*/, size_t* /*bytes*/) { return false; }
     virtual bool checkpoint_drop(int /*id*/) { return false; }
     virtual void decode_step_mtp(
