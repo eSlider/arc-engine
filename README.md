@@ -43,10 +43,12 @@ Decode columns are medians on a repeating prompt (766 tok) vs natural text (1695
 | `--dflash <qwen4-dflash2> --spec 7` | 869–885 tok/s | **211.8 tok/s** | 113.0 tok/s |
 
 **Defaults:** `--mtp 1` for best lossless speed on natural text; DFlash2 when you
-want peak throughput. DFlash2 now prefills on the same TP pipeline as plain
-decode and is **bit-exact** vs `--mtp 0` (identical greedy TOKENS/TEXT on
-repeating, natural, short, and 64K `--kv q8_0` prompts — see
-`b70-engine/scripts/parity-df2.sh`).
+want peak throughput. DFlash2 prefills on the same TP pipeline as plain decode
+and is **bit-exact** vs `--mtp 0` (identical greedy TOKENS/TEXT on repeating,
+natural, short, and 64K `--kv q8_0` prompts — see
+`b70-engine/scripts/parity-df2.sh`). Prefill also skips drafter tap/inject for
+prompt rows outside the sliding window, and MTP verify runs under
+`VerifyScope` so M>1 verify uses the same M=1 kernel families as serial decode.
 
 ### Long context — DFlash2 (`UD-IQ4_XS`)
 
@@ -91,7 +93,7 @@ Also:
   IQ1/IQ2/IQ3 + IQ4 family.
 - **Tensor parallel** — `--cards 0,1` (or 4) with Level Zero BCS∥CCS pipelining.
 - **Speculative decode** — `--mtp 0..7` (+ adaptive gate) and lossless DFlash2
-  (`--dflash`).
+  (`--dflash`); window-aware prefill taps + `VerifyScope` MTP verify.
 - **Optional serve** — native C++ `--serve` / `--slots` continuous batching.
 
 ```mermaid

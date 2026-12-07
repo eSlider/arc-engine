@@ -495,6 +495,12 @@ public:
     std::vector<int> df2_tap_of_layer;   // per trunk layer: tap slot 0..4 or -1
     bool df2_stats = false;
     float df2_pmin = 0.0f;
+    // First prompt position the DFlash-2 drafter can still attend (prompt_total - WIN + 1). Rows before it
+    // are masked out of the drafter's sliding window, so their tap capture / context inject is unnecessary.
+    // -1 = no hint (behave as before: capture + inject every prefilled row).
+    int df2_ctx_lo = -1;
+    // Let prefill chunks that lie entirely before df2_ctx_lo use the TP pipelined path (no taps needed).
+    bool df2_prefill_pipe = true;
     long long df2_steps = 0, df2_drafted = 0, df2_accepted = 0, df2_emitted = 0;
     long long df2_tot_steps = 0, df2_tot_drafted = 0, df2_tot_accepted = 0, df2_tot_emitted = 0;
     std::array<long long, qdf2::MAX_DRAFT> df2_slot_drafted{};    // per draft slot: times drafted / accepted
@@ -3190,6 +3196,7 @@ private:
         }
         df2_stats = df2_stats || env_flag("B70_DF2_STATS", false);
         df2_adaptive = env_flag("B70_DF2_ADAPTIVE", true);
+        df2_prefill_pipe = env_flag("B70_DF2_PREFILL_PIPE", true);
         lookup.configure(env_int("B70_LOOKUP_N", 4));
         spec_max_attached = spec_max;
         // Wave-8I DDTree: needs DC-GDN (deferred SSM commit + replay), the conv / PLE state rings (1 + spec slabs),
@@ -3446,6 +3453,7 @@ public:
             speed_topk_pending = false;
         }
         df2_acc_ewma = 4.0f;  // Wave-8C: every request starts at full draft depth
+        df2_ctx_lo = -1;      // E9: no prefill-total hint until the next prefill() call
         lookup.clear();       // Wave-8G: the n-gram index follows slot_token_history[0]
         lk_shadow.reset();
         lk_yield = qdf2::kLookupYieldInit;
@@ -3480,6 +3488,11 @@ public:
         size_t s = 0; for (const auto& d : devs) s += d.total_vram_bytes; return s;
     }
     int max_prefill_chunk() const override { return prefill_chunk_cap; }
+    // Engine prefill hint: the drafter only attends the newest qdf2::WIN positions, so rows older than
+    // prompt_total - WIN + 1 never need a tap capture or a drafter-context inject.
+    void notify_prefill_total(int total) override {
+        df2_ctx_lo = (df2 && total > 0) ? std::max(0, total - qdf2::WIN + 1) : -1;
+    }
 
     // DFlash-2 drives the same speculative decode entry point (decode_step_mtp dispatches to decode_step_dflash).
     bool supports_mtp() const override { return mtp_draft > 0 || spec_max > 0; }
@@ -3619,11 +3632,20 @@ public:
 
 private:
     bool prefill_pipeline_available() const {
+        // DFlash-2 taps are captured inside the TP pipeline (#571); E9 still skips tap work for rows
+        // older than the drafter sliding window via df2_tap_needed().
         if (!pipelined_prefill_enabled || q_copy.size() != devs.size()) return false;
 #if defined(B70_HAS_L0_BCS_INTEROP)
         if (!active_prof && bcs_pipe.ready()) return true;
 #endif
         return std::none_of(devs.begin(), devs.end(), [](const DeviceContext& d) { return d.discard_events; });
+    }
+
+    // E9: prompt rows older than the drafter's sliding window are masked out of its attention, so their tap
+    // capture and context inject are dead work. df2_ctx_lo < 0 (or B70_DF2_PREFILL_PIPE=0) keeps capture-everything.
+    bool df2_tap_needed(int pos0, int M) const noexcept {
+        if (!df2_prefill_pipe || df2_ctx_lo < 0) return true;
+        return pos0 + M > df2_ctx_lo;
     }
 
     // DFlash-2 tap staging is sized on the first real forward pass, when every weight, prefill scratch buffer and the
@@ -5744,7 +5766,8 @@ private:
             // hidden state layer `target` produced, and d_cur holds this micro-batch. With a tap block that spans the
             // whole chunk the capture lands at the chunk row of this micro-batch and the context is injected once at
             // the end of forward_chunk; a micro-batch-sized block injects as soon as the last tap layer has filled it.
-            const int tap_j = (df2 && df2->tap_rows() > 0) ? df2_tap_of_layer[static_cast<size_t>(l)] : -1;
+            const int tap_j = (df2 && df2->tap_rows() > 0 && df2_tap_needed(pos0 + off_mb[s], mh))
+                                  ? df2_tap_of_layer[static_cast<size_t>(l)] : -1;
             if (tap_j >= 0) {
                 if (df2_tap_full) {
                     df2->capture_rows_rank(r, q, rk.d_cur, off_mb[s], mh, tap_j);
@@ -6187,7 +6210,7 @@ private:
             attn_norm_done = false;
             attn_xn_p_ready = false;
             // Wave-8B DFlash-2 tap: layer target+1's attention-mix input is the hidden state layer `target` produced.
-            if (df2 && !wide && df2->tap_rows() > 0) {
+            if (df2 && !wide && df2->tap_rows() > 0 && df2_tap_needed(pos0, M)) {
                 const int tj = df2_tap_of_layer[static_cast<size_t>(l)];
                 if (tj >= 0) df2->capture_rank(r, q, rk.d_cur, M, tj);
             }
@@ -6487,7 +6510,8 @@ public:
             }
             // DFlash-2 context: every committed row's taps -> drafter K/V ring at pos0 .. pos0 + M - 1.
             // The TP prefill pipeline already injected its micro-batches at the last tap layer.
-            if (df2 && df2->tap_rows() > 0 && !df2_pipe_taps_injected) df2->inject_rows_rank(r, devs[r].q, pos0, 0, M, prof_for_rank(r));
+            if (df2 && df2->tap_rows() > 0 && !df2_pipe_taps_injected && df2_tap_needed(pos0, M))
+                df2->inject_rows_rank(r, devs[r].q, pos0, 0, M, prof_for_rank(r));
         });
 
         slot_token_history[0].resize(static_cast<size_t>(pos0 + M));
@@ -6840,6 +6864,15 @@ public:
                 }
             };
 
+            int32_t pred_toks[MAX_MTP_DRAFT + 1]{};
+            float best_vals[MAX_MTP_DRAFT + 1]{};
+            float draft_vals[MAX_MTP_DRAFT + 1]{};
+            const bool relax = (delta > 0.0f) && (cur_nd > 0);
+            // E9: run the MTP verify trunk in the same VerifyScope the DFlash-2 path uses, so kernel-family
+            // selection is the M=1 family (bit-identical to serial decode) while the launchers still take the
+            // real M_ver_cur rows. Without it M=3..8 verify fell onto M-selected families and cost ~2.4x M=1.
+            {
+            ::b70::VerifyScope vs;
             if (use_uring_mtp) {
                 run_trunk_layers_rank_impl(0, ver_toks, M_ver_cur, pos0, /*save_snaps=*/(cur_nd > 0),
                                            nullptr, /*ple_already_prefetched=*/true,
@@ -6864,15 +6897,12 @@ public:
                                            /*async_ple_inflight=*/false, []() noexcept {});
             }
 
-            int32_t pred_toks[MAX_MTP_DRAFT + 1]{};
-            float best_vals[MAX_MTP_DRAFT + 1]{};
-            float draft_vals[MAX_MTP_DRAFT + 1]{};
-            const bool relax = (delta > 0.0f) && (cur_nd > 0);
             if (relax) {
                 run_lm_head_argmax_rank(0, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks, /*wide=*/false,
                                         ver_toks + 1, cur_nd, best_vals, draft_vals);
             } else {
                 run_lm_head_argmax_rank(0, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks);
+            }
             }
             ple_ev_valid[0] = 0; // In-order queue synced at argmax -> Layer-0 PLE upload is guaranteed complete!
             if (pr) pr->add_host("mtp_verify", (now_s() - ver_t0) * 1e3);
@@ -7002,20 +7032,24 @@ public:
                 if (has_ple && (!pre_dequant_ple || ple_start_row < M_ver_cur * cfg.ple_n_heads)) {
                     compute_ple_rows_window(pos0, ver_toks, M_ver_cur, local_ple_ptr);
                 }
+                int32_t pred_toks[MAX_MTP_DRAFT + 1]{};
+                float best_vals[MAX_MTP_DRAFT + 1]{};
+                float draft_vals[MAX_MTP_DRAFT + 1]{};
+                const bool relax = (delta > 0.0f) && (cur_nd > 0);
+                {
+                // E9: same VerifyScope as the DFlash-2 verify, so M=3..8 MTP verify uses the M=1 kernel families.
+                ::b70::VerifyScope vs;
                 run_trunk_layers_rank(r, ver_toks, M_ver_cur, pos0, /*save_snaps=*/(cur_nd > 0),
                                       local_ple_ptr, /*ple_already_prefetched=*/false,
                                       /*async_ple_inflight=*/false, nullptr, nullptr, false,
                                       /*ple_row_start=*/ple_start_row);
 
-                int32_t pred_toks[MAX_MTP_DRAFT + 1]{};
-                float best_vals[MAX_MTP_DRAFT + 1]{};
-                float draft_vals[MAX_MTP_DRAFT + 1]{};
-                const bool relax = (delta > 0.0f) && (cur_nd > 0);
                 if (relax) {
                     run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks, /*wide=*/false,
                                             ver_toks + 1, cur_nd, best_vals, draft_vals);
                 } else {
                     run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks);
+                }
                 }
                 if (pr) pr->add_host("mtp_verify", (now_s() - ver_t0) * 1e3);
 
