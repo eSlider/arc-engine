@@ -6,12 +6,16 @@
 // positions. A sequence can therefore be rewound by writing from a position again - no KV copy.
 // What cannot be rewound is the RUNNING state: the GDN recursion and conv history, the PLE conv
 // history, the unfinished QSA block's raw keys and the MTP pending hidden state. A checkpoint is a
-// copy of exactly those, ~80 MiB per rank for Qwen4-35B-A3B.
+// copy of exactly those, ~151 MiB per checkpoint for Qwen4-35B-A3B at TP=2.
 //
 // A checkpoint is valid only while the positional cells below it still hold ITS tokens; the serve
 // loop keeps only checkpoints that are prefixes of the tokens the session holds now (see
 // internal/arcserve/checkpoint.go). This header owns the byte layout, the host buffers and the LRU;
 // the graph owns the device copies.
+//
+// Host RAM is bounded by two caps, whichever binds first: the slot count and a byte budget. The
+// pinned root (id 0) is the one point that is kept even when it alone is over budget: it is the
+// prefix every request shares, so dropping it would turn each new session into a full prefill.
 
 #include <algorithm>
 #include <cstddef>
@@ -58,17 +62,21 @@ struct RunningState {
 };
 
 // CheckpointStore is the small LRU of saved points. id 0 is the root (the end of the system prompt
-// every request shares) and is pinned: the rest rotate by last use.
+// every request shares) and is pinned: the rest rotate by last use, and a put that would exceed
+// either cap evicts the least recently used non-root points first (reporting each id so the serve
+// loop can drop its own record).
 class CheckpointStore {
 public:
     static constexpr int kRootId = 0;
 
-    CheckpointStore(int slots, RunningStateLayout layout)
-        : slots_(std::max(0, slots)), layout_(layout) {}
+    // budget_bytes == 0 disables the byte cap (the slot count still applies).
+    CheckpointStore(int slots, std::size_t budget_bytes, RunningStateLayout layout)
+        : slots_(std::max(0, slots)), budget_(budget_bytes), layout_(layout) {}
 
     int slots() const { return slots_; }
     const RunningStateLayout& layout() const { return layout_; }
     std::size_t layout_bytes() const { return layout_.total(); }
+    std::size_t budget_bytes() const { return budget_; }
     int size() const { return static_cast<int>(entries_.size()); }
     // Allocated host bytes: what the engine holds for the checkpoints right now.
     std::size_t bytes() const {
@@ -77,29 +85,39 @@ public:
         return n;
     }
 
-    // put reserves (or replaces) id and returns its buffer sized to layout_bytes(). When the store is
-    // full it evicts the least recently used non-root entry and reports its id in *evicted (-1 when
-    // nothing was evicted). Null when the store is disabled or only the root is left.
-    RunningState* put(int id, int* evicted = nullptr) {
-        if (evicted) *evicted = -1;
+    // put reserves (or replaces) id and returns its buffer sized to layout_bytes(). Points that no
+    // longer fit the slot count or the byte budget are evicted (LRU non-root first) and their ids
+    // appended to *evicted. The root (id 0) is never evicted and is allowed to exceed the budget;
+    // a non-root point is refused when it cannot fit even after every other non-root point is gone.
+    RunningState* put(int id, std::vector<int>* evicted = nullptr) {
         if (slots_ <= 0 || layout_.total() == 0) return nullptr;
         Entry* e = find_entry(id);
+        const bool is_root = (id == kRootId);
+        const std::size_t total = layout_.total();
         if (e == nullptr) {
-            if (static_cast<int>(entries_.size()) >= slots_) {
+            if (!is_root) {
+                // Make room: count and bytes. Never the root.
+                while (static_cast<int>(entries_.size()) >= slots_ || !fits(total)) {
+                    int victim = lru_victim();
+                    if (victim < 0) return nullptr;   // only the root is left
+                    if (evicted) evicted->push_back(entries_[static_cast<std::size_t>(victim)].id);
+                    entries_.erase(entries_.begin() + victim);
+                }
+            } else if (static_cast<int>(entries_.size()) >= slots_) {
                 int victim = lru_victim();
-                if (victim < 0) return nullptr;
-                if (evicted) *evicted = entries_[static_cast<std::size_t>(victim)].id;
-                e = &entries_[static_cast<std::size_t>(victim)];
-            } else {
-                entries_.push_back(Entry{});
-                e = &entries_.back();
+                if (victim >= 0) {
+                    if (evicted) evicted->push_back(entries_[static_cast<std::size_t>(victim)].id);
+                    entries_.erase(entries_.begin() + victim);
+                }
             }
+            entries_.push_back(Entry{});
+            e = &entries_.back();
             e->id = id;
             e->state.pos = 0;
             e->state.history.clear();
         }
         // resize, not assign: every byte is overwritten by the device copies that follow.
-        e->state.bytes.resize(layout_.total());
+        e->state.bytes.resize(total);
         e->used = ++clock_;
         return &e->state;
     }
@@ -140,6 +158,14 @@ private:
         RunningState state;
     };
 
+    // fits reports whether one more point of need bytes stays inside the budget (0 = no cap).
+    bool fits(std::size_t need) const {
+        if (budget_ == 0) return true;
+        if (bytes() + need <= budget_) return true;
+        // A root already alone over budget is tolerated; anything else must fit.
+        return false;
+    }
+
     Entry* find_entry(int id) {
         for (Entry& e : entries_) {
             if (e.id == id) return &e;
@@ -162,6 +188,7 @@ private:
     }
 
     int slots_ = 0;
+    std::size_t budget_ = 0;
     uint64_t clock_ = 0;
     RunningStateLayout layout_;
     std::vector<Entry> entries_;

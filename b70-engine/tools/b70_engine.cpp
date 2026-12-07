@@ -176,7 +176,7 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
             auto t0 = std::chrono::steady_clock::now();
             int32_t pos = 0;
             size_t bytes = 0;
-            int32_t evicted = -1;
+            std::vector<int> evicted;
             bool ok = false;
             try {
                 ok = eng.checkpoint_save(cid, &pos, &bytes, &evicted);
@@ -187,7 +187,12 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
             auto t1 = std::chrono::steady_clock::now();
             const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
             if (ok) {
-                if (evicted >= 0) std::printf("@@SAVED %d %d %zu %.2f evicted=%d\n", cid, pos, bytes, ms, evicted);
+                std::string ev;
+                for (size_t i = 0; i < evicted.size(); ++i) {
+                    if (i) ev += ",";
+                    ev += std::to_string(evicted[i]);
+                }
+                if (!ev.empty()) std::printf("@@SAVED %d %d %zu %.2f evicted=%s\n", cid, pos, bytes, ms, ev.c_str());
                 else std::printf("@@SAVED %d %d %zu %.2f evicted=-\n", cid, pos, bytes, ms);
             } else {
                 std::printf("@@ERR ckpt_failed\n");
@@ -680,7 +685,8 @@ int main(int argc, char** argv) {
     int wide_bench = 0;
     bool q8_kv = false;
     bool kv_explicit = false;
-    int ckpt_slots = 4;   // #582: --serve running-state checkpoints in host RAM (0 = off)
+    int ckpt_slots = 4;          // #582: --serve running-state checkpoints in host RAM (0 = off)
+    int ckpt_budget_mb = 1536;   // #582: byte budget for those checkpoints (0 = only the slot count)
     // Wave-8E quality/speed mode: --mode/--quality (default lossless, or B70_MODE), --speed-topk, --speed-delta.
     b70::QualityMode quality = b70::QualityMode::Lossless;
     bool mode_explicit = false;
@@ -743,6 +749,14 @@ int main(int argc, char** argv) {
             ckpt_slots = std::atoi(argv[++i]);
             if (ckpt_slots < 0 || ckpt_slots > 16) {
                 std::fprintf(stderr, "ERROR: --ckpt-slots %d: expected 0..16\n", ckpt_slots);
+                return 2;
+            }
+        }
+        else if (a == "--ckpt-budget-mb" && i + 1 < argc) {
+            ckpt_budget_mb = std::atoi(argv[++i]);
+            if (ckpt_budget_mb < 0) {
+                std::fprintf(stderr, "ERROR: --ckpt-budget-mb %d: expected >= 0 (0 = no byte cap)\n",
+                             ckpt_budget_mb);
                 return 2;
             }
         }
@@ -819,6 +833,7 @@ int main(int argc, char** argv) {
                 "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64] [--wide] [--kv f16|q8_0]\n"
                 "                  [--ckpt-slots 0..16]  --serve: Qwen4 running-state checkpoints kept in host RAM\n"
                 "                                        (default 4, 0 off; the KV stays positional and is not copied)\n"
+                "                  [--ckpt-budget-mb N]  --serve: host RAM cap for those checkpoints (default 1536, 0 off)\n"
                 "                  [--mode|--quality lossless|balanced|speed] [--speed-topk <n>] [--speed-delta <nats>]\n"
                 "                    lossless (default, B70_MODE): FP16 KV, exact greedy output (MTP=0 == MTP == DFlash-2)\n"
                 "                    balanced: Q8_0 KV + ESIMD hc_up prefill (near-lossless)\n"
@@ -1096,7 +1111,8 @@ int main(int argc, char** argv) {
 
         b70::UniversalEngine eng(model_path, cards, max_ctx, q8_kv, slots, ple_path, mtp_draft, mtp_adaptive,
                                  dflash_dir, dflash_dir.empty() ? -1 : spec_k,
-                                 quality, speed_topk_cfg, speed_delta_cfg, decode_wire, ckpt_slots);
+                                 quality, speed_topk_cfg, speed_delta_cfg, decode_wire, ckpt_slots,
+                                 ckpt_budget_mb);
         if (serve) {
             eng.set_spec_stats(true);  // per-request DFlash-2 AL / acceptance lines on stderr
             run_serve_loop(eng, tok.get());

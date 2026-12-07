@@ -2384,13 +2384,13 @@ static void test_checkpoint_store_and_layout() {
         assert(L.idx_layer_off(r, L.idx_layers) == L.idx_off(r) + L.idx_tail_bytes());
     }
 
-    b70::CheckpointStore st(3, L);
+    b70::CheckpointStore st(3, 0, L);
     assert(st.layout_bytes() == L.total());
     assert(st.bytes() == 0);
 
-    int evicted = -1;
+    std::vector<int> evicted;
     b70::RunningState* root = st.put(0, &evicted);
-    assert(root != nullptr && evicted == -1);
+    assert(root != nullptr && evicted.empty());
     assert(root->bytes.size() == L.total());
     // Fill every region for both ranks with its own offset pattern, then verify a second checkpoint
     // does not alias it.
@@ -2405,19 +2405,20 @@ static void test_checkpoint_store_and_layout() {
     fill(root, 0x10);
 
     b70::RunningState* a = st.put(1, &evicted);
-    assert(a != nullptr && evicted == -1);
+    assert(a != nullptr && evicted.empty());
     a->pos = 32768;
     a->history.assign(static_cast<std::size_t>(a->pos), 9);
     fill(a, 0x80);
 
     b70::RunningState* b = st.put(2, &evicted);
-    assert(b != nullptr && evicted == -1);
+    assert(b != nullptr && evicted.empty());
     b->pos = 49152;
     fill(b, 0x40);
 
     // Full: a fourth checkpoint evicts the least recently used non-root (id 1), never the root.
     b70::RunningState* c = st.put(3, &evicted);
-    assert(c != nullptr && evicted == 1);
+    assert(c != nullptr && evicted.size() == 1 && evicted[0] == 1);
+    evicted.clear();
     assert(st.peek(1) == nullptr);
     assert(st.peek(0) != nullptr && st.peek(0)->pos == 17627 && st.peek(0)->history.size() == 17627u);
     verify(st.peek(0), 0x10);
@@ -2426,14 +2427,35 @@ static void test_checkpoint_store_and_layout() {
     assert(touched != nullptr);
     assert(st.drop(3));
     assert(!st.drop(3));
-    assert(st.put(4, &evicted) != nullptr && evicted == -1);
+    assert(st.put(4, &evicted) != nullptr && evicted.empty());
     // Replacing an id reuses its buffer and keeps the count.
     int before = st.size();
     b70::RunningState* again = st.put(4, &evicted);
-    assert(again != nullptr && st.size() == before && evicted == -1);
+    assert(again != nullptr && st.size() == before && evicted.empty());
     // Deriving the raw-key tail offset per QSA layer stays inside the rank block.
     assert(L.idx_layer_off(1, 10) + L.idx_layer_bytes == L.last_h_off(1));
-    std::printf("[PASS] checkpoint layout (%zu MiB/ckpt, TP=2) and LRU store (root pinned)\n",
+
+    // Byte budget: a layout of 100 bytes, a budget of 250 -> the root plus one point, evicting the
+    // older non-root even though the slot count has room.
+    b70::RunningStateLayout small;
+    small.tp = 1;
+    small.ple_bytes = 100;
+    b70::CheckpointStore bs(8, 250, small);
+    std::vector<int> bev;
+    assert(bs.put(0, &bev) != nullptr);
+    assert(bs.put(1, &bev) != nullptr && bev.empty());
+    b70::RunningState* s2 = bs.put(2, &bev);   // 300 > 250: evicts 1, then fits
+    assert(s2 != nullptr && bev.size() == 1 && bev[0] == 1);
+    bev.clear();
+    assert(bs.size() == 2 && bs.bytes() == 200);
+    // A root alone over budget is kept; further points are refused, not silently over budget.
+    b70::CheckpointStore tight(8, 50, small);
+    std::vector<int> tev;
+    assert(tight.put(0, &tev) != nullptr);
+    assert(tight.put(1, &tev) == nullptr && tev.empty());
+    assert(tight.size() == 1 && tight.peek(0) != nullptr);
+
+    std::printf("[PASS] checkpoint layout (synthetic Qwen4-shaped %zu MiB/ckpt, TP=2), LRU store (root pinned) and byte budget\n",
                 L.total() / (1024u * 1024u));
 }
 

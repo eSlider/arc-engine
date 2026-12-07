@@ -129,8 +129,10 @@ trips.
 **Running-state checkpoints** (`--ckpt-slots`, default 4; `0` = off) are on
 `main` for Qwen4 `--serve` / `--slots 1`. KV stays positional (not copied);
 each save holds GDN/PLE/indexer/MTP running state — about **151 MiB/ckpt** at
-TP=2 (~604 MiB host for 4 slots; host layout unit-tested). Protocol: `S`/`L`/`U`
-plus `T` for absolute prefill end; `@@READY` reports `ckpt=`.
+TP=2. Host RAM is also capped by `--ckpt-budget-mb` (default **1536**; `0` =
+slot-count only); the pinned root (id 0) is never dropped for budget. Protocol:
+`S`/`L`/`U` plus `T` for absolute prefill end; `@@SAVED` may list multiple
+`evicted=` ids; `@@READY` reports `ckpt=`.
 
 One measured serve path (companion client, greedy match): cold session
 228 083 tokens → compaction to 23 959 — restore **8 ms** vs **64.98 s** cold
@@ -266,7 +268,7 @@ Standard GGUF only (`*.gguf` is gitignored):
 | `ARC_ENGINE_CARDS` | `0` | `0` or `0,1` |
 | `ARC_ENGINE_CTX` | `4096` | context length |
 | `ARC_ENGINE_KV` | `q8_0` | `f16` or `q8_0` |
-| `ARC_ENGINE_EXTRA` | _(empty)_ | extra CLI args before `--serve` (e.g. `--ckpt-slots 4`) |
+| `ARC_ENGINE_EXTRA` | _(empty)_ | extra CLI args before `--serve` (e.g. `--ckpt-slots 4 --ckpt-budget-mb 1536`) |
 
 ## Develop
 

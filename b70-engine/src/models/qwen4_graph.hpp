@@ -592,6 +592,7 @@ public:
     // every pooled/drafter ring stay in place; a checkpoint copies conv/ssm/PLE histories, the QSA raw
     // tail and the MTP pending hidden state. See shared/checkpoint.hpp.
     int ckpt_slots_req = 0;
+    size_t ckpt_budget_bytes = 0;   // 0 = no byte cap; the slot count still applies
     std::unique_ptr<CheckpointStore> ckpts;
     std::vector<int> ckpt_ple_layers;   // layer indices with a PLE conv history
     std::vector<int> ckpt_idx_layers;   // layer indices with a QSA raw-key ring
@@ -1086,9 +1087,11 @@ public:
 
     Qwen4Graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv,
                int req_mtp_draft = -1, int num_slots = 1, const AdaptiveMtpConfig& req_mtp_adaptive = {},
-               const std::string& req_dflash_dir = "", int req_spec_k = -1, int req_ckpt_slots = 0)
+               const std::string& req_dflash_dir = "", int req_spec_k = -1, int req_ckpt_slots = 0,
+               int req_ckpt_budget_mb = 1536)
         : cfg(gguf.cfg), q8_kv(use_q8_kv), tp(static_cast<int>(cards.size())),
           ckpt_slots_req(req_ckpt_slots),
+          ckpt_budget_bytes(req_ckpt_budget_mb > 0 ? static_cast<size_t>(req_ckpt_budget_mb) << 20 : 0),
           prof_on(b70_prof_enabled()),
           prof_prefill("prefill", prof_on),
           prof_decode("decode", prof_on) {
@@ -2117,9 +2120,11 @@ public:
     //   - Pure Lossless Native BF16 (direct 128-shard BF16 PLE + 4-way n_ff MoE + fast 1-pass loader, 1x / 2x / 4x TP)
     Qwen4Graph(const SafetensorsSet& sf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv,
                int req_mtp_draft = -1, int num_slots = 1, const AdaptiveMtpConfig& req_mtp_adaptive = {},
-               const std::string& req_dflash_dir = "", int req_spec_k = -1, int req_ckpt_slots = 0)
+               const std::string& req_dflash_dir = "", int req_spec_k = -1, int req_ckpt_slots = 0,
+               int req_ckpt_budget_mb = 1536)
         : cfg(sf.cfg), q8_kv(use_q8_kv), tp(static_cast<int>(cards.size())),
           ckpt_slots_req(req_ckpt_slots),
+          ckpt_budget_bytes(req_ckpt_budget_mb > 0 ? static_cast<size_t>(req_ckpt_budget_mb) << 20 : 0),
           prof_on(b70_prof_enabled()),
           prof_prefill("prefill", prof_on),
           prof_decode("decode", prof_on) {
@@ -3139,11 +3144,12 @@ private:
         const int tail_rows = (kpool > 1) ? (kpool - 1) : 1;
         L.idx_layer_bytes = static_cast<size_t>(tail_rows) * static_cast<size_t>(idx_dim) * sizeof(float);
         L.last_h_bytes = (mtp_draft > 0) ? static_cast<size_t>(hc_dim) * sizeof(float) : 0;
-        ckpts = std::make_unique<CheckpointStore>(ckpt_slots_req, L);
+        ckpts = std::make_unique<CheckpointStore>(ckpt_slots_req, ckpt_budget_bytes, L);
         std::fprintf(stderr,
-                     "[b70_engine] checkpoints: slots=%d state=%.1f MiB/ckpt (%.1f MiB host when full) "
-                     "conv=%.1f ssm=%.1f ple=%.1f idx=%d layers\n",
-                     ckpt_slots_req, static_cast<double>(L.total()) / 1048576.0,
+                     "[b70_engine] checkpoints: slots=%d budget=%.0f MiB state=%.1f MiB/ckpt "
+                     "(%.1f MiB host when full) conv=%.1f ssm=%.1f ple=%.1f idx=%d layers\n",
+                     ckpt_slots_req, static_cast<double>(ckpt_budget_bytes) / 1048576.0,
+                     static_cast<double>(L.total()) / 1048576.0,
                      static_cast<double>(ckpt_slots_req) * static_cast<double>(L.total()) / 1048576.0,
                      static_cast<double>(L.conv_bytes) * tp / 1048576.0,
                      static_cast<double>(L.ssm_bytes) * tp / 1048576.0,
@@ -3547,7 +3553,7 @@ public:
     }
     int checkpoint_slots() const override { return supports_checkpoints() ? ckpt_slots_req : 0; }
 
-    bool checkpoint_save(int id, int* pos, size_t* bytes, int* evicted) override {
+    bool checkpoint_save(int id, int* pos, size_t* bytes, std::vector<int>* evicted) override {
         if (!supports_checkpoints() || cur_pos <= 0) return false;
         try {
             init_checkpoints();
