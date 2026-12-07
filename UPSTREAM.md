@@ -62,8 +62,9 @@ repository keeps only what the engine needs to build:
    `b70-engine/scripts/parity-df2.sh` is the regression harness.
 6. `b70-engine/src/models/qwen4_graph.hpp` (+ `engine.hpp` /
    `model_graph.hpp`) — skip DFlash-2 tap/inject for prompt rows outside the
-   drafter window (`notify_prefill_total` / `df2_tap_needed`); MTP verify under
-   `VerifyScope` so M>1 verify keeps M=1 kernel families.
+   drafter window (`notify_prefill_total` / `df2_tap_needed`). An earlier
+   MTP-verify `VerifyScope` wrap was **reverted**: on GSQ `IQ3_S` it made
+   MTP1≠MTP2 (token 197) with no speed gain; without it MTP0/MTP1/MTP2 match.
 
 Vendored sources otherwise track the pinned commit; the items above are local
 extensions on top of that snapshot.
