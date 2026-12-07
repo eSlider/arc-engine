@@ -10,29 +10,36 @@
 **Native GGUF inference for Intel Arc B580** (Battlemage / Xe2, `intel_gpu_bmg_g21`).
 One C++/SYCL binary — **no llama.cpp**, no OpenCL/Vulkan shim.
 
-A vendored, AOT-tuned fork of Steve Seguin’s
+Vendored, AOT-tuned fork of Steve Seguin’s
 [`b70_engine`](https://github.com/steveseguin/b70-optimization-lab)
 (upstream targets Arc Pro B70 / G31; this repo defaults to **B580 / G21**).
 
-| 1× B580 (12 GB) | 2× B580 · lossless | 2× B580 · peak | 2× B580 · 128K |
-|-----------------|--------------------|----------------|----------------|
-| Qwen / Gemma / Llama / Phi, or Qwen4 `IQ2_XXS` | **~147 tok/s** (`--mtp 1`) | **~212 tok/s** DFlash2 @ 64K | **~102 tok/s** `IQ3_S` |
+Headline numbers below are **measured medians on 2× Arc B580** (see tables for
+setup). Not marketing peaks.
+
+| You have | Measured |
+|----------|----------|
+| 1× B580 (12 GB) | Single-card GGUF (Qwen / Gemma / Llama / Phi), or Qwen4 `IQ2_XXS` @ **65.5 tok/s** |
+| 2× B580 · `UD-IQ4_XS` | **147.3 tok/s** natural decode with `--mtp 1`; **212.3 tok/s** DFlash2 @ 64K `--kv q8_0` |
+| 2× B580 · GSQ `IQ3_S` | **102.0 tok/s** greedy `--mtp 0` at **128K** / `--kv q8_0` (17.68 GiB) |
 
 ## Why this exists
 
-Consumer Arc B580 cards are cheap Xe2 silicon, but most LLM stacks treat them
-as a second-class OpenCL/Vulkan backend. `arc-engine` compiles kernels
-**ahead-of-time for `intel_gpu_bmg_g21`**, loads standard GGUF (including
-IQ1/IQ2/IQ3), and speaks Level Zero / SYCL / ESIMD / XMX directly.
+Most LLM stacks treat Arc as a second-class OpenCL/Vulkan backend.
+`arc-engine` compiles kernels **ahead-of-time for `intel_gpu_bmg_g21`**,
+loads standard GGUF (including IQ1/IQ2/IQ3), and speaks Level Zero / SYCL /
+ESIMD / XMX directly.
 
-**Purpose:** make a pair of $B580s a serious local Qwen4-35B box — fast
-lossless decode, optional bit-exact speculative peak, and 128K context on
-denser IQ weights — without waiting for llama.cpp’s Arc path to catch up.
+**Purpose:** turn a pair of Arc B580s into a practical local Qwen4-35B box —
+fast speculative decode that stays greedy-equal to `--mtp 0` where claimed,
+bit-exact DFlash2, and 128K context on denser IQ weights — without waiting
+for llama.cpp’s Arc path to catch up.
 
 ## Measured on 2× Arc B580 (2026-12-06 / 12-07)
 
 Unless noted: Qwen4-35B-A3B `UD-IQ4_XS`, TP=2, AOT binary **53 MB**.
-Decode columns are medians on a repeating prompt (766 tok) vs natural text (1695 tok).
+Decode columns are medians on a repeating prompt (766 tok) vs natural text
+(1695 tok).
 
 ### Speculative decode (`UD-IQ4_XS`)
 
@@ -44,10 +51,19 @@ Decode columns are medians on a repeating prompt (766 tok) vs natural text (1695
 | `--mtp 3 --mtp-adaptive` | 878 tok/s | 119.8 tok/s | 84.0 tok/s |
 | `--dflash <qwen4-dflash2> --spec 7` | 869–885 tok/s | **211.8 tok/s** | 113.0 tok/s |
 
-**Pick:** `--mtp 1` for best lossless speed on natural text; DFlash2 for peak
-throughput. DFlash2 prefills on the same TP pipeline as plain decode and is
-**bit-exact** vs `--mtp 0` (identical greedy TOKENS/TEXT on repeating, natural,
-short, and 64K `--kv q8_0` prompts — see `b70-engine/scripts/parity-df2.sh`).
+**Defaults:** `--mtp 1` is the best speed/quality default on natural text for
+this checkpoint. DFlash2 wins on peak / long-context throughput.
+
+**Parity (greedy):**
+
+- **DFlash2** prefills on the same TP pipeline as plain decode and is
+  **bit-exact** vs `--mtp 0` (identical TOKENS/TEXT on repeating, natural,
+  short, and 64K `--kv q8_0` prompts — `b70-engine/scripts/parity-df2.sh`).
+- **MTP** must stay greedy-equal to `--mtp 0`. On GSQ `IQ3_S` (2 cards, ctx
+  4096, `--kv q8_0`, 256 tokens) MTP0/MTP1/MTP2 share one md5 after reverting
+  MTP `VerifyScope` wrapping; that wrap made MTP1≠MTP2 at token 197 and did
+  **not** help speed (134.8 vs 137.0 tok/s, noise). DFlash2 window tap-skip
+  from the same branch stays (TOKENS equal; prefill ~373 tok/s neutral).
 
 ### Long context — DFlash2 (`UD-IQ4_XS`)
 
@@ -62,8 +78,8 @@ short, and 64K `--kv q8_0` prompts — see `b70-engine/scripts/parity-df2.sh`).
 ### Low-bit IQ checkpoints
 
 Native `IQ2_XXS` / `IQ2_XS` / `IQ2_S` / `IQ3_XXS` / `IQ3_S` / `IQ1_S` / `IQ1_M`
-with a fused group GEMV (full subgroup occupancy) and pinned host staging for
-weight upload. Fast IQ4_XS/IQ4_NL kernels are unchanged.
+with a fused group GEMV and pinned host staging for weight upload. Fast
+IQ4_XS/IQ4_NL kernels are unchanged.
 
 Greedy, `--mtp 0`:
 
@@ -90,7 +106,7 @@ Also:
 - **Native Xe2 path** — SYCL + ESIMD + XMX DPAS, AOT for Battlemage G21.
 - **Standard GGUF** — BPE tokenizer in-process; FP16 or Q8_0 KV; IQ1–IQ4 family.
 - **Tensor parallel** — `--cards 0,1` (or 4) with Level Zero BCS∥CCS pipelining.
-- **Speculative decode** — `--mtp 0..7` (+ adaptive gate) and lossless DFlash2.
+- **Speculative decode** — `--mtp 0..7` (+ adaptive gate) and DFlash2 (`--dflash`).
 - **Optional serve** — native C++ `--serve` / `--slots` continuous batching.
 
 ```mermaid
@@ -136,14 +152,14 @@ Installs under `~/.local/share/arc-engine`, fetches a GGUF if missing, runs
 ### Release binary / local build
 
 ```bash
-# Best lossless default on natural text
+# Best default on natural text (UD-IQ4_XS medians above)
 b70_engine \
   --model /path/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --ple   /path/Qwen4-35B-A3B-ngram-IQ4_NL.gguf \
   --cards 0,1 --ctx 4096 --mtp 1 \
   --prompt "Explain what a GPU is in one paragraph."
 
-# Peak throughput (bit-exact vs --mtp 0)
+# Peak / long-context (bit-exact vs --mtp 0)
 b70_engine \
   --model /path/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --ple   /path/Qwen4-35B-A3B-ngram-IQ4_NL.gguf \
@@ -151,7 +167,7 @@ b70_engine \
   --cards 0,1 --ctx 4096 --spec 7 \
   --prompt "Explain what a GPU is in one paragraph."
 
-# 128K on denser IQ3 (2×12 GB)
+# 128K on denser IQ3 (2×12 GB) — table above is --mtp 0
 b70_engine \
   --model /path/Qwen4-*-IQ3_S.gguf \
   --cards 0,1 --ctx 131072 --kv q8_0 --mtp 0 \
