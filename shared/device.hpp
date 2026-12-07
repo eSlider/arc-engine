@@ -417,6 +417,10 @@ struct DeviceContext {
     sycl::queue q;
     size_t total_vram_bytes = 0;
     std::vector<void*> allocs;
+    // Pinned (host USM) staging buffer for weight uploads: the DMA engine can read
+    // it directly, unlike pageable std::vector memory (~1 GB/s on Level Zero).
+    void* upload_stage = nullptr;
+    size_t upload_stage_bytes = 0;
 
     static sycl::property_list make_queue_props(bool prof, bool discard_ev = false) {
         if (prof) {
@@ -452,15 +456,19 @@ struct DeviceContext {
     DeviceContext(DeviceContext&& o) noexcept
         : card_idx(o.card_idx), prof_enabled(o.prof_enabled), discard_events(o.discard_events),
           dev(std::move(o.dev)), ctx(std::move(o.ctx)), q(std::move(o.q)),
-          total_vram_bytes(o.total_vram_bytes), allocs(std::move(o.allocs)) {
+          total_vram_bytes(o.total_vram_bytes), allocs(std::move(o.allocs)),
+          upload_stage(o.upload_stage), upload_stage_bytes(o.upload_stage_bytes) {
         o.allocs.clear();
         o.total_vram_bytes = 0;
+        o.upload_stage = nullptr;
+        o.upload_stage_bytes = 0;
     }
     DeviceContext& operator=(DeviceContext&& o) noexcept {
         if (this != &o) {
-            if (!allocs.empty()) {
+            if (!allocs.empty() || upload_stage) {
                 try { q.wait(); } catch (...) {}
                 for (void* p : allocs) { XeBit4MetaRegistry::instance().erase(p); sycl::free(p, ctx); }
+                if (upload_stage) sycl::free(upload_stage, ctx);
             }
             card_idx = o.card_idx;
             prof_enabled = o.prof_enabled;
@@ -470,16 +478,21 @@ struct DeviceContext {
             q = std::move(o.q);
             total_vram_bytes = o.total_vram_bytes;
             allocs = std::move(o.allocs);
+            upload_stage = o.upload_stage;
+            upload_stage_bytes = o.upload_stage_bytes;
             o.allocs.clear();
             o.total_vram_bytes = 0;
+            o.upload_stage = nullptr;
+            o.upload_stage_bytes = 0;
         }
         return *this;
     }
 
     ~DeviceContext() {
-        if (!allocs.empty()) {
+        if (!allocs.empty() || upload_stage) {
             try { q.wait(); } catch (...) {}
             for (void* p : allocs) { XeBit4MetaRegistry::instance().erase(p); sycl::free(p, ctx); }
+            if (upload_stage) sycl::free(upload_stage, ctx);
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
     }
@@ -518,15 +531,35 @@ struct DeviceContext {
         return p;
     }
 
+    // Lazily grow the pinned host staging buffer (host USM, freed with sycl::free).
+    uint8_t* pinned_upload_stage(size_t want) {
+        if (upload_stage_bytes >= want) return static_cast<uint8_t*>(upload_stage);
+        if (upload_stage) {
+            try { q.wait(); } catch (...) {}
+            sycl::free(upload_stage, ctx);
+            upload_stage = nullptr;
+            upload_stage_bytes = 0;
+        }
+        void* p = sycl::malloc_host(want, ctx);
+        if (!p) return nullptr;
+        upload_stage = p;
+        upload_stage_bytes = want;
+        return static_cast<uint8_t*>(p);
+    }
+
     void upload_bytes_staged(uint8_t* dst, const uint8_t* src, size_t nbytes,
                              std::vector<uint8_t>& stage, const MappedFile* mf = nullptr) {
         if (stage.empty()) stage.resize(std::min(nbytes, size_t{16} << 20));
-        const size_t chunk_max = stage.size();
+        const size_t chunk_max = std::min<size_t>(std::max<size_t>(stage.size(), size_t{32} << 20), nbytes);
+        uint8_t* pinned = pinned_upload_stage(chunk_max);
         size_t off = 0;
         while (off < nbytes) {
             size_t n = std::min(chunk_max, nbytes - off);
-            std::memcpy(stage.data(), src + off, n);
-            q.memcpy(dst + off, stage.data(), n);
+            // Pinned staging lets the Level Zero DMA read host memory at full PCIe
+            // bandwidth; pageable memory falls back to the runtime's slow bounce path.
+            uint8_t* buf = pinned ? pinned : stage.data();
+            std::memcpy(buf, src + off, n);
+            q.memcpy(dst + off, buf, n);
             q.wait();
             if (mf) mf->release_pages(src + off, n);
             off += n;

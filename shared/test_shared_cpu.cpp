@@ -349,7 +349,75 @@ static void test_iq_types_dequant_and_dot() {
     dot_check(std::integral_constant<uint32_t, b70::GGML_IQ3_S>{});
     dot_check(std::integral_constant<uint32_t, b70::GGML_IQ1_S>{});
     dot_check(std::integral_constant<uint32_t, b70::GGML_IQ1_M>{});
-    std::printf("[PASS] IQ1/IQ2/IQ3 geometry, hand-computed blocks, reference dequant parity & block dot\n");
+
+    // 8-value-group decoder (fast GEMV/MoE path): each group must equal the
+    // matching slice of the full dequant, and the 16-lane group split of a whole
+    // row must equal iq_dot_block exactly (up to fp32 reduction order).
+    auto group_check = [&](auto tag) {
+        constexpr uint32_t T = decltype(tag)::value;
+        const size_t bytes = b70::ggml_block_bytes(T);
+        std::uniform_real_distribution<float> xdist(-2.0f, 2.0f);
+        for (int trial = 0; trial < 8; ++trial) {
+            std::vector<uint8_t> blk(bytes);
+            for (auto& b : blk) b = static_cast<uint8_t>(byte(rng));
+            if (T != b70::GGML_IQ1_M) { blk[0] = 0x00; blk[1] = 0x3C; }
+            else { std::fill(blk.begin() + 48, blk.begin() + 56, uint8_t{0}); blk[53] = 0xC0; blk[55] = 0x30; }
+            std::vector<float> row(256), xs(256);
+            b70::dequant_row(T, blk.data(), row.data(), 256);
+            for (int i = 0; i < 256; ++i) xs[i] = xdist(rng);
+            for (int gq = 0; gq < 32; ++gq) {
+                float want = 0.0f;
+                for (int j = 0; j < 8; ++j) want += row[gq * 8 + j] * xs[gq * 8 + j];
+                const float got = b70::iq_dot_group<T>(blk.data(), gq, xs.data() + gq * 8);
+                assert(std::fabs(got - want) <= 1e-4f * (1.0f + std::fabs(want)));
+            }
+            // 16-lane decomposition of one block: lane l owns groups l, l+16.
+            float lanes[16] = {};
+            for (int l = 0; l < 16; ++l) {
+                for (int g = l; g < 32; g += 16) {
+                    lanes[l] += b70::iq_dot_group<T>(blk.data(), g, xs.data() + g * 8);
+                }
+            }
+            float split = 0.0f;
+            for (int l = 0; l < 16; ++l) split += lanes[l];
+            float want_all = 0.0f;
+            for (int i = 0; i < 256; ++i) want_all += row[i] * xs[i];
+            assert(std::fabs(split - want_all) <= 1e-4f * (1.0f + std::fabs(want_all)));
+        }
+        // Multi-block row: iq_dot_row_sg over K = 512 must match 2 block dots.
+        {
+            std::vector<uint8_t> rowb(2 * bytes);
+            for (auto& b : rowb) b = static_cast<uint8_t>(byte(rng));
+            if (T != b70::GGML_IQ1_M) { rowb[0] = 0x00; rowb[1] = 0x3C; rowb[bytes] = 0x00; rowb[bytes + 1] = 0x3C; }
+            else {
+                for (size_t base : {size_t{0}, bytes}) {
+                    std::fill(rowb.begin() + base + 48, rowb.begin() + base + 56, uint8_t{0});
+                    rowb[base + 53] = 0xC0; rowb[base + 55] = 0x30;
+                }
+            }
+            std::vector<float> xs(512);
+            for (int i = 0; i < 512; ++i) xs[i] = xdist(rng);
+            float lanes[16] = {};
+            for (int l = 0; l < 16; ++l) lanes[l] = b70::iq_dot_row_sg<T, 16>(l, rowb.data(), xs.data(), 512);
+            float split = 0.0f;
+            for (int l = 0; l < 16; ++l) split += lanes[l];
+            float want = 0.0f;
+            for (int b = 0; b < 2; ++b) {
+                std::vector<float> dq(256);
+                b70::dequant_row(T, rowb.data() + b * bytes, dq.data(), 256);
+                for (int i = 0; i < 256; ++i) want += dq[i] * xs[b * 256 + i];
+            }
+            assert(std::fabs(split - want) <= 1e-4f * (1.0f + std::fabs(want)));
+        }
+    };
+    group_check(std::integral_constant<uint32_t, b70::GGML_IQ2_XXS>{});
+    group_check(std::integral_constant<uint32_t, b70::GGML_IQ2_XS>{});
+    group_check(std::integral_constant<uint32_t, b70::GGML_IQ2_S>{});
+    group_check(std::integral_constant<uint32_t, b70::GGML_IQ3_XXS>{});
+    group_check(std::integral_constant<uint32_t, b70::GGML_IQ3_S>{});
+    group_check(std::integral_constant<uint32_t, b70::GGML_IQ1_S>{});
+    group_check(std::integral_constant<uint32_t, b70::GGML_IQ1_M>{});
+    std::printf("[PASS] IQ1/IQ2/IQ3 geometry, hand-computed blocks, reference dequant parity, block dot & 8-group dot\n");
 }
 
 static void test_tp_reduction_and_alignment() {
