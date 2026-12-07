@@ -314,6 +314,7 @@ Build, layout, CI, semver releases, upstream patches:
 - Work mirror: [`vado/arc-engine`](https://git.produktor.io/vado/arc-engine)
 - DG2 / A770M llama.cpp path: [docs/llama-sycl-dg2.md](docs/llama-sycl-dg2.md)
 - Why Vulkan IQ prefill is slow (MMQ gates): [docs/llama-vulkan-iq-prefill.md](docs/llama-vulkan-iq-prefill.md)
+- Native DG2 engine port status (not usable yet): [docs/dg2-engine-port-notes.md](docs/dg2-engine-port-notes.md)
 
 ## License
 
