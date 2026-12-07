@@ -118,9 +118,17 @@ roughly **45–49 s** cold prefill on `GSQ IQ3_S` (371–401 tok/s) or **~20 s**
 `UD-IQ4_XS` (~870 tok/s), before any decode. `--serve` currently has one engine
 slot, so requests serialize; tool turns add round trips.
 
-Prefix-reuse / running-state checkpoints are **not in this tree’s `main` yet**
-(tracked separately). Plan with cold-prefill + natural-text decode until that
-lands — do not assume warm-prefix wall times from this README.
+**Running-state checkpoints** (`--ckpt-slots`, default 4; `0` = off) are on
+`main` for Qwen4 `--serve` / `--slots 1`. KV stays positional (not copied);
+each save holds GDN/PLE/indexer/MTP running state — about **151 MiB/ckpt** at
+TP=2 (~604 MiB host for 4 slots; host layout unit-tested). Protocol: `S`/`L`/`U`
+plus `T` for absolute prefill end; `@@READY` reports `ckpt=`.
+
+One measured serve path (companion client, greedy match): cold session
+228 083 tokens → compaction to 23 959 — restore **8 ms** vs **64.98 s** cold
+prefill (~10×) and vs **689.28 s** for the full uncompacted session. Checkpoints
+are in-process only (restart clears them). Do not treat that 8 ms as a general
+warm-prefix number for every client.
 
 ### Low-bit IQ — support / VRAM
 
@@ -145,7 +153,8 @@ ctx ≤ 1K; `--kv` only `f16` / `q8_0` (unknown → `rc=2`).
 - **Standard GGUF** — BPE tokenizer in-process; FP16 or Q8_0 KV; IQ1–IQ4 family.
 - **Tensor parallel** — `--cards 0,1` (or 4) with Level Zero BCS∥CCS pipelining.
 - **Speculative decode** — `--mtp 0..7` (+ adaptive gate) and DFlash2 (`--dflash`).
-- **Optional serve** — native C++ `--serve` / `--slots` continuous batching.
+- **Optional serve** — native C++ `--serve` / `--slots`; Qwen4 running-state
+  checkpoints via `--ckpt-slots` (see Agent section).
 
 ```mermaid
 graph LR
@@ -244,7 +253,7 @@ Standard GGUF only (`*.gguf` is gitignored):
 | `ARC_ENGINE_CARDS` | `0` | `0` or `0,1` |
 | `ARC_ENGINE_CTX` | `4096` | context length |
 | `ARC_ENGINE_KV` | `q8_0` | `f16` or `q8_0` |
-| `ARC_ENGINE_EXTRA` | _(empty)_ | extra CLI args before `--serve` |
+| `ARC_ENGINE_EXTRA` | _(empty)_ | extra CLI args before `--serve` (e.g. `--ckpt-slots 4`) |
 
 ## Develop
 
