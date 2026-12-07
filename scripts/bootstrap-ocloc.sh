@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
-# bootstrap-ocloc.sh — fetch the pinned Intel ocloc package into .ocloc/.
+# bootstrap-ocloc.sh — fetch the pinned Intel ocloc + IGC into .ocloc/.
 #
 # oneAPI 2026.2 does not ship ocloc, but icpx needs it for AOT compilation
-# (the default intel_gpu_bmg_g21 target). This script downloads the exact
-# Ubuntu package used by E0, verifies its SHA-256, unpacks it under .ocloc/
-# and prints export lines. Nothing is installed system-wide.
+# (the default intel_gpu_bmg_g21 target). ocloc dlopens the IGC library
+# (libigc.so.2) while lowering SPIR-V to device code, and a clean Ubuntu 26.04
+# runner has neither library installed system-wide. Both pinned .debs are
+# therefore unpacked under .ocloc/ and exported through PATH/LD_LIBRARY_PATH.
+# Nothing is installed system-wide.
+#
+# Requirements: Ubuntu 26.04 / glibc >= 2.43 (the pinned libigc2 is built
+# against it). Older hosts can still do local dev builds with
+# scripts/build.sh --spirv, which needs no ocloc/IGC.
 #
 # Usage:
 #   eval "$(scripts/bootstrap-ocloc.sh)"
@@ -20,6 +26,13 @@ OCLOC_DEV_DEB="intel-ocloc-dev_${OCLOC_VERSION}_amd64.deb"
 OCLOC_DEB_SHA256="c4055dff5c2c7e76ce91f0f252441c22c59eabc07b5e4de73929c0e9e69edcef"
 OCLOC_DEV_DEB_SHA256="e671fcc21e9eeb03ce2f26f16d0e249735566cd5fdc5d203ad9093831ace5b4e"
 
+# IGC is dlopen()ed by libocloc.so at AOT time; without it ocloc dies with
+# "Loading of IGC library has failed! Filename: libigc.so.2".
+IGC_VERSION="2.28.4-4"
+IGC_BASE_URL="https://archive.ubuntu.com/ubuntu/pool/universe/i/intel-graphics-compiler2"
+IGC_DEB="libigc2_${IGC_VERSION}_amd64.deb"
+IGC_DEB_SHA256="b7626c939d27434b3e107ad5b7d883c6115efe8cc59d6435b09ed09ce737e7c2"
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST="${OCLOC_DIR:-$ROOT/.ocloc}"
 BIN="$DEST/bin/ocloc"
@@ -32,13 +45,18 @@ env_lines() {
   printf 'export LD_LIBRARY_PATH="%s:%s"\n' "$LIBDIR" "${LD_LIBRARY_PATH:-}"
 }
 
+# A usable tree has the pinned ocloc *and* the IGC libraries it dlopens.
+# A stale tree with only libocloc.so (pre-libigc2 bootstraps) is repaired below.
+usable() {
+  [ -x "$BIN" ] && [ -f "$LIBDIR/libocloc.so" ] && [ -f "$LIBDIR/libigc.so.2" ]
+}
+
 if [ "${1:-}" = "--check" ]; then
-  [ -x "$BIN" ] && [ -f "$LIBDIR/libocloc.so" ] && \
-    LD_LIBRARY_PATH="$LIBDIR" "$BIN" >/dev/null 2>&1
+  usable && LD_LIBRARY_PATH="$LIBDIR" "$BIN" >/dev/null 2>&1
   exit
 fi
 
-if [ -x "$BIN" ] && [ -f "$LIBDIR/libocloc.so" ]; then
+if usable; then
   log "already bootstrapped at $DEST"
   env_lines
   exit 0
@@ -51,13 +69,13 @@ command -v dpkg-deb >/dev/null 2>&1 || { log "dpkg-deb is required" >&2; exit 1;
 mkdir -p "$DEST/pkg" "$DEST/root" "$DEST/bin"
 
 fetch() {
-  local name="$1" sha="$2" file="$DEST/pkg/$1"
+  local url="$1" name="$2" sha="$3" file="$DEST/pkg/$2"
   if [ -f "$file" ] && echo "$sha  $file" | sha256sum -c --status; then
     log "$name already present"
     return 0
   fi
-  log "downloading $OCLOC_BASE_URL/$name"
-  curl -fL --retry 3 --connect-timeout 20 -o "$file.tmp" "$OCLOC_BASE_URL/$name"
+  log "downloading $url/$name"
+  curl -fL --retry 3 --connect-timeout 20 -o "$file.tmp" "$url/$name"
   echo "$sha  $file.tmp" | sha256sum -c --status || {
     log "SHA-256 mismatch for $name (expected $sha)" >&2
     rm -f "$file.tmp"
@@ -66,13 +84,15 @@ fetch() {
   mv "$file.tmp" "$file"
 }
 
-fetch "$OCLOC_DEB" "$OCLOC_DEB_SHA256"
-fetch "$OCLOC_DEV_DEB" "$OCLOC_DEV_DEB_SHA256"
+fetch "$OCLOC_BASE_URL" "$OCLOC_DEB" "$OCLOC_DEB_SHA256"
+fetch "$OCLOC_BASE_URL" "$OCLOC_DEV_DEB" "$OCLOC_DEV_DEB_SHA256"
+fetch "$IGC_BASE_URL" "$IGC_DEB" "$IGC_DEB_SHA256"
 
 rm -rf "$DEST/root"
 mkdir -p "$DEST/root"
 dpkg-deb -x "$DEST/pkg/$OCLOC_DEB" "$DEST/root"
 dpkg-deb -x "$DEST/pkg/$OCLOC_DEV_DEB" "$DEST/root"
+dpkg-deb -x "$DEST/pkg/$IGC_DEB" "$DEST/root"
 
 OCLOC_REAL="$(find "$DEST/root/usr/bin" -maxdepth 1 -name 'ocloc-*' -type f | head -n 1)"
 [ -n "$OCLOC_REAL" ] || { log "ocloc binary missing from package" >&2; exit 1; }
@@ -80,8 +100,8 @@ ln -sfn "$OCLOC_REAL" "$BIN"
 chmod +x "$OCLOC_REAL"
 
 if ! LD_LIBRARY_PATH="$LIBDIR" "$BIN" >/dev/null 2>&1; then
-  log "ocloc does not run; check $LIBDIR/libocloc.so" >&2
+  log "ocloc does not run; check $LIBDIR/libocloc.so and $LIBDIR/libigc.so.2" >&2
   exit 1
 fi
-log "installed $(basename "$OCLOC_REAL") into $DEST"
+log "installed $(basename "$OCLOC_REAL") + $(basename "$IGC_DEB") into $DEST"
 env_lines

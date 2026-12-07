@@ -23,6 +23,9 @@ done
 
 [ -x "$BIN" ] || { echo "package: missing executable $BIN" >&2; exit 2; }
 
+# Release tarballs must be AOT G21 — never ship a SPIR-V/JIT fallback build.
+"$ROOT/scripts/verify-aot.sh" "$BIN"
+
 VER_NUM="${VERSION#v}"
 NAME="arc-engine-${VER_NUM}-linux-x86_64"
 STAGE="$ROOT/dist/$NAME"

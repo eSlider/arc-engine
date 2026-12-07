@@ -4,11 +4,11 @@
 # scripts/package-release.sh and staged into docker/rootfs/ by CI
 # (or locally: scripts/docker-stage.sh).
 #
-# Base matches GitHub Actions ubuntu-latest (24.04 / glibc 2.39). Bookworm's
-# glibc 2.36 cannot load the CI-built binary (needs GLIBC_2.38 + GLIBCXX_3.4.32).
+# Base matches the AOT release runner (Ubuntu 26.04 / glibc 2.43). The pinned
+# libigc2 used for AOT needs glibc >= 2.43; 24.04 cannot load those binaries.
 # Alpine/musl cannot load oneAPI SYCL .so files either.
 
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 
 RUN apt-get update \
   && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
