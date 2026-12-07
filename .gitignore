@@ -3,6 +3,9 @@ build/
 obj/
 dist/
 
+# staged tree for Dockerfile COPY (created by scripts/docker-stage.sh)
+docker/rootfs/opt/
+
 # ocloc bootstrap (downloaded .deb + unpacked tree)
 .ocloc/
 

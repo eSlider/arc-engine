@@ -1,0 +1,12 @@
+.git
+.gitea
+.ocloc
+build
+obj
+dist
+models
+*.gguf
+*.safetensors
+agent-transcripts
+docker/rootfs/opt
+!docker/rootfs/.gitkeep

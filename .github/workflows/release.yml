@@ -1,5 +1,4 @@
-# Semver release: bump from conventional commits, deterministic changelog,
-# linux-x86_64 binary (oneAPI AOT G21, SPIR-V fallback), GitHub Release assets.
+# Semver release: deterministic changelog, linux-x86_64 tarball, GHCR image.
 name: Release
 
 on:
@@ -14,10 +13,15 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 concurrency:
   group: release-main
   cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: eslider/arc-engine
 
 jobs:
   decide:
@@ -78,7 +82,6 @@ jobs:
           echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
             | sudo tee /etc/apt/sources.list.d/oneAPI.list
           sudo apt-get update
-          # Compiler package name tracks the Intel channel; install the metapackage.
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
             intel-oneapi-compiler-dpcpp-cpp \
             intel-oneapi-compiler-dpcpp-cpp-runtime \
@@ -113,9 +116,11 @@ jobs:
           # shellcheck disable=SC1091
           source /opt/intel/oneapi/setvars.sh
           set -u
-          chmod +x scripts/package-release.sh
+          chmod +x scripts/package-release.sh scripts/docker-stage.sh
           scripts/package-release.sh "${{ needs.decide.outputs.version }}"
-          ls -lh dist/
+          tgz=$(ls dist/arc-engine-*-linux-x86_64.tar.gz | head -n1)
+          scripts/docker-stage.sh "$tgz"
+          ls -lh dist/ docker/rootfs/opt/arc-engine/bin/
 
       - uses: actions/upload-artifact@v4
         with:
@@ -126,7 +131,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: tag + GitHub Release
+    name: tag + GitHub Release + GHCR
     needs: [decide, build]
     if: needs.decide.outputs.skip != 'true'
     runs-on: ubuntu-latest
@@ -141,14 +146,23 @@ jobs:
           name: arc-engine-linux-x86_64
           path: dist
 
-      - name: Notes + tag + release
+      - name: Notes + tag + GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.decide.outputs.version }}
         run: |
           set -euo pipefail
-          chmod +x scripts/changelog.sh
+          chmod +x scripts/changelog.sh scripts/docker-stage.sh docker/entrypoint.sh
           scripts/changelog.sh --version "$VERSION" > /tmp/notes.md
+          {
+            echo
+            echo "## Container"
+            echo
+            echo '```bash'
+            echo "docker pull ghcr.io/eslider/arc-engine:${VERSION}"
+            echo "docker run --rm -it --device /dev/dri -v \"\$PWD/models:/models\" ghcr.io/eslider/arc-engine:${VERSION}"
+            echo '```'
+          } >> /tmp/notes.md
           cat /tmp/notes.md
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -160,3 +174,33 @@ jobs:
             --title "$VERSION" \
             --notes-file /tmp/notes.md \
             "$asset" "$sum"
+
+      - name: Stage image rootfs
+        run: |
+          set -euo pipefail
+          chmod +x scripts/docker-stage.sh
+          tgz=$(ls dist/arc-engine-*-linux-x86_64.tar.gz | head -n1)
+          scripts/docker-stage.sh "$tgz"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        env:
+          VERSION: ${{ needs.decide.outputs.version }}
+        run: |
+          set -euo pipefail
+          ver_num="${VERSION#v}"
+          img="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
+          docker build \
+            -t "${img}:${VERSION}" \
+            -t "${img}:${ver_num}" \
+            -t "${img}:latest" \
+            .
+          docker push "${img}:${VERSION}"
+          docker push "${img}:${ver_num}"
+          docker push "${img}:latest"

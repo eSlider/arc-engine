@@ -28,16 +28,18 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Shell syntax
-        run: bash -n scripts/*.sh b70-engine/scripts/*.sh
+        run: bash -n scripts/*.sh b70-engine/scripts/*.sh docker/entrypoint.sh
 
       - name: Vendored tree and provenance
         run: |
           set -eu
           for f in \
-            README.md UPSTREAM.md UNLICENSE .gitignore \
+            README.md CONTRIBUTING.md UPSTREAM.md UNLICENSE .gitignore \
+            Dockerfile docker-compose.yml docker/entrypoint.sh \
             scripts/build.sh scripts/bootstrap-ocloc.sh \
             scripts/changelog.sh scripts/next-version.sh \
             scripts/package-release.sh scripts/install-run.sh \
+            scripts/docker-stage.sh \
             b70-engine/tools/b70_engine.cpp b70-engine/src/engine.hpp \
             b70-engine/src/models/qwen4_graph.hpp \
             shared/gguf.hpp shared/device.hpp shared/tokenizer.hpp \
@@ -50,7 +52,9 @@ jobs:
           grep -q 'f401114fdf09447c74338951a444f638d3df02fd' UPSTREAM.md
           grep -qi 'unlicense' UNLICENSE
           grep -qi 'intel arc b580' README.md
-          grep -q 'install-run.sh' README.md
+          grep -q 'ghcr.io/eslider/arc-engine' README.md
+          grep -q 'release.yml' CONTRIBUTING.md
+          ! grep -q '## CI / CD' README.md
           echo "vendored tree and provenance OK"
 
       - name: Changelog determinism

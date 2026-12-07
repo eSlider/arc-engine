@@ -1,0 +1,30 @@
+# Consumer stack — Arc GPU via /dev/dri, weights in ./models
+#
+#   docker compose up
+#
+# First start downloads a small default GGUF into ./models if empty.
+# Override with ARC_ENGINE_MODEL=/models/your.gguf or drop a .gguf into ./models.
+
+services:
+  arc-engine:
+    image: ghcr.io/eslider/arc-engine:latest
+    # build:  # local rebuild from a staged release tree
+    #   context: .
+    #   dockerfile: Dockerfile
+    devices:
+      - /dev/dri
+    group_add:
+      - video
+      - render
+    volumes:
+      - ./models:/models
+    environment:
+      ARC_ENGINE_CARDS: ${ARC_ENGINE_CARDS:-0}
+      ARC_ENGINE_CTX: ${ARC_ENGINE_CTX:-4096}
+      ARC_ENGINE_KV: ${ARC_ENGINE_KV:-q8_0}
+      # Uncomment / set as needed:
+      # ARC_ENGINE_MODEL: /models/your.gguf
+      # ARC_ENGINE_MODEL_URL: https://...
+      # ARC_ENGINE_EXTRA: --mtp 1
+    ipc: host
+    restart: unless-stopped
