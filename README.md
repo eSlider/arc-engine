@@ -47,7 +47,7 @@ for long context — without waiting for llama.cpp’s Arc path to catch up.
 
 ## Measured on 2× Arc B580 (2026-12-06 / 12-07)
 
-Unless noted: Qwen4-35B-A3B, TP=2, AOT binary **~58 MiB** (`ghcr.io/eslider/arc-engine:v0.5.0`
+Unless noted: Qwen4-35B-A3B, TP=2, AOT binary **55.2 MiB** (`ghcr.io/eslider/arc-engine:v0.5.0`
 embeds `intel_gpu_bmg_g21`, marker count 17).
 
 **Methodology:** an earlier round used a repeating 766-token prompt.
@@ -132,8 +132,9 @@ tok/s at 11.5K/30K is met; at 185K the leftover is attention, not MoE.
 One long-prompt run (not a median): `GSQ IQ3_S`, ctx 262144, `q8_0`, DFlash2
 `--spec 7`, 16.8K-token prompt → **157.6 tok/s** decode at **100%** acceptance on
 that prompt — treat as prompt-specific upper bound (its prefill figure predates
-the E14 grouped MoE prefill). Natural/agent decode at 64K/128K is **not
-systematically measured**.
+the E14 grouped MoE prefill). Free-form agent decode is measured around ~18K
+(50–75 tok/s above); systematic natural/agent decode with a filled 64K/128K/262K
+prompt is still **not measured**.
 
 ### Agent / OpenCode expectations
 
@@ -166,10 +167,11 @@ to that expert). IQ4_XS/IQ4_NL unchanged.
 
 | Checkpoint | Cards | ctx / KV | VRAM | Natural-text decode |
 |------------|------:|----------|-----:|---------------------|
-| GSQ-RCO `IQ3_S` | 2 | 4K / q8_0 | 16.12 GiB | `not measured` (84.5 Go / DFlash2 above) |
-| GSQ-RCO `IQ3_S` | 2 | 32K / q8_0 | 16.47 GiB | `not measured` |
-| GSQ-RCO `IQ3_S` | 2 | 128K / q8_0 | 17.68 GiB | `not measured` |
-| GSQ-RCO `IQ3_S` | 2 | 262K / q8_0 | 20.01 GiB | `not measured` |
+| GSQ-RCO `IQ3_S` | 2 | 4K / q8_0 | 16.12 GiB | DFlash2 Go / prose **84.5 / 101.9** (above) |
+| GSQ-RCO `IQ3_S` | 2 | ~18K / q8_0 | — | DFlash2 free-form agent **50–75** (above) |
+| GSQ-RCO `IQ3_S` | 2 | 32K / q8_0 | 16.47 GiB | filled-prompt natural: `not measured` |
+| GSQ-RCO `IQ3_S` | 2 | 128K / q8_0 | 17.68 GiB | filled-prompt natural: `not measured` |
+| GSQ-RCO `IQ3_S` | 2 | 262K / q8_0 | 20.01 GiB | filled-prompt natural: `not measured` |
 | Unsloth `UD-IQ2_XXS` | 1 | 1K / q8_0 | 11.1 GiB | `not measured` |
 
 Also: see the E14 prefill medians above. The grouped MoE path keeps the scalar
@@ -186,7 +188,7 @@ ctx ≤ 1K; `--kv` only `f16` / `q8_0` (unknown → `rc=2`).
 - **Tensor parallel** — `--cards 0,1` (or 4) with Level Zero BCS∥CCS pipelining.
 - **Speculative decode** — `--mtp 0..7` (+ adaptive gate) and DFlash2 (`--dflash`).
 - **Optional serve** — native C++ `--serve` / `--slots`; Qwen4 running-state
-  checkpoints via `--ckpt-slots` (see Agent section).
+  checkpoints via `--ckpt-slots` / `--ckpt-budget-mb` (see Agent section).
 
 ```mermaid
 graph LR
