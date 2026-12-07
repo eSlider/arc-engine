@@ -50,7 +50,7 @@ build/b70_engine \
 | `scripts/next-version.sh` | Semver bump from conventional commits |
 | `scripts/package-release.sh` | linux-x86_64 tarball + `.sha256` |
 | `docker/` | Image entrypoint + rootfs helpers |
-| `Dockerfile` | Runtime image (`ubuntu:24.04` + release binary) |
+| `Dockerfile` | Runtime image (`ubuntu:26.04` + release binary) |
 | `docker-compose.yml` | Consumer compose stack |
 | [UPSTREAM.md](UPSTREAM.md) | Upstream SHA, local patches, re-vendor recipe |
 
@@ -110,9 +110,9 @@ docker build -t arc-engine:dev .
 ```
 
 Why not Alpine? Bundled oneAPI / SYCL `.so` are **glibc**. The image uses
-`ubuntu:24.04` (same glibc generation as Actions `ubuntu-latest`) and copies
-only the release binary + non-system libs
-(near-empty runtime, not a full oneAPI toolkit).
+`ubuntu:26.04` (glibc ≥ 2.43, same generation as the AOT release runner) and
+copies only the release binary + non-system libs (near-empty runtime, not a
+full oneAPI toolkit).
 
 ## Models
 

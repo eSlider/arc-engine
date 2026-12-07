@@ -74,7 +74,8 @@ jobs:
     name: linux-x86_64 binary
     needs: decide
     if: needs.decide.outputs.skip != 'true'
-    runs-on: ubuntu-latest
+    # Pin 26.04: pinned libigc2 for AOT needs glibc >= 2.43.
+    runs-on: ubuntu-26.04
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
@@ -141,7 +142,7 @@ jobs:
     name: tag + GitHub Release + GHCR
     needs: [decide, build]
     if: needs.decide.outputs.skip != 'true' && needs.decide.outputs.dry_run != 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v4
         with:
