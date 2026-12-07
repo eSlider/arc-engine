@@ -1,4 +1,6 @@
-# Semver release: deterministic changelog, linux-x86_64 tarball, GHCR image.
+# Semver release: deterministic changelog, AOT G21 linux-x86_64 tarball, GHCR image.
+# Releases are AOT-only: there is no SPIR-V/JIT fallback, and a build that is not
+# AOT intel_gpu_bmg_g21 fails the job instead of publishing.
 name: Release
 
 on:
@@ -8,6 +10,10 @@ on:
     inputs:
       force_patch:
         description: "Force a patch bump even for docs/chore-only commits"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Decide + build only; skip tag, GitHub Release and GHCR push"
         type: boolean
         default: false
 
@@ -32,6 +38,7 @@ jobs:
     outputs:
       version: ${{ steps.ver.outputs.version }}
       skip: ${{ steps.ver.outputs.skip }}
+      dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -89,7 +96,7 @@ jobs:
             intel-oneapi-tbb-runtime \
             || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y intel-oneapi-compiler-dpcpp-cpp
 
-      - name: Build (AOT G21, SPIR-V fallback)
+      - name: Build (AOT G21 only, pinned ocloc + IGC)
         run: |
           set -euo pipefail
           set +u
@@ -98,16 +105,16 @@ jobs:
           set -u
           command -v icpx
           chmod +x scripts/*.sh b70-engine/scripts/*.sh
-          if scripts/build.sh; then
-            echo "build_mode=aot-g21" >> "$GITHUB_ENV"
-          else
-            echo "AOT failed; falling back to --spirv" >&2
-            scripts/build.sh --spirv
-            echo "build_mode=spirv" >> "$GITHUB_ENV"
-          fi
+          # No fallback: scripts/build.sh bootstraps the pinned ocloc + libigc2,
+          # links AOT intel_gpu_bmg_g21 and runs scripts/verify-aot.sh on the
+          # output. A failure here must fail the release.
+          scripts/build.sh
           file build/b70_engine
           ldd build/b70_engine | tee /tmp/ldd.txt
           ! grep -q 'not found' /tmp/ldd.txt
+
+      - name: Verify AOT G21 (no JIT fallback)
+        run: scripts/verify-aot.sh build/b70_engine
 
       - name: Package
         run: |
@@ -133,7 +140,7 @@ jobs:
   publish:
     name: tag + GitHub Release + GHCR
     needs: [decide, build]
-    if: needs.decide.outputs.skip != 'true'
+    if: needs.decide.outputs.skip != 'true' && needs.decide.outputs.dry_run != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -162,6 +169,8 @@ jobs:
             echo "docker pull ghcr.io/eslider/arc-engine:${VERSION}"
             echo "docker run --rm -it --device /dev/dri -v \"\$PWD/models:/models\" ghcr.io/eslider/arc-engine:${VERSION}"
             echo '```'
+            echo
+            echo "Binary: AOT G21 (no JIT fallback) — device kernels are precompiled for \`intel_gpu_bmg_g21\`."
           } >> /tmp/notes.md
           cat /tmp/notes.md
           git config user.name "github-actions[bot]"

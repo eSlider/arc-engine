@@ -9,13 +9,21 @@ If you only want to **run** inference, see [README.md](README.md).
 git clone https://github.com/eSlider/arc-engine.git
 cd arc-engine
 
-# Intel oneAPI 2026.2 (icpx) at /opt/intel/oneapi — ocloc is bootstrapped into .ocloc/
+# Intel oneAPI 2026.2 (icpx) at /opt/intel/oneapi — the pinned ocloc + IGC
+# (libigc2) packages are bootstrapped into .ocloc/ and SHA-256 verified.
 scripts/build.sh                 # AOT → build/b70_engine  (Arc B580 / G21)
-scripts/build.sh --spirv         # JIT SPIR-V fallback (no ocloc)
+scripts/build.sh --spirv         # JIT SPIR-V, DEV ONLY (not releasable)
 ```
 
-Requirements: Linux x86-64, oneAPI **2026.2**, `curl` / `sha256sum` / `dpkg-deb`,
-≥ 5 GiB free RAM during AOT (`B70_MIN_FREE_GIB` to override).
+Requirements: Linux x86-64, oneAPI **2026.2**, Ubuntu 26.04 / glibc ≥ 2.43
+(the pinned `libigc2` is built against it), `curl` / `sha256sum` / `dpkg-deb`,
+≥ 5 GiB free RAM during AOT (`B70_MIN_FREE_GIB` to override). Older hosts can
+still do local `--spirv` dev builds.
+
+Releases are **AOT-only**. `scripts/build.sh` and `scripts/package-release.sh`
+run [`scripts/verify-aot.sh`](scripts/verify-aot.sh), which fails unless the
+binary embeds `intel_gpu_bmg_g21`. `--spirv` JIT-compiles every kernel at first
+token; it exists for quick local checks and is never packaged.
 
 ```bash
 # Two-card Qwen4 — --mtp 1 is the sweet spot
@@ -34,8 +42,9 @@ build/b70_engine \
 |------|------|
 | `b70-engine/` | Vendored engine (upstream `experiments/own-xpu-runtime/b70-engine`) |
 | `shared/` | Xe2 headers, IQ tables, host-only tests |
-| `scripts/build.sh` | G21 AOT entry; `--spirv` fallback |
-| `scripts/bootstrap-ocloc.sh` | Pinned ocloc into `.ocloc/` |
+| `scripts/build.sh` | G21 AOT entry; `--spirv` dev-only JIT |
+| `scripts/bootstrap-ocloc.sh` | Pinned ocloc + `libigc2` into `.ocloc/` |
+| `scripts/verify-aot.sh` | Fail unless a binary is AOT G21 |
 | `scripts/install-run.sh` | Consumer curl-install (see README) |
 | `scripts/changelog.sh` | Deterministic release notes from `git log` |
 | `scripts/next-version.sh` | Semver bump from conventional commits |
@@ -63,8 +72,9 @@ Conventional commits drive the auto-release bump:
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (mirrored under `.gitea/`):
 
 - **static** — shell syntax, vendored-tree integrity, deterministic changelog
-  self-check, host-only CPU tests (`shared/test_shared_cpu.cpp`). Gitea runners
-  use the `ubuntu-latest` container (needs C++20 `std::bit_cast`).
+  self-check, AOT-verifier self-test, host-only CPU tests
+  (`shared/test_shared_cpu.cpp`). Gitea runners use the `ubuntu-latest`
+  container (needs C++20 `std::bit_cast`).
 - **build** — full G21 AOT only when the runner has `icpx`; otherwise
   **skipped** (never reported as a green build).
 
@@ -76,12 +86,17 @@ for `eSlider/arc-engine` only (the Gitea mirror must not publish):
 1. `scripts/next-version.sh` → next `vX.Y.Z` (or skip).
 2. `scripts/changelog.sh` → **deterministic** notes (no dates/authors; same
    commit range → same bytes).
-3. Install oneAPI DPC++ on `ubuntu-latest`, build AOT G21 (SPIR-V fallback).
-4. `scripts/package-release.sh` → `dist/arc-engine-<ver>-linux-x86_64.tar.gz`.
+3. Install oneAPI DPC++ on `ubuntu-latest`, build AOT G21 with the pinned
+   ocloc + `libigc2`; fail the job unless `scripts/verify-aot.sh` passes
+   (**no SPIR-V fallback**).
+4. `scripts/package-release.sh` → `dist/arc-engine-<ver>-linux-x86_64.tar.gz`
+   (re-verifies AOT before packing).
 5. Tag, GitHub Release (tarball + `.sha256`), and push
    `ghcr.io/eslider/arc-engine:<ver>` + `:latest` (package set public).
 
-Manual: **Actions → Release → Run workflow** (optional force patch).
+Manual: **Actions → Release → Run workflow** (optional force patch, and
+`dry_run` to run `decide` + `build` on a real runner without tagging,
+publishing or pushing GHCR).
 
 To rebuild/push only the container from an existing release (no new tag):
 **Actions → Docker publish → Run workflow** with tag `vX.Y.Z`.
