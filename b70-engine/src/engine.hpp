@@ -39,6 +39,7 @@ public:
     QualityMode mode = QualityMode::Lossless;
     int cur_pos = 0;
     size_t total_vram_bytes = 0;
+    int prefill_total_hint = -1;   // #582: absolute prompt end of the current F sequence (-1 = cur_pos + size)
 
     std::unique_ptr<ModelGraph> graph;
 
@@ -51,7 +52,7 @@ public:
                     const std::string& dflash_dir = "", int spec_k = -1,
                     QualityMode quality = QualityMode::Lossless,
                     int speed_topk_cfg = -1, float speed_delta_cfg = kSpeedDeltaDefault,
-                    DecodeWire decode_wire = DecodeWire::Auto)
+                    DecodeWire decode_wire = DecodeWire::Auto, int ckpt_slots = 0)
         : cards(card_list.empty() ? std::vector<int>{0} : card_list),
           wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))),
           q8_kv(use_q8_kv) {
@@ -67,7 +68,7 @@ public:
             max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
             if (cfg.arch == "qwen4exp") {
                 graph = std::make_unique<Qwen4Graph>(sf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive,
-                                                     dflash_dir, df2_spec);
+                                                     dflash_dir, df2_spec, ckpt_slots);
             } else {
                 throw std::runtime_error("Unsupported safetensors architecture for b70_engine: " + cfg.arch);
             }
@@ -92,7 +93,7 @@ public:
                 graph = std::make_unique<Qwen35Graph>(gguf, cards, max_ctx, q8_kv);
             } else if (cfg.arch == "qwen4exp") {
                 graph = std::make_unique<Qwen4Graph>(gguf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive,
-                                                     dflash_dir, df2_spec);
+                                                     dflash_dir, df2_spec, ckpt_slots);
             } else {
                 throw std::runtime_error("Unsupported architecture for b70_engine: " + cfg.arch);
             }
@@ -166,6 +167,21 @@ public:
     bool mtp_is_adaptive() const { return graph && graph->mtp_is_adaptive(); }
     const char* spec_kind() const { return graph ? graph->spec_kind() : "none"; }
     void set_spec_stats(bool on) { if (graph) graph->set_spec_stats(on); }
+    // #582: running-state checkpoints (Qwen4 single-sequence). 0 slots = unsupported/off.
+    int checkpoint_slots() const { return graph ? graph->checkpoint_slots() : 0; }
+    bool checkpoint_save(int id, int* pos, size_t* bytes, int* evicted) {
+        return graph && graph->checkpoint_save(id, pos, bytes, evicted);
+    }
+    bool checkpoint_restore(int id, int* pos, size_t* bytes) {
+        if (!graph || !graph->checkpoint_restore(id, pos, bytes)) return false;
+        cur_pos = graph->current_pos();
+        prefill_total_hint = -1;   // a restored point is not the end of the request being served
+        return true;
+    }
+    bool checkpoint_drop(int id) { return graph && graph->checkpoint_drop(id); }
+    // Server hint: the absolute prompt end of the F sequence now starting. The drafter's tap window is
+    // masked from it; chunked prefill (checkpoints split F) must not look like a short prompt.
+    void set_prefill_total_hint(int total) { prefill_total_hint = total; }
     bool set_runtime_option(const std::string& key, int val) {
         if (key == "verify_chunk") {
             ::b70::set_verify_chunk_width(val);
@@ -238,6 +254,7 @@ public:
     void reset() {
         graph->reset();
         cur_pos = 0;
+        prefill_total_hint = -1;
     }
 
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) {
@@ -248,7 +265,9 @@ public:
 
     int32_t prefill(const std::vector<int32_t>& toks) {
         if (toks.empty()) return -1;
-        if (graph) graph->notify_prefill_total(static_cast<int>(toks.size()));
+        if (graph) graph->notify_prefill_total(prefill_total_hint > 0
+                                                   ? prefill_total_hint
+                                                   : cur_pos + static_cast<int>(toks.size()));
         const int g_max = graph ? graph->max_prefill_chunk() : MAX_PREFILL_CHUNK;
         const int max_chunk = std::max(1, std::min(g_max, env_int("B70_PREFILL_CHUNK", g_max)));
         size_t off = 0;
