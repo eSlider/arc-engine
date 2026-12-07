@@ -15,12 +15,13 @@ kernels as before, so greedy `TOKENS` are bit-identical.
 | `--cvec <file.gguf>[:<coef>]` | control-vector GGUF; `coef` defaults to `1.0` |
 | `--cvec-layers <a> <b>` | 0-based trunk layers, inclusive; default `1 .. n_trunk-1` |
 
-Example (the published package's vector, on our model):
+Example (the published package’s vector on our model):
 
 ```sh
-b70_engine --model /mnt/2TB/projects/models/qwen4-gsq/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+b70_engine \
+  --model /path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
   --cards 0,1 --ctx 32768 \
-  --cvec /mnt/2TB/projects/models/qwen4-gsq/qwen4-35b-a3b-cvec-nht.gguf:1.0 \
+  --cvec /path/to/qwen4-35b-a3b-cvec-nht.gguf:1.0 \
   --cvec-layers 1 39
 ```
 
@@ -94,4 +95,5 @@ b70-engine/scripts/parity-cvec.sh \
 The harness checks that cvec OFF is deterministic and, with `--ref-bin`, still
 matches the previous binary token-for-token; cvec ON must be deterministic
 across runs. The refusal/grammar A/B (10 prompts) and the prose-256 speed
-regression (≤ 2 %) are measured in the same window.
+regression (≤ 2 %) are measured in the same window when a live GPU and the
+published vector file are available; they are **not** claimed as CI medians.
