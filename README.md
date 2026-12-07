@@ -105,12 +105,47 @@ exclusive GPU, medians): **765.1 tok/s** @ 11 501 tok (was 370.8), **744.8** @
 29 835 (was 365.3), **633.1** @ 185 480 (was 336.6; 551 s → 293 s). Goal ≥700
 tok/s at 11.5K/30K is met; at 185K the leftover is attention, not MoE.
 
+### Adaptive draft depth (E16)
+
+`--spec 7` is a cap; the per-step depth is chosen on the host from the accepted
+drafts of recent steps. The default is the Wave-8C EWMA of accepted drafts per
+step. `B70_DF2_DEPTH_WINDOW=N` switches to the mean of the last N steps with a
+hysteresis band (`B70_DF2_DEPTH_HYST`, default 0.35 accepted tokens);
+`window 0` keeps the EWMA path byte-identical, so an unflagged rollout changes
+nothing. Lossless by construction: the depth only changes how many drafts a step
+proposes, and in f16 every policy and depth stays bit-identical to `--mtp 0`.
+
+Measured (`GSQ IQ3_S`, 2 cards, balanced, `q8_0`, ctx 32 768, prose prompt,
+medians of 3 x 256 / 2 x 768 generated):
+
+| policy | 256 tok | accept | nd | 768 tok | accept | nd |
+|--------|--------:|-------:|---:|--------:|-------:|---:|
+| legacy EWMA (default) | 87.13 tok/s | 47.6% | 5.67 | **82.29 tok/s** | 47.7% | 4.95 |
+| window 8 | **89.93 tok/s** | 52.3% | 4.50 | 79.60 tok/s | 47.5% | 4.23 |
+| window 16 | 88.10 tok/s | 51.9% | 4.37 | 75.81 tok/s | 45.6% | 3.90 |
+
+On repetitive 11.5K text the three policies are 137.28 / 137.58 / 137.97 tok/s
+(77.9 / 78.5 / 78.5 % acceptance): no effect. The window is at most +3.2 % and
+loses up to 8 % on a long answer, so the default stays the EWMA. The per-slot
+acceptance (0.84, 0.62, 0.52, 0.52, 0.44, 0.32, 0.27) says why: a shallower
+verify is ~12 % cheaper per step at nd 4.5 vs 5.7, but slots 5–7 return only
+0.44 / 0.32 / 0.27, so the table still errs deep on natural text (fixed
+`--spec 3` is +5.8 % there). The next lever is the depth from the marginal slot
+acceptance, not a wider window.
+
 ### Parity (greedy)
 
 - **DFlash2** is bit-exact vs `--mtp 0` on natural, short, and 64K `--kv q8_0`
-  prompts (`b70-engine/scripts/parity-df2.sh`). On a degenerate repeating
-  prompt the first argmax can flip when the drafter is attached (prefill
-  numerics); the verify step itself stays exact.
+  prompts (`b70-engine/scripts/parity-df2.sh`), at `--spec 7` and at a capped
+  `--spec 3` (E16 added the second depth). On a degenerate repeating prompt the
+  first argmax can flip when the drafter is attached (prefill numerics); the
+  verify step itself stays exact.
+- **Under `q8_0` KV the verify is not batch-invariant either**, so a different
+  M trajectory can move a near-tie: E16's prose prompt (256 tokens) put
+  `plain`+adaptive on one md5 and fixed-depth-7+window on another, diverging at
+  generated token 63. In `--mode lossless` (f16 KV) the same four runs were
+  bit-identical. A cross-depth or cross-policy `TOKENS` comparison is only
+  meaningful in lossless mode.
 - **MTP vs `--mtp 0`** is prompt-sensitive with quantized KV. On `GSQ IQ3_S`
   (2 cards, ctx 4096, `q8_0`, 256 tokens) the **repeating** 766-token prompt
   keeps MTP0/1/2 on one md5 after the `VerifyScope` revert, while a **natural
