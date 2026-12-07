@@ -21,6 +21,7 @@
 #define B70_HAS_L0_BCS_INTEROP 1
 #endif
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -449,7 +450,17 @@ struct DeviceContext {
     explicit DeviceContext(const sycl::device& d, int idx, bool discard_ev = false)
         : card_idx(idx), prof_enabled(b70_prof_enabled()),
           discard_events(!prof_enabled && discard_ev), dev(d), ctx(d),
-          q(ctx, d, make_queue_props(prof_enabled, discard_events)) {}
+          q(ctx, d, make_queue_props(prof_enabled, discard_events)) {
+        // Always print which physical GPU a rank landed on: a silent iGPU fallback is the
+        // failure mode this guard exists to prevent.
+        std::string name;
+        size_t mem = 0;
+        try { name = d.get_info<sycl::info::device::name>(); } catch (...) {}
+        try { mem = d.get_info<sycl::info::device::global_mem_size>(); } catch (...) {}
+        std::fprintf(stderr, "[b70] card %d: %s (%.1f GiB)\n", idx, name.c_str(),
+                     static_cast<double>(mem) / 1073741824.0);
+        std::fflush(stderr);
+    }
 
     DeviceContext(const DeviceContext&) = delete;
     DeviceContext& operator=(const DeviceContext&) = delete;
@@ -1738,13 +1749,41 @@ struct DeviceContext {
     }
 };
 
-// Enumerate Intel Level Zero GPUs cleanly (filtering duplicate OpenCL entries)
+// Enumerate Intel Level Zero GPUs cleanly (filtering duplicate OpenCL entries).
+// B70_DEVICE_NAME=<substring> keeps only matching devices (e.g. "A770M" on a host that also
+// exposes the Iris Xe iGPU). The filter runs before the --card index is applied, so --card 0
+// always means the first *allowed* GPU and the iGPU can never be picked by accident.
 inline std::vector<sycl::device> enumerate_intel_gpus() {
     std::vector<sycl::device> gpus;
     for (const auto& d : sycl::device::get_devices(sycl::info::device_type::gpu)) {
         if (d.get_backend() == sycl::backend::ext_oneapi_level_zero) gpus.push_back(d);
     }
     if (gpus.empty()) gpus = sycl::device::get_devices(sycl::info::device_type::gpu);
+
+    const char* want = std::getenv("B70_DEVICE_NAME");
+    if (want && *want) {
+        std::string needle(want);
+        std::transform(needle.begin(), needle.end(), needle.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        std::vector<sycl::device> kept;
+        for (const auto& d : gpus) {
+            std::string name;
+            try { name = d.get_info<sycl::info::device::name>(); } catch (...) { continue; }
+            std::string lower(name);
+            std::transform(lower.begin(), lower.end(), lower.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (lower.find(needle) != std::string::npos) kept.push_back(d);
+        }
+        if (kept.empty()) {
+            std::string seen;
+            for (const auto& d : gpus) {
+                try { seen += " [" + d.get_info<sycl::info::device::name>() + "]"; } catch (...) {}
+            }
+            throw std::runtime_error("B70_DEVICE_NAME=" + needle +
+                                     " matched no GPU (visible:" + seen + ")");
+        }
+        gpus.swap(kept);
+    }
     return gpus;
 }
 

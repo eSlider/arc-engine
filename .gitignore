@@ -18,3 +18,8 @@ docker/rootfs/opt/
 *.o
 *.deb
 *.log
+
+# our DG2 build outputs
+build-spirv/
+build-dg2/
+__pycache__/

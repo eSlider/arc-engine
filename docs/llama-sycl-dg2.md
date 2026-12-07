@@ -1,0 +1,138 @@
+# Running Qwen4-35B-A3B on the Arc A770M (DG2)
+
+`arc-engine` targets Xe2/Battlemage only (`intel_gpu_bmg_g21`). The A770M is
+DG2/Xe-HPG, and on it the engine fails at startup:
+
+```
+joint_matrix with parameters matrix_type::bf16, use::b, Rows=16, Cols=16 is not supported on this device
+```
+
+and with `B70_XMX_PREFILL=0`:
+
+```
+level_zero backend failed with error: 40 (UR_RESULT_ERROR_OUT_OF_RESOURCES)
+```
+
+The XMX tiles, 256-GRF kernels and 2D block loads in `shared/` are Xe2 shapes.
+Porting them to DG2 is a separate project. The A770M runs llama.cpp instead, and
+**Vulkan is the fast backend here** — see the numbers below.
+
+## Why Vulkan, not SYCL
+
+SYCL on this box is CPU-bound by kernel submission: while decoding, the process
+spends ~330 ms of CPU per token (40% of it in the kernel, ~800 launches/token)
+and the GPU idles. 330 ms of CPU → 3–4 tok/s no matter how good the kernels are.
+Vulkan batches the whole graph into command buffers, so the same model decodes
+around **26–31 tok/s**.
+
+| Backend | Startup | Prefill | Decode |
+|---|---|---|---|
+| SYCL JIT `spir64` | ~4.5 min (kernel JIT) | 84 tok/s (4K) | 3.3 tok/s |
+| SYCL AOT `dg2` | ~4 s | 200 tok/s (4K), 130 tok/s (10K) | 3.8–4.3 tok/s |
+| Vulkan (lower `-ub`) | ~16 s (shader compile) | **287–330 tok/s** | **26–28 tok/s** |
+| **Vulkan serve default** (`-ub`/`-b` 2048) | ~16 s | **400–435 tok/s** | **26–31 tok/s** |
+
+All rows: Qwen4-35B-A3B **IQ2_S**, ctx **128K**, KV **q8_0**, one slot,
+`--reasoning-effort off`, A770M. The serve script defaults to `-ub 2048`
+/`-b 2048` (the bottom row). The 287–330 band matches the opencode2 e2e run
+below and earlier lower-`-ub` sweeps.
+
+MTP speculative decoding **hurts** on Vulkan (acceptance ~21%): decode drops
+from ~28 into the **17–26 tok/s** band, so `ARC_SPEC` defaults to `none`. On
+SYCL it helped a little (3.8 → 4.3).
+
+## End-to-end with opencode2
+
+One `opencode2 run` that reads a file and answers:
+
+- first turn: 10 126 prompt tokens, **35 s** of prefill (**287 tok/s**);
+- decode: 32 tokens at **26.3 tok/s**;
+- next turn after the tool result: 38 new prompt tokens, **0.74 s** (prefix cache);
+- whole run: **40 s**.
+
+Without prefix caching the second turn would pay the full 10K prefill again, so
+never rewrite earlier turns (timestamps, tool-schema ordering) — any change above
+the newest message throws the cache away.
+
+## Cross-over from arc-engine
+
+Two ideas from `arc-engine` are worth having on the llama.cpp path:
+
+1. **Running-state checkpoints / prompt cache.** `arc-engine` snapshots the
+   recurrent state so a compaction or session switch does not re-prefill.
+   llama.cpp has the same machinery (`--cache-ram`, `--ctx-checkpoints`,
+   `--checkpoint-min-step`); our serve script sets **16 GiB / 16 / 2048**.
+   Verified A → B → A on two 9K prompts: 23 s, 21 s, then **0.4 s** with
+   `cache_n=9028`.
+2. **Grouped MoE prefill ("weight once").** arc-engine's E14 groups tokens per
+   expert so each expert's weights are read once per batch. On this DG2
+   Vulkan path, MoE prefill tops out around **400–435 tok/s** at `-ub 2048`
+   (IQ2_S). That is still far from dense-model OpenVINO figures on the same
+   GPU class; porting the grouping into llama.cpp's Vulkan MoE shader is the
+   only idea here with a large payoff. Not done.
+
+Not worth porting: the PLE `io_uring`/row-cache machinery (measured ~330 minor
+page faults per token, ~0.3–0.7 ms of a 33 ms step, ~2%) and the Xe2 quant
+layouts (SYCL-only).
+
+## What is built
+
+- `docker/llama-sycl.Dockerfile` — Ubuntu 26.04 + oneAPI 2026.2 + oneDNN 2026.1
+  + oneMKL 2026.2 + `libigc2`/`libigdfcl2` + `intel-ocloc` + Mesa Vulkan
+  (`mesa-vulkan-drivers`, `libvulkan-dev`, `glslc`, `spirv-headers`).
+- `scripts/llama-build.sh` — clones llama.cpp master and builds a backend:
+  `LLAMA_VULKAN=1` → `build-vk/` (default for serving),
+  `LLAMA_AOT=dg2` → `build-dg2/` (SYCL AOT).
+- `scripts/llama-serve.sh` — `llama-server` on 127.0.0.1:18081 plus the Go
+  gateway on 127.0.0.1:18080. `--stop` stops both. Override host paths with
+  `ARC_MODELS_DIR` / `LLAMA_BIN_DIR` (defaults point at a local lab layout).
+- `gateway/` — Go OpenAI front door: stable model id, `max_tokens`
+  normalisation, unbuffered SSE, `/health`, `/metrics`, warm-up, thinking fix-up.
+
+## Image / build pitfalls (SYCL path)
+
+1. `libze_intel_gpu.so.1` dlopens **`libigc.so.2` / `libigdfcl.so.2`**. The
+   `libigc1`/`libigdfcl1` (IGC 1.x) packages are the wrong major version: every
+   SYCL JIT build fails with `The program was built for 1 devices`. Install
+   `libigc2` + `libigdfcl2`.
+2. llama.cpp's SYCL backend requires oneDNN (`GGML_SYCL_DNN=ON`) and oneMKL, or
+   CMake fails at `FindDNNL.cmake` / `FindMKL.cmake`.
+3. The Vulkan backend needs `libvulkan-dev`, `glslc` **and** `spirv-headers`.
+
+## Commands
+
+```bash
+LLAMA_VULKAN=1 scripts/llama-build.sh    # Vulkan build -> build-vk/
+LLAMA_AOT=dg2  scripts/llama-build.sh    # SYCL AOT build -> build-dg2/
+scripts/llama-serve.sh                   # llama-server + gateway (Vulkan)
+ARC_BACKEND=sycl scripts/llama-serve.sh  # SYCL path
+scripts/llama-serve.sh --stop
+python3 scripts/test-serve.py --base http://127.0.0.1:18080/v1
+python3 scripts/bench-serve.py --sweep 2000,8000
+```
+
+Vulkan exposes the iGPU first: the A770M is `Vulkan1`. `ARC_DEVICE` overrides it.
+
+opencode2 uses the `arc` provider in `~/.config/opencode/opencode.jsonc`
+(`http://127.0.0.1:18080/v1`, model `qwen4-35b-a3b`).
+
+## Knobs
+
+| Env | Default | Meaning |
+|---|---|---|
+| `ARC_BACKEND` | `vulkan` | `vulkan` or `sycl` |
+| `ARC_DEVICE` | `Vulkan1` | `Vulkan1` is the A770M, `Vulkan0` the Iris Xe |
+| `ARC_CTX` | `131072` | context window |
+| `ARC_KV` | `q8_0` | KV cache type for K and V |
+| `ARC_SPEC` | `none` | `none`, `draft-mtp`, `ngram-mod`, comma-chained |
+| `ARC_UB` / `ARC_BATCH` | `2048` | prefill micro-batch / batch (serve default) |
+| `ARC_EFFORT` | `off` | `off`, `low`, `high`, `xhigh` (thinking mode) |
+| `ARC_MODELS_DIR` | lab path | host directory mounted at `/models` |
+| `LLAMA_BIN_DIR` | lab `build-vk/bin` | directory with `llama-server` |
+
+## Known limits
+
+- The 20B n-gram table stays in host RAM (`CPU_Mapped`), as designed.
+- 128K with q8_0 KV fits with one slot; four slots do not.
+- Switching the A770M from the `i915` kernel driver to `xe` may help further;
+  it needs a reboot and `i915.force_probe=!56a0 xe.force_probe=56a0`. Not done.
