@@ -13401,6 +13401,349 @@ inline void launch_moe_ffn_grouped_small_m(
     launch_moe_slot_weighted_reduce(q, d_down_slot, exp_ids, exp_wts, out, M, top_k, E, add_to_out, exp_lo, exp_hi);
 }
 
+// -----------------------------------------------------------------------------
+// 5d. Weight-once Grouped IQ MoE prefill (M >= 33, IQ1/IQ2/IQ3 8-value groups)
+//
+// The prefill MoE used to run the scalar per-(token, expert) kernels: every
+// routed token re-decoded the same expert row, so a chunk with ~8 tokens per
+// expert paid ~8x the codebook decode of the weights. Here the GPU token-to-
+// expert plan (launch_moe_group_plan) groups up to kMoeIqMt tokens per expert,
+// one subgroup owns one output row, and each 8-value weight group is decoded
+// ONCE per row/block and reused across the tile's tokens (and gate+up share one
+// X read). Per (token, row) the lane still walks groups in iq_dot_row_sg order
+// (block ascending, lane then lane+16) and reduces the same fp32 partials, so
+// gate/up are bit-identical to the scalar dot_row_sg path; down writes the same
+// per-(slot,row) values the scalar kernel computes and the deterministic
+// ascending-k weighted reduce finishes it exactly like the scalar lane-0 sum.
+// -----------------------------------------------------------------------------
+inline bool moe_iq_grouped_supported(uint32_t wtype, int K) {
+    return is_iq_type(wtype) && (K % 256) == 0;
+}
+
+constexpr int kMoeIqMt = 16; // tokens per expert tile (register-bounded)
+
+template <uint32_t WType, bool USE_GEGLU>
+struct MoeIqGroupedGateUpKernel {
+    static constexpr int WG_SG = 8;
+    const uint8_t* W_gate;
+    const uint8_t* W_up;
+    const float* X;
+    const int32_t* d_n_tiles;
+    const int32_t* d_tile_exp;
+    const int32_t* d_tile_start;
+    const int32_t* d_tile_len;
+    const int32_t* d_sorted_tok;
+    const int32_t* d_sorted_slot;
+    float* act_out;
+    size_t rb, exp_bytes_gate, exp_bytes_up;
+    int FF_exp, K;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    static inline float act_mul(float gv, float uv) {
+        if constexpr (USE_GEGLU) {
+            constexpr float kSqrt2OverPi = 0.7978845608028654f;
+            return 0.5f * gv * (1.0f + sycl::tanh(kSqrt2OverPi * (gv + 0.044715f * gv * gv * gv))) * uv;
+        } else {
+            return (gv / (1.0f + sycl::exp(-gv))) * uv;
+        }
+    }
+
+    void operator()(sycl::nd_item<2> it) const {
+        const int u = static_cast<int>(it.get_group(0));
+        if (u >= d_n_tiles[0]) return;
+        auto sg = it.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane  = static_cast<int>(sg.get_local_linear_id());
+        const int row   = static_cast<int>(it.get_group(1)) * WG_SG + sg_id;
+        if (row >= FF_exp) return;
+
+        const int le    = d_tile_exp[u];
+        const int start = d_tile_start[u];
+        const int len   = d_tile_len[u]; // 1..kMoeIqMt, uniform across the WG
+
+        int tok[kMoeIqMt];
+        #pragma unroll
+        for (int i = 0; i < kMoeIqMt; ++i) {
+            if (i < len) tok[i] = d_sorted_tok[start + i];
+        }
+
+        const uint8_t* g_row = W_gate + static_cast<size_t>(le) * exp_bytes_gate +
+                               static_cast<size_t>(row) * rb;
+        const uint8_t* u_row = W_up
+            ? (W_up + static_cast<size_t>(le) * exp_bytes_up + static_cast<size_t>(row) * rb)
+            : (W_gate + static_cast<size_t>(le) * exp_bytes_gate +
+               static_cast<size_t>(FF_exp + row) * rb);
+
+        float ag[kMoeIqMt], au[kMoeIqMt];
+        #pragma unroll
+        for (int i = 0; i < kMoeIqMt; ++i) { ag[i] = 0.0f; au[i] = 0.0f; }
+
+        const size_t bb = iq_block_bytes(WType);
+        const int nb = K / 256;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* gb = g_row + static_cast<size_t>(b) * bb;
+            const uint8_t* ub = u_row + static_cast<size_t>(b) * bb;
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int gq = lane + h * B70_SG;
+                float wg[8], wu[8];
+                iq_decode_group<WType>(gb, gq, wg);
+                iq_decode_group<WType>(ub, gq, wu);
+                const int xoff = b * 256 + gq * 8;
+                #pragma unroll
+                for (int i = 0; i < kMoeIqMt; ++i) {
+                    if (i < len) {
+                        const float* xt = X + static_cast<size_t>(tok[i]) * static_cast<size_t>(K) + xoff;
+                        const sycl::float4 xa = *reinterpret_cast<const sycl::float4*>(xt);
+                        const sycl::float4 xb = *reinterpret_cast<const sycl::float4*>(xt + 4);
+                        // Same rounding boundary as iq_dot_row_sg: one group dot
+                        // (8 fma from 0) is added to the lane partial with a
+                        // separate fp32 add, so the lane sum is bit-identical.
+                        float gsum = 0.0f, usum = 0.0f;
+                        gsum = mac(gsum, wg[0], xa.x()); usum = mac(usum, wu[0], xa.x());
+                        gsum = mac(gsum, wg[1], xa.y()); usum = mac(usum, wu[1], xa.y());
+                        gsum = mac(gsum, wg[2], xa.z()); usum = mac(usum, wu[2], xa.z());
+                        gsum = mac(gsum, wg[3], xa.w()); usum = mac(usum, wu[3], xa.w());
+                        gsum = mac(gsum, wg[4], xb.x()); usum = mac(usum, wu[4], xb.x());
+                        gsum = mac(gsum, wg[5], xb.y()); usum = mac(usum, wu[5], xb.y());
+                        gsum = mac(gsum, wg[6], xb.z()); usum = mac(usum, wu[6], xb.z());
+                        gsum = mac(gsum, wg[7], xb.w()); usum = mac(usum, wu[7], xb.w());
+                        ag[i] += gsum;
+                        au[i] += usum;
+                    }
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int i = 0; i < kMoeIqMt; ++i) {
+            if (i < len) {
+                const float gv = sycl::reduce_over_group(sg, ag[i], sycl::plus<float>());
+                const float uv = sycl::reduce_over_group(sg, au[i], sycl::plus<float>());
+                if (lane == 0) {
+                    act_out[static_cast<size_t>(d_sorted_slot[start + i]) * FF_exp + row] = act_mul(gv, uv);
+                }
+            }
+        }
+    }
+};
+
+template <uint32_t WType>
+struct MoeIqGroupedDownKernel {
+    static constexpr int WG_SG = 8;
+    static constexpr int R = 2; // rows per subgroup: one activation load feeds two rows
+    const uint8_t* W_down;
+    const float* act_in;
+    const int32_t* d_n_tiles;
+    const int32_t* d_tile_exp;
+    const int32_t* d_tile_start;
+    const int32_t* d_tile_len;
+    const int32_t* d_sorted_slot;
+    float* down_slot;
+    size_t rb, exp_bytes;
+    int E, FF_exp;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    void operator()(sycl::nd_item<2> it) const {
+        const int u = static_cast<int>(it.get_group(0));
+        if (u >= d_n_tiles[0]) return;
+        auto sg = it.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane  = static_cast<int>(sg.get_local_linear_id());
+        const int row0  = (static_cast<int>(it.get_group(1)) * WG_SG + sg_id) * R;
+        if (row0 >= E) return;
+
+        const int le    = d_tile_exp[u];
+        const int start = d_tile_start[u];
+        const int len   = d_tile_len[u];
+
+        int slot[kMoeIqMt];
+        #pragma unroll
+        for (int i = 0; i < kMoeIqMt; ++i) {
+            if (i < len) slot[i] = d_sorted_slot[start + i];
+        }
+
+        const uint8_t* w_row0 = W_down + static_cast<size_t>(le) * exp_bytes + static_cast<size_t>(row0) * rb;
+        const bool row1_ok = (row0 + 1) < E;
+        const uint8_t* w_row1 = w_row0 + rb;
+
+        float acc0[kMoeIqMt], acc1[kMoeIqMt];
+        #pragma unroll
+        for (int i = 0; i < kMoeIqMt; ++i) { acc0[i] = 0.0f; acc1[i] = 0.0f; }
+
+        const size_t bb = iq_block_bytes(WType);
+        const int nb = FF_exp / 256;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* wb0 = w_row0 + static_cast<size_t>(b) * bb;
+            const uint8_t* wb1 = w_row1 + static_cast<size_t>(b) * bb;
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int gq = lane + h * B70_SG;
+                float w0[8], w1[8];
+                iq_decode_group<WType>(wb0, gq, w0);
+                if (row1_ok) iq_decode_group<WType>(wb1, gq, w1);
+                const int xoff = b * 256 + gq * 8;
+                #pragma unroll
+                for (int i = 0; i < kMoeIqMt; ++i) {
+                    if (i < len) {
+                        const float* am = act_in + static_cast<size_t>(slot[i]) * FF_exp + xoff;
+                        const sycl::float4 aa = *reinterpret_cast<const sycl::float4*>(am);
+                        const sycl::float4 ab = *reinterpret_cast<const sycl::float4*>(am + 4);
+                        // same group rounding boundary as iq_dot_row_sg
+                        float g0 = 0.0f;
+                        g0 = mac(g0, w0[0], aa.x());
+                        g0 = mac(g0, w0[1], aa.y());
+                        g0 = mac(g0, w0[2], aa.z());
+                        g0 = mac(g0, w0[3], aa.w());
+                        g0 = mac(g0, w0[4], ab.x());
+                        g0 = mac(g0, w0[5], ab.y());
+                        g0 = mac(g0, w0[6], ab.z());
+                        g0 = mac(g0, w0[7], ab.w());
+                        acc0[i] += g0;
+                        if (row1_ok) {
+                            float g1 = 0.0f;
+                            g1 = mac(g1, w1[0], aa.x());
+                            g1 = mac(g1, w1[1], aa.y());
+                            g1 = mac(g1, w1[2], aa.z());
+                            g1 = mac(g1, w1[3], aa.w());
+                            g1 = mac(g1, w1[4], ab.x());
+                            g1 = mac(g1, w1[5], ab.y());
+                            g1 = mac(g1, w1[6], ab.z());
+                            g1 = mac(g1, w1[7], ab.w());
+                            acc1[i] += g1;
+                        }
+                    }
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int i = 0; i < kMoeIqMt; ++i) {
+            if (i < len) {
+                const float v0 = sycl::reduce_over_group(sg, acc0[i], sycl::plus<float>());
+                const float v1 = row1_ok ? sycl::reduce_over_group(sg, acc1[i], sycl::plus<float>()) : 0.0f;
+                if (lane == 0) {
+                    down_slot[static_cast<size_t>(slot[i]) * E + row0] = v0;
+                    if (row1_ok) down_slot[static_cast<size_t>(slot[i]) * E + row0 + 1] = v1;
+                }
+            }
+        }
+    }
+};
+
+inline void launch_moe_ffn_iq_grouped(
+    sycl::queue& q,
+    uint32_t w_gu_type, uint32_t w_down_type, bool use_geglu,
+    const uint8_t* W_gate, const uint8_t* W_up, const uint8_t* W_down,
+    const float* X, const int32_t* exp_ids, const float* exp_wts,
+    float* d_moe_act_scratch, float* out,
+    int M, int top_k, int FF_exp, int E,
+    bool add_to_out = false,
+    int exp_lo = 0, int exp_hi = 1 << 30
+) {
+    const int total_pairs = M * top_k;
+    const int max_tiles = moe_max_tiles_bound(total_pairs, kMoeIqMt, exp_lo, exp_hi);
+    MoeGroupPlan plan;
+    plan.m_tile = kMoeIqMt;
+    float* d_down_slot = nullptr;
+    moe_scratch_pool().acquire(q, max_tiles, total_pairs,
+                               static_cast<size_t>(total_pairs) * static_cast<size_t>(E),
+                               plan, d_down_slot);
+
+    const double active_exp_est = std::min<double>(
+        static_cast<double>(exp_hi - exp_lo),
+        static_cast<double>(total_pairs)
+    );
+    const double gu_b = active_exp_est * static_cast<double>(ggml_row_bytes(w_gu_type, E)) * static_cast<double>(2 * FF_exp);
+    const double dn_b = active_exp_est * static_cast<double>(ggml_row_bytes(w_down_type, FF_exp)) * static_cast<double>(E);
+
+    // 1. GPU token-to-expert grouping plan (tiles of <= kMoeIqMt tokens)
+    prof_set_sub_phase("moe_gate_up", gu_b);
+    launch_moe_group_plan(q, exp_ids, M, top_k, exp_lo, exp_hi, kMoeIqMt, plan);
+
+    // 2. Weight-once Grouped Gate+Up+Act -> d_moe_act_scratch[slot, FF_exp]
+    auto run_gu = [&](auto tag) {
+        constexpr uint32_t T = decltype(tag)::value;
+        const size_t rb = ggml_row_bytes(T, E);
+        const size_t exp_bytes_gate = rb * static_cast<size_t>(W_up ? FF_exp : (2 * FF_exp));
+        const size_t exp_bytes_up   = rb * static_cast<size_t>(FF_exp);
+        constexpr int WG_SG = MoeIqGroupedGateUpKernel<T, false>::WG_SG;
+        const int gn = (FF_exp + WG_SG - 1) / WG_SG;
+        if (use_geglu) {
+            prof_emit(q.parallel_for(
+                sycl::nd_range<2>(sycl::range<2>(max_tiles, gn * WG_SG * B70_SG), sycl::range<2>(1, WG_SG * B70_SG)),
+                MoeIqGroupedGateUpKernel<T, true>{
+                    W_gate, W_up, X, plan.d_num_tiles, plan.d_tile_exp, plan.d_tile_start,
+                    plan.d_tile_len, plan.d_sorted_tok, plan.d_sorted_slot, d_moe_act_scratch,
+                    rb, exp_bytes_gate, exp_bytes_up, FF_exp, E
+                }
+            ));
+        } else {
+            prof_emit(q.parallel_for(
+                sycl::nd_range<2>(sycl::range<2>(max_tiles, gn * WG_SG * B70_SG), sycl::range<2>(1, WG_SG * B70_SG)),
+                MoeIqGroupedGateUpKernel<T, false>{
+                    W_gate, W_up, X, plan.d_num_tiles, plan.d_tile_exp, plan.d_tile_start,
+                    plan.d_tile_len, plan.d_sorted_tok, plan.d_sorted_slot, d_moe_act_scratch,
+                    rb, exp_bytes_gate, exp_bytes_up, FF_exp, E
+                }
+            ));
+        }
+    };
+    switch (w_gu_type) {
+        case GGML_IQ2_XXS: run_gu(std::integral_constant<uint32_t, GGML_IQ2_XXS>{}); break;
+        case GGML_IQ2_XS:  run_gu(std::integral_constant<uint32_t, GGML_IQ2_XS>{});  break;
+        case GGML_IQ2_S:   run_gu(std::integral_constant<uint32_t, GGML_IQ2_S>{});   break;
+        case GGML_IQ3_XXS: run_gu(std::integral_constant<uint32_t, GGML_IQ3_XXS>{}); break;
+        case GGML_IQ3_S:   run_gu(std::integral_constant<uint32_t, GGML_IQ3_S>{});   break;
+        case GGML_IQ1_S:   run_gu(std::integral_constant<uint32_t, GGML_IQ1_S>{});   break;
+        case GGML_IQ1_M:   run_gu(std::integral_constant<uint32_t, GGML_IQ1_M>{});   break;
+        default: throw std::runtime_error("launch_moe_ffn_iq_grouped unsupported gu type");
+    }
+
+    // 3. Weight-once Grouped Down -> d_down_slot[slot, E]
+    prof_set_sub_phase("moe_down", dn_b);
+    auto run_dn = [&](auto tag) {
+        constexpr uint32_t T = decltype(tag)::value;
+        const size_t rb = ggml_row_bytes(T, FF_exp);
+        const size_t exp_bytes = rb * static_cast<size_t>(E);
+        constexpr int WG_SG = MoeIqGroupedDownKernel<T>::WG_SG;
+        constexpr int RG = MoeIqGroupedDownKernel<T>::R;
+        const int gn = (E + WG_SG * RG - 1) / (WG_SG * RG);
+        prof_emit(q.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>(max_tiles, gn * WG_SG * B70_SG), sycl::range<2>(1, WG_SG * B70_SG)),
+            MoeIqGroupedDownKernel<T>{
+                W_down, d_moe_act_scratch, plan.d_num_tiles, plan.d_tile_exp, plan.d_tile_start,
+                plan.d_tile_len, plan.d_sorted_slot, d_down_slot, rb, exp_bytes, E, FF_exp
+            }
+        ));
+    };
+    switch (w_down_type) {
+        case GGML_IQ2_XXS: run_dn(std::integral_constant<uint32_t, GGML_IQ2_XXS>{}); break;
+        case GGML_IQ2_XS:  run_dn(std::integral_constant<uint32_t, GGML_IQ2_XS>{});  break;
+        case GGML_IQ2_S:   run_dn(std::integral_constant<uint32_t, GGML_IQ2_S>{});   break;
+        case GGML_IQ3_XXS: run_dn(std::integral_constant<uint32_t, GGML_IQ3_XXS>{}); break;
+        case GGML_IQ3_S:   run_dn(std::integral_constant<uint32_t, GGML_IQ3_S>{});   break;
+        case GGML_IQ1_S:   run_dn(std::integral_constant<uint32_t, GGML_IQ1_S>{});   break;
+        case GGML_IQ1_M:   run_dn(std::integral_constant<uint32_t, GGML_IQ1_M>{});   break;
+        default: throw std::runtime_error("launch_moe_ffn_iq_grouped unsupported down type");
+    }
+
+    // 4. Deterministic ascending-k weighted reduce (zero atomics!)
+    launch_moe_slot_weighted_reduce(q, d_down_slot, exp_ids, exp_wts, out, M, top_k, E, add_to_out, exp_lo, exp_hi);
+}
+
 inline void launch_moe_gate_up_act(
     sycl::queue& q, uint32_t wtype, bool use_geglu,
     const uint8_t* W_gate, const uint8_t* W_up,
@@ -13478,6 +13821,19 @@ inline void launch_moe_ffn(
                                        W_gate, W_up, W_down, X, exp_ids, exp_wts,
                                        d_moe_act_scratch, out, M, top_k, FF_exp, E,
                                        add_to_out, exp_lo, exp_hi, exact_fp32);
+        return;
+    }
+    // IQ prefill: weight-once grouped MoE (group decode reused across the tokens of one expert).
+    static const bool use_iq_grouped = env_flag("B70_MOE_IQ_GROUPED", true);
+    static const int iq_grouped_min_m = env_int("B70_MOE_IQ_MIN_M", 33);
+    if (use_iq_grouped && M >= iq_grouped_min_m && (M * top_k) <= 8192 &&
+        (exp_hi - exp_lo) <= B70_MOE_MAX_EXP &&
+        moe_iq_grouped_supported(w_gu_type, E) &&
+        moe_iq_grouped_supported(w_down_type, FF_exp)) {
+        launch_moe_ffn_iq_grouped(q, w_gu_type, w_down_type, use_geglu,
+                                  W_gate, W_up, W_down, X, exp_ids, exp_wts,
+                                  d_moe_act_scratch, out, M, top_k, FF_exp, E,
+                                  add_to_out, exp_lo, exp_hi);
         return;
     }
     const int n_gu = W_up ? FF_exp : (2 * FF_exp);

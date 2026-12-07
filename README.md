@@ -13,7 +13,8 @@ One C++/SYCL binary — **no llama.cpp**, no OpenCL/Vulkan shim.
 Vendored, AOT-tuned fork of Steve Seguin’s
 [`b70_engine`](https://github.com/steveseguin/b70-optimization-lab)
 (upstream targets Arc Pro B70 / G31; this repo defaults to **B580 / G21**).
-Release packages from **v0.3.3** are **AOT G21** (no SPIR-V/JIT fallback).
+Release packages from **v0.3.3+** are **AOT G21** (no SPIR-V/JIT fallback);
+latest is **v0.4.0** (checkpoints). E14 MoE prefill lands with this change.
 
 ### Headline (2× Arc B580, measured)
 
@@ -24,7 +25,8 @@ Natural / agent text only. Repeat-prompt peaks (~2× higher acceptance) are
 |-------|--------|
 | `UD-IQ4_XS`, `--mtp 1`, natural English @ 4K | **147.3 tok/s** decode (best default; +69% vs `--mtp 0` 87.1) |
 | `UD-IQ4_XS`, DFlash2 `--spec 7`, same prompt | **110.3 tok/s** (bit-exact vs `--mtp 0`; slower than MTP1 here) |
-| `GSQ IQ3_S`, DFlash2, Go code / long prose @ 4K | **84.5 / 101.9 tok/s** (accept 51% / 68%) |
+| `GSQ IQ3_S`, DFlash2, Go code / long prose @ 4K | **84.5 / 101.9 tok/s** decode (accept 51% / 68%) |
+| `GSQ IQ3_S` prefill (q8_0, E14 grouped MoE) | **765 / 745 / 633 tok/s** at 11.5K / 29.8K / 185K (was 371 / 365 / 337) |
 | Long context on 2×12 GB | Capacity: 64K `UD-IQ4_XS` (`q8_0`); 128K–262K `GSQ IQ3_S` — systematic natural decode at those lengths **not measured** |
 
 1× B580 still runs smaller GGUFs (Qwen / Gemma / Llama / Phi) or Qwen4
@@ -43,8 +45,8 @@ for long context — without waiting for llama.cpp’s Arc path to catch up.
 
 ## Measured on 2× Arc B580 (2026-12-06 / 12-07)
 
-Unless noted: Qwen4-35B-A3B, TP=2, AOT binary **~54 MiB** (v0.3.3 image:
-54M, embeds `intel_gpu_bmg_g21`).
+Unless noted: Qwen4-35B-A3B, TP=2, AOT binary **~54 MiB** (v0.3.3+ images
+embed `intel_gpu_bmg_g21`).
 
 **Methodology:** an earlier round used a repeating 766-token prompt.
 Repeat-text DFlash2 acceptance (~96%) overstates real throughput by ~2×, so
@@ -78,8 +80,10 @@ natural-English benchmark above, `--mtp 1` is both faster and the practical
 default (147.3 vs 110.3). **MTP1 on code is `not measured`.** Other
 combinations (MTP on `IQ3_S`, other `--spec`, MTP on `IQ2`) are `not measured`.
 
-Prefill on the 1 695-token natural prompt: ~867–869 tok/s (`UD-IQ4_XS`);
-~371–401 tok/s (`GSQ IQ3_S` — IQ MoE prefill still scalar).
+Prefill: ~867–869 tok/s (`UD-IQ4_XS`, unchanged). `GSQ IQ3_S` (2 cards, q8_0,
+exclusive GPU, medians): **765.1 tok/s** @ 11 501 tok (was 370.8), **744.8** @
+29 835 (was 365.3), **633.1** @ 185 480 (was 336.6; 551 s → 293 s). Goal ≥700
+tok/s at 11.5K/30K is met; at 185K the leftover is attention, not MoE.
 
 ### Parity (greedy)
 
@@ -87,11 +91,12 @@ Prefill on the 1 695-token natural prompt: ~867–869 tok/s (`UD-IQ4_XS`);
   prompts (`b70-engine/scripts/parity-df2.sh`). On a degenerate repeating
   prompt the first argmax can flip when the drafter is attached (prefill
   numerics); the verify step itself stays exact.
-- **MTP vs `--mtp 0`** is prompt-sensitive. On `GSQ IQ3_S` (2 cards, ctx 4096,
-  `q8_0`, 256 tokens) the **repeating** 766-token prompt keeps MTP0/1/2 on one
-  md5 after the `VerifyScope` revert. On a **natural Go** prompt, MTP1/2/3 can
-  agree with each other while differing from MTP0 (near-tie flips). Do not
-  treat the repeating-prompt md5 as a general guarantee.
+- **MTP vs `--mtp 0`** is prompt-sensitive with quantized KV. On `GSQ IQ3_S`
+  (2 cards, ctx 4096, `q8_0`, 256 tokens) the **repeating** 766-token prompt
+  keeps MTP0/1/2 on one md5 after the `VerifyScope` revert, while a **natural
+  Go** prompt can put MTP1/2/3 on one md5 and MTP0 on another (q8_0 KV is not
+  batch-invariant). With `--mode lossless` (f16 KV) MTP0/1/2/3 and DFlash2
+  agreed on all three E14 prompts. Do not treat any single md5 as a guarantee.
 
 ### Long context — capacity, not throughput
 
@@ -107,16 +112,18 @@ Prefill on the 1 695-token natural prompt: ~867–869 tok/s (`UD-IQ4_XS`);
 17.68 GiB).
 
 One long-prompt run (not a median): `GSQ IQ3_S`, ctx 262144, `q8_0`, DFlash2
-`--spec 7`, 16.8K-token prompt → **157.6 tok/s** decode / **371.5 tok/s**
-prefill at **100%** acceptance on that prompt — treat as prompt-specific upper
-bound. Natural/agent decode at 64K/128K is **not systematically measured**.
+`--spec 7`, 16.8K-token prompt → **157.6 tok/s** decode at **100%** acceptance on
+that prompt — treat as prompt-specific upper bound (its prefill figure predates
+the E14 grouped MoE prefill). Natural/agent decode at 64K/128K is **not
+systematically measured**.
 
 ### Agent / OpenCode expectations
 
 Decode tok/s ≠ end-to-end agent tok/s. A ~17.6K-token system prompt costs
-roughly **45–49 s** cold prefill on `GSQ IQ3_S` (371–401 tok/s) or **~20 s** on
-`UD-IQ4_XS` (~870 tok/s), before any decode. `--serve` currently has one engine
-slot, so requests serialize; tool turns add round trips.
+about **~23 s** cold prefill on `GSQ IQ3_S` (≈17.6K / 765 tok/s) or **~20 s** on
+`UD-IQ4_XS` (~870 tok/s), before any decode. `--serve`
+currently has one engine slot, so requests serialize; tool turns add round
+trips.
 
 **Running-state checkpoints** (`--ckpt-slots`, default 4; `0` = off) are on
 `main` for Qwen4 `--serve` / `--slots 1`. KV stays positional (not copied);
@@ -133,7 +140,9 @@ warm-prefix number for every client.
 ### Low-bit IQ — support / VRAM
 
 Native `IQ2_XXS` / `IQ2_XS` / `IQ2_S` / `IQ3_XXS` / `IQ3_S` / `IQ1_S` / `IQ1_M`
-(fused group GEMV + pinned staging). IQ4_XS/IQ4_NL unchanged.
+(fused group GEMV + pinned staging, plus a weight-once grouped MoE prefill that
+decodes one 8-value group per expert row and reuses it across the tokens routed
+to that expert). IQ4_XS/IQ4_NL unchanged.
 
 | Checkpoint | Cards | ctx / KV | VRAM | Natural-text decode |
 |------------|------:|----------|-----:|---------------------|
@@ -143,7 +152,10 @@ Native `IQ2_XXS` / `IQ2_XS` / `IQ2_S` / `IQ3_XXS` / `IQ3_S` / `IQ1_S` / `IQ1_M`
 | GSQ-RCO `IQ3_S` | 2 | 262K / q8_0 | 20.01 GiB | `not measured` |
 | Unsloth `UD-IQ2_XXS` | 1 | 1K / q8_0 | 11.1 GiB | `not measured` |
 
-Also: long prefill (2427 tok) on `IQ3_S` **383 tok/s**; llama.cpp greedy parity
+Also: see the E14 prefill medians above. The grouped MoE path keeps the scalar
+per-(token, row) fp32 order (GPU test: 0/30720 act diffs and 0/20480 out diffs
+vs scalar across all 7 IQ types), so greedy TOKENS match the previous binary
+(MTP0–3 and DFlash-2 equal on three lossless prompts). llama.cpp greedy parity
 32/32 on two of three prompts; `UD-IQ2_XXS` needs `B70_MEM_RESERVE_MB=128`,
 ctx ≤ 1K; `--kv` only `f16` / `q8_0` (unknown → `rc=2`).
 
