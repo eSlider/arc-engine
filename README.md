@@ -59,28 +59,41 @@ a degenerate repeating prompt can diverge at token 0 when the drafter is attache
 ### Low-bit IQ checkpoints (now on `main`)
 
 Native `IQ2_XXS` / `IQ2_XS` / `IQ2_S` / `IQ3_XXS` / `IQ3_S` / `IQ1_S` / `IQ1_M`
-(geometry, CPU dequant, correctness-first GEMV). Fast IQ4_XS/IQ4_NL kernels
-are unchanged; a native Xe2 IQ kernel is a follow-up.
+(geometry, CPU dequant, fused 8-value-group GEMV: each 256-element IQ superblock
+is 32 groups of 8, one lane per group, so a 16-lane subgroup covers a whole block
+with no idle lanes). Fast IQ4_XS/IQ4_NL kernels are unchanged.
 
 Greedy, `--mtp 0`:
 
 | Checkpoint | Cards | ctx / KV | VRAM | Decode |
 |------------|------:|----------|-----:|-------:|
-| GSQ-RCO `IQ3_S` | 2 | 4K / q8_0 | 16.5 GiB | 70.7–71.3 tok/s |
-| GSQ-RCO `IQ3_S` | 2 | 32K / q8_0 | 16.5 GiB | 71.2 tok/s |
-| GSQ-RCO `IQ3_S` | 2 | 64K / q8_0 | 16.9 GiB | 70.7 tok/s |
-| GSQ-RCO `IQ3_S` | 2 | **128K** / q8_0 | **17.68 GiB** | **70.75 tok/s** |
-| Unsloth `UD-IQ2_XXS` | 1 | 1K / q8_0 | 11.1 GiB | 55.0 tok/s |
+| GSQ-RCO `IQ3_S` | 2 | 4K / q8_0 | 16.12 GiB | **102–103 tok/s** |
+| GSQ-RCO `IQ3_S` | 2 | 32K / q8_0 | 16.47 GiB | **102.6 tok/s** |
+| GSQ-RCO `IQ3_S` | 2 | 64K / q8_0 | 16.9 GiB | 70.7 tok/s² |
+| GSQ-RCO `IQ3_S` | 2 | **128K** / q8_0 | **17.68 GiB** | **102.0 tok/s** |
+| Unsloth `UD-IQ2_XXS` | 1 | 1K / q8_0 | 11.1 GiB | **65.5 tok/s** |
 
 Notes:
 
 - llama.cpp greedy parity on the same `IQ3_S`: 32/32 tokens on two of three
   prompts; the third is a near-tie between two repetitive continuations.
+- Fast vs scalar engine path on `IQ3_S`: identical greedy `TOKENS` on all three
+  parity prompts (4K/f16). The IQ2_XXS group kernel matches the CPU reference to
+  ≤1e-6; greedy text can still flip on a near-tie because the fp32 reduction
+  order changed (both paths are equally valid).
+- Long prefill (2427 tok) went 169 → **383 tok/s** with the weight-reusing
+  multi-row IQ kernel.
 - `UD-IQ2_XXS` on one 12 GB card is tight: `B70_MEM_RESERVE_MB=128` and
   ctx ≤ 1K (256 MiB reserve over-allocates by ~50 MiB).
-- `--kv q4_0` is **not implemented** and silently means f16 — use `q8_0`.
-- Weight load ~15 s warm / up to ~4 min cold page cache (~238 s on the first
-  128K `IQ3_S` run).
+- `--kv q4_0` is **rejected** (`rc=2`, explicit error); only `f16`/`q8_0` are
+  implemented — use `q8_0`.
+- Weights load through a pinned host staging buffer in ~13.4 s (cold cache) /
+  ~13.5 s (warm) for 17.68 GiB of `IQ3_S` on two cards. The earlier ~238 s run
+  was the first E2 load under disk/GPU contention; the same conditions load the
+  old binary in ~14.8 s.
+
+² 64K was not re-measured for E12; this row is the E2 generic number. E12
+measured 4K/32K/128K, which already gives 102 tok/s across the KV range.
 
 ## How it works
 

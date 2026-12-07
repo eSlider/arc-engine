@@ -520,9 +520,152 @@ inline float iq_dot_block(const uint8_t* blk, const float* x) {
     return acc;
 }
 
+// Fused per-group (8 values) IQ decoder. Every 256-element IQ2/IQ3/IQ1 block is
+// 32 groups of 8 values; group gq in [0,32) always maps to x[gq*8 .. gq*8+7].
+// One work-item decodes one group, so a 16-lane subgroup covers 32 groups (one
+// whole superblock) in two iterations with no idle lanes - the layout used by the
+// fast GEMV/MoE kernels (shared/xe2_gemv.hpp).
+template <uint32_t WType>
+inline void iq_decode_group(const uint8_t* blk, int gq, float (&w)[8]) {
+    if constexpr (WType == GGML_IQ3_S) {
+        const float d = f16_bits_to_f32(rd_u16(blk));
+        const int p = gq >> 3, h = (gq >> 2) & 1, l = gq & 3;
+        const uint8_t sc = blk[106 + p];
+        const float db = d * (1.0f + 2.0f * static_cast<float>(h ? (sc >> 4) : (sc & 0x0F)));
+        const uint8_t qh = blk[66 + 2 * p + h];
+        const uint8_t* qb = blk + 2 + 16 * p + 8 * h;
+        const uint32_t g1 = iq3s_grid[static_cast<uint32_t>(qb[2 * l]) |
+                                      ((static_cast<uint32_t>(qh >> (2 * l)) & 1u) << 8)];
+        const uint32_t g2 = iq3s_grid[static_cast<uint32_t>(qb[2 * l + 1]) |
+                                      ((static_cast<uint32_t>(qh >> (2 * l + 1)) & 1u) << 8)];
+        const uint8_t signs = blk[74 + 8 * p + 4 * h + l];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float a = db * static_cast<float>((g1 >> (8 * j)) & 0xFFu);
+            const float b = db * static_cast<float>((g2 >> (8 * j)) & 0xFFu);
+            w[j]     = (signs & kmask_iq2xs[j])     ? -a : a;
+            w[j + 4] = (signs & kmask_iq2xs[j + 4]) ? -b : b;
+        }
+    } else if constexpr (WType == GGML_IQ3_XXS) {
+        const float d = f16_bits_to_f32(rd_u16(blk));
+        const int ib32 = gq >> 2, l = gq & 3;
+        const uint32_t aux = iq_rd_u32(blk + 66 + 4 * ib32);
+        const float db = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+        const uint8_t* q8 = blk + 2 + 8 * ib32;
+        const uint8_t signs = ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+        const uint32_t g1 = iq3xxs_grid[q8[2 * l]];
+        const uint32_t g2 = iq3xxs_grid[q8[2 * l + 1]];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float a = db * static_cast<float>((g1 >> (8 * j)) & 0xFFu);
+            const float b = db * static_cast<float>((g2 >> (8 * j)) & 0xFFu);
+            w[j]     = (signs & kmask_iq2xs[j])     ? -a : a;
+            w[j + 4] = (signs & kmask_iq2xs[j + 4]) ? -b : b;
+        }
+    } else if constexpr (WType == GGML_IQ2_XXS) {
+        const float d = f16_bits_to_f32(rd_u16(blk));
+        const int ib32 = gq >> 2, l = gq & 3;
+        const uint32_t a0 = iq_rd_u32(blk + 2 + 8 * ib32);
+        const uint32_t a1 = iq_rd_u32(blk + 2 + 8 * ib32 + 4);
+        const float db = d * (0.5f + static_cast<float>(a1 >> 28)) * 0.25f;
+        const uint64_t grid = iq2xxs_grid[(a0 >> (8 * l)) & 0xFFu];
+        const uint8_t signs = ksigns_iq2xs[(a1 >> (7 * l)) & 127u];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float g = db * static_cast<float>((grid >> (8 * j)) & 0xFFu);
+            w[j] = (signs & kmask_iq2xs[j]) ? -g : g;
+        }
+    } else if constexpr (WType == GGML_IQ2_XS) {
+        const float d = f16_bits_to_f32(rd_u16(blk));
+        const int ib32 = gq >> 2, l = gq & 3;
+        const uint8_t sc = blk[66 + ib32];
+        const float db = d * (0.5f + static_cast<float>((l < 2) ? (sc & 0x0F) : (sc >> 4))) * 0.25f;
+        const uint16_t q = rd_u16(blk + 2 + 2 * (4 * ib32 + l));
+        const uint64_t grid = iq2xs_grid[q & 511u];
+        const uint8_t signs = ksigns_iq2xs[q >> 9];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float g = db * static_cast<float>((grid >> (8 * j)) & 0xFFu);
+            w[j] = (signs & kmask_iq2xs[j]) ? -g : g;
+        }
+    } else if constexpr (WType == GGML_IQ2_S) {
+        const float d = f16_bits_to_f32(rd_u16(blk));
+        const int ib32 = gq >> 2, l = gq & 3;
+        const uint8_t sc = blk[74 + ib32];
+        const uint8_t qh = blk[66 + ib32];
+        const float db = d * (0.5f + static_cast<float>((l < 2) ? (sc & 0x0F) : (sc >> 4))) * 0.25f;
+        const int idx = static_cast<int>(blk[2 + 4 * ib32 + l]) | ((qh << (8 - 2 * l)) & 0x300);
+        const uint64_t grid = iq2s_grid[idx];
+        const uint8_t signs = blk[34 + 4 * ib32 + l];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float g = db * static_cast<float>((grid >> (8 * j)) & 0xFFu);
+            w[j] = (signs & kmask_iq2xs[j]) ? -g : g;
+        }
+    } else if constexpr (WType == GGML_IQ1_S) {
+        const float d = f16_bits_to_f32(rd_u16(blk));
+        const int ib = gq >> 2, l = gq & 3;
+        const uint16_t qh = rd_u16(blk + 34 + 2 * ib);
+        const float dl = d * (2.0f * static_cast<float>((qh >> 12) & 7) + 1.0f);
+        const float delta = (qh & 0x8000) ? -kIq1sDelta : kIq1sDelta;
+        const int idx = static_cast<int>(blk[2 + 4 * ib + l]) | (static_cast<int>((qh >> (3 * l)) & 7) << 8);
+        const uint64_t grid = iq1s_grid[idx];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int8_t g = static_cast<int8_t>((grid >> (8 * j)) & 0xFFu);
+            w[j] = dl * (static_cast<float>(g) + delta);
+        }
+    } else if constexpr (WType == GGML_IQ1_M) {
+        const uint16_t sc0 = rd_u16(blk + 48), sc1 = rd_u16(blk + 50);
+        const uint16_t sc2 = rd_u16(blk + 52), sc3 = rd_u16(blk + 54);
+        const uint16_t scale_u16 = static_cast<uint16_t>((sc0 >> 12) | ((sc1 >> 8) & 0x00F0) |
+                                                        ((sc2 >> 4) & 0x0F00) | (sc3 & 0xF000));
+        const float d = f16_bits_to_f32(scale_u16);
+        const int ib = gq >> 2, l = gq & 3;
+        const uint16_t s = (ib < 2) ? sc0 : ((ib < 4) ? sc1 : ((ib < 6) ? sc2 : sc3));
+        const int sh = 6 * (ib % 2);
+        const float dl = ((l < 2)
+                          ? d * (2.0f * static_cast<float>((s >> (sh + 0)) & 7) + 1.0f)
+                          : d * (2.0f * static_cast<float>((s >> (sh + 3)) & 7) + 1.0f));
+        const uint8_t* qs = blk + 4 * ib;
+        const uint8_t* qhp = blk + 32 + 2 * ib;
+        const int idx = static_cast<int>(qs[l]) |
+                        (((l & 1) ? ((qhp[l >> 1] << 4) & 0x700)
+                                  : ((qhp[l >> 1] << 8) & 0x700)));
+        const uint8_t hbit = (l == 0) ? (qhp[0] & 0x08) : (l == 1) ? (qhp[0] & 0x80)
+                          : (l == 2) ? (qhp[1] & 0x08) : (qhp[1] & 0x80);
+        const float delta = hbit ? -kIq1sDelta : kIq1sDelta;
+        const uint64_t grid = iq1s_grid[idx];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int8_t g = static_cast<int8_t>((grid >> (8 * j)) & 0xFFu);
+            w[j] = dl * (static_cast<float>(g) + delta);
+        }
+    } else {
+        static_assert(WType == GGML_IQ3_S, "iq_decode_group: unsupported IQ type");
+    }
+}
+
+template <uint32_t WType>
+inline float iq_dot_group(const uint8_t* blk, int gq, const float* xg) {
+    float w[8];
+    iq_decode_group<WType>(blk, gq, w);
+    float acc = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) acc = mac(acc, w[j], xg[j]);
+    return acc;
+}
+
 inline bool is_iq_type(uint32_t t) {
     return t == GGML_IQ2_XXS || t == GGML_IQ2_XS || t == GGML_IQ2_S || t == GGML_IQ3_XXS ||
            t == GGML_IQ3_S || t == GGML_IQ1_S || t == GGML_IQ1_M;
+}
+
+// Compile-time predicate for the fast 8-value-group IQ kernels.
+template <uint32_t WType>
+constexpr bool is_iq_g8_type() {
+    return WType == GGML_IQ2_XXS || WType == GGML_IQ2_XS || WType == GGML_IQ2_S ||
+           WType == GGML_IQ3_XXS || WType == GGML_IQ3_S || WType == GGML_IQ1_S || WType == GGML_IQ1_M;
 }
 
 // constexpr block byte size for device code (ggml_block_bytes throws on unknown).
@@ -530,6 +673,19 @@ constexpr size_t iq_block_bytes(uint32_t t) {
     return t == GGML_IQ2_XXS ? 66 : t == GGML_IQ2_XS ? 74 : t == GGML_IQ2_S ? 82 :
            t == GGML_IQ3_XXS ? 98 : t == GGML_IQ3_S ? 110 : t == GGML_IQ1_S ? 50 :
            t == GGML_IQ1_M ? 56 : 0;
+}
+
+// Row dot over a 16-lane (or wider) subgroup: group g = block*32 + gq, so
+// x offset is g*8 and every lane is busy while g < 32*nb.
+template <uint32_t WType, int SG>
+inline float iq_dot_row_sg(int lane, const uint8_t* wrow, const float* x, int K) {
+    const int ngroups = (K / 256) * 32;
+    const size_t bb = iq_block_bytes(WType);
+    float acc = 0.0f;
+    for (int g = lane; g < ngroups; g += SG) {
+        acc += iq_dot_group<WType>(wrow + static_cast<size_t>(g >> 5) * bb, g & 31, x + static_cast<size_t>(g) * 8);
+    }
+    return acc;
 }
 
 // Host/device row dequantizers for lazy-mmap PLE lookup (IQ4_NL primary, plus generic fallback)

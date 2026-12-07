@@ -2400,6 +2400,32 @@ inline void launch_gemv_m1_slm_r2(
                         if (act1) acc1 += eval_iq4xs(wr1, b);
                         it.barrier(sycl::access::fence_space::local_space);
                     }
+                } else if constexpr (is_iq_g8_type<WType>()) {
+                    // One lane per 8-value group: 32 groups per superblock, 16 lanes
+                    // cover one block in two iterations. x is staged once in SLM and
+                    // reused by both rows of the subgroup.
+                    const size_t bb = iq_block_bytes(WType);
+                    for (int b = 0; b < n_blocks; ++b) {
+                        sx[tid] = X[b * 256 + tid];
+                        it.barrier(sycl::access::fence_space::local_space);
+                        float xg0[8], xg1[8];
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            xg0[j] = sx[lane * 8 + j];
+                            xg1[j] = sx[lane * 8 + 128 + j];
+                        }
+                        const uint8_t* blk0 = wr0 + static_cast<size_t>(b) * bb;
+                        if (act0) {
+                            acc0 += iq_dot_group<WType>(blk0, lane, xg0)
+                                  + iq_dot_group<WType>(blk0, lane + B70_SG, xg1);
+                        }
+                        if (act1) {
+                            const uint8_t* blk1 = wr1 + static_cast<size_t>(b) * bb;
+                            acc1 += iq_dot_group<WType>(blk1, lane, xg0)
+                                  + iq_dot_group<WType>(blk1, lane + B70_SG, xg1);
+                        }
+                        it.barrier(sycl::access::fence_space::local_space);
+                    }
                 } else if constexpr (WType == GGML_Q6_K) {
                     auto eval_q6k = [&](const uint8_t* wrow, int b) -> float {
                         const uint8_t* blk = wrow + static_cast<size_t>(b) * 210;
@@ -5040,7 +5066,8 @@ inline void launch_gemm_typed(
     bool add_to_y = false
 ) {
     if constexpr (MAX_M == 1) {
-        if constexpr (WType == GGML_Q4_K || WType == GGML_Q5_K || WType == GGML_IQ4_XS || WType == GGML_Q6_K) {
+        if constexpr (WType == GGML_Q4_K || WType == GGML_Q5_K || WType == GGML_IQ4_XS || WType == GGML_Q6_K ||
+                      is_iq_g8_type<WType>()) {
             launch_gemv_m1_slm_r2<WType>(q, W, X, Y, N, K, bias, add_to_y);
         } else {
             launch_gemv_m1_r4<WType>(q, W, X, Y, N, K, bias, add_to_y);
@@ -5257,6 +5284,25 @@ inline void launch_gemm_typed(
                                 acc[m] += w1 * xm[0] + w2 * xm[32] + w3 * xm[64] + w4 * xm[96];
                             }
                         }
+                    }
+                }
+            } else if constexpr (is_iq_g8_type<WType>()) {
+                // Decode each 8-value group once per block, then reuse it across all
+                // M rows (weight decode is amortised over the batch).
+                const size_t bb = iq_block_bytes(WType);
+                for (int b = 0; b < n_blocks; ++b) {
+                    const uint8_t* blk = wrow + static_cast<size_t>(b) * bb;
+                    float w0[8], w1[8];
+                    iq_decode_group<WType>(blk, lane, w0);
+                    iq_decode_group<WType>(blk, lane + B70_SG, w1);
+                    const int xoff0 = b * 256 + lane * 8;
+                    const int xoff1 = xoff0 + 128;
+                    for (int m = 0; m < M; ++m) {
+                        const float* xm = X + static_cast<size_t>(m) * K;
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) acc[m] = mac(acc[m], w0[j], xm[xoff0 + j]);
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) acc[m] = mac(acc[m], w1[j], xm[xoff1 + j]);
                     }
                 }
             } else if constexpr (WType == GGML_F16) {
@@ -8650,10 +8696,10 @@ inline void launch_gdn_beta_alpha_fused(
     }
 }
 
-// Correctness-first generic GEMV for IQ2/IQ3/IQ1 types: one subgroup per (m, row),
-// lanes stride over 256-element blocks and compute each block dot by decoding the
-// codebook entry on the fly (no repack, no scratch). Used only while no native
-// Xe2 IQ kernel exists; the fast IQ4_XS / IQ4_NL paths are untouched.
+// Scalar reference GEMV for IQ2/IQ3/IQ1 types: one subgroup per (m, row), lanes
+// stride over 256-element blocks and compute each block dot by decoding the
+// codebook entry on the fly. Kept as the correctness reference for the 8-value
+// group kernels (launch_gemm now dispatches those); not on the hot path.
 template <uint32_t WType>
 inline void launch_gemv_iq_generic(
     sycl::queue& q,
@@ -8982,27 +9028,13 @@ inline void launch_gemm(
         case GGML_Q6_K:   dispatch_m(std::integral_constant<uint32_t, GGML_Q6_K>{});   break;
         case GGML_IQ4_NL: dispatch_m(std::integral_constant<uint32_t, GGML_IQ4_NL>{}); break;
         case GGML_IQ4_XS: dispatch_m(std::integral_constant<uint32_t, GGML_IQ4_XS>{}); break;
-        case GGML_IQ2_XXS:
-            launch_gemv_iq_generic<GGML_IQ2_XXS>(q, W, X, Y, N, K, M, bias, add_to_y);
-            break;
-        case GGML_IQ2_XS:
-            launch_gemv_iq_generic<GGML_IQ2_XS>(q, W, X, Y, N, K, M, bias, add_to_y);
-            break;
-        case GGML_IQ2_S:
-            launch_gemv_iq_generic<GGML_IQ2_S>(q, W, X, Y, N, K, M, bias, add_to_y);
-            break;
-        case GGML_IQ3_XXS:
-            launch_gemv_iq_generic<GGML_IQ3_XXS>(q, W, X, Y, N, K, M, bias, add_to_y);
-            break;
-        case GGML_IQ3_S:
-            launch_gemv_iq_generic<GGML_IQ3_S>(q, W, X, Y, N, K, M, bias, add_to_y);
-            break;
-        case GGML_IQ1_S:
-            launch_gemv_iq_generic<GGML_IQ1_S>(q, W, X, Y, N, K, M, bias, add_to_y);
-            break;
-        case GGML_IQ1_M:
-            launch_gemv_iq_generic<GGML_IQ1_M>(q, W, X, Y, N, K, M, bias, add_to_y);
-            break;
+        case GGML_IQ2_XXS: dispatch_m(std::integral_constant<uint32_t, GGML_IQ2_XXS>{}); break;
+        case GGML_IQ2_XS:  dispatch_m(std::integral_constant<uint32_t, GGML_IQ2_XS>{});  break;
+        case GGML_IQ2_S:   dispatch_m(std::integral_constant<uint32_t, GGML_IQ2_S>{});   break;
+        case GGML_IQ3_XXS: dispatch_m(std::integral_constant<uint32_t, GGML_IQ3_XXS>{}); break;
+        case GGML_IQ3_S:   dispatch_m(std::integral_constant<uint32_t, GGML_IQ3_S>{});   break;
+        case GGML_IQ1_S:   dispatch_m(std::integral_constant<uint32_t, GGML_IQ1_S>{});   break;
+        case GGML_IQ1_M:   dispatch_m(std::integral_constant<uint32_t, GGML_IQ1_M>{});   break;
         case GGML_NVFP4:  dispatch_m(std::integral_constant<uint32_t, GGML_NVFP4>{});  break;
         case GGML_F16:    dispatch_m(std::integral_constant<uint32_t, GGML_F16>{});    break;
         case GGML_BF16:   dispatch_m(std::integral_constant<uint32_t, GGML_BF16>{});   break;
@@ -9359,14 +9391,10 @@ inline float dot_row_sg(sycl::sub_group sg, int lane, const uint8_t* wrow, const
     } else if constexpr (WType == GGML_BF16) {
         const uint16_t* wp = reinterpret_cast<const uint16_t*>(wrow);
         for (int k = lane; k < K; k += B70_SG) acc = mac(acc, bf16_bits_to_f32(wp[k]), x[k]);
-    } else if constexpr (WType == GGML_IQ2_XXS || WType == GGML_IQ2_XS || WType == GGML_IQ2_S ||
-                         WType == GGML_IQ3_XXS || WType == GGML_IQ3_S ||
-                         WType == GGML_IQ1_S   || WType == GGML_IQ1_M) {
-        const int nb = K / 256;
-        const size_t bb = iq_block_bytes(WType);
-        for (int b = lane; b < nb; b += B70_SG) {
-            acc += iq_dot_block<WType>(wrow + static_cast<size_t>(b) * bb, x + static_cast<size_t>(b) * 256);
-        }
+    } else if constexpr (is_iq_g8_type<WType>()) {
+        // One lane per 8-value group: 32 groups per 256-element superblock, so a
+        // 16-lane subgroup covers a whole block in two iterations (no idle lanes).
+        acc = iq_dot_row_sg<WType, B70_SG>(lane, wrow, x, K);
     } else if constexpr (WType == GGML_F16) {
         const uint16_t* wp = reinterpret_cast<const uint16_t*>(wrow);
         for (int k = lane; k < K; k += B70_SG) acc = mac(acc, f16_bits_to_f32(wp[k]), x[k]);
