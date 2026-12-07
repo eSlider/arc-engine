@@ -1,0 +1,94 @@
+# Build/push GHCR image from an existing GitHub Release tarball.
+# Used to backfill or repair images without cutting a new semver.
+name: Docker publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag (e.g. v0.3.0)"
+        required: true
+        type: string
+      latest:
+        description: "Also tag as :latest"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-publish-${{ inputs.version }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: eslider/arc-engine
+
+jobs:
+  publish:
+    if: github.repository == 'eSlider/arc-engine'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download release tarball
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          ver_num="${VERSION#v}"
+          asset="arc-engine-${ver_num}-linux-x86_64.tar.gz"
+          gh release download "$VERSION" --repo eSlider/arc-engine \
+            --pattern "$asset" --pattern "${asset}.sha256" --dir dist
+          ( cd dist && sha256sum -c "${asset}.sha256" )
+          ls -lh dist/
+
+      - name: Stage rootfs
+        run: |
+          set -euo pipefail
+          chmod +x scripts/docker-stage.sh docker/entrypoint.sh
+          tgz=$(ls dist/arc-engine-*-linux-x86_64.tar.gz | head -n1)
+          scripts/docker-stage.sh "$tgz"
+          test -x docker/rootfs/opt/arc-engine/bin/b70_engine
+          ls -la docker/rootfs/opt/arc-engine/bin/
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        env:
+          VERSION: ${{ inputs.version }}
+          ALSO_LATEST: ${{ inputs.latest }}
+        run: |
+          set -euo pipefail
+          ver_num="${VERSION#v}"
+          img="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
+          docker build -t "${img}:${VERSION}" -t "${img}:${ver_num}" .
+          docker push "${img}:${VERSION}"
+          docker push "${img}:${ver_num}"
+          if [ "$ALSO_LATEST" = "true" ]; then
+            docker tag "${img}:${VERSION}" "${img}:latest"
+            docker push "${img}:latest"
+          fi
+
+      - name: Make package public
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Anonymous docker pull needs public visibility.
+          gh api --method PUT \
+            "/user/packages/container/arc-engine/visibility" \
+            -f visibility=public \
+            || gh api --method PUT \
+            "/users/eSlider/packages/container/arc-engine/visibility" \
+            -f visibility=public \
+            || echo "WARN: could not set package visibility (may already be public or need UI)"
