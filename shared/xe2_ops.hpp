@@ -3511,10 +3511,82 @@ inline void launch_hc_pre_gated_mean(
     }));
 }
 
+// Control vector (project mode): h <- h - s (h . v) v on every residual stream of every token.
+// One work-group per (token, stream); the E == 2048 path is a float4 register sweep. A null
+// direction or s == 0 launches nothing, so an unsteered run keeps the stock launch sequence.
+// See shared/cvec.hpp for the loader and NOTICE for the Strata attribution.
+inline void launch_hc_cvec_project(
+    sycl::queue& q, float* res_hc, const float* dir, float s,
+    int64_t layer, int M, int hc, int E
+) {
+    if (dir == nullptr || s == 0.0f || layer < 0 || M <= 0) return;
+    constexpr int SG = 16, NSG = 16, WG = NSG * SG;
+    const int n_groups = M * hc;
+    const float* v = dir + layer * static_cast<int64_t>(E);
+    const bool vec4 = (E == 2048) &&
+                      ((reinterpret_cast<uintptr_t>(res_hc) & 15u) == 0u) &&
+                      ((reinterpret_cast<uintptr_t>(v) & 15u) == 0u);
+    if (vec4) {
+        prof_emit(q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> ssum(NSG, h);
+            h.parallel_for(
+                sycl::nd_range<1>(static_cast<size_t>(n_groups) * WG, WG),
+                [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                    auto sg = it.get_sub_group();
+                    const int ms    = static_cast<int>(it.get_group(0));
+                    const int sg_id = static_cast<int>(sg.get_group_linear_id());
+                    const int lane  = static_cast<int>(sg.get_local_linear_id());
+                    const int tid   = sg_id * SG + lane;
+                    sycl::float4* r4       = reinterpret_cast<sycl::float4*>(res_hc + static_cast<size_t>(ms) * 2048);
+                    const sycl::float4* v4 = reinterpret_cast<const sycl::float4*>(v);
+                    const sycl::float4 x0 = r4[tid];
+                    const sycl::float4 x1 = r4[tid + 256];
+                    const sycl::float4 d0 = v4[tid];
+                    const sycl::float4 d1 = v4[tid + 256];
+                    const float dot = x0.x() * d0.x() + x0.y() * d0.y() + x0.z() * d0.z() + x0.w() * d0.w()
+                                    + x1.x() * d1.x() + x1.y() * d1.y() + x1.z() * d1.z() + x1.w() * d1.w();
+                    const float sg_d = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+                    if (lane == 0) ssum[sg_id] = sg_d;
+                    it.barrier(sycl::access::fence_space::local_space);
+                    const float qv = s * sycl::reduce_over_group(sg, ssum[lane], sycl::plus<float>());
+                    r4[tid]       = sycl::float4(x0.x() - qv * d0.x(), x0.y() - qv * d0.y(),
+                                                 x0.z() - qv * d0.z(), x0.w() - qv * d0.w());
+                    r4[tid + 256] = sycl::float4(x1.x() - qv * d1.x(), x1.y() - qv * d1.y(),
+                                                 x1.z() - qv * d1.z(), x1.w() - qv * d1.w());
+                }
+            );
+        }));
+        return;
+    }
+    prof_emit(q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> ssum(NSG, h);
+        h.parallel_for(
+            sycl::nd_range<1>(static_cast<size_t>(n_groups) * WG, WG),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                auto sg = it.get_sub_group();
+                const int ms    = static_cast<int>(it.get_group(0));
+                const int sg_id = static_cast<int>(sg.get_group_linear_id());
+                const int lane  = static_cast<int>(sg.get_local_linear_id());
+                const int tid   = sg_id * SG + lane;
+                float* r = res_hc + static_cast<size_t>(ms) * E;
+                float dot = 0.0f;
+                for (int i = tid; i < E; i += WG) dot += r[i] * v[i];
+                const float sg_d = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+                if (lane == 0) ssum[sg_id] = sg_d;
+                it.barrier(sycl::access::fence_space::local_space);
+                const float qv = s * sycl::reduce_over_group(sg, ssum[lane], sycl::plus<float>());
+                for (int i = tid; i < E; i += WG) r[i] -= qv * v[i];
+            }
+        );
+    }));
+}
+
 // Post-combine scatter: res_hc[m, s, e] += block_out[m, e] * (2 * sigmoid(inject[m, s]))
+// Optional control vector: the same write, then the project kernel on res_hc (opt-in, default off).
 inline void launch_hc_post_combine(
     sycl::queue& q, float* res_hc, const float* block_out, const float* inject,
-    int M, int hc, int E
+    int M, int hc, int E,
+    const float* cvec_dir = nullptr, float cvec_scale = 0.0f, int cvec_layer = -1
 ) {
     const size_t total = static_cast<size_t>(M) * E;
     const int wg = 256;
@@ -3532,6 +3604,7 @@ inline void launch_hc_post_combine(
             rhc[static_cast<size_t>(s) * E] += bv * w;
         }
     }));
+    launch_hc_cvec_project(q, res_hc, cvec_dir, cvec_scale, cvec_layer, M, hc, E);
 }
 
 // Fused HC Post-Combine + Next HC Grouped RMSNorm (eliminates 79 launches/step + 79x32KB res_hc re-reads!)
@@ -3551,6 +3624,9 @@ struct HcPostCombineAndNorm2048Kernel {
     size_t next_xn_bf16_plane;
     int hc;
     float eps;
+    const float* cvec_dir;   // [n_layers * 2048] unit directions, or null
+    float cvec_scale;        // s_layer (0 = not steered)
+    int cvec_layer;
     sycl::local_accessor<float, 1> ssum;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
@@ -3580,10 +3656,28 @@ struct HcPostCombineAndNorm2048Kernel {
         const sycl::float4 bv0 = b4[tid];
         const sycl::float4 bv1 = b4[tid + 256];
 
-        const sycl::float4 v0(rv0.x() + bv0.x() * w_inj, rv0.y() + bv0.y() * w_inj,
-                              rv0.z() + bv0.z() * w_inj, rv0.w() + bv0.w() * w_inj);
-        const sycl::float4 v1(rv1.x() + bv1.x() * w_inj, rv1.y() + bv1.y() * w_inj,
-                              rv1.z() + bv1.z() * w_inj, rv1.w() + bv1.w() * w_inj);
+        sycl::float4 v0(rv0.x() + bv0.x() * w_inj, rv0.y() + bv0.y() * w_inj,
+                        rv0.z() + bv0.z() * w_inj, rv0.w() + bv0.w() * w_inj);
+        sycl::float4 v1(rv1.x() + bv1.x() * w_inj, rv1.y() + bv1.y() * w_inj,
+                        rv1.z() + bv1.z() * w_inj, rv1.w() + bv1.w() * w_inj);
+        if (cvec_dir != nullptr) {
+            // Control vector (project): h <- h - s_l (h . v_l) v_l on this stream after the FFN write.
+            const sycl::float4* c4 = reinterpret_cast<const sycl::float4*>(
+                cvec_dir + static_cast<size_t>(cvec_layer) * 2048);
+            const sycl::float4 d0 = c4[tid];
+            const sycl::float4 d1 = c4[tid + 256];
+            const float dot = v0.x() * d0.x() + v0.y() * d0.y() + v0.z() * d0.z() + v0.w() * d0.w()
+                            + v1.x() * d1.x() + v1.y() * d1.y() + v1.z() * d1.z() + v1.w() * d1.w();
+            const float sg_d = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+            if (lane == 0) ssum[sg_id] = sg_d;
+            it.barrier(sycl::access::fence_space::local_space);
+            const float qv = cvec_scale * sycl::reduce_over_group(sg, ssum[lane], sycl::plus<float>());
+            it.barrier(sycl::access::fence_space::local_space);
+            v0 = sycl::float4(v0.x() - qv * d0.x(), v0.y() - qv * d0.y(),
+                              v0.z() - qv * d0.z(), v0.w() - qv * d0.w());
+            v1 = sycl::float4(v1.x() - qv * d1.x(), v1.y() - qv * d1.y(),
+                              v1.z() - qv * d1.z(), v1.w() - qv * d1.w());
+        }
         r4[tid]       = v0;
         r4[tid + 256] = v1;
 
@@ -3644,7 +3738,8 @@ inline void launch_hc_post_combine_and_norm(
     int M, int hc, int E, float eps,
     sycl::half* next_xn_fp16 = nullptr,
     sycl::ext::oneapi::bfloat16* next_xn_bf16 = nullptr,
-    size_t next_xn_bf16_plane = 0
+    size_t next_xn_bf16_plane = 0,
+    const float* cvec_dir = nullptr, float cvec_scale = 0.0f, int cvec_layer = -1
 ) {
     const bool vec4_2048 = (E == 2048) &&
                            ((reinterpret_cast<uintptr_t>(res_hc) & 15u) == 0u) &&
@@ -3652,7 +3747,8 @@ inline void launch_hc_post_combine_and_norm(
                            ((reinterpret_cast<uintptr_t>(next_w_norm) & 15u) == 0u) &&
                            ((reinterpret_cast<uintptr_t>(next_xn) & 15u) == 0u) &&
                            (!next_xn_fp16 || ((reinterpret_cast<uintptr_t>(next_xn_fp16) & 7u) == 0u)) &&
-                           (!next_xn_bf16 || ((reinterpret_cast<uintptr_t>(next_xn_bf16) & 7u) == 0u && ((next_xn_bf16_plane & 3u) == 0u)));
+                           (!next_xn_bf16 || ((reinterpret_cast<uintptr_t>(next_xn_bf16) & 7u) == 0u && ((next_xn_bf16_plane & 3u) == 0u))) &&
+                           (!cvec_dir || ((reinterpret_cast<uintptr_t>(cvec_dir) & 15u) == 0u));
     if (vec4_2048) {
         const int n_groups = M * hc;
         constexpr int WG = HcPostCombineAndNorm2048Kernel::WG;
@@ -3661,12 +3757,12 @@ inline void launch_hc_post_combine_and_norm(
             sycl::local_accessor<float, 1> ssum(NSG, h);
             h.parallel_for(
                 sycl::nd_range<1>(static_cast<size_t>(n_groups) * WG, WG),
-                HcPostCombineAndNorm2048Kernel{res_hc, block_out, inject, next_w_norm, next_xn, next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, hc, eps, ssum}
+                HcPostCombineAndNorm2048Kernel{res_hc, block_out, inject, next_w_norm, next_xn, next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, hc, eps, cvec_dir, cvec_scale, cvec_layer, ssum}
             );
         }));
         return;
     }
-    launch_hc_post_combine(q, res_hc, block_out, inject, M, hc, E);
+    launch_hc_post_combine(q, res_hc, block_out, inject, M, hc, E, cvec_dir, cvec_scale, cvec_layer);
     launch_hc_grouped_rmsnorm(q, res_hc, next_w_norm, next_xn, M, hc, E, eps);
 }
 

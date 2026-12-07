@@ -52,7 +52,8 @@ public:
                     const std::string& dflash_dir = "", int spec_k = -1,
                     QualityMode quality = QualityMode::Lossless,
                     int speed_topk_cfg = -1, float speed_delta_cfg = kSpeedDeltaDefault,
-                    DecodeWire decode_wire = DecodeWire::Auto, int ckpt_slots = 0, int ckpt_budget_mb = 1536)
+                    DecodeWire decode_wire = DecodeWire::Auto, int ckpt_slots = 0, int ckpt_budget_mb = 1536,
+                    const CvecOptions& cvec = {})
         : cards(card_list.empty() ? std::vector<int>{0} : card_list),
           wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))),
           q8_kv(use_q8_kv) {
@@ -68,7 +69,7 @@ public:
             max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
             if (cfg.arch == "qwen4exp") {
                 graph = std::make_unique<Qwen4Graph>(sf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive,
-                                                     dflash_dir, df2_spec, ckpt_slots, ckpt_budget_mb);
+                                                     dflash_dir, df2_spec, ckpt_slots, ckpt_budget_mb, cvec);
             } else {
                 throw std::runtime_error("Unsupported safetensors architecture for b70_engine: " + cfg.arch);
             }
@@ -93,10 +94,13 @@ public:
                 graph = std::make_unique<Qwen35Graph>(gguf, cards, max_ctx, q8_kv);
             } else if (cfg.arch == "qwen4exp") {
                 graph = std::make_unique<Qwen4Graph>(gguf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive,
-                                                     dflash_dir, df2_spec, ckpt_slots, ckpt_budget_mb);
+                                                     dflash_dir, df2_spec, ckpt_slots, ckpt_budget_mb, cvec);
             } else {
                 throw std::runtime_error("Unsupported architecture for b70_engine: " + cfg.arch);
             }
+        }
+        if (cvec.enabled() && cfg.arch != "qwen4exp") {
+            throw std::runtime_error("--cvec applies to the qwen4exp residual stream only (arch=" + cfg.arch + ")");
         }
         if (!graph->supports_wide_batch()) {
             wide_slots = graph->max_wide_slots();
