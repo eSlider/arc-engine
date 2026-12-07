@@ -29,7 +29,7 @@ env:
 jobs:
   publish:
     if: github.repository == 'eSlider/arc-engine'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v4
 

@@ -30,6 +30,20 @@ jobs:
       - name: Shell syntax
         run: bash -n scripts/*.sh b70-engine/scripts/*.sh docker/entrypoint.sh
 
+      - name: AOT verifier self-test (static, no GPU)
+        run: |
+          set -eu
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf 'x intel_gpu_bmg_g21 y\n' >"$d/aot"
+          printf 'x __CLANG_OFFLOAD_BUNDLE__sycl-spir64 y\n' >"$d/spirv"
+          bash scripts/verify-aot.sh "$d/aot"
+          if bash scripts/verify-aot.sh "$d/spirv" 2>"$d/err"; then
+            echo "verify-aot accepted a SPIR-V-only file" >&2
+            exit 1
+          fi
+          grep -q 'not an AOT G21 build' "$d/err"
+
       - name: Vendored tree and provenance
         run: |
           set -eu
@@ -39,7 +53,7 @@ jobs:
             scripts/build.sh scripts/bootstrap-ocloc.sh \
             scripts/changelog.sh scripts/next-version.sh \
             scripts/package-release.sh scripts/install-run.sh \
-            scripts/docker-stage.sh \
+            scripts/docker-stage.sh scripts/verify-aot.sh \
             b70-engine/tools/b70_engine.cpp b70-engine/src/engine.hpp \
             b70-engine/src/models/qwen4_graph.hpp \
             shared/gguf.hpp shared/device.hpp shared/tokenizer.hpp \
@@ -107,7 +121,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build (bootstraps pinned ocloc)
+      - name: Build (bootstraps pinned ocloc + IGC)
         run: |
           scripts/build.sh
           file build/b70_engine
@@ -115,6 +129,4 @@ jobs:
           ! grep -q 'not found' /tmp/ldd.txt
 
       - name: AOT target embedded
-        run: |
-          test -x build/b70_engine
-          strings build/b70_engine | grep -q 'bmg_g21'
+        run: scripts/verify-aot.sh build/b70_engine
