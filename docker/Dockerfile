@@ -27,6 +27,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       build-essential \
       "intel-oneapi-compiler-dpcpp-cpp-2026.2=${ONEAPI_PKG_VERSION}" \
+      intel-oneapi-dnnl-devel intel-oneapi-mkl-devel \
       libze1 libze-intel-gpu1 libigc2 libigdfcl2 \
       python3 python3-jinja2 \
  && rm -rf /var/lib/apt/lists/*

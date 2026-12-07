@@ -8780,6 +8780,7 @@ inline void launch_gemm(
         (N <= 256 && K <= 2048) ||
         (K <= 512 && N <= 2048)
     );
+    if constexpr (B70_HAS_XMX) {
     if (use_xmx && !df2_esimd_m8 && !prefer_simd_wide && Md >= 8 && (N >= 16)) {
         auto dispatch_xmx_wide = [&](auto tag) {
             constexpr uint32_t T = decltype(tag)::value;
@@ -8901,6 +8902,7 @@ inline void launch_gemm(
             if (wtype == GGML_Q6_K_P) { dispatch_xmx_wide(std::integral_constant<uint32_t, GGML_Q6_K_P>{}); return; }
         }
     }
+    }  // B70_HAS_XMX
 
     // Small-N K-parallel high-occupancy GEMV for decode / MTP verify / Wide-Batch (M <= max(7, eff_simd_max), N <= 512, K >= 512)
     const int kpar_m_max = (eff_simd_max > 7) ? eff_simd_max : 7;
@@ -9068,6 +9070,7 @@ inline void launch_gemm_normed_xmx(
         return;
     }
     static const bool use_xmx = env_flag("B70_XMX_PREFILL", true);
+    if constexpr (B70_HAS_XMX) {
     if (use_xmx && allow_fp16 && M >= 33 && N >= 128) {
         auto dispatch_fp16 = [&](auto tag) {
             constexpr uint32_t T = decltype(tag)::value;
@@ -9098,6 +9101,7 @@ inline void launch_gemm_normed_xmx(
             return;
         }
     }
+    }  // B70_HAS_XMX
     launch_gemm(q, wtype, W, X, Y, N, K, M, bias, add_to_y);
 }
 
@@ -13763,10 +13767,12 @@ inline void launch_moe_gate_up_act(
     static const bool use_xmx     = env_flag("B70_XMX_PREFILL", true);
     static const bool use_moe_xmx = env_flag("B70_MOE_XMX", true);
     const int n_out = W_up ? FF_exp : (2 * FF_exp);
+    if constexpr (B70_HAS_XMX) {
     if (use_xmx && use_moe_xmx && ::b70::dispatch_m(M) >= 4 && moe_xmx_type_supported(wtype, K, n_out)) {
         launch_moe_gate_up_act_xmx(q, wtype, use_geglu, W_gate, W_up, X, exp_ids, act_out, M, top_k, FF_exp, K, exp_lo, exp_hi);
         return;
     }
+    }  // B70_HAS_XMX
     launch_moe_gate_up_act_scalar(q, wtype, use_geglu, W_gate, W_up, X, exp_ids, act_out, M, top_k, FF_exp, K, exp_lo, exp_hi);
 }
 
@@ -13784,10 +13790,12 @@ inline void launch_moe_down_reduce(
     }
     static const bool use_xmx     = env_flag("B70_XMX_PREFILL", true);
     static const bool use_moe_xmx = env_flag("B70_MOE_XMX", true);
+    if constexpr (B70_HAS_XMX) {
     if (use_xmx && use_moe_xmx && ::b70::dispatch_m(M) >= 4 && moe_xmx_type_supported(wtype, FF_exp, E)) {
         launch_moe_down_reduce_xmx(q, wtype, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
         return;
     }
+    }  // B70_HAS_XMX
     launch_moe_down_reduce_scalar(q, wtype, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
 }
 
@@ -13807,10 +13815,12 @@ inline void launch_moe_ffn(
     static const bool use_xmx       = env_flag("B70_XMX_PREFILL", true);
     static const bool use_moe_xmx   = env_flag("B70_MOE_XMX", true);
     if (w_gu_type == GGML_XEBIT4 && w_down_type == GGML_XEBIT4 && !use_geglu && W_up == nullptr) {
+        if constexpr (B70_HAS_XMX) {
         if (use_xmx && use_moe_xmx && !exact_fp32 && ::b70::dispatch_m(M) >= 8 && (FF_exp % 64 == 0) && (E % 64 == 0)) {
             launch_moe_ffn_xebit4_xmx(q, W_gate, W_down, X, exp_ids, exp_wts, out, M, top_k, FF_exp, E, add_to_out, exp_lo, exp_hi, n_exp_total, reuse_rot_f16);
             return;
         }
+        }  // B70_HAS_XMX
         launch_xebit4_moe_gate_up_act_esimd(q, W_gate, X, exp_ids, d_moe_act_scratch, M, top_k, FF_exp, E, exp_lo, exp_hi);
         launch_xebit4_moe_down_reduce_esimd(q, W_down, d_moe_act_scratch, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
         return;
@@ -13842,6 +13852,7 @@ inline void launch_moe_ffn(
         return;
     }
     const int n_gu = W_up ? FF_exp : (2 * FF_exp);
+    if constexpr (B70_HAS_XMX) {
     if (use_xmx && use_moe_xmx && ::b70::dispatch_m(M) >= 4 && (FF_exp % 32 == 0) &&
         moe_xmx_type_supported(w_gu_type, E, n_gu) &&
         moe_xmx_type_supported(w_down_type, FF_exp, E)) {
@@ -13849,6 +13860,7 @@ inline void launch_moe_ffn(
                            X, exp_ids, exp_wts, out, M, top_k, FF_exp, E, add_to_out, exp_lo, exp_hi, n_exp_total);
         return;
     }
+    }  // B70_HAS_XMX
     launch_moe_gate_up_act(q, w_gu_type, use_geglu, W_gate, W_up, X, exp_ids, d_moe_act_scratch,
                            M, top_k, FF_exp, E, exp_lo, exp_hi);
     launch_moe_down_reduce(q, w_down_type, W_down, d_moe_act_scratch, exp_ids, exp_wts, out,

@@ -9,6 +9,7 @@
 //   - Decode M=1..7: ESIMD K-parallel GEMV + fused MoE GateUp SwiGLU + deterministic top-K SLM Down reduce
 //   - Prefill M>=8: Xe2 XMX FP16 DPAS (exact integer q*u in [-128,112] -> 0-ULP FP16 MatB!) for Dense & Grouped MoE
 
+#include "arch_config.hpp"
 #include "device.hpp"
 #include "dispatch_m.hpp"
 
@@ -2830,6 +2831,7 @@ inline void launch_xebit4_gemm(
     const XeBit4PtrMeta meta = XeBit4MetaRegistry::instance().get(W, K);
     static const bool use_xmx = env_flag("B70_XMX_PREFILL", true);
 
+    if constexpr (B70_HAS_XMX) {
     if (use_xmx && ::b70::dispatch_m(M) >= 8 && N >= 16 && (N % 16 == 0) && (K % 64 == 0)) {
         const int Mpad = xebit4_xmx_mpad(M);
         sycl::half* P_rot = xebit4_scratch_pool().acquire_rot_f16(q, static_cast<size_t>(Mpad) * static_cast<size_t>(K));
@@ -2891,6 +2893,7 @@ inline void launch_xebit4_gemm(
         }
         return;
     }
+    }  // B70_HAS_XMX
 
     if (X_prerot_f32 != nullptr) {
         launch_gemv_xebit4_prerotated(q, W, X_prerot_f32, Y, N, K, M, bias, add_to_y);
@@ -4738,6 +4741,7 @@ inline void launch_xebit4_mul_sigmoid_gate_fwht(
     const int n_blks_k = K / 128;
     const int8_t* d_signs = xebit4_scratch_pool().get_signs(q, meta.had_seed, meta.had_k_global > 0 ? meta.had_k_global : K);
     static const bool use_xmx = env_flag("B70_XMX_PREFILL", true);
+    if constexpr (B70_HAS_XMX) {
     if (use_xmx && ::b70::dispatch_m(M) >= 8) {
         const int Mpad = xebit4_xmx_mpad(M);
         sycl::half* P_rot = xebit4_scratch_pool().acquire_rot_f16(q, static_cast<size_t>(Mpad) * static_cast<size_t>(K));
@@ -4747,6 +4751,7 @@ inline void launch_xebit4_mul_sigmoid_gate_fwht(
         prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg),
             MulSigmoidGateFwhtEsimdKernel<true>{attn, gate, d_signs, nullptr, P_rot, M, Mpad, K, n_blks_k, meta.had_k_off}));
     } else {
+    }  // B70_HAS_XMX
         float* X_rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(K));
         const int total = M * n_blks_k;
         const int wg = xebit4_is_multi_gpu() ? ((total >= 8) ? 8 : 1) : ((total >= 64) ? 64 : ((total >= 16) ? 16 : 1));
