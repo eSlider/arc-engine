@@ -27,8 +27,9 @@ Natural / agent text only. Repeat-prompt peaks (~2× higher acceptance) are
 | `UD-IQ4_XS`, `--mtp 1`, natural English @ 4K | **147.3 tok/s** decode (best default; +69% vs `--mtp 0` 87.1) |
 | `UD-IQ4_XS`, DFlash2 `--spec 7`, same prompt | **110.3 tok/s** (bit-exact vs `--mtp 0`; slower than MTP1 here) |
 | `GSQ IQ3_S`, DFlash2, Go code / long prose @ 4K | **84.5 / 101.9 tok/s** decode (accept 51% / 68%) |
+| `GSQ IQ3_S`, DFlash2, free-form agent (~18K ctx) | **50–75 tok/s** decode (accept 35–45%; 700+ gen) |
 | `GSQ IQ3_S` prefill (q8_0, E14; medians) | **765.1 / 744.8 / 633.1 tok/s** @ 11 501 / 29 835 / 185 480 (was 370.8 / 365.3 / 336.6) |
-| Long context on 2×12 GB | Capacity: 64K `UD-IQ4_XS` (`q8_0`); 128K–262K `GSQ IQ3_S` — systematic natural decode at those lengths **not measured** |
+| Long context on 2×12 GB | Capacity: 64K `UD-IQ4_XS` (`q8_0`); 128K–262K `GSQ IQ3_S`. Fixed 900-tok DFlash2 decode stays ~70–74 tok/s from ctx 4K–262K; filled long-prompt natural decode beyond the agent case above is **not measured** |
 
 1× B580 still runs smaller GGUFs (Qwen / Gemma / Llama / Phi) or Qwen4
 `IQ2_XXS`; natural-text speed on one card is **not measured** here.
@@ -75,12 +76,22 @@ Balanced mode, DFlash2 `--spec 7`, gen 512–900:
 | Go code | 84.5 tok/s | 51.3% |
 | long prose | 101.9 tok/s | 67.5% |
 | Go code on `UD-IQ4_XS` | 93.5 tok/s | 50.6% |
-| long free-form agent answer (700+ tok, ~18K ctx) | **50–75 tok/s** | 35–45% |
 
-Context size does not change decode: the same 900-token prompt at ctx 4 096,
-32 768, 65 536, 131 072 and 262 144 gave 69.5 / 73.8 / 73.2 / 73.2 / 73.9 tok/s
-with the same 42.2% acceptance. Through `arc-engine-serve` (chat template,
-761 generated tokens) the same request ran at 63 tok/s.
+### Decode — agent text & allocated context (`GSQ IQ3_S`, DFlash2 `--spec 7`, `q8_0`)
+
+Free-form agent answers are slower than the 4K code/prose table above (lower
+acceptance, longer generation):
+
+| Prompt | Decode | Acceptance | Notes |
+|--------|-------:|-----------:|-------|
+| long free-form agent answer | **50–75 tok/s** | 35–45% | range across runs; 700+ gen; ~18K ctx |
+| same request via `arc-engine-serve` | 63 tok/s | — | chat template; 761 gen |
+
+Allocated context size does not slow decode for a fixed prompt. The same
+900-token prompt at ctx 4 096 / 32 768 / 65 536 / 131 072 / 262 144 measured
+**69.5 / 73.8 / 73.2 / 73.2 / 73.9 tok/s** at a constant **42.2%** acceptance
+(2 cards, DFlash2). That is throughput vs KV reservation, not decode of a
+filled 262K natural prompt — the latter is `not measured`.
 
 DFlash2 wins on highly repetitive text (acceptance ~96%). On the
 natural-English benchmark above, `--mtp 1` is both faster and the practical
