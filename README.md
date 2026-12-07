@@ -263,6 +263,12 @@ b70_engine \
 
 ## Requirements
 
+> **DG2 / Arc A770M users:** this engine's kernels are Xe2-shaped
+> (`joint_matrix` bf16 16x16, 256-GRF, 2D block loads) and do not run on
+> Xe-HPG. Use the llama.cpp path instead — see
+> [docs/llama-sycl-dg2.md](docs/llama-sycl-dg2.md) (Vulkan backend: ~28 tok/s
+> decode, ~300 tok/s prefill on the A770M).
+
 **Run (Docker / release):** Linux x86-64, **Intel Arc B580** (or other Xe2
 `bmg_g21`), `/dev/dri` visible, glibc ≥ 2.43 (Ubuntu 26.04 image), a GGUF.
 
