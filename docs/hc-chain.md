@@ -55,14 +55,32 @@ Measured on the prod spec config (`--mtp 7 --mtp-adaptive --mtp-depth-decay 0.95
 The two `=0` columns are the same code path as the base, so their 0.3 % spread is
 the window's noise floor; every row above it is the fold.
 
-Default stays **off**, for one reason: the fold swaps the M = 8 verify kernel
-family, and the widest verify step is where a last-bit difference can flip a
-relaxed-accept decision (`--mtp-tau > 0`). Prose output stayed bit-identical
-(`TOKENS` md5 equal across all three configs), continuation output did not
-(988 → 957 characters). The old M = 8 XMX path was itself the odd one out —
-M = 5..7 already ran the family the fold now gives M = 8 — but "more consistent"
-is not "bit-identical to the released binary", so the flag stays a knob until
-that is either proven per-row identical or deliberately re-baselined.
+Default stays **off**, for two reasons.
+
+1. The fold swaps the M = 8 verify kernel family, and that fold is **not** exact
+   greedy. In `--kv f16 --mode lossless` on the continuation prompt (raw
+   `--prompt`, mtp0 seed turn + echo, gen 128) the `TOKENS` md5 is
+
+   | config | md5 |
+   |---|---|
+   | `--mtp 0` (plain greedy) | `d9572f6a` |
+   | `B70_HC_CHAIN_M8=0` | `d9572f6a` |
+   | `B70_HC_CHAIN_M8=1` | `78d7c5e2` |
+   | pre-#617 binary, mtp7 | `d9572f6a` |
+
+   So M <= 7 stays on the M = 1 arithmetic and the widest fold does not: the RX
+   row-block family it lands on at 8 rows (`_rx<..., 8>`) is not per-row
+   identical to the M = 1 path, while 5..7 rows are. Nothing else about the
+   M = 8 trunk is at fault — the pre-#617 binary is exact there.
+2. In that same lossless run the fold bought no decode time: 137.4 tok/s with
+   the fold against 137.7 without it (922 vs 924 ms for 128 tokens).
+
+The +8.1 % in the table above is therefore specific to the q8_0 relaxed-accept
+production config, where the fold changes the accept pattern rather than the
+arithmetic. Enabling it by default would trade exact greedy for a q8_0-only
+speedup, so the flag stays a knob until the 8-row path is made per-row identical
+(the natural next step is to serve 8 rows from the ESIMD family the 1..4 row
+path already uses) — then the fold can be re-measured lossless-first.
 
 Also note the gain is workload-shaped: it is proportional to how many decode
 steps actually reach the widest fold, which is why the continuation profile
