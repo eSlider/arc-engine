@@ -45,6 +45,7 @@ PORT="${ARC_PORT:-18080}"
 CTX="${ARC_CTX:-131072}"
 KV="${ARC_KV:-q8_0}"
 EFFORT="${ARC_EFFORT:-off}"
+POLL="${ARC_POLL:-50}"
 # n-gram speculative decoding is free when it misses (no drafts, identical output)
 # and ~2.2x on decode when the model copies text it has already seen (file rewrites).
 # MTP draft models are slower here; see docs/llama-sycl-dg2.md.
@@ -95,12 +96,15 @@ LLAMA_ARGS=(
   --cache-ram "${ARC_CACHE_RAM:-16384}" --ctx-checkpoints "${ARC_CHECKPOINTS:-16}"
   --checkpoint-min-step "${ARC_CHECKPOINT_STEP:-2048}"
   --spec-type "$SPEC" --spec-draft-n-max "$SPEC_N"
+  --poll "$POLL"
   --alias "$MODEL_ID"
   --host 127.0.0.1 --port "$UPSTREAM_PORT"
   --metrics
 )
 
 echo "==> llama-server ($BACKEND, $ARC_DEVICE) $MODEL_C ctx=$CTX kv=$KV spec=$SPEC/$SPEC_N effort=$EFFORT"
+DOCKER_ENV=()
+for kv in ${ARC_DOCKER_ENV:-}; do DOCKER_ENV+=(-e "$kv"); done
 docker run -d --name arc-llama --network host \
   "${DEV[@]}" \
   -v "$LLAMA_BIN":/llama/bin:ro \
@@ -108,6 +112,7 @@ docker run -d --name arc-llama --network host \
   -e ONEAPI_DEVICE_SELECTOR=level_zero:gpu \
   -e ZES_ENABLE_SYSMAN=1 \
   -e UR_L0_USE_IMMEDIATE_COMMANDLISTS=0 \
+  "${DOCKER_ENV[@]}" \
   "$IMAGE" \
   bash -lc "source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1; export LD_LIBRARY_PATH=/llama/bin:\$LD_LIBRARY_PATH; exec /llama/bin/llama-server ${LLAMA_ARGS[*]}" >/dev/null
 
