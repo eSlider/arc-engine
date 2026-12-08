@@ -6977,7 +6977,6 @@ inline void launch_hc_down_inject_silu(
     int hc_lr, int hc, int K, int M
 ) {
     static const bool use_esimd = env_flag("B70_ESIMD_DECODE", true);
-    const bool vmode = ::b70::verify_mode_on();
     const bool q8p_esimd_shape = use_esimd && (K % 2048 == 0) &&
                                  ((reinterpret_cast<uintptr_t>(W) & 15u) == 0u) &&
                                  ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u);
@@ -6994,7 +6993,7 @@ inline void launch_hc_down_inject_silu(
             return;
         }
         if (wtype == GGML_Q8_0_P) {
-            if (use_esimd && (chunk <= 4 || (vmode && chunk <= ::b70::kVerifyChunkMax)) && (K % 2048 == 0) &&
+            if (use_esimd && chunk <= ::b70::kHcEsimdChunkMax && (K % 2048 == 0) &&
                 ((reinterpret_cast<uintptr_t>(W) & 15u) == 0u) &&
                 ((reinterpret_cast<uintptr_t>(xc) & 15u) == 0u)) {
                 // WG_TH=8, R=2 -> 130 WGs x 8 = 1040 threads (1 single wave, zero 2080->2-wave overflow -> 564-673 GB/s!)
@@ -7043,17 +7042,24 @@ inline void launch_hc_down_inject_silu(
             else                  launch_hc_down_inject_silu_rx<GGML_Q5_K, 1, 8, 4>(q, W, xc, loc, injc, hc_lr, hc, K);
         }
     };
-    // Wave-8C verify width: the BF16 ESIMD kernel (always M=1's path) and the
-    // Q8_0_P ESIMD kernel (when M=1 takes it for this shape) have per-row bits
-    // independent of M_CONST -> up to 8 rows; u4 / rx paths stay one row.
-    // Outside verify mode BF16 keeps its 4-row chunks.
-    const int vmax = (wtype == GGML_BF16 || (wtype == GGML_Q8_0_P && q8p_esimd_shape)) ? ::b70::kVerifyChunkMax : 1;
+    // Rows the fused family serves in one launch: the BF16 ESIMD kernel (always
+    // M=1's path) and the Q8_0_P ESIMD kernel (when M=1 takes it for this shape)
+    // have per-row bits independent of M_CONST -> the whole kHcEsimdChunkMax fold,
+    // outside verify mode too (#626: the MTP verify step folds M = 8 without a
+    // VerifyScope). u4 / rx paths stay one row.
+    const int vmax = (wtype == GGML_BF16 || (wtype == GGML_Q8_0_P && q8p_esimd_shape)) ? ::b70::kHcEsimdChunkMax : 1;
+    // Exact row ceiling of the family this type/shape lands on. Above it the fold
+    // is split (7 + 1 rows) rather than served from an instantiation that is not
+    // per-row identical to M = 1 (#617).
+    const int exact_ch = (vmax >= ::b70::kHcEsimdChunkMax) ? ::b70::kHcEsimdChunkMax
+                                                          : ::b70::kHcRxExactChunkMax;
     // #617: one fold width per launch, capped by the plan's kHcChainMaxM, so the
     // fused stage is one kernel for every width the decode loop reaches. The old
     // 32/16 caps were unreachable here (the graph gate stopped at M = 7) and only
     // hid the M = 8 fallback.
     const int base_ch = ::b70::kHcChainMaxM;
-    const int max_ch = ::b70::verify_chunk_cap(base_ch, vmax);
+    int max_ch = (exact_ch < base_ch) ? exact_ch : base_ch;
+    max_ch = ::b70::verify_chunk_cap(max_ch, vmax);
     int off = 0;
     while (off < M) {
         const int rem = M - off;

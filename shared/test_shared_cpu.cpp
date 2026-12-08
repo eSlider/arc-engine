@@ -945,6 +945,10 @@ static void test_qwen4_hc_chain_plan() {
         assert(p.kernels == 1);
         assert(p.chunk == m);          // one fold per launch
         assert(p.chunk <= kMaxFold);   // never a wider instantiation than the chain
+        // #626: the fused Q8_0_P ESIMD family has to serve every width the plan
+        // hands the launcher. Rows 5..8 used to require verify mode, so the MTP
+        // verify step (M = 8, no VerifyScope) fell onto the `_rx` family instead.
+        assert(p.chunk <= b70::kHcEsimdChunkMax);
     }
 
     // Wider batches (prefills, prompt chunks) take the XMX family: three kernels

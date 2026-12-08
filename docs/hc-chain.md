@@ -39,7 +39,11 @@ the launch-gap budget itself is no longer 11 % of a token.
 
 | env | default | meaning |
 |---|---|---|
-| `B70_HC_CHAIN_M8` | `0` | `1` — serve the widest decode fold (M = 8) from the single-kernel family |
+| `B70_HC_CHAIN_M8` | `1` | `0` — send the widest decode fold (M = 8) back to the three-kernel XMX family (pre-#617 gate) |
+
+The fold is on by default since #626: the Q8_0_P 8-row block runs the same ESIMD
+family as 1..4 rows and is per-row identical to M = 1, so `--mode lossless` stays
+bit-exact against plain greedy.
 
 Measured on the prod spec config (`--mtp 7 --mtp-adaptive --mtp-depth-decay 0.95
 --mtp-tau-cum 0.10 --mtp-tau 0.8`, cvec, kv q8_0), 2× Arc B580:
@@ -48,43 +52,54 @@ Measured on the prod spec config (`--mtp 7 --mtp-adaptive --mtp-depth-decay 0.95
 |---|---:|---:|---:|---:|
 | `hc_down_inject` launches/step (B70_PROF) | 109.4 | 108.0 | 81.0 | −25 % |
 | all launches/step | 1266.6 | 1262.2 | 1223.8 | −3.0 % |
-| decode tok/s, prose 256 (direct) | 150.45 | 149.98 | 151.99 | +1.3 % |
-| decode tok/s, continuation 256 (serve) | 131.0 | 131.1 | 141.7 | +8.1 % |
+| decode tok/s, prose 256 (direct, #626) | — | 132.6 | 139.0 | +4.8 % |
+| decode tok/s, continuation 256 (direct, #626) | — | 141.7 | 149.5 | +5.5 % |
+| decode tok/s, prose 256 (serve, #626) | — | 144.9 | 144.2 | −0.5 % |
+| decode tok/s, continuation 256 (serve, #626) | — | 146.5 | 151.6 | +3.5 % |
 | prefill 11501 tok/s | 758.6 | 758.7 | 758.5 | 0 |
 
 The two `=0` columns are the same code path as the base, so their 0.3 % spread is
-the window's noise floor; every row above it is the fold.
+the window's noise floor; every row above it is the fold. The #626 rows are two
+interleaved runs per config on one binary (the env flag is the only delta) and
+three serve reps per request; the earlier #617 row (`continuation 256 serve,
++8.1 %`) was measured before the 8-row path was exact and is superseded.
 
-Default stays **off**, for two reasons.
+### Lossless parity (#626)
 
-1. The fold swaps the M = 8 verify kernel family, and that fold is **not** exact
-   greedy. In `--kv f16 --mode lossless` on the continuation prompt (raw
-   `--prompt`, mtp0 seed turn + echo, gen 128) the `TOKENS` md5 is
+`--kv f16 --mode lossless`, raw `--prompt`, continuation prompt = mtp0 seed turn
++ echo, gen 128 (`/tmp/opencode/e32/parity.sh`):
 
-   | config | md5 |
-   |---|---|
-   | `--mtp 0` (plain greedy) | `d9572f6a` |
-   | `B70_HC_CHAIN_M8=0` | `d9572f6a` |
-   | `B70_HC_CHAIN_M8=1` | `78d7c5e2` |
-   | pre-#617 binary, mtp7 | `d9572f6a` |
+| config | continuation `TOKENS` md5 | prose `TOKENS` md5 |
+|---|---|---|
+| `--mtp 0` (plain greedy) | `d9572f6a` | `8ef407b6` |
+| `B70_HC_CHAIN_M8=0` | `d9572f6a` | `8ef407b6` |
+| `B70_HC_CHAIN_M8=1` | `d9572f6a` | `8ef407b6` |
+| prod binary, mtp7 | `d9572f6a` | — |
 
-   So M <= 7 stays on the M = 1 arithmetic and the widest fold does not: the RX
-   row-block family it lands on at 8 rows (`_rx<..., 8>`) is not per-row
-   identical to the M = 1 path, while 5..7 rows are. Nothing else about the
-   M = 8 trunk is at fault — the pre-#617 binary is exact there.
-2. In that same lossless run the fold bought no decode time: 137.4 tok/s with
-   the fold against 137.7 without it (922 vs 924 ms for 128 tokens).
+So the widest fold is per-row identical to M = 1 in both profiles, and the
+#617 finding (`78d7c5e2` on continuation) is closed.
 
-The +8.1 % in the table above is therefore specific to the q8_0 relaxed-accept
-production config, where the fold changes the accept pattern rather than the
-arithmetic. Enabling it by default would trade exact greedy for a q8_0-only
-speedup, so the flag stays a knob until the 8-row path is made per-row identical
-(the natural next step is to serve 8 rows from the ESIMD family the 1..4 row
-path already uses) — then the fold can be re-measured lossless-first.
+Two kernel facts made that work (both in `shared/`):
+
+- `kHcEsimdChunkMax` (`hc_plan.hpp`) — the Q8_0_P / BF16 ESIMD family has the
+  `M_CONST = 1..8` instantiations and every row's bits are independent of the
+  fold width, so the launcher no longer gates rows 5..8 on `VerifyScope`. The MTP
+  verify step folds M = 8 *outside* verify mode, which is how the 8-row block used
+  to fall through to the `_rx` family.
+- `kHcRxExactChunkMax` = 7 — the `_rx` family (Q8_0 / Q5_K weights, or a Q8_0_P
+  shape the ESIMD kernel cannot take) is only per-row exact up to 7 rows, so the
+  launcher splits the widest fold 7 + 1 there instead of serving it inexactly.
+
+The gain is still q8_0-shaped: in lossless the fold is worth 137.4 → 138.2 tok/s
+(+0.5 %, i.e. noise) because it only removes launches; in the q8_0 relaxed-accept
+config it moves the accept pattern (prose accept 67.9 % → 70.1 %, steps 103 → 91),
+which is where the +4.8 / +5.5 % comes from. In lossless the accept cannot move,
+so no arithmetic is traded for that speed: `--mode lossless` output is unchanged,
+q8_0 was already an approximation.
 
 Also note the gain is workload-shaped: it is proportional to how many decode
-steps actually reach the widest fold, which is why the continuation profile
-(low accept, deep drafts) gains an order of magnitude more than templated prose.
+steps actually reach the widest fold, which is why the continuation profile (low
+accept, deep drafts) gains more than templated prose.
 
 
 ## Measuring
