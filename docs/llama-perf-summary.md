@@ -49,6 +49,22 @@ rule in `llama-sycl-dg2.md`).
 | `-fa on`, KV `q8_0` | reference config | f16 KV 308 vs 329 t/s prefill; q4_0 KV +2% only |
 | one slot, exclusive GPU (`scripts/llama-bench.sh`) | measurements are valid | a MUL_MAT run beside the server once hung |
 
+### Combinations (2026-12-08)
+
+Stacking strategies was measured as a matrix; only the first is adopted.
+
+| combination | code 300 | prose | long rewrite | opencode2 turn | notes |
+|---|---|---|---|---|---|
+| `ngram-simple` n=8, q8_0, 128K | 65.4 | 28.8 | 66.3 | **27.9 s** | default |
+| MTP+ngram n=2, q8_0, 64K | 71.4 | 38.2 | — | — | needs ctx halved |
+| MTP+ngram n=3, q8_0, 64K | 91.2 | 36.8 | — | — | needs ctx halved |
+| MTP+ngram n=2, q4_0, 128K | 73.9 | **40.7** | 67.1 | 30.2 s | 15.6 of 15.6 GiB VRAM — too tight |
+
+MTP on top of n-gram buys +25-40% on prose but costs 3-5% on long copies and
+fills the card at 128K; on the real agent turn it is *slower* (30.2 vs 27.9 s)
+because the short outputs cannot amortize the MTP draft pass. Stacking the two
+kernel/layout ideas (+1.7% and +1.4%) would be inside the same noise.
+
 ### Rejected (measured, do not retry)
 
 | change | result |
