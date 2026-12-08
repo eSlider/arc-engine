@@ -45,8 +45,11 @@ PORT="${ARC_PORT:-18080}"
 CTX="${ARC_CTX:-131072}"
 KV="${ARC_KV:-q8_0}"
 EFFORT="${ARC_EFFORT:-off}"
-SPEC="${ARC_SPEC:-none}"
-SPEC_N="${ARC_SPEC_N:-3}"
+# n-gram speculative decoding is free when it misses (no drafts, identical output)
+# and ~2.2x on decode when the model copies text it has already seen (file rewrites).
+# MTP draft models are slower here; see docs/llama-sycl-dg2.md.
+SPEC="${ARC_SPEC:-ngram-simple}"
+SPEC_N="${ARC_SPEC_N:-8}"
 NGL="${ARC_NGL:-99}"
 UB="${ARC_UB:-2048}"
 BATCH="${ARC_BATCH:-2048}"
