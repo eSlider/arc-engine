@@ -792,6 +792,21 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
+        else if (a == "--tp-local-max" && i + 1 < argc) {
+            // Elements below which one TP rank reduces the whole vector locally
+            // (single barrier, <= TP_LOCAL_REDUCE_MAX = 8192). Above it the collective
+            // takes the partitioned path (second rendezvous + staging). Decode/MTP-verify
+            // vectors are 2048..8192 elements, so the old 4096 default pushed part of
+            // every verify round through the slower path (#603/#615).
+            const int lm = std::atoi(argv[++i]);
+            if (lm < 0 || lm > 65536) {
+                std::fprintf(stderr, "ERROR: --tp-local-max %d: expected 0..65536\n", lm);
+                return 2;
+            }
+            char lm_buf[16];
+            std::snprintf(lm_buf, sizeof(lm_buf), "%d", lm);
+            setenv("B70_TP_LOCAL_MAX", lm_buf, 1);
+        }
         else if (a == "--speed-topk" && i + 1 < argc) {
             speed_topk_cli = std::atoi(argv[++i]);  // clamped to [1, expert_used_count] by the graph; 0 = every expert
             if (speed_topk_cli < 0) {
@@ -874,6 +889,7 @@ int main(int argc, char** argv) {
                 "                  [--decode-wire auto|f32|bf16] (B70_TP_DECODE_WIRE; TP > 1 decode allreduce wire)\n"
                 "                    auto (default): f32 in lossless, bf16 in balanced/speed; bf16 halves the PCIe bytes\n"
                 "                    but rounds the partial sums, so it is refused with lossless\n"
+                "                  [--tp-local-max N] (B70_TP_LOCAL_MAX; one rank reduces up to N elements; default 4096/2048)\n"
                 "                  [--serve | --wide-bench 1..64 --gen 64 | --print-dispatch |\n"
                 "                   --prompt \"text\" | --chat \"user msg\" [--system \"sys\"] [--think|--no-think]\n"
                 "                     [--reasoning-effort off|low|high|xhigh] (qwen4exp: official chat_template.jinja\n"
