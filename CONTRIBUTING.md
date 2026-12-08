@@ -69,14 +69,17 @@ Conventional commits drive the auto-release bump:
 
 ## CI
 
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) (mirrored under `.gitea/`):
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) (Gitea copy under `.gitea/`):
 
 - **static** — shell syntax, vendored-tree integrity, deterministic changelog
   self-check, AOT-verifier self-test, host-only CPU tests
   (`shared/test_shared_cpu.cpp`). Gitea runners use the `ubuntu-latest`
   container (needs C++20 `std::bit_cast`).
-- **build** — full G21 AOT only when the runner has `icpx`; otherwise
-  **skipped** (never reported as a green build).
+- **build (GitHub)** — always installs oneAPI DPC++ on `ubuntu-26.04`, builds
+  AOT G21 with the pinned ocloc + `libigc2`, and fails unless
+  `scripts/verify-aot.sh` passes. A green CI badge means the binary compiled.
+- **build (Gitea)** — full G21 AOT only when the self-hosted runner already has
+  `icpx`; otherwise **skipped**.
 
 ## Release / CD (GitHub only)
 
@@ -86,7 +89,7 @@ for `eSlider/arc-engine` only (the Gitea mirror must not publish):
 1. `scripts/next-version.sh` → next `vX.Y.Z` (or skip).
 2. `scripts/changelog.sh` → **deterministic** notes (no dates/authors; same
    commit range → same bytes).
-3. Install oneAPI DPC++ on `ubuntu-latest`, build AOT G21 with the pinned
+3. Install oneAPI DPC++ on `ubuntu-26.04`, build AOT G21 with the pinned
    ocloc + `libigc2`; fail the job unless `scripts/verify-aot.sh` passes
    (**no SPIR-V fallback**).
 4. `scripts/package-release.sh` → `dist/arc-engine-<ver>-linux-x86_64.tar.gz`
