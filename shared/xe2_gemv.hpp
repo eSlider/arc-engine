@@ -12,6 +12,7 @@
 
 #include "arch_config.hpp"
 #include "device.hpp"
+#include "hc_plan.hpp"
 #include "gguf.hpp"
 #include "xe2_xebit4.hpp"
 
@@ -7047,7 +7048,11 @@ inline void launch_hc_down_inject_silu(
     // independent of M_CONST -> up to 8 rows; u4 / rx paths stay one row.
     // Outside verify mode BF16 keeps its 4-row chunks.
     const int vmax = (wtype == GGML_BF16 || (wtype == GGML_Q8_0_P && q8p_esimd_shape)) ? ::b70::kVerifyChunkMax : 1;
-    const int base_ch = (wtype == GGML_BF16) ? (vmode ? ::b70::kVerifyChunkMax : 4) : ((wtype == GGML_Q5_K) ? 16 : 32);
+    // #617: one fold width per launch, capped by the plan's kHcChainMaxM, so the
+    // fused stage is one kernel for every width the decode loop reaches. The old
+    // 32/16 caps were unreachable here (the graph gate stopped at M = 7) and only
+    // hid the M = 8 fallback.
+    const int base_ch = ::b70::kHcChainMaxM;
     const int max_ch = ::b70::verify_chunk_cap(base_ch, vmax);
     int off = 0;
     while (off < M) {
