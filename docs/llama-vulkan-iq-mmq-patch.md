@@ -1,7 +1,10 @@
 # llama.cpp patch: IQ1/IQ2 on the Vulkan integer-dot MMQ path
 
-`docs/patches/llama-vulkan-iq-mmq.patch` — diff against llama.cpp `f10ff3b`
+`docs/patches/llama-vulkan-iq-mmq.patch` — diff against llama.cpp `6e782a1`
 (2026-12), applies with `git apply` in a llama.cpp checkout.
+
+Upstream PR: [ggml-org/llama.cpp#34096](https://github.com/ggml-org/llama.cpp/pull/34096),
+branch `vulkan-iq-mmq` in [eSlider/llama.cpp](https://github.com/eSlider/llama.cpp).
 
 ## What it does
 
@@ -47,7 +50,7 @@ two-scale tiles, a single `dm` otherwise.
 
 ## Not done
 
-- `iq3_xxs` and `iq4_nl` are still on the fp16 LUT path (the build uses mostly
-  `iq3_s`, which already had MMQ).
-- No upstream PR yet; the patch lives in this repo and in the local llama.cpp fork
-  branch `iq-mmq`.
+- `iq3_xxs` is still on the fp16 LUT path (the build uses mostly `iq3_s`, which
+  already had MMQ).
+- Opened as ggml-org/llama.cpp#34096; the local llama.cpp clone keeps the same
+  work on branch `iq-mmq`.
