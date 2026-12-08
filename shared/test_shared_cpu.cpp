@@ -1343,6 +1343,107 @@ static void test_tp_worker_pool_and_simd_bit_exact() {
                 b70::tp_simd_tier());
 }
 
+static void test_tp_allreduce_phase_protocol() {
+    // Models the host side of one TP allreduce (shared/tp_allreduce.hpp):
+    //   local       : D2H -> partials[phase & 1][r] -> barrier #1 -> full 0-ULP reduce into
+    //                 host_sum_local[r] -> H2D of the whole vector (one rendezvous, no sharing).
+    //   partitioned : D2H -> partials[phase & 1][r] -> barrier #1 -> rank slice into the shared
+    //                 host_sum[phase & 1] -> barrier #2 (the peer's slice must be written before
+    //                 any rank uploads the vector) -> H2D of the whole vector.
+    // Properties: both variants reconstruct the same bit-exact sum on every phase and rank; the
+    // shared buffer is ping-ponged on the phase parity, so a phase-k write only happens after every
+    // rank consumed phase k-2 (on the GPU that is the in-order D2H/H2D fence).
+    std::mt19937 rng(615);
+    std::uniform_real_distribution<float> dist(-100.0f, 100.0f);
+    const size_t N = 4096u + 17u;      // decode-sized vector with an odd tail
+    const int phases = 12;
+    for (int tp : {2, 4}) {
+        for (int variant : {0, 1}) {   // 0 = local single-rendezvous, 1 = partitioned
+            b70::TPWorkerPool pool;
+            pool.init(tp - 1, /*pin_cpus=*/false, 512u);
+            b70::TPSyncBarrier bar(tp);
+            b70::PageAlignedBuffer<float> part[2][b70::TP_MAX_RANKS];
+            b70::PageAlignedBuffer<float> shared_sum[2];
+            b70::PageAlignedBuffer<float> local_sum[b70::TP_MAX_RANKS];
+            std::vector<float> snap[b70::TP_MAX_RANKS];
+            for (int ph = 0; ph < 2; ++ph) {
+                shared_sum[ph].resize(N);
+                for (int r = 0; r < tp; ++r) part[ph][r].resize(N);
+            }
+            for (int r = 0; r < tp; ++r) {
+                local_sum[r].resize(N);
+                snap[r].assign(N, 0.0f);
+            }
+            std::vector<float> ref(N, 0.0f);
+            std::atomic<int> consumed[b70::TP_MAX_RANKS];
+            for (auto& c : consumed) c.store(-2);
+
+            for (int phase = 0; phase < phases; ++phase) {
+                const int ph = phase & 1;
+                for (int r = 0; r < tp; ++r) {
+                    for (size_t i = 0; i < N; ++i) part[ph][r][i] = dist(rng);
+                }
+                {
+                    if (tp == 2) {
+                        b70::reduce_sum_f32_2_scalar(ref.data(), part[ph][0].data(), part[ph][1].data(), N);
+                    } else {
+                        b70::reduce_sum_f32_4_scalar(ref.data(), part[ph][0].data(), part[ph][1].data(),
+                                                     part[ph][2].data(), part[ph][3].data(), N);
+                    }
+                }
+                pool.run_all(tp, [&](int r) {
+                    // In-order queue fence: this rank's D2H(phase) is queued behind its H2D(phase-1),
+                    // so reaching here proves the local phase-1 upload completed; the parity buffer of
+                    // phase k may only be reused once every rank consumed phase k-2.
+                    if (phase >= 2) {
+                        for (int k = 0; k < tp; ++k) {
+                            while (consumed[k].load(std::memory_order_acquire) < phase - 2) {
+                                std::this_thread::yield();
+                            }
+                        }
+                    }
+                    bar.arrive("phase protocol: barrier #1");
+                    size_t lo = 0, hi = 0;
+                    b70::tp_partition_range_64(N, r, tp, lo, hi);
+                    float* dst = (variant == 0) ? local_sum[r].data() : shared_sum[ph].data();
+                    if (variant == 0) {
+                        if (tp == 2) {
+                            b70::reduce_sum_f32_2(dst, part[ph][0].data(), part[ph][1].data(), N);
+                        } else {
+                            b70::reduce_sum_f32_4(dst, part[ph][0].data(), part[ph][1].data(),
+                                                  part[ph][2].data(), part[ph][3].data(), N);
+                        }
+                    } else if (hi > lo) {
+                        if (tp == 2) {
+                            b70::reduce_sum_f32_2(dst + lo, part[ph][0].data() + lo,
+                                                  part[ph][1].data() + lo, hi - lo);
+                        } else {
+                            b70::reduce_sum_f32_4(dst + lo, part[ph][0].data() + lo,
+                                                  part[ph][1].data() + lo, part[ph][2].data() + lo,
+                                                  part[ph][3].data() + lo, hi - lo);
+                        }
+                    }
+                    if (variant == 1) bar.arrive("phase protocol: barrier #2 (peer slice must be written)");
+                    // "H2D" of the whole vector: the source is this rank's local sum (variant 0) or the
+                    // shared sum, only readable once every slice of this phase is in place (variant 1).
+                    const float* src = (variant == 0) ? local_sum[r].data() : shared_sum[ph].data();
+                    std::memcpy(snap[r].data(), src, N * sizeof(float));
+                    consumed[r].store(phase, std::memory_order_release);
+                }, &bar);
+
+                for (int r = 0; r < tp; ++r) {
+                    for (size_t i = 0; i < N; ++i) {
+                        assert(std::bit_cast<uint32_t>(snap[r][i]) == std::bit_cast<uint32_t>(ref[i]));
+                    }
+                }
+            }
+            pool.shutdown();
+        }
+    }
+    std::printf("[PASS] TP allreduce phase protocol: local 1-barrier & partitioned 2-barrier, proof %d phases, 0-ULP\n",
+                phases);
+}
+
 static void test_w2a_bf16_cert_and_shortlist() {
     // 1. Lossless F32 -> BF16 certification & bit-exact round-trip
     std::vector<uint32_t> exact_u32 = {
@@ -4244,6 +4345,7 @@ int main() {
     test_iq_types_dequant_and_dot();
     test_planar_kquant_repack_and_dequant();
     test_tp_reduction_and_alignment();
+    test_tp_allreduce_phase_protocol();
     test_tp_q12_64_pack_and_reduce();
     test_tp_worker_pool_and_simd_bit_exact();
     test_checkpoint_store_and_layout();
