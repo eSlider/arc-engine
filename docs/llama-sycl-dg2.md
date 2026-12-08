@@ -148,9 +148,28 @@ opencode2 uses the `arc` provider in `~/.config/opencode/opencode.jsonc`
 | `ARC_SPEC` | `ngram-simple` | `none`, `ngram-simple` (default), `draft-mtp`, comma-chained |
 | `ARC_SPEC_N` | `8` | `--spec-draft-n-max`; 8 is the sweet spot on Vulkan |
 | `ARC_UB` / `ARC_BATCH` | `2048` | prefill micro-batch / batch (serve default) |
+| `ARC_POLL` | `50` | `--poll` level; 0/50/100 measured identical here |
+| `ARC_DOCKER_ENV` | unset | extra `-e KEY=VAL` for the llama container, e.g. `GGML_VK_ASYNC_USE_TRANSFER_QUEUE=1` |
 | `ARC_EFFORT` | `off` | `off`, `low`, `high`, `xhigh` (thinking mode) |
 | `ARC_MODELS_DIR` | lab path | host directory mounted at `/models` |
 | `LLAMA_BIN_DIR` | lab `build-vk/bin` | directory with `llama-server` |
+
+## What did not help (measured, do not retry)
+
+All on the A770M, IQ-MMQ build, 35B IQ2_S:
+
+| change | result |
+|---|---|
+| KV `q4_0` instead of `q8_0` | PPL 4.909 vs 4.917 (f16 4.900) and +7% prefill at depth 8K (351 vs 327 t/s), decode unchanged — not worth the long-context risk |
+| `-ub` 1536 / 2048 / 2560 at depth 8K | 327.6 / 327.9 / 328.0 t/s — flat |
+| `GGML_VK_MMVQ_MAX_COLS=8` (coopmat2 cap 4) | no change at all: the routed experts use `MUL_MAT_ID`, which has no multi-column mat-vec path; the cap only affects dense `MUL_MAT` |
+| `--poll` 0 / 50 / 100 | 64.6 / 65.2 / 64.9 t/s under n-gram spec — fence waiting is not the cost |
+| `GGML_VK_ASYNC_USE_TRANSFER_QUEUE` / `ALLOW_GRAPHICS_QUEUE` / `DISABLE_ASYNC` | pp8192 543 / 543 / 535 vs 544, decode 28.1 / 27.7 / 28.2 vs 27.6 — noise |
+| `-t` 1 / 6 / 12 / 20 | 29.95 / 30.89 / 30.85 / 30.89 t/s — GPU-bound |
+
+The remaining decode gap (≈30 t/s ≈ 200 GFLOPS against a ~1 TOPS roofline at this
+arithmetic intensity) is per-dispatch overhead on ~200 small MoE mat-vecs per
+token, i.e. a kernel/fusion problem, not a flag.
 
 ## Known limits
 
