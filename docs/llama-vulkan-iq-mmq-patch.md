@@ -25,6 +25,13 @@ that writes int8 values, keeping the block scale for the int32 accumulator:
 The dot product is the usual two-term form (`q_sum0*dm.x + q_sum1*dm.y`) for the
 two-scale tiles, a single `dm` otherwise.
 
+The shader side is grouped the same way the tile structs already are:
+`block_a_to_shmem()` stays per type (the bit layouts differ), while
+`block_a_to_registers()` and `mmq_dot_product()` are written once per scale
+family (`iq2_s || iq2_xs || iq1_m`, `iq2_xxs || iq1_s`), and the 8-value group
+store is two small helpers (`iq2_store_group()`, `iq1_store_group()`). That took
+the patch from +395 to +282 lines without changing a single arithmetic op.
+
 ## Measured on the Arc A770M (DG2, Vulkan, oneAPI/Mesa stack of this repo)
 
 - `test-backend-ops -b Vulkan1`: `MUL_MAT` 2928/2928, `MUL_MAT_ID` 1506/1506 after
@@ -37,6 +44,9 @@ two-scale tiles, a single `dm` otherwise.
 - Agent turn (opencode2, 10,126-token prompt): prefill 24.5 s → 21.5 s
   (414 → 470 tok/s at depth), whole run 32 s → 26.4 s.
 - Perplexity within 1% of the CPU reference on a mixed 27B IQ build.
+- After the shader deduplication above: `MUL_MAT` 49/49 (`iq2_s`, `iq2_xs`,
+  `iq1_s`, `iq1_m`), 78/78 (`iq2_xxs`), `MUL_MAT_ID` 4-84/4-84 per type, and the
+  real-model bench is unchanged at pp512 621.7 ± 10.3, tg32 30.6 ± 0.2.
 
 ## Two lessons worth keeping
 
