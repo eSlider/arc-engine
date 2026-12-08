@@ -79,6 +79,27 @@ effect. Window-8 is at most **+3.2%** @ 256 and loses up to **~8%** @ 768 →
 default stays EWMA. Per-slot accept (0.84, 0.62, 0.52, 0.52, 0.44, 0.32, 0.27);
 fixed `--spec 3` is +5.8% on that natural text.
 
+## Serve vs `--prompt` — same engine, same step (E26 / #618)
+
+`arc-engine-serve` is not a slower path. It runs the same
+`decode_step_mtp` on the same binary. Compare like with like: the wrapper
+templated the prose prompt and served it at **185 tok/s** (256 tok, 36 steps,
+7.11 tok/step, 88.3% accept, 37.5 ms/step), the direct `--prompt` on the raw
+README text gives 153 (63 steps, 4.05 tok/step, 74.4%).
+
+The same conversation text driven through both paths costs the same per step:
+echo-continuation (prose + own 16-tok echo + "Продолжи развёрнуто.") is
+**108 tok/s via serve** (108 steps, 2.37 tok/step, 47.4% accept, 21.6 ms/step)
+and **103 tok/s via `--prompt`** (111 steps, 2.30 tok/step, 46.8%). The 153 vs
+108 gap that read as a serve regression was the prompt's MTP acceptance, not
+the collective path: `B70_TP_DIAG=1` shows every decode collective in
+`local_attn`/`local_moe` (15.6 KiB avg) on both, with identical per-call cost
+(≈146/262 µs). Prefill chunks are `part_*` (1.4 MiB) as designed.
+
+`B70_TP_DIAG=1` now also prints one `serve_gen` line per request
+(`tok`, `steps`, `tok/step`, `avg_nd`, `accept`, `ms/step`), and the bucket
+labels name the path taken (`local_*` ≤ `local_max`, `part_*` above it).
+
 ## Parity (greedy)
 
 - **DFlash2** bit-exact vs `--mtp 0` on natural/short/64K `q8_0`

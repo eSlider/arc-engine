@@ -288,6 +288,10 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
             int32_t cur = pending_tok;
             std::vector<int32_t> step_toks;
             char out_buf[256];
+            // B70_TP_DIAG: the same step/acceptance counters the --prompt path prints in DECODE, so a
+            // slow serve request can be told apart from a slow engine (they were confused in #618).
+            const bool diag_gen = b70::env_flag("B70_TP_DIAG", false);
+            int total_drafted = 0, total_accepted = 0, mtp_steps = 0;
             if (gen_n < max_gen && cur >= 0) {
                 if (is_stop(cur)) {
                     std::printf("@@EOS %d\n", cur);
@@ -302,7 +306,11 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
             while (gen_n < max_gen && cur >= 0 && eng.cur_pos + 1 < eng.max_ctx) {
                 if (eng.mtp_draft_count() > 0) {
                     int rem = max_gen - gen_n;
-                    eng.decode_step_mtp(cur, rem, step_toks, nullptr, nullptr, &stops);
+                    int dn = 0, an = 0;
+                    eng.decode_step_mtp(cur, rem, step_toks, &dn, &an, &stops);
+                    total_drafted += dn;
+                    total_accepted += an;
+                    ++mtp_steps;
                     if (step_toks.empty()) break;
                     int bpos = 0;
                     bool stopped = false;
@@ -339,6 +347,17 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
             pending_tok = -1;
             auto t1 = std::chrono::steady_clock::now();
             double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            if (diag_gen && mtp_steps > 0) {
+                std::fprintf(stderr,
+                             "[B70_TP_DIAG] serve_gen tok=%d steps=%d tok/step=%.2f avg_nd=%.2f "
+                             "accept=%d/%d (%.1f%%) ms/step=%.2f\n",
+                             gen_n, mtp_steps, static_cast<double>(gen_n) / mtp_steps,
+                             static_cast<double>(total_drafted) / mtp_steps,
+                             total_accepted, total_drafted,
+                             100.0 * total_accepted / std::max(total_drafted, 1),
+                             ms / mtp_steps);
+                std::fflush(stderr);
+            }
             std::printf("@@DONE %d %.2f\n", gen_n, ms);
             std::fflush(stdout);
         } else {
