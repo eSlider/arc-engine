@@ -16,6 +16,7 @@
 #include "../../../shared/cvec.hpp"
 #include "../../../shared/device.hpp"
 #include "../../../shared/dispatch_m.hpp"
+#include "../../../shared/hc_plan.hpp"
 #include "../../../shared/safetensors.hpp"
 #include "../../../shared/tp_allreduce.hpp"
 #include "../../../shared/xe2_gemv.hpp"
@@ -4007,6 +4008,16 @@ private:
 
     enum class CurPack { none, xmx_fp16, xmx_bf16, xebit_rotated };
 
+    // #617: widest HC fold width still served by the single-kernel down/inject
+    // family. B70_HC_CHAIN_M8=0 keeps the pre-#617 gate, which sent the widest
+    // verify step (M = 1 + 7 drafts) to the three-kernel XMX family.
+    static int hc_fold_max_m() {
+        static const int v = env_flag("B70_HC_CHAIN_M8", false)
+                                 ? ::b70::kHcChainMaxM
+                                 : (::b70::kHcChainMaxM - 1);
+        return v;
+    }
+
     static bool can_reuse_cur(CurPack pack, uint32_t weight_type) {
         if (weight_type == GGML_XEBIT4) return pack == CurPack::xebit_rotated;
         if (weight_type == GGML_BF16) return pack == CurPack::xmx_bf16;
@@ -4057,8 +4068,14 @@ private:
                 (hw.down_inject.type == GGML_Q8_0   && (hc_dim % 32 == 0)) ||
                 (hw.down_inject.type == GGML_Q5_K   && (hc_dim % 256 == 0)) ||
                 di_bf16_ok;
-            const bool can_fuse_di = (Md <= 7) && di_type_ok && (!di_bf16_ok || esimd_decode_on);
-            const bool can_fuse_di_xmx = (Md >= 8) && di_type_ok && (hc_dim >= 4096) && ((hc_dim % 2048) == 0);
+            // #617: one plan for the fold width. The single-kernel family serves
+            // every width the decode loop reaches; the XMX fallback costs three
+            // kernels (split_x -> XMX GEMM -> k-split reduce).
+            const HcStagePlan di_plan = hc_stage_plan(Md, di_type_ok && (!di_bf16_ok || esimd_decode_on),
+                                                      di_type_ok && (hc_dim >= 4096) && ((hc_dim % 2048) == 0),
+                                                      hc_fold_max_m());
+            const bool can_fuse_di = di_plan.fused;
+            const bool can_fuse_di_xmx = di_plan.kernels == 3;
             if (can_fuse_di) {
                 ScopedProfSink _(pr, l_di, static_cast<double>(hw.down_inject.nbytes));
                 launch_hc_down_inject_silu(q, hw.down_inject.type, hw.down_inject.ptr, hc_xn,
@@ -4085,8 +4102,11 @@ private:
                 (hw.down.type == GGML_Q8_0   && (hc_dim % 32 == 0)) ||
                 (hw.down.type == GGML_Q5_K   && (hc_dim % 256 == 0)) ||
                 d_bf16_ok;
-            const bool can_fuse_d = (Md <= 7) && d_type_ok && (!d_bf16_ok || esimd_decode_on);
-            const bool can_fuse_d_xmx = (Md >= 8) && d_type_ok && (hc_dim >= 4096) && ((hc_dim % 2048) == 0);
+            const HcStagePlan d_plan = hc_stage_plan(Md, d_type_ok && (!d_bf16_ok || esimd_decode_on),
+                                                     d_type_ok && (hc_dim >= 4096) && ((hc_dim % 2048) == 0),
+                                                     hc_fold_max_m());
+            const bool can_fuse_d = d_plan.fused;
+            const bool can_fuse_d_xmx = d_plan.kernels == 3;
             if (can_fuse_d) {
                 ScopedProfSink _(pr, l_di, static_cast<double>(hw.down.nbytes));
                 launch_hc_down_inject_silu(q, hw.down.type, hw.down.ptr, hc_xn,
