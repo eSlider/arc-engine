@@ -16,6 +16,7 @@
 #include "tp_allreduce.hpp"
 #include "xe2_ops.hpp"
 #include "dispatch_m.hpp"
+#include "hc_plan.hpp"
 #include "checkpoint.hpp"
 #include "../b70-engine/src/models/qwen4_dflash2_host.hpp"
 
@@ -926,6 +927,54 @@ static void test_qwen4_hc_mix_and_combine() {
             assert(std::fabs(res[s * E + e] - (x[s * E + e] + 1.5f * blk_out[e])) < 1e-4f);
 
     std::printf("[PASS] Qwen4 Hyper-Connections hc_mix & hc_combine (grouped RMSNorm, 1/hc, 2*sigmoid)\n");
+}
+
+static void test_qwen4_hc_chain_plan() {
+    // #617: the HC down(+inject)+SiLU stage must cost ONE kernel for every fold
+    // width the decode loop can reach, and fall back to the three-kernel XMX
+    // family only above it. Before #617 the graph gate stopped the fused family
+    // at M = 7 while the launcher's own chunk loop already supported 8, so the
+    // widest verify step silently paid 2 extra launches on every HC mix.
+    static_assert(b70::kHcChainMaxM == b70::kVerifyChunkMax,
+                  "HC fold width and verify block width must be the same number");
+
+    constexpr int kMaxFold = b70::kHcChainMaxM;
+    for (int m = 1; m <= kMaxFold; ++m) {
+        const auto p = b70::hc_stage_plan(m, /*fusable=*/true, /*xmx_ok=*/true);
+        assert(p.fused);
+        assert(p.kernels == 1);
+        assert(p.chunk == m);          // one fold per launch
+        assert(p.chunk <= kMaxFold);   // never a wider instantiation than the chain
+    }
+
+    // Wider batches (prefills, prompt chunks) take the XMX family: three kernels
+    // (split_x -> XMX GEMM -> k-split reduce). Its plan must not claim one.
+    for (int m = kMaxFold + 1; m <= 32; ++m) {
+        const auto p = b70::hc_stage_plan(m, true, true);
+        assert(!p.fused);
+        assert(p.kernels == 3);
+    }
+    // A shape the XMX family cannot serve reports "no fused family" (0), and the
+    // caller falls back to the plain normed GEMM.
+    {
+        const auto p = b70::hc_stage_plan(16, /*fusable=*/false, /*xmx_ok=*/false);
+        assert(!p.fused);
+        assert(p.kernels == 0);
+        const auto q = b70::hc_stage_plan(4, /*fusable=*/false, /*xmx_ok=*/true);
+        assert(!q.fused);  // weight type has no single-kernel family at any width
+    }
+    // B70_HC_CHAIN_M8=0 control: max_m = kMaxFold - 1 reproduces the pre-#617
+    // gate exactly, so the env flag is a one-line revert and nothing else.
+    {
+        const auto wide = b70::hc_stage_plan(kMaxFold, true, true, kMaxFold - 1);
+        assert(!wide.fused);
+        assert(wide.kernels == 3);
+        const auto inside = b70::hc_stage_plan(kMaxFold - 1, true, true, kMaxFold - 1);
+        assert(inside.fused && inside.kernels == 1);
+    }
+
+    std::printf("[PASS] Qwen4 HC chain plan (one kernel per stage up to M=%d, XMX x3 above)\n",
+                kMaxFold);
 }
 
 static void test_qwen4_qsa_kpool_and_tail() {
@@ -4355,6 +4404,7 @@ int main() {
     test_qwen4_ple_wide_slot_history();
     test_qwen4_iq4_nl_dequant();
     test_qwen4_hc_mix_and_combine();
+    test_qwen4_hc_chain_plan();
     test_qwen4_qsa_kpool_and_tail();
     test_qwen4_split_gguf_autodiscovery();
     test_qwen4_p0_bounds_and_metadata_validation();
