@@ -65,7 +65,7 @@ rule in `llama-sycl-dg2.md`).
 | `--poll` 0/50/100, `-t` 1/6/12/20 | flat, GPU-bound |
 | async/transfer-queue envs | noise |
 | n-gram draft depth 4/6/12/16/32 | all ≈65 t/s before the q8_0 recheck; 8 is fine |
-| grid layout fixes (broadcast/split arrays) | divergence-bound, not conflicts: 49.95 / 39.07 vs 38.40 / 65.05 baseline |
+| grid layout fixes (broadcast / split u32 arrays / packed u16) | 49.95 / 39.07 / 38.94 vs 38.40 baseline; no-gather bound is 65.05. Padding, splitting and 2-bit packing all land within 2%, because the cost is the divergent LDS transaction itself plus the per-value arithmetic, so none of it is adopted |
 
 ## Remaining headroom
 
