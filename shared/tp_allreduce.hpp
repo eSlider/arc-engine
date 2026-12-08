@@ -1352,9 +1352,12 @@ struct TPAllReduce {
 
     void report_diag(FILE* f) const {
         if (!diag_on || tp <= 1) return;
+        // Buckets are split by the path the collective actually took, not by a fixed size class:
+        // `local_*` is the single-barrier per-rank reduce (count <= local_reduce_max), `part_*` the
+        // partitioned two-rendezvous path. Read them together with the local_max= on the header line.
         static const char* kNames[6] = {
-            "small_other", "small_attn", "small_moe",
-            "large_other", "large_attn", "large_moe"
+            "local_other", "local_attn", "local_moe",
+            "part_other", "part_attn", "part_moe"
         };
         bool any = false;
         for (int bi = 0; bi < 6; ++bi) {
@@ -1563,7 +1566,7 @@ struct TPAllReduce {
                 if (diag) {
                     const int64_t t6 = clk_ns();
                     const int tag_clamped = (diag_tag >= 0 && diag_tag <= 2) ? diag_tag : 0;
-                    const int bi = ((count <= TP_LOCAL_REDUCE_MAX) ? 0 : 3) + tag_clamped;
+                    const int bi = ((count <= local_reduce_max) ? 0 : 3) + tag_clamped;
                     auto& bk = diag_ranks[r].b[bi];
                     bk.calls++;
                     bk.total_bytes += bytes;
@@ -1633,7 +1636,7 @@ struct TPAllReduce {
         if (diag) {
             const int64_t t6 = clk_ns();
             const int tag_clamped = (diag_tag >= 0 && diag_tag <= 2) ? diag_tag : 0;
-            const int bi = ((count <= TP_LOCAL_REDUCE_MAX) ? 0 : 3) + tag_clamped;
+            const int bi = ((count <= local_reduce_max) ? 0 : 3) + tag_clamped;
             auto& bk = diag_ranks[r].b[bi];
             bk.calls++;
             bk.total_bytes += bytes;
@@ -1767,7 +1770,7 @@ struct TPAllReduce {
         if (diag) {
             const int64_t t6 = clk_ns();
             const int tag_clamped = (diag_tag >= 0 && diag_tag <= 2) ? diag_tag : 0;
-            const int bi = ((count <= TP_LOCAL_REDUCE_MAX) ? 0 : 3) + tag_clamped;
+            const int bi = ((count <= local_reduce_max) ? 0 : 3) + tag_clamped;
             auto& bk = diag_ranks[r].b[bi];
             bk.calls++;
             bk.total_bytes += bytes;
@@ -1967,7 +1970,7 @@ struct TPBcsPipe {
         if (diag) {
             const int64_t t6 = clk_ns();
             const int tag_clamped = (diag_tag >= 0 && diag_tag <= 2) ? diag_tag : 0;
-            const int bi = ((count <= TP_LOCAL_REDUCE_MAX) ? 0 : 3) + tag_clamped;
+            const int bi = 3 + tag_clamped;  // TPBcsPipe has no local path: this collective is partitioned
             auto& bk = ar.diag_ranks[r].b[bi];
             bk.calls++;
             bk.total_bytes += bytes;
@@ -2028,7 +2031,7 @@ struct TPBcsPipe {
         if (diag) {
             const int64_t t6 = clk_ns();
             const int tag_clamped = (diag_tag >= 0 && diag_tag <= 2) ? diag_tag : 0;
-            const int bi = ((count <= TP_LOCAL_REDUCE_MAX) ? 0 : 3) + tag_clamped;
+            const int bi = 3 + tag_clamped;  // TPBcsPipe has no local path: this collective is partitioned
             auto& bk = ar.diag_ranks[r].b[bi];
             bk.calls++;
             bk.total_bytes += q16_bytes;
@@ -2085,7 +2088,7 @@ struct TPBcsPipe {
         if (diag) {
             const int64_t t6 = clk_ns();
             const int tag_clamped = (diag_tag >= 0 && diag_tag <= 2) ? diag_tag : 0;
-            const int bi = ((count <= TP_LOCAL_REDUCE_MAX) ? 0 : 3) + tag_clamped;
+            const int bi = 3 + tag_clamped;  // TPBcsPipe has no local path: this collective is partitioned
             auto& bk = ar.diag_ranks[r].b[bi];
             bk.calls++;
             bk.total_bytes += q12_bytes;
