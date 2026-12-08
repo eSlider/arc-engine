@@ -1200,12 +1200,14 @@ struct TPAllReduce {
     std::vector<PageAlignedBuffer<float>> host_partials_alt;
     std::vector<PageAlignedBuffer<float>> host_sum_local;
     PageAlignedBuffer<float> host_sum;
+    PageAlignedBuffer<float> host_sum_alt;
     // Wave-8G BF16 decode wire: the same pageable page-aligned layout at 2 bytes per element (ping-pong partials
     // on the shared rank_ar_epoch, per-rank local sums, one partitioned sum), capped at TP_BF16_WIRE_MAX_ELEMS.
     std::vector<PageAlignedBuffer<uint16_t>> host_partials_bf16;
     std::vector<PageAlignedBuffer<uint16_t>> host_partials_bf16_alt;
     std::vector<PageAlignedBuffer<uint16_t>> host_sum_local_bf16;
     PageAlignedBuffer<uint16_t> host_sum_bf16;
+    PageAlignedBuffer<uint16_t> host_sum_bf16_alt;
     size_t bf16_cap = 0;
     std::array<uint32_t, TP_MAX_RANKS> rank_ar_epoch{};
     TPSyncBarrier barrier;
@@ -1390,7 +1392,7 @@ struct TPAllReduce {
         std::fflush(f);
     }
 
-    void init(int tp_world, size_t max_elems) {
+    void init(int tp_world, size_t max_elems, size_t decode_elems = 0) {
         release_l0();
         tp = tp_world;
         poll_us = env_int("B70_TP_POLL_US", 300);
@@ -1398,8 +1400,14 @@ struct TPAllReduce {
         eventless_memcpy = env_flag("B70_TP_EVENTLESS", true);
         raw_l0_enabled = env_flag("B70_TP_RAW_L0", true);
         raw_l0_clsync = env_flag("B70_TP_L0_CLSYNC", true);
-        const int def_local_max = (tp >= 4) ? 2048 : 4096;
-        local_reduce_max = static_cast<size_t>(std::max(0, env_int("B70_TP_LOCAL_MAX", def_local_max)));
+        // One redundant full-vector host reduce per rank (the single-rendezvous local path) costs about
+        // 2 us per 16 KiB, while routing the same collective through the partitioned path costs tens of
+        // microseconds: it adds a second cross-rank rendezvous and an H2D staged from the large shared
+        // vector. Decode collectives are at most `decode_elems` wide (speculative verify rows x hidden),
+        // so they take the local path; prefill-sized vectors stay partitioned (cheaper there).
+        const size_t def_local_max = (decode_elems > 0) ? decode_elems
+                                                        : ((tp >= 4) ? 2048u : 4096u);
+        local_reduce_max = static_cast<size_t>(std::max(0, env_int("B70_TP_LOCAL_MAX", static_cast<int>(def_local_max))));
         reset_diag();
         host_partials.resize(tp);
         host_partials_alt.resize(tp);
@@ -1412,6 +1420,7 @@ struct TPAllReduce {
             host_sum_local[r].resize(local_cap);
         }
         host_sum.resize(max_elems);
+        host_sum_alt.resize(max_elems);
         bf16_cap = std::min(max_elems, TP_BF16_WIRE_MAX_ELEMS);
         host_partials_bf16.resize(tp);
         host_partials_bf16_alt.resize(tp);
@@ -1422,6 +1431,7 @@ struct TPAllReduce {
             host_sum_local_bf16[r].resize(std::min(bf16_cap, local_cap));
         }
         host_sum_bf16.resize(bf16_cap);
+        host_sum_bf16_alt.resize(bf16_cap);
         barrier.init(tp);
         if (tp > 1) {
             const bool pin_cpus = env_flag("B70_TP_PIN", true);
@@ -1438,6 +1448,19 @@ struct TPAllReduce {
 
     inline std::vector<PageAlignedBuffer<float>>& partials_for_phase(uint32_t phase) noexcept {
         return (phase & 1u) ? host_partials_alt : host_partials;
+    }
+
+    // Partitioned-reduce output, ping-ponged on the same phase as the partials: the H2D of phase k-1 is
+    // still in flight on the in-order queue while the ranks write phase k's slices, so phase k must not
+    // land in phase k-1's buffer. Each rank uploads the whole vector, so the second rendezvous (all
+    // slices written before any upload) stays required — only the small decode collectives skip it by
+    // reducing the full vector per rank instead.
+    inline PageAlignedBuffer<float>& host_sum_for_phase(uint32_t phase) noexcept {
+        return (phase & 1u) ? host_sum_alt : host_sum;
+    }
+
+    inline PageAlignedBuffer<uint16_t>& host_sum_bf16_for_phase(uint32_t phase) noexcept {
+        return (phase & 1u) ? host_sum_bf16_alt : host_sum_bf16;
     }
 
     inline void reduce_slice_exact(float* dst, size_t off, size_t seg, uint32_t phase = 0u) noexcept {
@@ -1488,6 +1511,8 @@ struct TPAllReduce {
         // Ping-pong double-buffered host_partials[phase&1]: guarantees 1-barrier local_reduce_max
         // is 100% race-free even under heavy OS preemption (no rank can reuse phase k until all
         // peers have crossed phase k+1's barrier after completing their phase-k reads!).
+        // The partitioned host_sum output uses the same phase parity, because the previous phase's H2D
+        // may still be reading it off the in-order queue while this phase's slices are written.
         const uint32_t ar_phase = rank_ar_epoch[r]++;
         auto& hp = partials_for_phase(ar_phase);
 
@@ -1526,9 +1551,10 @@ struct TPAllReduce {
                 } else {
                     size_t lo = 0, hi = 0;
                     tp_partition_range_64(count, r, tp, lo, hi);
-                    if (hi > lo) reduce_slice_exact(host_sum.data(), lo, hi - lo, ar_phase);
+                    auto& hs = host_sum_for_phase(ar_phase);
+                    if (hi > lo) reduce_slice_exact(hs.data(), lo, hi - lo, ar_phase);
                     barrier.arrive("TPAllReduce: peer aborted during partitioned host reduce");
-                    src_sum = host_sum.data();
+                    src_sum = hs.data();
                 }
                 const int64_t t5 = diag ? clk_ns() : 0;
                 if (api.append_copy(cl_ccs[r], buf_dev, src_sum, bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
@@ -1591,9 +1617,10 @@ struct TPAllReduce {
         } else {
             size_t lo = 0, hi = 0;
             tp_partition_range_64(count, r, tp, lo, hi);
-            if (hi > lo) reduce_slice_exact(host_sum.data(), lo, hi - lo, ar_phase);
+            auto& hs = host_sum_for_phase(ar_phase);
+            if (hi > lo) reduce_slice_exact(hs.data(), lo, hi - lo, ar_phase);
             barrier.arrive("TPAllReduce: peer aborted during partitioned host reduce");
-            src_sum = host_sum.data();
+            src_sum = hs.data();
         }
         const int64_t t5 = diag ? clk_ns() : 0;
 
@@ -1712,9 +1739,10 @@ struct TPAllReduce {
         } else {
             size_t lo = 0, hi = 0;
             tp_partition_range_64(count, r, tp, lo, hi);
-            if (hi > lo) tp_reduce_bf16_slice(host_sum_bf16.data(), srcs, tp, lo, hi);
+            auto& hs = host_sum_bf16_for_phase(ar_phase);
+            if (hi > lo) tp_reduce_bf16_slice(hs.data(), srcs, tp, lo, hi);
             barrier.arrive("TPAllReduce(bf16): peer aborted during partitioned host reduce");
-            src_sum = host_sum_bf16.data();
+            src_sum = hs.data();
         }
         const int64_t t5 = diag ? clk_ns() : 0;
 
