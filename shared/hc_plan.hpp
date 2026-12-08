@@ -26,6 +26,24 @@ namespace b70 {
 // Same number as kVerifyChunkMax by construction — one meaning, no drift.
 inline constexpr int kHcChainMaxM = kVerifyChunkMax;
 
+// Row ceiling of the fused Q8_0_P down(+inject)+SiLU ESIMD family. It has the
+// M_CONST = 1..8 instantiations and every row's bits are independent of the fold
+// width, so the family serves the whole plan, not only its M <= 4 half. The MTP
+// verify step reaches M = 8 outside VerifyScope; before #626 that row block fell
+// through the M <= 4 gate onto the `_rx` family, whose 8-row fold is not per-row
+// identical to M = 1 (#617).
+inline constexpr int kHcEsimdChunkMax = kVerifyChunkMax;
+static_assert(kHcEsimdChunkMax >= kHcChainMaxM,
+              "the fused ESIMD family must serve every fold width the plan allows");
+
+// Exact row ceiling of the `_rx` row-block family (the Q8_0 / Q5_K weight types
+// and any Q8_0_P shape the ESIMD kernel cannot take). Its 8-row instantiation is
+// not per-row identical to M = 1 (#617); 1..7 are. A launcher that lands there at
+// the widest fold splits it (7 + 1) instead of serving it inexactly (#626).
+inline constexpr int kHcRxExactChunkMax = kVerifyChunkMax - 1;
+static_assert(kHcRxExactChunkMax < kHcChainMaxM,
+              "the `_rx` family is not exact over the whole fold, so it must stay split");
+
 struct HcStagePlan {
     bool fused;    // true: the single-launch SIMD/ESIMD family serves this stage
     int  chunk;    // rows per launch on the fused path (<= max_m)

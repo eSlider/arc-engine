@@ -4008,11 +4008,14 @@ private:
 
     enum class CurPack { none, xmx_fp16, xmx_bf16, xebit_rotated };
 
-    // #617: widest HC fold width still served by the single-kernel down/inject
-    // family. B70_HC_CHAIN_M8=0 keeps the pre-#617 gate, which sent the widest
-    // verify step (M = 1 + 7 drafts) to the three-kernel XMX family.
+    // #617: widest HC fold width served by the single-kernel down/inject family.
+    // #626: on by default — the Q8_0_P 8-row block now runs the same ESIMD family
+    // as 1..4, which is per-row identical to M = 1 (lossless f16 TOKENS md5 equal
+    // to mtp0, docs/hc-chain.md). B70_HC_CHAIN_M8=0 is the one-line revert to the
+    // pre-#617 gate, which sends the widest verify step (M = 1 + 7 drafts) to the
+    // three-kernel XMX family.
     static int hc_fold_max_m() {
-        static const int v = env_flag("B70_HC_CHAIN_M8", false)
+        static const int v = env_flag("B70_HC_CHAIN_M8", true)
                                  ? ::b70::kHcChainMaxM
                                  : (::b70::kHcChainMaxM - 1);
         return v;
