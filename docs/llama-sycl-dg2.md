@@ -170,11 +170,32 @@ All on the A770M, IQ-MMQ build, 35B IQ2_S:
 | `GGML_VK_DISABLE_FA_FLIP=1` | 30.70 vs 30.65 t/s at d0, 27.63 vs 27.41 at d8192 — noise at r=3 |
 | `GGML_VK_DISABLE_FUSION=1` / `DISABLE_MULTI_ADD=1` | pp8192 531 / 542 vs 541 — no gain |
 | `-fa auto` | identical to `-fa on` (329 / 27.6 at d8192) |
-| KV `f16` at depth 8K | prefill 308 vs 329, decode 27.1 — q8_0 wins |
+| KV `q4_0` at 128K, long rewrite task | 67.6 vs 66.3 t/s — the 94 t/s seen on a short copy task was a perfect-draft artifact (282/282 vs 263/277), not a KV effect |
+| `--spec-type draft-mtp,ngram-simple` | requires KV `q4_0` to fit the MTP context at 128K; prose 30.7-33.6 vs 28.5 (MTP fills where n-gram has no match), copy task 91.4 vs 94.1 — mixed, and not worth the extra 1.2 GiB and the q4_0 KV risk |
 
 The remaining decode gap (≈30 t/s ≈ 200 GFLOPS against a ~1 TOPS roofline at this
 arithmetic intensity) is per-dispatch overhead on ~200 small MoE mat-vecs per
 token, i.e. a kernel/fusion problem, not a flag.
+
+### The IQ mat-vec is LDS-gather bound (measured, 2026-12-08)
+
+Timing spike: replace `iq2xxs_grid[qs]` with a constant in
+`mul_mat_vec_iq2_xxs.comp` (wrong results on purpose, timing only) on an 8B
+IQ2_XXS model, `-p 8 -n 64`:
+
+| build | tg64 |
+|---|---|
+| real gather | 38.40 t/s |
+| gather removed | **65.05 t/s** (1.69×) |
+
+On the 35B IQ2_S build (iq2_xxs is a minority of its tensors) the same spike
+moves 30 → 31.3 t/s. So the shared-memory gather plus its unpack is ~40% of the
+IQ decode cost, which matches ef777/a770-qwen-xe1 ("a table lookup per 2 weights
+costs about as much as the rest of the matvec", SYCL, same card).
+
+That is the ceiling for a kernel rewrite: grid in SLM as int8, activations
+quantized to int8 per 32 values once per workgroup, dot via `dotPacked4x8EXT`.
+It is the decode analog of the IQ-MMQ patch and the only remaining large win.
 
 ## Operating rule: one slot, no parallel GPU work
 
