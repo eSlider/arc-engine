@@ -38,8 +38,27 @@ All rows: Qwen4-35B-A3B **IQ2_S**, ctx **128K**, KV **q8_0**, one slot,
 below and earlier lower-`-ub` sweeps.
 
 MTP speculative decoding **hurts** on Vulkan (acceptance ~21%): decode drops
-from ~28 into the **17–26 tok/s** band, so `ARC_SPEC` defaults to `none`. On
+from ~28 into the **17–26 tok/s** band, so the default is not an MTP draft. On
 SYCL it helped a little (3.8 → 4.3).
+
+**n-gram** speculative decoding (`--spec-type ngram-simple`) is different: it
+needs no draft model, it drafts from text the model has already seen, and every
+draft is verified, so it costs nothing when it misses. Measured on the A770M
+(IQ-MMQ build, 128K ctx, KV q8_0, temp 0, 3 264-token prompt):
+
+| task | no spec | `ngram-simple` n=8 |
+|---|---|---|
+| rewrite the file back (1 200 tokens) | 29.6 tok/s | **66.9 tok/s** (draft 1117, accepted 1076) |
+| same, 300 tokens | 29.4 tok/s | **65.0 tok/s** (263/277) |
+| prose answer (no copying) | 27.8 tok/s | 29.1 tok/s, **0 drafts**, byte-identical output |
+
+So it is a **2.2×** decode win on file rewrites and free elsewhere; the serve
+script defaults to `ngram-simple` with `--spec-draft-n-max 8`. `n=4/6/12/16/32`
+all land at 65 tok/s; `ngram-cache` is much slower (12.8) and `ngram-mod` /
+`ngram-map-k` / `ngram-map-k4v` are indistinguishable from `ngram-simple` here.
+On inputs where the drafts are approximate rather than exact, the output can
+differ slightly from a non-speculative run, because verification batches change
+the summation order; on the copy tasks above 300 tokens it was byte-identical.
 
 ## End-to-end with opencode2
 
@@ -126,7 +145,8 @@ opencode2 uses the `arc` provider in `~/.config/opencode/opencode.jsonc`
 | `ARC_DEVICE` | `Vulkan1` | `Vulkan1` is the A770M, `Vulkan0` the Iris Xe |
 | `ARC_CTX` | `131072` | context window |
 | `ARC_KV` | `q8_0` | KV cache type for K and V |
-| `ARC_SPEC` | `none` | `none`, `draft-mtp`, `ngram-mod`, comma-chained |
+| `ARC_SPEC` | `ngram-simple` | `none`, `ngram-simple` (default), `draft-mtp`, comma-chained |
+| `ARC_SPEC_N` | `8` | `--spec-draft-n-max`; 8 is the sweet spot on Vulkan |
 | `ARC_UB` / `ARC_BATCH` | `2048` | prefill micro-batch / batch (serve default) |
 | `ARC_EFFORT` | `off` | `off`, `low`, `high`, `xhigh` (thinking mode) |
 | `ARC_MODELS_DIR` | lab path | host directory mounted at `/models` |
