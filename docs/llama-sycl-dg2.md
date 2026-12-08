@@ -197,6 +197,20 @@ That is the ceiling for a kernel rewrite: grid in SLM as int8, activations
 quantized to int8 per 32 values once per workgroup, dot via `dotPacked4x8EXT`.
 It is the decode analog of the IQ-MMQ patch and the only remaining large win.
 
+Decomposing the gap (same 8B IQ2_XXS model, `-p 8 -n 64`):
+
+| variant | tg64 | what it shows |
+|---|---|---|
+| real gather | 38.40 | baseline |
+| same-address (broadcast) gather | 49.95 | address divergence costs ~23% |
+| two 4-byte arrays instead of one 8-byte array | 39.07 | bank conflicts are only ~2% |
+| no gather at all | 65.05 | the load + unpack is the rest |
+
+So the cost is the *number of distinct LDS transactions* per warp, not bank
+conflicts — a layout fix cannot help, and only a restructured kernel (fewer
+lookups per weight, int8/dp4a math) can move it. That is a multi-day change with
+an upper bound of ~1.3-1.7x on the IQ share of decode, not a tuning knob.
+
 ## Operating rule: one slot, no parallel GPU work
 
 The serving container is the only consumer of the A770M. With 128K context it
