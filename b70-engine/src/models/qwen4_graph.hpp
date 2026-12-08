@@ -1384,7 +1384,8 @@ public:
         }
         ranks.resize(tp);
         if (tp > 1) {
-            allreduce.init(tp, static_cast<size_t>(prefill_mb_cap) * cfg.n_embd);
+            allreduce.init(tp, static_cast<size_t>(prefill_mb_cap) * cfg.n_embd,
+                           static_cast<size_t>(MV_MAX) * cfg.n_embd);
             (void)allreduce.init_l0(devs);
 #if defined(B70_HAS_L0_BCS_INTEROP)
             if (pipelined_prefill_enabled) {
@@ -2362,7 +2363,8 @@ public:
         }
         ranks.resize(tp);
         if (tp > 1) {
-            allreduce.init(tp, static_cast<size_t>(prefill_mb_cap) * cfg.n_embd);
+            allreduce.init(tp, static_cast<size_t>(prefill_mb_cap) * cfg.n_embd,
+                           static_cast<size_t>(MV_MAX) * cfg.n_embd);
             (void)allreduce.init_l0(devs);
 #if defined(B70_HAS_L0_BCS_INTEROP)
             if (pipelined_prefill_enabled) (void)bcs_pipe.init(devs);
