@@ -41,20 +41,48 @@ the launch-gap budget itself is no longer 11 % of a token.
 |---|---|---|
 | `B70_HC_CHAIN_M8` | `0` | `1` — serve the widest decode fold (M = 8) from the single-kernel family |
 
-Default off: the fold only changes launches, not arithmetic, but the widest
-verify step is where verify-time kernel families differ, so it stays an A/B knob
-until a window shows the decode gain. `0` reproduces the pre-#617 gate exactly —
-`hc_stage_plan(..., max_m = 7)` is the same predicate the graph used before.
+Measured on the prod spec config (`--mtp 7 --mtp-adaptive --mtp-depth-decay 0.95
+--mtp-tau-cum 0.10 --mtp-tau 0.8`, cvec, kv q8_0), 2× Arc B580:
+
+| profile | base | `=0` | `=1` | delta |
+|---|---:|---:|---:|---:|
+| `hc_down_inject` launches/step (B70_PROF) | 109.4 | 108.0 | 81.0 | −25 % |
+| all launches/step | 1266.6 | 1262.2 | 1223.8 | −3.0 % |
+| decode tok/s, prose 256 (direct) | 150.45 | 149.98 | 151.99 | +1.3 % |
+| decode tok/s, continuation 256 (serve) | 131.0 | 131.1 | 141.7 | +8.1 % |
+| prefill 11501 tok/s | 758.6 | 758.7 | 758.5 | 0 |
+
+The two `=0` columns are the same code path as the base, so their 0.3 % spread is
+the window's noise floor; every row above it is the fold.
+
+Default stays **off**, for one reason: the fold swaps the M = 8 verify kernel
+family, and the widest verify step is where a last-bit difference can flip a
+relaxed-accept decision (`--mtp-tau > 0`). Prose output stayed bit-identical
+(`TOKENS` md5 equal across all three configs), continuation output did not
+(988 → 957 characters). The old M = 8 XMX path was itself the odd one out —
+M = 5..7 already ran the family the fold now gives M = 8 — but "more consistent"
+is not "bit-identical to the released binary", so the flag stays a knob until
+that is either proven per-row identical or deliberately re-baselined.
+
+Also note the gain is workload-shaped: it is proportional to how many decode
+steps actually reach the widest fold, which is why the continuation profile
+(low accept, deep drafts) gains an order of magnitude more than templated prose.
+
 
 ## Measuring
 
 ```sh
 B70_PROF=1 b70_engine --model <gguf> --cards 0,1 --ctx 32768 \
-  --mtp 7 --mtp-adaptive --mtp-depth-decay 0.95 --mtp-tau-cum 0.10 --mtp-tau 0.6 \
+  --mtp 7 --mtp-adaptive --mtp-depth-decay 0.95 --mtp-tau-cum 0.10 --mtp-tau 0.8 \
   --cvec <cvec.gguf>:1.0 --cvec-layers 1 39 --gen 256 --prompt "$(cat prompt_prose.txt)"
 ```
 
 `B70_PROF` reports per-bucket `lnch/stp`. The stage under test is
-`hc_down_inject`: `82 * 1.56` before, `82 * 1.00` after (82 mixes per forward).
+`hc_down_inject`: `82 * 1.33` before, `82 * 1.00` after at this workload's depth
+(82 mixes per forward; the factor is `1 + 2 * (share of mixes that reach M = 8)`).
 `B70_PROF` costs ~3.6 µs per launch, so take `DECODE` tok/s from a run without
-it and the launch counts from a run with it.
+it and the launch counts from a run with it. Launch counts per *step* are only
+comparable between runs whose adaptive depth matched — the profile runs above
+settled at 3.70 / 3.54 / 3.64 tok/step, so compare `=0` with `=1` on the same
+binary, not either with the base.
+
