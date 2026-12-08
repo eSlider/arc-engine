@@ -166,10 +166,53 @@ All on the A770M, IQ-MMQ build, 35B IQ2_S:
 | `--poll` 0 / 50 / 100 | 64.6 / 65.2 / 64.9 t/s under n-gram spec — fence waiting is not the cost |
 | `GGML_VK_ASYNC_USE_TRANSFER_QUEUE` / `ALLOW_GRAPHICS_QUEUE` / `DISABLE_ASYNC` | pp8192 543 / 543 / 535 vs 544, decode 28.1 / 27.7 / 28.2 vs 27.6 — noise |
 | `-t` 1 / 6 / 12 / 20 | 29.95 / 30.89 / 30.85 / 30.89 t/s — GPU-bound |
+| `rm_iq` 8 instead of 4 (IQ mat-vec rows/workgroup) | +4% on IQ2_XXS, −2% on IQ1_S, and `test-backend-ops MUL_MAT` hung on the next run — reverted as unsafe |
+| `GGML_VK_DISABLE_FA_FLIP=1` | 30.70 vs 30.65 t/s at d0, 27.63 vs 27.41 at d8192 — noise at r=3 |
+| `GGML_VK_DISABLE_FUSION=1` / `DISABLE_MULTI_ADD=1` | pp8192 531 / 542 vs 541 — no gain |
+| `-fa auto` | identical to `-fa on` (329 / 27.6 at d8192) |
+| KV `f16` at depth 8K | prefill 308 vs 329, decode 27.1 — q8_0 wins |
 
 The remaining decode gap (≈30 t/s ≈ 200 GFLOPS against a ~1 TOPS roofline at this
 arithmetic intensity) is per-dispatch overhead on ~200 small MoE mat-vecs per
 token, i.e. a kernel/fusion problem, not a flag.
+
+## Operating rule: one slot, no parallel GPU work
+
+The serving container is the only consumer of the A770M. With 128K context it
+holds ~14 GiB of the 16 GiB card, so anything else on the GPU competes for VRAM:
+a benchmark started beside the server runs slow, and a `test-backend-ops` run
+once hung outright (that was enough to make an 8-rows-per-workgroup mat-vec
+experiment look good and then time out).
+
+Use `scripts/llama-bench.sh` for every measurement: it refuses to start when
+another bench/test is running, stops the serve stack, runs `llama-bench`, and
+restores the server (`--no-restore` to keep it down). One `--parallel 1` slot,
+always; no background benches, no second model load, no SPEC runs in parallel.
+
+```bash
+scripts/llama-bench.sh -- -m /models/qwen4-gsq/...gguf -dev Vulkan1 -ngl 99 \
+  -ctk q8_0 -ctv q8_0 -ub 2048 -p 8192 -n 32 -r 1 -fa on
+```
+
+## Prior art checked (2026-12)
+
+- **ggml-org/llama.cpp#34104** — IQ3_S/IQ3_XXS `LOAD_VEC_A=8` in `mul_mm` for
+  non-coopmat2 devices. Applied locally: neutral here (our prefill runs through
+  `mul_mmq`, and IQ3_S was already on that path), tests green, not carried.
+- **#33170** — `topk_moe` register spilling fix. Neutral (decode 28.92 vs 28.76,
+  within noise), not carried.
+- **#33306** — enable Intel FA shaders on Mesa Xe1: only for *integrated* Xe1
+  (Arc 130T etc.); the A770M is discrete and stays on the default FA path.
+- **#25666** — AMD disables MMVQ for speculative steps; not applicable (Intel).
+- **issue #30240** — on DG2 the mat-vec-id kernel beats the matrix kernel up to
+  ~128-256 rows, but our verification batches are 9-17 tokens and raising the
+  dispatcher threshold to 16 changed nothing, so the MoE path is not the limiter.
+- **ef777/a770-qwen-xe1** (SYCL, same card) — the i-quant mat-vec is SLM-gather
+  bound: "a table lookup per 2 weights costs about as much as the rest of the
+  matvec"; their fix is an int8/dp4a kernel with per-workgroup activation
+  quantization, ~3x on IQ2. Everything else they tried (replicated tables,
+  global instead of SLM, register lookup) was neutral or slower. That is the
+  shape of the remaining Vulkan work.
 
 ## Known limits
 
