@@ -1,0 +1,76 @@
+# Perf summary: Qwen4-35B-A3B IQ2_S on the Arc A770M
+
+Final configuration: llama.cpp Vulkan (`build-iqmmq`), 128K context, one slot,
+KV `q8_0`, `-ub/-b 2048`, `-fa on`, `--spec-type ngram-simple --spec-draft-n-max 8`.
+Every number below was taken with the serve stack stopped (see the operating
+rule in `llama-sycl-dg2.md`).
+
+## Result table
+
+### Model level (`llama-bench`, 35B IQ2_S, `-p 512 -n 32 -r 3`)
+
+| stage | pp512 t/s | change | tg32 t/s | change |
+|---|---|---|---|---|
+| stock Vulkan (`build-vk`) | 437.2 ± 1.7 | — | 29.78 ± 0.75 | — |
+| + IQ1/IQ2 on the MMQ path | **624.6 ± 17.7** | **+42.9%** | 30.61 ± 0.08 | +2.8% (noise) |
+
+### Server level (128K ctx, 3 264-token prompt, warm)
+
+| config | prefill t/s | decode, copy task | decode, prose |
+|---|---|---|---|
+| spec off | 620.8 | 30.09 | 30.10 |
+| `ngram-simple` n=8 | 620.2 | **69.56** (2.31×, 263/277 drafts) | 30.04 (0 drafts, byte-identical output) |
+| `ngram-simple`, 1 200-token rewrite | 469 | **66.3** (2.24×) | — |
+
+### Agent level (opencode2, ~10.1k-token prompt)
+
+| stage | wall time |
+|---|---|
+| stock Vulkan, no spec | 32.0 s |
+| + IQ-MMQ | 26.4 s |
+| + n-gram spec (short turn) | 25.5 s |
+
+### Backends (same model, same box)
+
+| backend | prefill | decode |
+|---|---|---|
+| SYCL AOT `dg2` | 200 t/s (4K), 130 t/s (10K) | 3.8–4.3 t/s |
+| Vulkan + IQ-MMQ + spec | **620 t/s** | **30 / 70 t/s** |
+
+## Optimization ledger
+
+### Adopted
+
+| change | effect | evidence |
+|---|---|---|
+| IQ1/IQ2 quants on the integer-dot MMQ path (`iq2_s`, `iq2_xs`, `iq2_xxs`, `iq1_s`, `iq1_m`) | pp512 437 → 625 (+42.9%) | upstream PR #34096, `test-backend-ops` 2928/2928 + 1506/1506, PPL within 1% |
+| n-gram speculative decoding (`ngram-simple`, n=8) | decode ×2.3 on rewrites, free elsewhere | 30.1 → 69.6 t/s copy, 30.1 → 30.0 prose with identical bytes |
+| `-ub/-b 2048` | best prefill; 4096 does not allocate | 546 vs 507 t/s at `-ub 1024` |
+| `-fa on`, KV `q8_0` | reference config | f16 KV 308 vs 329 t/s prefill; q4_0 KV +2% only |
+| one slot, exclusive GPU (`scripts/llama-bench.sh`) | measurements are valid | a MUL_MAT run beside the server once hung |
+
+### Rejected (measured, do not retry)
+
+| change | result |
+|---|---|
+| MTP drafts (`draft-mtp`), any depth | 27.9 → 24.7 / 22.7 / 14.2 / 7.5 t/s (n=2/3/4/7) |
+| MTP + n-gram chain | needs KV q4_0 at 128K; prose +10%, copy −3% |
+| KV `q4_0` at 128K | +2% on a long rewrite; the 94 t/s on a short copy was perfect-draft luck |
+| `GGML_VK_MMVQ_MAX_COLS=8` | nothing — experts use `MUL_MAT_ID` |
+| mat-vec-id threshold 8 → 16 | nothing for 9–17-token verify batches |
+| `rm_iq` 8 rows/workgroup | +4% IQ2_XXS then `MUL_MAT` hung |
+| upstream #34104 (IQ3_S `LOAD_VEC_A=8`) | neutral, our prefill is on `mul_mmq` |
+| upstream #33170 (`topk_moe` spill) | neutral |
+| `GGML_VK_DISABLE_FA_FLIP` / `FUSION` / `MULTI_ADD`, `-fa auto` | noise |
+| `--poll` 0/50/100, `-t` 1/6/12/20 | flat, GPU-bound |
+| async/transfer-queue envs | noise |
+| n-gram draft depth 4/6/12/16/32 | all ≈65 t/s before the q8_0 recheck; 8 is fine |
+| grid layout fixes (broadcast/split arrays) | divergence-bound, not conflicts: 49.95 / 39.07 vs 38.40 / 65.05 baseline |
+
+## Remaining headroom
+
+The IQ mat-vec is LDS address-divergence bound: removing the gather entirely
+gives 38.4 → 65.1 t/s on an 8B IQ2_XXS model. A restructured kernel (int8 grid,
+per-workgroup activation quantization, `dotPacked4x8EXT`) is the only remaining
+lever, worth up to ~1.3–1.7× on the IQ share of decode. Everything else in this
+document has been measured and closed.
