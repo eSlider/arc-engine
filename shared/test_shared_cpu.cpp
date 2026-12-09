@@ -1735,6 +1735,171 @@ static void test_qwen4_native_tokenizer() {
     std::printf("[PASS] Qwen4 native GGUF BPE tokenizer (248,320 vocab, 32/32 LRU, 75/75 native code, UTF-8 stream)\n");
 }
 
+// B70_IQ_SIGN_XOR: the sign-XOR decode path must be bit-identical to the
+// original predicate+select path — same bits, not the same value within an
+// epsilon. That means ±0, ±inf and the NaN payload policy are all covered.
+static void test_iq_sign_xor_bit_exact() {
+    const auto bits = [](float f) { return std::bit_cast<uint32_t>(f); };
+
+    // 1. The sign primitive on its own: every interesting 32-bit pattern for
+    //    every bit position of a sign byte (all-minus 0xFF and all-plus 0x00
+    //    included). iq_signed<false> is the shipped ternary, <true> the XOR.
+    {
+        std::vector<uint32_t> pats = {
+            0x00000000u, 0x80000000u,             // +0.0, -0.0
+            0x3F800000u, 0xBF800000u,             // ±1.0
+            0x7F800000u, 0xFF800000u,             // ±inf
+            0x7FC00000u, 0xFFC00000u,             // quiet NaN, both signs
+            0x7F800001u, 0xFFBFFFFFu,             // signalling / max-payload NaN
+            0x7FFFFFFFu, 0x00000001u,             // NaN payload all-ones, denormal
+            0x807FFFFFu, 0x00800000u, 0x7F7FFFFFu // denormals, max finite
+        };
+        std::mt19937 rng(0x51Fu);
+        for (int i = 0; i < 200000; ++i) pats.push_back(rng());
+        const uint8_t sign_bytes[] = {0x00u, 0xFFu, 0xAAu, 0x55u, 0x01u, 0x80u};
+        for (uint8_t sb : sign_bytes) {
+            for (int j = 0; j < 8; ++j) {
+                for (uint32_t p : pats) {
+                    const float v = std::bit_cast<float>(p);
+                    assert(bits(b70::iq_signed<false>(v, sb, j)) == bits(b70::iq_signed<true>(v, sb, j)));
+                }
+            }
+        }
+    }
+
+    // Scales that stress the decoder: normal, negative, ±0, min subnormal, max
+    // finite, inf and NaN (the NaN case is what pins the negation policy).
+    const uint16_t scales[] = {0x3C00u, 0x3800u, 0x4000u, 0x3400u, 0xBC00u, 0x8000u,
+                               0x0400u, 0x7BFFu, 0x7C00u, 0x7E00u};
+
+    // One block -> compare whole-group decode and group dot for all 32 groups.
+    auto cmp_block = [&](auto tag, const std::vector<uint8_t>& blk) {
+        constexpr uint32_t T = decltype(tag)::value;
+        std::vector<float> xs(256);
+        for (int i = 0; i < 256; ++i) xs[i] = std::sin(0.37f * static_cast<float>(i)) * 1.5f;
+        for (int gq = 0; gq < 32; ++gq) {
+            float wa[8], wb[8];
+            b70::iq_decode_group<T, false>(blk.data(), gq, wa);
+            b70::iq_decode_group<T, true>(blk.data(), gq, wb);
+            for (int j = 0; j < 8; ++j) assert(bits(wa[j]) == bits(wb[j]));
+            assert(bits(b70::iq_dot_group<T, false>(blk.data(), gq, xs.data() + gq * 8)) ==
+                   bits(b70::iq_dot_group<T, true>(blk.data(), gq, xs.data() + gq * 8)));
+        }
+    };
+
+    // 2. Live decode types, exhaustive over the sign field and a spread of LUT
+    //    entries: IQ2_XXS (gate/up, 128-entry sign LUT) and IQ3_S (down, raw
+    //    sign byte per group). Every group of the block is crafted.
+    {
+        std::mt19937 rng(0xC0FFEEu);
+        const size_t nb = b70::ggml_block_bytes(b70::GGML_IQ2_XXS);
+        for (uint16_t sc : scales) {
+            for (int sidx = 0; sidx < 128; ++sidx) {          // every sign-LUT entry
+                for (int lut = 0; lut < 16; ++lut) {           // 16 grid/LUT indices
+                    std::vector<uint8_t> blk(nb);
+                    for (auto& b : blk) b = static_cast<uint8_t>(rng());
+                    blk[0] = static_cast<uint8_t>(sc & 0xFFu);
+                    blk[1] = static_cast<uint8_t>(sc >> 8);
+                    for (int ib32 = 0; ib32 < 8; ++ib32) {
+                        uint32_t a0 = b70::iq_rd_u32(blk.data() + 2 + 8 * ib32);
+                        uint32_t a1 = b70::iq_rd_u32(blk.data() + 2 + 8 * ib32 + 4);
+                        for (int l = 0; l < 4; ++l) {
+                            const uint32_t gidx = static_cast<uint32_t>(lut * 16 + l) & 0xFFu;
+                            a0 = (a0 & ~(0xFFu << (8 * l))) | (gidx << (8 * l));
+                            a1 = (a1 & ~(127u << (7 * l))) | (static_cast<uint32_t>(sidx) << (7 * l));
+                        }
+                        std::memcpy(blk.data() + 2 + 8 * ib32, &a0, 4);
+                        std::memcpy(blk.data() + 2 + 8 * ib32 + 4, &a1, 4);
+                    }
+                    cmp_block(std::integral_constant<uint32_t, b70::GGML_IQ2_XXS>{}, blk);
+                }
+            }
+        }
+    }
+    {
+        std::mt19937 rng(0xBADF00Du);
+        const size_t nb = b70::ggml_block_bytes(b70::GGML_IQ3_S);
+        for (uint16_t sc : scales) {
+            for (int sbyte = 0; sbyte < 256; ++sbyte) {       // every sign byte, all groups
+                for (int lut = 0; lut < 16; ++lut) {
+                    std::vector<uint8_t> blk(nb);
+                    for (auto& b : blk) b = static_cast<uint8_t>(rng());
+                    blk[0] = static_cast<uint8_t>(sc & 0xFFu);
+                    blk[1] = static_cast<uint8_t>(sc >> 8);
+                    for (int p = 0; p < 4; ++p) {
+                        for (int h = 0; h < 2; ++h) {
+                            for (int l = 0; l < 4; ++l) {
+                                blk[74 + 8 * p + 4 * h + l] = static_cast<uint8_t>(sbyte);
+                                const int qb = 2 + 16 * p + 8 * h;
+                                blk[qb + 2 * l]     = static_cast<uint8_t>(lut * 17);
+                                blk[qb + 2 * l + 1] = static_cast<uint8_t>(lut * 13 + 1);
+                                const int qh = 66 + 2 * p + h;
+                                blk[qh] = static_cast<uint8_t>((blk[qh] & ~(3 << (2 * l))) |
+                                                               ((lut & 3) << (2 * l)));
+                            }
+                        }
+                    }
+                    cmp_block(std::integral_constant<uint32_t, b70::GGML_IQ3_S>{}, blk);
+                }
+            }
+        }
+    }
+
+    // 3. Every IQ g8 type: random blocks x scale set (IQ2_XS/IQ2_S/IQ3_XXS and
+    //    the IQ1 pair have their own sign encodings; the template flag must not
+    //    move a single bit there either).
+    auto random_blocks = [&](auto tag) {
+        constexpr uint32_t T = decltype(tag)::value;
+        const size_t nb = b70::ggml_block_bytes(T);
+        std::mt19937 rng(0x1234u + T);
+        for (uint16_t sc : scales) {
+            for (int trial = 0; trial < 16; ++trial) {
+                std::vector<uint8_t> blk(nb);
+                for (auto& b : blk) b = static_cast<uint8_t>(rng());
+                blk[0] = static_cast<uint8_t>(sc & 0xFFu);
+                blk[1] = static_cast<uint8_t>(sc >> 8);
+                cmp_block(tag, blk);
+            }
+        }
+    };
+    random_blocks(std::integral_constant<uint32_t, b70::GGML_IQ2_XS>{});
+    random_blocks(std::integral_constant<uint32_t, b70::GGML_IQ2_S>{});
+    random_blocks(std::integral_constant<uint32_t, b70::GGML_IQ3_XXS>{});
+    random_blocks(std::integral_constant<uint32_t, b70::GGML_IQ1_S>{});
+    random_blocks(std::integral_constant<uint32_t, b70::GGML_IQ1_M>{});
+
+    // 4. Two-block row over all 16 lanes: identical accumulation order means the
+    //    whole row dot must match bit for bit, not just each group.
+    {
+        auto row_cmp = [&](auto tag) {
+            constexpr uint32_t T = decltype(tag)::value;
+            const size_t nb = b70::ggml_block_bytes(T);
+            std::mt19937 rng(0x777u + T);
+            std::vector<uint8_t> row(2 * nb);
+            for (auto& b : row) b = static_cast<uint8_t>(rng());
+            row[0] = 0x00; row[1] = 0x3C;
+            row[nb] = 0x00; row[nb + 1] = 0x3C;
+            std::vector<float> xs(512);
+            for (int i = 0; i < 512; ++i) xs[i] = std::sin(0.11f * static_cast<float>(i)) * 2.0f;
+            for (int l = 0; l < 16; ++l) {
+                assert(bits(b70::iq_dot_row_sg<T, 16, false>(l, row.data(), xs.data(), 512)) ==
+                       bits(b70::iq_dot_row_sg<T, 16, true>(l, row.data(), xs.data(), 512)));
+            }
+        };
+        row_cmp(std::integral_constant<uint32_t, b70::GGML_IQ2_XXS>{});
+        row_cmp(std::integral_constant<uint32_t, b70::GGML_IQ2_XS>{});
+        row_cmp(std::integral_constant<uint32_t, b70::GGML_IQ2_S>{});
+        row_cmp(std::integral_constant<uint32_t, b70::GGML_IQ3_XXS>{});
+        row_cmp(std::integral_constant<uint32_t, b70::GGML_IQ3_S>{});
+        row_cmp(std::integral_constant<uint32_t, b70::GGML_IQ1_S>{});
+        row_cmp(std::integral_constant<uint32_t, b70::GGML_IQ1_M>{});
+    }
+
+    std::printf("[PASS] IQ sign XOR (bit-exact vs predicate+select: 8 sign bits x 6 sign bytes x 200k patterns, "
+                "IQ2_XXS 128 sign-LUT x 16 grid x 10 scales, IQ3_S 256 sign bytes x 16 LUT x 10 scales, "
+                "5 more IQ types, 16-lane row dots)\n");
+}
+
 static void test_planar_kquant_repack_and_dequant() {
     std::mt19937 rng(2026);
     std::uniform_int_distribution<int> byte_dist(0, 255);
@@ -4411,6 +4576,7 @@ int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
     test_iq_types_dequant_and_dot();
+    test_iq_sign_xor_bit_exact();
     test_planar_kquant_repack_and_dequant();
     test_tp_reduction_and_alignment();
     test_tp_allreduce_phase_protocol();
