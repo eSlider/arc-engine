@@ -520,12 +520,38 @@ inline float iq_dot_block(const uint8_t* blk, const float* x) {
     return acc;
 }
 
+// Exact IEEE-754 negation by sign-bit flip. Unary minus on an IEEE-754 value is
+// defined as "flip bit 31": magnitude, exponent, the NaN payload and ±0 all
+// survive untouched, so this is bit-identical to -v for every 32-bit pattern
+// while costing one integer XOR on Xe instead of predicate + select.
+inline float f32_flip_sign(float v, uint32_t mask) {
+#ifndef B70_SHARED_HOST_ONLY
+    return sycl::bit_cast<float>(sycl::bit_cast<uint32_t>(v) ^ mask);
+#else
+    return std::bit_cast<float>(std::bit_cast<uint32_t>(v) ^ mask);
+#endif
+}
+
+// Apply weight sign bit `j` of a sign byte to a decoded value.
+//   SIGN_XOR == false : predicate + select (the original decoder path, kept
+//                       token-for-token so its codegen does not drift)
+//   SIGN_XOR == true  : shift the isolated bit to 31 and XOR (exact negation)
+// j is a per-unroll constant in the decoders, so `31 - j` folds to an immediate.
+template <bool SIGN_XOR>
+inline float iq_signed(float v, uint8_t signs, int j) {
+    if constexpr (SIGN_XOR) {
+        return f32_flip_sign(v, (static_cast<uint32_t>(signs) << (31 - j)) & 0x80000000u);
+    } else {
+        return (signs & kmask_iq2xs[j]) ? -v : v;
+    }
+}
+
 // Fused per-group (8 values) IQ decoder. Every 256-element IQ2/IQ3/IQ1 block is
 // 32 groups of 8 values; group gq in [0,32) always maps to x[gq*8 .. gq*8+7].
 // One work-item decodes one group, so a 16-lane subgroup covers 32 groups (one
 // whole superblock) in two iterations with no idle lanes - the layout used by the
 // fast GEMV/MoE kernels (shared/xe2_gemv.hpp).
-template <uint32_t WType>
+template <uint32_t WType, bool SIGN_XOR = false>
 inline void iq_decode_group(const uint8_t* blk, int gq, float (&w)[8]) {
     if constexpr (WType == GGML_IQ3_S) {
         const float d = f16_bits_to_f32(rd_u16(blk));
@@ -543,8 +569,8 @@ inline void iq_decode_group(const uint8_t* blk, int gq, float (&w)[8]) {
         for (int j = 0; j < 4; ++j) {
             const float a = db * static_cast<float>((g1 >> (8 * j)) & 0xFFu);
             const float b = db * static_cast<float>((g2 >> (8 * j)) & 0xFFu);
-            w[j]     = (signs & kmask_iq2xs[j])     ? -a : a;
-            w[j + 4] = (signs & kmask_iq2xs[j + 4]) ? -b : b;
+            w[j]     = iq_signed<SIGN_XOR>(a, signs, j);
+            w[j + 4] = iq_signed<SIGN_XOR>(b, signs, j + 4);
         }
     } else if constexpr (WType == GGML_IQ3_XXS) {
         const float d = f16_bits_to_f32(rd_u16(blk));
@@ -559,8 +585,8 @@ inline void iq_decode_group(const uint8_t* blk, int gq, float (&w)[8]) {
         for (int j = 0; j < 4; ++j) {
             const float a = db * static_cast<float>((g1 >> (8 * j)) & 0xFFu);
             const float b = db * static_cast<float>((g2 >> (8 * j)) & 0xFFu);
-            w[j]     = (signs & kmask_iq2xs[j])     ? -a : a;
-            w[j + 4] = (signs & kmask_iq2xs[j + 4]) ? -b : b;
+            w[j]     = iq_signed<SIGN_XOR>(a, signs, j);
+            w[j + 4] = iq_signed<SIGN_XOR>(b, signs, j + 4);
         }
     } else if constexpr (WType == GGML_IQ2_XXS) {
         const float d = f16_bits_to_f32(rd_u16(blk));
@@ -573,7 +599,7 @@ inline void iq_decode_group(const uint8_t* blk, int gq, float (&w)[8]) {
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const float g = db * static_cast<float>((grid >> (8 * j)) & 0xFFu);
-            w[j] = (signs & kmask_iq2xs[j]) ? -g : g;
+            w[j] = iq_signed<SIGN_XOR>(g, signs, j);
         }
     } else if constexpr (WType == GGML_IQ2_XS) {
         const float d = f16_bits_to_f32(rd_u16(blk));
@@ -586,7 +612,7 @@ inline void iq_decode_group(const uint8_t* blk, int gq, float (&w)[8]) {
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const float g = db * static_cast<float>((grid >> (8 * j)) & 0xFFu);
-            w[j] = (signs & kmask_iq2xs[j]) ? -g : g;
+            w[j] = iq_signed<SIGN_XOR>(g, signs, j);
         }
     } else if constexpr (WType == GGML_IQ2_S) {
         const float d = f16_bits_to_f32(rd_u16(blk));
@@ -600,7 +626,7 @@ inline void iq_decode_group(const uint8_t* blk, int gq, float (&w)[8]) {
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const float g = db * static_cast<float>((grid >> (8 * j)) & 0xFFu);
-            w[j] = (signs & kmask_iq2xs[j]) ? -g : g;
+            w[j] = iq_signed<SIGN_XOR>(g, signs, j);
         }
     } else if constexpr (WType == GGML_IQ1_S) {
         const float d = f16_bits_to_f32(rd_u16(blk));
@@ -646,10 +672,10 @@ inline void iq_decode_group(const uint8_t* blk, int gq, float (&w)[8]) {
     }
 }
 
-template <uint32_t WType>
+template <uint32_t WType, bool SIGN_XOR = false>
 inline float iq_dot_group(const uint8_t* blk, int gq, const float* xg) {
     float w[8];
-    iq_decode_group<WType>(blk, gq, w);
+    iq_decode_group<WType, SIGN_XOR>(blk, gq, w);
     float acc = 0.0f;
     #pragma unroll
     for (int j = 0; j < 8; ++j) acc = mac(acc, w[j], xg[j]);
@@ -677,13 +703,13 @@ constexpr size_t iq_block_bytes(uint32_t t) {
 
 // Row dot over a 16-lane (or wider) subgroup: group g = block*32 + gq, so
 // x offset is g*8 and every lane is busy while g < 32*nb.
-template <uint32_t WType, int SG>
+template <uint32_t WType, int SG, bool SIGN_XOR = false>
 inline float iq_dot_row_sg(int lane, const uint8_t* wrow, const float* x, int K) {
     const int ngroups = (K / 256) * 32;
     const size_t bb = iq_block_bytes(WType);
     float acc = 0.0f;
     for (int g = lane; g < ngroups; g += SG) {
-        acc += iq_dot_group<WType>(wrow + static_cast<size_t>(g >> 5) * bb, g & 31, x + static_cast<size_t>(g) * 8);
+        acc += iq_dot_group<WType, SIGN_XOR>(wrow + static_cast<size_t>(g >> 5) * bb, g & 31, x + static_cast<size_t>(g) * 8);
     }
     return acc;
 }
