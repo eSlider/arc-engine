@@ -1,6 +1,7 @@
 # Perf summary: Qwen4-35B-A3B IQ2_S on the Arc A770M
 
-Final configuration: llama.cpp Vulkan (`build-iqmmq`), 128K context, one slot,
+Final configuration: llama.cpp Vulkan (`build-iqmmq-coop` = IQ-MMQ patch +
+coopmat on Alchemist), 128K context, one slot,
 KV `q8_0`, `-ub/-b 2048`, `-fa on`, `--spec-type ngram-simple --spec-draft-n-max 8`.
 Every number below was taken with the serve stack stopped (see the operating
 rule in `llama-sycl-dg2.md`).
@@ -13,6 +14,8 @@ rule in `llama-sycl-dg2.md`).
 |---|---|---|---|---|
 | stock Vulkan (`build-vk`) | 437.2 ± 1.7 | — | 29.78 ± 0.75 | — |
 | + IQ1/IQ2 on the MMQ path | **624.6 ± 17.7** | **+42.9%** | 30.61 ± 0.08 | +2.8% (noise) |
+| + coopmat on Alchemist dGPU (#32706) | **635.6–636.7** | +1.9% (A/B: 620.9 → 636.7, +2.5%) | 30.57–30.63 | noise |
+| … same build, `-p 8192` | 552.2–553.8 | +1.6% (A/B: 544.1 → 552.2) | 30.3–30.4 | noise |
 
 ### Server level (128K ctx, 3 264-token prompt, warm)
 
@@ -22,6 +25,7 @@ rule in `llama-sycl-dg2.md`).
 | `ngram-simple` n=8 | 620.2 | **69.56** (2.31×, 263/277 drafts) | 30.04 (0 drafts, byte-identical output) |
 | `ngram-simple`, 1 200-token rewrite | 469 | **66.3** (2.24×) | — |
 | `ngram-simple`, JSON edit payload (partial matches) | 620 | 24.6–26.7 | — |
+| `ngram-simple` + coopmat (current default) | 629–638 | 70.0–70.6 | 29.6–29.8 |
 
 The JSON-edit regime is the one place where n-gram drafting costs: on a
 `{old_string, new_string}` task only 24/96 drafts are accepted (25 %), and decode
@@ -36,6 +40,7 @@ rewrites versus −11 % on edit payloads, and exactly neutral on prose.
 | run | wall | prompt tokens |
 |---|---|---|
 | first turn of a session | 27.2 s | 10 126 (21.1 s prefill @ 478 t/s) |
+| first turn, coopmat build | 21.8–26.9 s | 10 126 (19.4–20.8 s prefill @ 487–521 t/s) |
 | follow-up turn, same session | 2.3–2.8 s | 43 (prefix cache hit) |
 | first turn with the 49 skills removed | 27.2 s | 10 126 — identical |
 
@@ -66,6 +71,7 @@ must be selected explicitly (`--model arc/qwen4-35b-a3b`).
 
 | change | effect | evidence |
 |---|---|---|
+| cooperative matrices on the Alchemist dGPU (upstream #32706) | prefill +2.5% (pp512), +1.6% (pp8192); decode unchanged | same-binary A/B with `GGML_VK_DISABLE_COOPMAT`: 620.9 → 636.7, 544.1 → 552.2; 10k agent prompt 21.2 s → 20.8 s |
 | IQ1/IQ2 quants on the integer-dot MMQ path (`iq2_s`, `iq2_xs`, `iq2_xxs`, `iq1_s`, `iq1_m`) | pp512 437 → 625 (+42.9%) | upstream PR #34096, `test-backend-ops` 2928/2928 + 1506/1506, PPL within 1% |
 | n-gram speculative decoding (`ngram-simple`, n=8) | decode ×2.3 on rewrites, free elsewhere | 30.1 → 69.6 t/s copy, 30.1 → 30.0 prose with identical bytes |
 | `-ub/-b 2048` | best prefill; 4096 does not allocate | 546 vs 507 t/s at `-ub 1024` |
@@ -104,6 +110,10 @@ kernel/layout ideas (+1.7% and +1.4%) would be inside the same noise.
 | `--poll` 0/50/100, `-t` 1/6/12/20 | flat, GPU-bound |
 | async/transfer-queue envs | noise |
 | n-gram draft depth 4/6/12/16/32 | all ≈65 t/s before the q8_0 recheck; 8 is fine |
+| #33745 fused MoE expert kernels (gate+up, down+expert sum) | tg32 30.41–30.60 (same), prose 29.07 vs 29.6–30.0 (−2%), prefill same. Author reports +5–10% on RTX 5090; our decode is weight-bandwidth bound, so the fusion only moves launch overhead. Also unmerged and conflicting upstream |
+| #33923 pinned host buffers per device | neutral: pp8192 556–559 vs 552–554 (+1% at most), pp512 within noise, 10.1k agent turn 20.79 s vs 20.76 s |
+| #30641 q8/q4 KV on the Xe FA kernel | not applicable: the PR only enables quantized KV for `INTEL_XE2` decode, the A770M is Xe1 |
+| #33076 clamp matmul tile to medium | not applicable (Intel Xe2 under ANV) |
 | grid layout fixes (broadcast / split u32 arrays / packed u16) | 49.95 / 39.07 / 38.94 vs 38.40 baseline; no-gather bound is 65.05. Padding, splitting and 2-bit packing all land within 2%, because the cost is the divergent LDS transaction itself plus the per-value arithmetic, so none of it is adopted |
 
 ## Remaining headroom
