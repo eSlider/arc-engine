@@ -133,6 +133,7 @@ GGUF only. `*.gguf` is gitignored.
 ## Docs
 
 [benches](docs/benches.md) ·
+[launch overhead](docs/launch-overhead.md) ·
 [DG2 / A770M](docs/llama-sycl-dg2.md) ·
 [perf summary](docs/llama-perf-summary.md) ·
 [control vectors](docs/control-vector.md) ·
