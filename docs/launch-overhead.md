@@ -1,0 +1,160 @@
+# Decode launch overhead — where it is and what it costs (E29 / #621)
+
+Measured 2026-12-09 on 2× Arc B580, Qwen4-35B-A3B `GSQ IQ3_XXS`, AOT
+`intel_gpu_bmg_g21`, prod flags:
+
+```sh
+b70_engine --model Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --cards 0,1 \
+  --ctx 262144 --kv q8_0 --mode balanced --mtp 7 --mtp-adaptive \
+  --mtp-depth-decay 0.95 --mtp-tau-cum 0.10 --mtp-tau 0.8 \
+  --cvec qwen4-35b-a3b-cvec-nht.gguf:1.0 --cvec-layers 1 39 --gen 256
+```
+
+## A launch costs 1.75 µs, and decode issues ~1 200 per step
+
+A dependent launch on one in-order queue with `discard_events` (what the engine
+runs) costs **1.75–1.9 µs**, measured directly with back-to-back trivial
+kernels; the same loop inside *one* kernel costs 0.42 µs per iteration:
+
+| launches | wall | per launch |
+|---:|---:|---:|
+| 1 000 | 45.198 ms | 45.2 µs (first launch: JIT warm-up) |
+| 2 000 | 3.825 ms | 1.913 µs |
+| 4 000 | 6.903 ms | 1.726 µs |
+
+`B70_PROF` counts **1109.9 launches/step** on a prose prompt (1.68 tok/step) and
+**1214.3** on an echo-continuation prompt (3.19 tok/step). At 1.75 µs that is
+**1.9–2.1 ms/step, 10–12 % of a decode step** (15.85 / 21.15 ms). This is the
+"~1.05 ms/token of gaps" from #603 — real, and it scales with launch count.
+
+Two consequences for the E29 acceptance:
+
+- `launches/token` is not a stable number: it is `launches/step ÷ tok/step`, and
+  `tok/step` moves with MTP acceptance (1.68 tok/step → 661 launches/token on
+  prose, 3.19 → 380 on continuation, 3.6–3.8 → the prod 328). The
+  depth-independent form is **launches/step**, and 100 launches/step ≈
+  0.175 ms/step ≈ **0.8 % of decode**.
+- The 11 % is dispatch time *inside* the kernel stream. It is not idle time: see
+  the next section.
+
+## `B70_PROF` `idle_gaps` is a profiler artifact, not GPU idle
+
+`B70_PROF` needs a `sycl::event` per launch, so `DeviceContext` drops
+`discard_events` for the run. That event alloc/check costs ~7 µs of host time per
+launch, which is exactly what the "idle gaps" column then attributes to the GPU
+(the loop becomes host-starved).
+
+The check is `gpu_busy + tp_sync` against the same run *without* `B70_PROF`:
+
+| profile | busy | tp_sync | busy+sync | unprofiled wall | profile `idle_gaps` |
+|---|---:|---:|---:|---:|---:|
+| prose, 1109.9 lnch/step | 13.023 | 2.663 | 15.686 | 15.85 ms/step | 7.936 |
+| continuation, 1214.3 | 18.193 | 2.947 | 21.140 | 21.15 ms/step | 7.948 |
+
+`busy + tp_sync` equals the unprofiled step time to 0.01–0.16 ms/step, so real
+inter-kernel idle under prod flags is **0.0–0.8 %** of a step (≤0.05 ms/token).
+The profiled run is 7.90 / 8.09 ms/step slower than the unprofiled one over
+1109.9 / 1214.3 launches: **7.1 / 6.7 µs of profiler cost per launch**, which is
+the whole `idle_gaps` figure. `ProfAccum::report` now prints that cost next to
+the number.
+
+Any A/B read from `B70_PROF`'s gap table is measuring the profiler; take launch
+counts from the profiled run and time from an unprofiled one (already the rule in
+`docs/hc-chain.md`), and do not quote the gap table.
+
+## Command buffers are already at the floor
+
+The UR Level Zero adapter already runs the primary queue on immediate command
+lists (`discard_events` on, in-order), so the environment knobs that select the
+submit path are no-ops. Run-to-run spread on one binary is ±3 % (baseline 3 reps
+105.8–109.7 tok/s), so nothing here is a win:
+
+| env | decode tok/s | reps |
+|---|---:|---|
+| baseline | 109.61 (median) | 3 |
+| `UR_L0_USE_IMMEDIATE_COMMANDLISTS=1` | 109.00 | 1 |
+| `UR_L0_CMD_BUFFER_USE_IMMEDIATE_APPEND_PATH=1` | 108.16 | 1 |
+| `UR_L0_USE_DRIVER_INORDER_LISTS=1` | 105.68 | 1 |
+| `UR_L0_IN_ORDER_BARRIER_BY_SIGNAL=1` | 109.52 | 1 |
+| `UR_L0_BATCH_SIZE=64` | 109.17 | 1 |
+| `UR_L0_USE_DRIVER_COUNTER_BASED_EVENTS=1` | 109.38 (median) | 3 |
+| `UR_L0_DEVICE_SCOPE_EVENTS=0` | 109.48 (median) | 3 |
+
+The 1.75 µs per launch is the hardware/UR floor for a dependent kernel on this
+driver, not an avoidable overhead.
+
+## Launch count per stage (continuation, 1214.3/step)
+
+| bucket(s) | launches/step | ms/step |
+|---|---:|---:|
+| `moe_ffn_xmx` (107.75 µs each) | 79.0 | 8.513 |
+| `hc_up` (12.82 µs) | 81.3 | 1.042 |
+| `hc_down_inject` (8.47 µs) | 81.0 | 0.686 |
+| `hc_combine` (2.15 µs) | 81.0 | 0.174 |
+| `moe_router` (4.97 µs) | 80.0 | 0.398 |
+| `tp_wire_pack` + `tp_wire_unpack` | 160.0 | 0.125 |
+| `tp_allreduce_moe` + `_attn` (36.7 µs) | 80.0 | 2.934 |
+| `gdn_qkv_gate`/`out`/`step`/`conv1d`/`beta_alpha` | 171.7 | 2.982 |
+| `qsa_qkv`/`attn`/`gate_out`/`indexer`/`rope_kv` | 111.3 | 1.408 |
+| `shexp_gate_up`/`down`/`gate_add` | 137.0 | 0.614 |
+| `mtp_layer` (one MTP draft layer) | 90.7 | 0.660 |
+| `lm_head` (543 µs) | 1.2 | 0.658 |
+| `mtp_lm_head` | 22.8 | 0.541 |
+| `mtp_eh` + `mtp_gdn_replay` | 18.8 | 0.193 |
+| PLE (`ple_*`), `argmax`, `tp_argmax`, `embed_init` | 10.5 | 0.147 |
+| `moe_gate_up`/`moe_down`/`hc_norm` | 4.0 | 0.033 |
+
+The HC chain is at its floor (3 launches per mix, `docs/hc-chain.md`), and the
+remaining blocks are one kernel per device-wide dependency.
+
+## What does not work
+
+- **Fewer launches by trading bytes.** `B70_TP_DECODE_WIRE=f32` in balanced mode
+  removes the `tp_wire_pack`/`unpack` pair (160 launches/step, −0.28 ms/step of
+  dispatch) and doubles the collective payload. Per step it is **2.7 % slower**
+  (15.90 vs 15.48 ms/step median of 3, prose): the extra PCIe bytes cost more
+  than the launches. The bf16 wire is net positive.
+- **`B70_FUSED_ROUTER=1`** (one fused router launch instead of gate GEMM +
+  top-k). Per step it is **3.9 % slower** (15.92 vs 15.32 ms/step) and it changes
+  `TOKENS` (draft acceptance 50.2 % → 58.0 %): the higher tok/s the flag appears
+  to give is the changed accept pattern, not faster steps. It stays off.
+- **Persistent kernel per layer.** The stage kernels (GDN, QSA, XEBIT4 MoE,
+  ESIMD HC) are separate compiled entry points with different work-group sizes,
+  SLM budgets and XMX shapes; one persistent kernel per layer means
+  re-implementing the layer as one ESIMD program with software grid barriers.
+  That is a new engine architecture, not a perf patch, and it is also the *only*
+  way to remove the 10–12 %: the savings require *merging* dependent kernels.
+
+## What the numbers say to do instead
+
+- Folding **every** kernel under 4 µs/launch (`hc_combine`, `tp_wire_*`,
+  `shexp_gate_add`, `gdn_beta_alpha`, `qsa_indexer`, `argmax`, PLE) is worth
+  **0.6 ms/step = 2.9 %** and needs the same grid barriers — under the 3 %
+  default-on bar, so not worth a flag.
+- The larger non-compute block is the **TP collective**: 2.95 ms/step (14 %) of
+  true GPU idle at 36 µs per collective, because the D2H → host sum → H2D round
+  trip has no independent work to hide behind at that point of the layer. This is
+  the one place where the same "persistent kernel" idea pays: a device-to-device
+  (or persistent peer) reduce would remove the host round trip, not a launch.
+
+## Parity
+
+No engine behaviour changed (defaults untouched). Lossless f16 with `--mtp 0` vs
+prod draft depth, `--gen` 128/256, md5 of the `TOKENS` line:
+
+| prompt | `--mtp 0` | `--mtp 7 --mtp-adaptive` |
+|---|---|---|
+| echo-continuation | `f971d02df5e8` | `f971d02df5e8` |
+| prose | `c9c99774d68f` | `c9c99774d68f` |
+
+## Reproducing
+
+```sh
+# launches + per-bucket time (host-starved run: counts and kernel durations only)
+B70_PROF=1 b70_engine … --gen 256 --prompt "$(cat prompt.txt)"
+# the honest step time (no profiler)
+b70_engine … --gen 256 --prompt "$(cat prompt.txt)"
+```
+
+Per-launch floor: 2 000 dependent trivial kernels on one in-order queue with
+`discard_events` — 3.825 ms total, 1.913 µs each.
