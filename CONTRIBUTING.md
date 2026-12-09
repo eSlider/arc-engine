@@ -49,6 +49,7 @@ build/b70_engine \
 | `scripts/changelog.sh` | Deterministic release notes from `git log` |
 | `scripts/next-version.sh` | Semver bump from conventional commits |
 | `scripts/package-release.sh` | linux-x86_64 tarball + `.sha256` |
+| `tools/zebin-extract/` | AOT Zebin extractor for `ocloc disasm` |
 | `docker/` | Image entrypoint + rootfs helpers |
 | `Dockerfile` | Runtime image (`ubuntu:26.04` + release binary) |
 | `docker-compose.yml` | Consumer compose stack |
