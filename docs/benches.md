@@ -46,16 +46,41 @@ DFlash2 wins on highly repetitive text (~96% accept). On natural English,
 `--mtp 1` is the practical default (147.3 vs 110.3). **MTP1 on code /
 MTP on `IQ3_S` / other `--spec` / MTP on `IQ2`:** `not measured`.
 
-## Prefill — `GSQ IQ3_S` (q8_0, E14; medians)
+## Prefill — `GSQ IQ3_S` (q8_0; E31 medians)
 
-| Prompt length | Prefill | Was |
-|---------------|--------:|----:|
-| 11.5K | **765.1 tok/s** | 370.8 |
-| 30K | **744.8** | 365.3 |
-| 185K | **633.1** (551 s → 293 s) | 336.6 |
+| Prompt length | Prefill (E31) | E14 | Was (pre-E14) |
+|---------------|--------------:|----:|--------------:|
+| 11.5K | **1093.4 tok/s** | 765.1 | 370.8 |
+| 30K | **1050.3** | 744.8 | 365.3 |
+| 185K | **847.6** (219 s) | 633.1 (293 s) | 336.6 |
 
-Exact prompt sizes in that run: 11501 / 29835 / 185480 tokens. Goal ≥700 at
-11.5K/30K is met; at 185K leftover is attention, not MoE.
+Exact prompt sizes in that run: 11501 / 29835 / 185480 tokens. E31 and E14 are
+the same prompt set, same flags (`--cards 0,1 --ctx 262144 --kv q8_0 --mode
+balanced --mtp 7 --mtp-adaptive` + cvec), 2 runs each (185K once). The older
+11.5K/30K "E14" cells used a different prompt file, so compare columns within a
+row, not the absolute 765 vs 751 baseline of E31.
+
+### E31 — IQ4_XS joins the dense XMX GEMM family
+
+`IQ4_XS` was the one quantised type absent from `launch_gemm`'s
+`launch_gemm_xmx_dpas` list, so every `IQ4_XS` projection fell through to the
+row-chunked GEMV path even at prefill widths. On this model that is 12/30 GDN
+`attn_qkv_gate` tensors, 4/30 `ssm_out` and 6/10 QSA `attn_q`:
+at M=512 those kernels ran ~0.5–1 TFLOP/s while `Q4_K` neighbours on the same
+rows ran 5–7 TFLOP/s.
+
+The new branch in `XmxExactGemmKernel` decodes an IQ4_XS 32-value group into
+MatB exactly (`int_to_elem` keeps the 16-entry codebook integers) and folds
+`dl = d * (ls - 32)` into the fp32 accumulator once per group — the same
+contract `Q4_K` uses for `d`/`dmin`. Prefill 11.5K: `gdn_qkv_gate` 549 → 77 ms,
+`qsa_qkv` 275 → 22 ms, `gdn_out` 116 → 33 ms; wall 2568 → 1762 ms per 2048-token
+chunk.
+
+Lossless is unchanged where it is observable: f16 KV token ids are identical to
+the previous binary and to `--mtp 0` on three prompts (natural, repetitive,
+2K-token id stream), and `b70-engine/tests/gemm_iq4xs_xmx_gpu_test.cpp` bounds
+the new kernel at 2.9e-7 relative drift from the SIMD dot it replaces.
+
 
 ## Adaptive draft depth (E16)
 
@@ -132,7 +157,7 @@ One long-prompt run (not a median): `IQ3_S`, ctx 262144, DFlash2 `--spec 7`,
 
 ## Agent / checkpoints
 
-~17.6K system prompt ≈ **~23 s** cold prefill on `IQ3_S` (≈17.6K/765) or
+~17.6K system prompt ≈ **~16 s** cold prefill on `IQ3_S` (≈17.6K/1093) or
 **~20 s** on `UD-IQ4_XS` (~870). `--serve` is one engine slot (serialized).
 
 Checkpoints (`--ckpt-slots`, default 4; `--ckpt-budget-mb` default **1536**):
