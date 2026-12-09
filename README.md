@@ -45,7 +45,8 @@ prefill on Qwen4 `IQ2_S` at 128K. See
   `intel_gpu_bmg_g21`. No oneAPI is required to run the binary or the container.
 - **Standard GGUF.** Tokenizer in-process. KV is `f16` or `q8_0`. IQ1 through
   IQ4, with a grouped MoE prefill that reads each expert's weights once per
-  batch (about 2× on `IQ3_S`: 765 tok/s at 11.5K, 745 at 30K, 633 at 185K;
+  batch and an `IQ4_XS` dense path on the same XMX GEMM family as `Q4_K`
+  (E31: 1093 tok/s at 11.5K, 1050 at 30K, 848 at 185K;
 exact medians in [docs/benches.md](docs/benches.md)).
 - **Two cards.** `--cards 0,1` splits the model. Four cards work the same way.
 - **Speculation when it pays.** `--mtp 1` is the default on natural English.
