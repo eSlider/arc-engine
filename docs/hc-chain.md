@@ -114,8 +114,10 @@ B70_PROF=1 b70_engine --model <gguf> --cards 0,1 --ctx 32768 \
 `hc_down_inject`: `82 * 1.33` before, `82 * 1.00` after at this workload's depth
 (82 mixes per forward; the factor is `1 + 2 * (share of mixes that reach M = 8)`).
 `B70_PROF` costs ~3.6 µs per launch, so take `DECODE` tok/s from a run without
-it and the launch counts from a run with it. Launch counts per *step* are only
-comparable between runs whose adaptive depth matched — the profile runs above
-settled at 3.70 / 3.54 / 3.64 tok/step, so compare `=0` with `=1` on the same
-binary, not either with the base.
+it and the launch counts from a run with it — a dependent launch costs ~1.75 µs
+in production and the profiler adds ~7 µs on top (its `idle_gaps` is that cost,
+not GPU idle; see [launch-overhead.md](launch-overhead.md)). Launch counts per
+*step* are only comparable between runs whose adaptive depth matched — the
+profile runs above settled at 3.70 / 3.54 / 3.64 tok/step, so compare `=0` with
+`=1` on the same binary, not either with the base.
 
