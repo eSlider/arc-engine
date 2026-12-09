@@ -67,6 +67,10 @@ repository keeps only what the engine needs to build:
    MTP-verify `VerifyScope` wrap was **reverted**: on GSQ `IQ3_S` it made
    MTP1≠MTP2 (token 197) with no speed gain; without it MTP0/MTP1/MTP2 match
    on the repeating prompt (natural text can still near-tie-flip vs MTP0).
+7. `shared/xe2_gemv.hpp` — opt-in `B70_MOE_PREFETCH` (default `0`): the scalar
+   IQ MoE gate-up/down kernels keep two output rows per subgroup in flight
+   (four / two weight rows). Bit-identical to the scalar path; see
+   `docs/moe-prefetch.md`.
 
 Vendored sources otherwise track the pinned commit; the items above are local
 extensions on top of that snapshot.
