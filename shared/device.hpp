@@ -41,6 +41,15 @@ inline bool b70_prof_enabled() {
     return on;
 }
 
+// Measured on 2x Arc B580 (+AOT intel_gpu_bmg_g21):
+//   kProfLaunchUs  — production dispatch floor of one dependent launch on the Level Zero
+//                    immediate-command-list path (2 000 back-to-back trivial kernels).
+//   kProfEventUs   — what B70_PROF adds per launch: the queue loses discard_events, so every
+//                    launch allocates and checks an event. Derived from wall(profiled) -
+//                    wall(unprofiled) over the same step count: ~7 us/launch.
+inline constexpr double kProfLaunchUs = 1.75;
+inline constexpr double kProfEventUs = 7.0;
+
 // Opt-in zero-overhead GPU hardware-event + host-wall profiler (active ONLY when B70_PROF=1).
 // Tracks exact GPU kernel busy time (command_end - command_start), GPU span (last_end - first_start),
 // TP/sync stalls, inter-kernel idle gaps (span - busy), achieved GB/s, and host-side wall buckets.
@@ -208,6 +217,19 @@ struct ProfAccum {
             host_out_ms * inv_s,
             static_cast<double>(total_launches) * inv_s
         );
+        // Profiling needs one sycl::event per launch, so this run cannot use discard_events and every launch
+        // pays an event alloc/check the production path does not. That cost lands in idle_gaps (the GPU is
+        // host-starved), so it is named next to the number instead of being read as GPU idle.
+        {
+            const double launches_s = static_cast<double>(total_launches) * inv_s;
+            std::fprintf(f,
+                         "[B70_PROF:%s] note: no discard_events in this run (one event per launch), so "
+                         "idle_gaps also carries the profiler's own submit cost (~%.2f ms/step at ~%.1f us per "
+                         "launch; the production dispatch floor is ~%.2f us). Take step time and gaps from an "
+                         "unprofiled run; this run measures launch counts and per-kernel time "
+                         "(docs/launch-overhead.md).\n",
+                         tag.c_str(), launches_s * kProfEventUs * 1e-3, kProfEventUs, kProfLaunchUs);
+        }
         std::fprintf(
             f,
             "[B70_PROF:%s] %-24s %9s %9s %7s %8s %9s %9s\n",
