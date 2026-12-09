@@ -39,6 +39,8 @@ Image numbering is not stable across builds; map by kernel name, not by index.
 | `GemvXeBit4EsimdKernel<1,32,4,4>` | 128 | 1* | — | 2048 | no | 0 | 16 |
 | `w8g_xebit4::MoeGUW8GKernel<8>` | 128 | 1* | — | 8192 | no | 0 | grouped |
 | `MoeGroupedSmallMGateUpKernel<12,false>` | 128 | 16 | 8 | — | **no** | 0 | 128 |
+| `MoeGateUpActScalarKernel<IQ2_XXS…>` (live) | 128 | 16 | 8 | — | no | 0 | 128 |
+| `MoeDownReduceScalarKernel<IQ3_S…>` (live) | 128 | 16 | 8 | — | no | 0 | 128 |
 | `GqaFlashAttn256Fa2Kernel<false>` | 256 | 16 | 4 | — | yes | **35520** | 128 |
 | `GqaFlashAttn256Fa2Kernel<true>` (q8 KV) | 256 | 16 | 4 | — | yes | **26816** | 128 |
 | `GqaFlashAttn256XmxKernel<false>` | 256 | 16 | 4 | — | yes | 0 | 128 |
@@ -83,31 +85,54 @@ are not numerically equivalent on the prod KV format. **Verdict: reject the env
 switch.** The spill still deserves a structural fix (2 SG × 128 dims, `BQ=4`),
 not a mode toggle.
 
-### F2 — the fused ESIMD gate/up is issue-bound on int4 unpack
+### F2 — decode MoE is the scalar IQ path, and it is issue-bound
 
-`MoeGateUpSwigluXeBit4EsimdKernel<32,16>` (and the FWHT variant) has **0 DPAS**
-by design (M=1..8 has no K-reuse), but the loop body is 869 instructions for 128
-vector FMAs — **498 of them `mov` (57 %)**, 128 `mad`, 22 `send.ugm`. The int4 →
-fp32 unpack is per byte: `and`, `shr`, `mov :ub` (16 of 32 lanes), `mov :uw`,
-`mov :f` widen, ~4 moves per dword against 32 `mad`.
+**Live path correction (2026-12-09, #639).** The shipped checkpoint carries
+`IQ2_XXS`/`IQ3_S` expert tensors, and the engine never re-packs on upload
+(`shared/device.hpp:671-674` keeps `ti.type`). So decode takes
+`launch_moe_gate_up_act` → scalar branch (`shared/xe2_gemv.hpp:13933-13953`,
+`:9946`) → `MoeGateUpActScalarKernel<IQ2_XXS,…>` (`:9527`) and
+`MoeDownReduceScalarKernel<IQ3_S,…>` for down (`:10337`), both verified present
+in the binary (img-008, SIMD16, GRF 128, no scratch). XMX is cut twice for IQ
+(`dispatch_m(M) >= 4` on decode and `moe_xmx_type_supported` knows only
+Q8_0/BF16/F16/Q4_K/Q5_K/Q6_K), which is why `B70_MOE_XMX=0` measured 0.0 %
+(111.50 vs 111.00 tok/s). The `moe_ffn_xmx` prof label is a graph branch, not a
+kernel. `MoeGateUpSwigluXeBit4EsimdKernel` is unreachable for this checkpoint
+unless the experts are `GGML_XEBIT4`.
 
-The 16 `mad` for gate then 16 for up per 16-K group are independent chains (8
-independent chains of depth 16 per iteration), so the compiler already pipelines
-the *unpack* between them. Triton-style loop distribution does not apply here:
-fusing already saves 16 % (869 vs 2×517 ≈ 1034 instructions), and the XMX path
-already does it structurally (`MoeGroupedXmxGateUpActKernel`,
-`shared/xe2_gemv.hpp:11515`, gate fully then up, MT=4 staged through SLM at
-`:11746-11758`).
+**Cost of the live kernel.** Gate/up K-loop body: 134 instructions for 8 `mad`
+(6 %) — 54 `mov` (40 %), 16 `and`, 11 `shr`, 12 `mul`, 8 `sel`, 8 pred-mov,
+7 `send.ugm`; ~37 of 134 (28 %) are unpack, 16 (12 %) are sign handling. Down
+(IQ3_S) is similar: 152–216 instructions per 8–9 `mad`. That is ≈4.1
+instructions per weight byte for gate/up and ≈2.8 for down: at small M the kernel
+is **instruction-issue bound, not DRAM bound**, which explains the "91 GB/s at
+40 % of the step" observation without needing occupancy counters.
 
-Bit-exact replacement exists in-tree:
-`detail::unpack_xebit4_matb_0x6400` (`shared/xe2_xebit4.hpp:1955`) builds
-`bit_cast<half2>(w | 0x6400)` = 1024+n in exact fp16, removes the 1024 bias in
-fp16 (exact — integers with ulp 1), then widens. **The bias must be removed in
-fp16, not folded into the fp32 correction**: `gg - 1024*sx - 8*sx` loses ~5e-5
-relative (not 0 ULP). Keep the existing fp32 `mad` order and the
-`(gg - 8.0f*sx) * ug` tail; do not accumulate in fp16 and do not move `ug` into
-the dot — both break the M-invariance invariant
-(`shared/dispatch_m.hpp:1-30`).
+**`0x6400` does not transfer.** That trick removes an *additive* integer bias
+(nibble 0..15) by building `half2(w|0x6400)` = 1024+n. IQ values are LUT bytes
+(`iq2xxs_grid`/`iq3s_grid`, 0..255) scaled by a *multiplicative* group factor
+`db = d·(0.5+aux)·0.25`, so there is nothing to subtract; int→f32 is already one
+instruction, and each half can carry only one byte. Adding `|0x6400` would cost
++2–3 instructions per value — a regression, not a win. The `0x6400` idea stays
+only as an opt-in for 4-bit packed (`GGML_XEBIT4`) checkpoints in
+`GemvXeBit4EsimdKernel`, `MoeGateUpSwigluXeBit4EsimdKernel`,
+`ShexpGateUpSwigluXeBit4EsimdKernel`, `MoeGateUpSwigluFwhtXeBit4EsimdKernel`
+(bias **1024**, not 1032, while the `(gg-8·sx)·ug` tail is unchanged; debias in
+fp16, keep fp32 `mad`).
+
+**What the live path can actually gain.** (a) `B70_MOE_PREFETCH=1` already ships
+per-type kernels (`moe_dot_rows_sg<WType,4>` loads `x` once per two output rows,
+gate+up) — black-box A/B on the real path. (b) Sign handling is `pred-mov` +
+`sel` (2 instructions per value, 12 % of the loop); an exact sign XOR would cut
+it to one, but must be proven bit-identical. (c) Larger and not bit-exact:
+integer-domain dot (`dpas`/`iv`) or a decoded-weight cache — with 4.1
+instructions per weight byte, issue is the ceiling, so only these can move it
+substantially.
+
+The XeBit4 fused-kernel analysis (869 instructions / 128 FMA, 498 `mov`, 0 DPAS
+by design; fusing already saves 16 % vs two separate loops; the XMX path splits
+gate/up structurally at `shared/xe2_gemv.hpp:11515`) remains valid for 4-bit
+packed checkpoints and is kept below as context for that opt-in path.
 
 ### F3 — weight reads are LSC bursts, not 2D block, in the ESIMD gate/up
 
@@ -144,14 +169,11 @@ they cost time it is launch overhead (`docs/launch-overhead.md`), not ISA.
 
 ## Ranked next steps
 
-1. `0x6400` unpack in `MoeGateUpSwigluXeBit4EsimdKernel` /
-   `ShexpGateUpSwiglu…` / `GemvXeBit4EsimdKernel`, behind an env flag; assert
-   bit-identical output first (MTP=0 vs MTP=1, `--verify-census`), then decode
-   tok/s on the fixed 1695-token prose prompt, 2 interleaved runs. **Caveat
-   (2026-12-09, #639):** the shipped checkpoint carries `IQ2_XXS`/`IQ3_S` expert
-   weights, so decode runs the scalar IQ `gate_up`/`down` kernels
-   (`gu_xmx=0 dn_xmx=0`), not this XeBit4 path — confirm the live kernel before
-   investing here.
+1. Live decode MoE is issue-bound scalar IQ (F2): A/B `B70_MOE_PREFETCH`
+   kernel pairs on the real prompt, then try exact sign XOR (`pred-mov`+`sel`
+   → one XOR, 12 % of the loop) with a bit-identical gate. The `0x6400` unpack
+   is **not** applicable to IQ (multiplicative LUT scale, not an additive
+   nibble bias) and stays opt-in for `GGML_XEBIT4` checkpoints only.
 2. Fa2 attention spill: env switch **rejected** (+0.3…1.3 %, q8_0 parity drifts
    from token 61) — go straight to the structural fix (2 SG × 128 dims or
    `BQ=4`) with 0-ULP parity as the gate.
@@ -164,5 +186,6 @@ they cost time it is launch overhead (`docs/launch-overhead.md`), not ISA.
 - No hardware counters: "hot" is inferred from prof labels and prior docs.
 - `.ss` reads are scratch by correlation with `spill_size` (2 kernels of 1344).
 - Fa2 SLM/WG is counted from the source, not from the driver.
-- The audit covers every kernel family in the shipped binary but does not prove
-  which weight type the served checkpoint selects at runtime.
+- The audit covers every kernel family in the shipped binary. The served
+  checkpoint's expert type is now confirmed (`IQ2_XXS`/`IQ3_S`, see F2), so the
+  XeBit4 findings apply only to `GGML_XEBIT4` checkpoints.
