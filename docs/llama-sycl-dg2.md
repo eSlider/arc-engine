@@ -150,6 +150,7 @@ opencode2 uses the `arc` provider in `~/.config/opencode/opencode.jsonc`
 | `ARC_UB` / `ARC_BATCH` | `2048` | prefill micro-batch / batch (serve default) |
 | `ARC_POLL` | `50` | `--poll` level; 0/50/100 measured identical here |
 | `ARC_DOCKER_ENV` | unset | extra `-e KEY=VAL` for the llama container, e.g. `GGML_VK_ASYNC_USE_TRANSFER_QUEUE=1` |
+| `ARC_SPEC_EXTRA` | unset | extra llama-server flags, e.g. `--spec-ngram-simple-min-hits 2` |
 | `ARC_EFFORT` | `off` | `off`, `low`, `high`, `xhigh` (thinking mode) |
 | `ARC_MODELS_DIR` | lab path | host directory mounted at `/models` |
 | `LLAMA_BIN_DIR` | lab `build-vk/bin` | directory with `llama-server` |

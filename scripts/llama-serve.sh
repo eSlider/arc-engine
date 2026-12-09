@@ -97,6 +97,7 @@ LLAMA_ARGS=(
   --checkpoint-min-step "${ARC_CHECKPOINT_STEP:-2048}"
   --spec-type "$SPEC" --spec-draft-n-max "$SPEC_N"
   --poll "$POLL"
+  ${ARC_SPEC_EXTRA:-}
   --alias "$MODEL_ID"
   --host 127.0.0.1 --port "$UPSTREAM_PORT"
   --metrics

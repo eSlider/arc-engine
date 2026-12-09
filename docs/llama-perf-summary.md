@@ -21,6 +21,15 @@ rule in `llama-sycl-dg2.md`).
 | spec off | 620.8 | 30.09 | 30.10 |
 | `ngram-simple` n=8 | 620.2 | **69.56** (2.31×, 263/277 drafts) | 30.04 (0 drafts, byte-identical output) |
 | `ngram-simple`, 1 200-token rewrite | 469 | **66.3** (2.24×) | — |
+| `ngram-simple`, JSON edit payload (partial matches) | 620 | 24.6–26.7 | — |
+
+The JSON-edit regime is the one place where n-gram drafting costs: on a
+`{old_string, new_string}` task only 24/96 drafts are accepted (25 %), and decode
+drops from 30.2 (no spec) to 26.7 t/s, i.e. −11 %. Tuning does not separate the
+two regimes — `--spec-ngram-simple-min-hits` 2 and 3 change nothing, `size-n` 16
+is slightly worse on both (65.6 t/s on copies), and `--spec-draft-n-max` 2 or 4
+generates the same drafts. Net for the agent mix it is still worth it: +130 % on
+rewrites versus −11 % on edit payloads, and exactly neutral on prose.
 
 ### Client side (opencode2, 2026-12-09)
 
