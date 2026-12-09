@@ -137,6 +137,8 @@ GGUF only. `*.gguf` is gitignored.
 [launch overhead](docs/launch-overhead.md) ·
 [DG2 / A770M](docs/llama-sycl-dg2.md) ·
 [perf summary](docs/llama-perf-summary.md) ·
+[IQ-MMQ patch](docs/llama-vulkan-iq-mmq-patch.md) ·
+[coopmat patch](docs/llama-vulkan-coop-alchemist.md) ·
 [control vectors](docs/control-vector.md) ·
 [contributing](CONTRIBUTING.md) ·
 [upstream](UPSTREAM.md)
