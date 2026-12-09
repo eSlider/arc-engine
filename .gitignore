@@ -9,6 +9,10 @@ docker/rootfs/opt/
 # ocloc bootstrap (downloaded .deb + unpacked tree)
 .ocloc/
 
+# one-off compiler/driver version probes (unpacked Intel packages)
+.ocloc-2439/
+.driver-2644/
+
 # models and large data — never committed
 *.gguf
 *.safetensors
