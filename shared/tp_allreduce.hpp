@@ -55,6 +55,13 @@ inline constexpr int TP_MAX_RANKS = 4;
 inline constexpr size_t TP_CACHELINE_FLOATS = 16u;       // 64 bytes = 16 FP32 elements
 inline constexpr size_t TP_SIMD_MIN_ELEMS = 256u;        // engage AVX-512F / AVX2 down to 256 floats
 inline constexpr size_t TP_LOCAL_REDUCE_MAX = 8192u;     // <= 32 KiB: single-barrier per-rank AVX-512 reduce
+// Pinned decode-wire layout (B70_TP_PINNED): one host allocation per rank holds TP_WIRE_SLICES bf16
+// slices of the same capacity -- [0] partial phase 0, [1] partial phase 1, [2] the rank-local sum.
+// Free host-visible helper so the host-only suite can prove the slices never alias.
+inline constexpr size_t TP_WIRE_SLICES = 3u;
+inline constexpr size_t tp_wire_slice_offset(size_t slice, size_t cap, size_t index) noexcept {
+    return slice * cap + index;
+}
 inline constexpr uint32_t TP_SPIN_BARRIER_ITERS = 32768u;
 inline constexpr uint32_t TP_SPIN_WORKER_ITERS = 8192u;
 
@@ -1195,6 +1202,37 @@ struct TPAllReduce {
     bool raw_l0_enabled = true;
     bool raw_l0_clsync = true;
     bool raw_l0_ready = false;
+    // E33 pinned-wire (B70_TP_PINNED, default on, `=0` disables): Level Zero only DMAs straight
+    // into zeMemAllocHost memory. An ordinary pageable buffer costs the driver a staging copy plus a
+    // queue drain on every hop, and the decode collective pays that twice per layer (80 x per step).
+    // Slices per rank: ping-pong partials [0,1] and the redundant local sum [2]. The prefill-sized
+    // partitioned path keeps the one shared pageable sum buffer, where every rank writes its own slice.
+    bool pinned_wire = false;
+    std::array<void*, TP_MAX_RANKS> pin_wire{};
+    std::vector<sycl::context> pin_ctx;
+    size_t pin_wire_elems = 0;
+
+    inline uint16_t* pin_slice(int r, size_t idx) noexcept {
+        return static_cast<uint16_t*>(pin_wire[r]) + tp_wire_slice_offset(idx, pin_wire_elems, 0u);
+    }
+    inline uint16_t* wire_partial(int r, uint32_t phase) noexcept {
+        if (pinned_wire && pin_wire[r]) return pin_slice(r, phase & 1u);
+        return ((phase & 1u) ? host_partials_bf16_alt : host_partials_bf16)[r].data();
+    }
+    inline uint16_t* wire_sum_local(int r) noexcept {
+        if (pinned_wire && pin_wire[r]) return pin_slice(r, 2u);
+        return host_sum_local_bf16[r].data();
+    }
+    void release_wire() noexcept {
+        for (int r = 0; r < TP_MAX_RANKS; ++r) {
+            if (pin_wire[r]) {
+                try { sycl::free(pin_wire[r], pin_ctx[static_cast<size_t>(r)]); } catch (...) {}
+                pin_wire[r] = nullptr;
+            }
+        }
+        pin_ctx.clear();
+        pin_wire_elems = 0;
+    }
     size_t local_reduce_max = 2048u;
     std::vector<PageAlignedBuffer<float>> host_partials;
     std::vector<PageAlignedBuffer<float>> host_partials_alt;
@@ -1240,6 +1278,8 @@ struct TPAllReduce {
             raw_l0_ready = false;
         }
 #endif
+        release_wire();
+        pinned_wire = false;
     }
 
     bool init_l0(const std::vector<DeviceContext>& devs) noexcept {
@@ -1279,6 +1319,24 @@ struct TPAllReduce {
             ccs_q_ptrs[r] = &devs[r].q;
         }
         raw_l0_ready = true;
+        release_wire();
+        pinned_wire = env_flag("B70_TP_PINNED", true);
+        if (pinned_wire && bf16_cap > 0) {
+            pin_wire_elems = bf16_cap;
+            // init_l0 is noexcept: any allocation failure must fall back to the pageable wire, never throw.
+            try {
+                pin_ctx.assign(static_cast<size_t>(tp), sycl::context{});
+                for (int r = 0; r < tp; ++r) {
+                    pin_ctx[static_cast<size_t>(r)] = devs[r].ctx;
+                    pin_wire[r] = sycl::malloc_host(tp_wire_slice_offset(TP_WIRE_SLICES, pin_wire_elems, 0u) * sizeof(uint16_t), devs[r].ctx);
+                    if (!pin_wire[r]) throw std::bad_alloc();
+                }
+            } catch (...) {
+                std::fprintf(stderr, "[b70_engine] WARN: B70_TP_PINNED: host pinning failed, keeping the pageable wire\n");
+                release_wire();
+                pinned_wire = false;
+            }
+        }
         return true;
 #else
         (void)devs;
@@ -1403,6 +1461,7 @@ struct TPAllReduce {
         eventless_memcpy = env_flag("B70_TP_EVENTLESS", true);
         raw_l0_enabled = env_flag("B70_TP_RAW_L0", true);
         raw_l0_clsync = env_flag("B70_TP_L0_CLSYNC", true);
+        pinned_wire = env_flag("B70_TP_PINNED", true);
         // One redundant full-vector host reduce per rank (the single-rendezvous local path) costs about
         // 2 us per 16 KiB, while routing the same collective through the partitioned path costs tens of
         // microseconds: it adds a second cross-rank rendezvous and an H2D staged from the large shared
@@ -1675,7 +1734,7 @@ struct TPAllReduce {
         while_d2h_inflight();
 
         const uint32_t ar_phase = rank_ar_epoch[r]++;
-        auto& hp = (ar_phase & 1u) ? host_partials_bf16_alt : host_partials_bf16;
+        uint16_t* const hbuf = wire_partial(r, ar_phase);   // this rank's D2H landing slot
         const bool diag = diag_on;
         const size_t bytes = count * sizeof(uint16_t);
         auto clk_ns = []() noexcept -> int64_t {
@@ -1694,7 +1753,7 @@ struct TPAllReduce {
             &q == ccs_q_ptrs[r] && cl_ccs[r] && l0_ev_d2h[r]) {
             api = &L0FastApi::get();
             auto ev = (raw_l0_clsync && api->cl_sync) ? nullptr : l0_ev_d2h[r];
-            if (api->append_copy(cl_ccs[r], hp[r].data(), dev_bf16, bytes, ev, 0, nullptr) == ZE_RESULT_SUCCESS) {
+            if (api->append_copy(cl_ccs[r], hbuf, dev_bf16, bytes, ev, 0, nullptr) == ZE_RESULT_SUCCESS) {
                 t1 = diag ? clk_ns() : 0;
                 finish_d2h(*api, r, ev);
                 raw = true;
@@ -1715,11 +1774,11 @@ struct TPAllReduce {
                 throw std::invalid_argument("TPAllReduce: requested events on a discard_events queue");
             eventless = discard || (!diag && !out_d2h && eventless_memcpy);
             if (eventless) {
-                sycl::ext::oneapi::experimental::memcpy(q, hp[r].data(), dev_bf16, bytes);
+                sycl::ext::oneapi::experimental::memcpy(q, hbuf, dev_bf16, bytes);
                 t1 = diag ? clk_ns() : 0;
                 q.wait_and_throw();
             } else {
-                sycl::event ev_d2h = q.memcpy(hp[r].data(), dev_bf16, bytes);
+                sycl::event ev_d2h = q.memcpy(hbuf, dev_bf16, bytes);
                 if (out_d2h) *out_d2h = ev_d2h;
                 t1 = diag ? clk_ns() : 0;
                 sync_event_bounded(ev_d2h, poll_us);
@@ -1733,19 +1792,21 @@ struct TPAllReduce {
         const int64_t t4 = diag ? clk_ns() : 0;
         const int64_t skew_ns_sample = (diag && r == 0) ? t3_skew_ns(stamp) : 0;
         const uint16_t* srcs[TP_MAX_RANKS]{};
-        for (int k = 0; k < tp; ++k) srcs[k] = hp[k].data();
+        for (int k = 0; k < tp; ++k) srcs[k] = wire_partial(k, ar_phase);
         const uint16_t* src_sum = nullptr;
         if (count <= local_reduce_max && count <= host_sum_local_bf16[r].count) {
-            uint16_t* dst = host_sum_local_bf16[r].data();
+            uint16_t* dst = wire_sum_local(r);
             tp_reduce_bf16_slice(dst, srcs, tp, 0u, count);
             src_sum = dst;
         } else {
             size_t lo = 0, hi = 0;
             tp_partition_range_64(count, r, tp, lo, hi);
-            auto& hs = host_sum_bf16_for_phase(ar_phase);
-            if (hi > lo) tp_reduce_bf16_slice(hs.data(), srcs, tp, lo, hi);
+            // The partitioned path keeps the ONE shared pageable sum buffer: each rank writes its own
+            // slice into it, so a per-rank pinned buffer would lose the peer slices.
+            uint16_t* hs = host_sum_bf16_for_phase(ar_phase).data();
+            if (hi > lo) tp_reduce_bf16_slice(hs, srcs, tp, lo, hi);
             barrier.arrive("TPAllReduce(bf16): peer aborted during partitioned host reduce");
-            src_sum = hs.data();
+            src_sum = hs;
         }
         const int64_t t5 = diag ? clk_ns() : 0;
 
