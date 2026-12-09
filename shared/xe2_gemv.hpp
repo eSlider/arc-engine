@@ -9400,7 +9400,7 @@ inline void dot_row_sg_multi(
     if constexpr (CNT > 3) o3 = sycl::reduce_over_group(sg, a3, sycl::plus<float>());
 }
 
-template <uint32_t WType>
+template <uint32_t WType, bool SIGN_XOR = false>
 inline float dot_row_sg(sycl::sub_group sg, int lane, const uint8_t* wrow, const float* x, int K) {
     if constexpr (WType == GGML_Q8_0 || WType == GGML_Q4_K || WType == GGML_Q5_K || WType == GGML_Q6_K || WType == GGML_BF16) {
         float o0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
@@ -9475,7 +9475,7 @@ inline float dot_row_sg(sycl::sub_group sg, int lane, const uint8_t* wrow, const
     } else if constexpr (is_iq_g8_type<WType>()) {
         // One lane per 8-value group: 32 groups per 256-element superblock, so a
         // 16-lane subgroup covers a whole block in two iterations (no idle lanes).
-        acc = iq_dot_row_sg<WType, B70_SG>(lane, wrow, x, K);
+        acc = iq_dot_row_sg<WType, B70_SG, SIGN_XOR>(lane, wrow, x, K);
     } else if constexpr (WType == GGML_F16) {
         const uint16_t* wp = reinterpret_cast<const uint16_t*>(wrow);
         for (int k = lane; k < K; k += B70_SG) acc = mac(acc, f16_bits_to_f32(wp[k]), x[k]);
@@ -9497,7 +9497,7 @@ inline uint32_t rd_u32_odd2(const uint8_t* ptr) {
 // bit-identical; the win is that N independent weight streams stay in flight together.
 // Measured on the engine's decode shape (IQ3_S, 880 B rows, experts scattered over 3.7 GB):
 // one row/subgroup 175 GB/s, two rows 181, four rows (2 output rows) 226 (#622).
-template <uint32_t WType, int N>
+template <uint32_t WType, int N, bool SIGN_XOR = false>
 inline void moe_dot_rows_sg(sycl::sub_group sg, int lane,
                             const uint8_t* const* wrows, const float* const* xs,
                             int K, float* out) {
@@ -9511,20 +9511,20 @@ inline void moe_dot_rows_sg(sycl::sub_group sg, int lane,
             const int blk = g >> 5, gq = g & 31;
             #pragma unroll
             for (int r = 0; r < N; ++r)
-                acc[r] += iq_dot_group<WType>(wrows[r] + static_cast<size_t>(blk) * bb, gq,
-                                              xs[r] + static_cast<size_t>(g) * 8);
+                acc[r] += iq_dot_group<WType, SIGN_XOR>(wrows[r] + static_cast<size_t>(blk) * bb, gq,
+                                                        xs[r] + static_cast<size_t>(g) * 8);
         }
         #pragma unroll
         for (int r = 0; r < N; ++r) out[r] = sycl::reduce_over_group(sg, acc[r], sycl::plus<float>());
     } else {
         #pragma unroll
-        for (int r = 0; r < N; ++r) out[r] = dot_row_sg<WType>(sg, lane, wrows[r], xs[r], K);
+        for (int r = 0; r < N; ++r) out[r] = dot_row_sg<WType, SIGN_XOR>(sg, lane, wrows[r], xs[r], K);
     }
 }
 
 // Fused Gate+Up+Act M=1 Kernel (grf_size<128>, 0 B spill!)
 // For Q4_K/Q5_K/Q8_0, processes R=2 rows/SG and fuses gate & up into a single K-loop so X is loaded ONCE per 4 rows!
-template <uint32_t WType, bool USE_GEGLU, bool PREFETCH = false>
+template <uint32_t WType, bool USE_GEGLU, bool PREFETCH = false, bool SIGN_XOR = false>
 struct MoeGateUpActScalarKernel {
     static constexpr int WG_SG = (WType == GGML_Q4_K || WType == GGML_Q5_K) ? 4 : 8;
     static constexpr int R = (PREFETCH && is_iq_g8_type<WType>())
@@ -9883,7 +9883,7 @@ struct MoeGateUpActScalarKernel {
                     const float* xs[4] = {xm, xm, xm, xm};
                     wr[0] = g_row; wr[1] = u_row; wr[2] = g_row + rb; wr[3] = u_row + rb;
                     float res[4];
-                    moe_dot_rows_sg<WType, 4>(sg, lane, wr, xs, K, res);
+                    moe_dot_rows_sg<WType, 4, SIGN_XOR>(sg, lane, wr, xs, K, res);
                     if (lane == 0) {
                         act_out[out_base] = act_mul(res[0], res[1]);
                         act_out[out_base + 1] = act_mul(res[2], res[3]);
@@ -9892,18 +9892,18 @@ struct MoeGateUpActScalarKernel {
                     const uint8_t* wr[2] = {g_row, u_row};
                     const float* xs[2] = {xm, xm};
                     float res[2];
-                    moe_dot_rows_sg<WType, 2>(sg, lane, wr, xs, K, res);
+                    moe_dot_rows_sg<WType, 2, SIGN_XOR>(sg, lane, wr, xs, K, res);
                     if (lane == 0) act_out[out_base] = act_mul(res[0], res[1]);
                 }
             } else if constexpr (PREFETCH) {
                 const uint8_t* wr[2] = {g_row, u_row};
                 const float* xs[2] = {xm, xm};
                 float res[2];
-                moe_dot_rows_sg<WType, 2>(sg, lane, wr, xs, K, res);
+                moe_dot_rows_sg<WType, 2, SIGN_XOR>(sg, lane, wr, xs, K, res);
                 if (lane == 0) act_out[out_base] = act_mul(res[0], res[1]);
             } else {
-                const float gv = dot_row_sg<WType>(sg, lane, g_row, xm, K);
-                const float uv = dot_row_sg<WType>(sg, lane, u_row, xm, K);
+                const float gv = dot_row_sg<WType, SIGN_XOR>(sg, lane, g_row, xm, K);
+                const float uv = dot_row_sg<WType, SIGN_XOR>(sg, lane, u_row, xm, K);
                 if (lane == 0) act_out[out_base] = act_mul(gv, uv);
             }
         }
@@ -9913,7 +9913,7 @@ struct MoeGateUpActScalarKernel {
 // Fused Expert Gate + Up + Activation (GeGLU or SwiGLU) across M tokens x top_k routed experts!
 // If W_up == nullptr, W_gate is fused [K, 2*FF_exp, n_exp] (gate rows 0..FF_exp-1, up rows FF_exp..2*FF_exp-1).
 // Optional exp_lo/exp_hi supports expert-parallel TP (skip experts outside [exp_lo, exp_hi)).
-template <uint32_t WType, bool USE_GEGLU, bool PREFETCH = false>
+template <uint32_t WType, bool USE_GEGLU, bool PREFETCH = false, bool SIGN_XOR = false>
 inline void launch_moe_gate_up_act_typed(
     sycl::queue& q,
     const uint8_t* W_gate,
@@ -9927,15 +9927,15 @@ inline void launch_moe_gate_up_act_typed(
     const size_t rb = ggml_row_bytes(WType, K);
     const size_t exp_bytes_gate = rb * static_cast<size_t>(W_up ? FF_exp : (2 * FF_exp));
     const size_t exp_bytes_up   = rb * static_cast<size_t>(FF_exp);
-    constexpr int R = MoeGateUpActScalarKernel<WType, USE_GEGLU, PREFETCH>::R;
+    constexpr int R = MoeGateUpActScalarKernel<WType, USE_GEGLU, PREFETCH, SIGN_XOR>::R;
     const int pairs_per_exp = (FF_exp + R - 1) / R;
     const int total_jobs = M * top_k * pairs_per_exp;
-    constexpr int WG_SG = MoeGateUpActScalarKernel<WType, USE_GEGLU, PREFETCH>::WG_SG;
+    constexpr int WG_SG = MoeGateUpActScalarKernel<WType, USE_GEGLU, PREFETCH, SIGN_XOR>::WG_SG;
     const int num_wgs = (total_jobs + WG_SG - 1) / WG_SG;
 
     prof_emit(q.parallel_for(
         sycl::nd_range<1>(num_wgs * WG_SG * B70_SG, WG_SG * B70_SG),
-        MoeGateUpActScalarKernel<WType, USE_GEGLU, PREFETCH>{
+        MoeGateUpActScalarKernel<WType, USE_GEGLU, PREFETCH, SIGN_XOR>{
             W_gate, W_up, X, exp_ids, act_out,
             rb, exp_bytes_gate, exp_bytes_up,
             total_jobs, pairs_per_exp, top_k, FF_exp, K, exp_lo, exp_hi
@@ -9953,12 +9953,18 @@ inline void launch_moe_gate_up_act_scalar(
     auto run = [&](auto tag) {
         constexpr uint32_t T = decltype(tag)::value;
         if constexpr (is_iq_g8_type<T>()) {
+            // Env is read once per process (static init); the choice is made at
+            // launch so the decode loop stays free of runtime sign branches.
             static const bool pf = env_flag("B70_MOE_PREFETCH", false);
-            if (pf) {
-                if (use_geglu) launch_moe_gate_up_act_typed<T, true, true>(q, W_gate, W_up, X, exp_ids, act_out, M, top_k, FF_exp, K, exp_lo, exp_hi);
-                else           launch_moe_gate_up_act_typed<T, false, true>(q, W_gate, W_up, X, exp_ids, act_out, M, top_k, FF_exp, K, exp_lo, exp_hi);
-                return;
-            }
+            static const bool sx = env_flag("B70_IQ_SIGN_XOR", false);
+            auto go = [&](auto pt, auto st) {
+                constexpr bool P = decltype(pt)::value, S = decltype(st)::value;
+                if (use_geglu) launch_moe_gate_up_act_typed<T, true, P, S>(q, W_gate, W_up, X, exp_ids, act_out, M, top_k, FF_exp, K, exp_lo, exp_hi);
+                else           launch_moe_gate_up_act_typed<T, false, P, S>(q, W_gate, W_up, X, exp_ids, act_out, M, top_k, FF_exp, K, exp_lo, exp_hi);
+            };
+            if (pf && sx) { go(std::true_type{},  std::true_type{});  return; }
+            if (pf)       { go(std::true_type{},  std::false_type{}); return; }
+            if (sx)       { go(std::false_type{}, std::true_type{});  return; }
         }
         if (use_geglu) launch_moe_gate_up_act_typed<T, true>(q, W_gate, W_up, X, exp_ids, act_out, M, top_k, FF_exp, K, exp_lo, exp_hi);
         else           launch_moe_gate_up_act_typed<T, false>(q, W_gate, W_up, X, exp_ids, act_out, M, top_k, FF_exp, K, exp_lo, exp_hi);
@@ -9990,7 +9996,7 @@ inline void launch_moe_gate_up_act_scalar(
 
 // Deterministic Weighted Down-Projection + Reduction across top_k experts (ZERO atomics!, grf_size<128>, 0 B spill!)
 // Fast 128-bit uint4/uint32_t Q6_K_P / Q5_K / Q4_K paths + single subgroup reduce across all top_k experts!
-template <uint32_t WType, bool PREFETCH = false>
+template <uint32_t WType, bool PREFETCH = false, bool SIGN_XOR = false>
 struct MoeDownReduceScalarKernel {
     static constexpr int WG_SG = 8;
     const uint8_t* W_down;
@@ -10033,7 +10039,7 @@ struct MoeDownReduceScalarKernel {
                 const uint8_t* wr[2] = {w0, w0 + rb};
                 const float* xs[2] = {am, am};
                 float v[2];
-                moe_dot_rows_sg<WType, 2>(sg, lane, wr, xs, FF_exp, v);
+                moe_dot_rows_sg<WType, 2, SIGN_XOR>(sg, lane, wr, xs, FF_exp, v);
                 if (lane == 0) {
                     sum0 = mac(sum0, wt, v[0]);
                     sum1 = mac(sum1, wt, v[1]);
@@ -10199,7 +10205,7 @@ struct MoeDownReduceScalarKernel {
             const float wt = exp_wts[static_cast<size_t>(m) * top_k + k_i];
             const float* am = act_in + (static_cast<size_t>(m) * top_k + k_i) * FF_exp;
             const uint8_t* wrow = W_down + static_cast<size_t>(le) * exp_bytes + static_cast<size_t>(row) * rb;
-            const float val = dot_row_sg<WType>(sg, lane, wrow, am, FF_exp);
+            const float val = dot_row_sg<WType, SIGN_XOR>(sg, lane, wrow, am, FF_exp);
             if (lane == 0) sum = mac(sum, wt, val);
         }
         if (lane == 0) {
@@ -10286,7 +10292,7 @@ struct MoeDownM1Q6KPEsimdKernel {
     }
 };
 
-template <uint32_t WType, bool PREFETCH = false>
+template <uint32_t WType, bool PREFETCH = false, bool SIGN_XOR = false>
 inline void launch_moe_down_reduce_typed(
     sycl::queue& q,
     const uint8_t* W_down,     // [FF_exp, E, n_local_exp]
@@ -10322,12 +10328,12 @@ inline void launch_moe_down_reduce_typed(
     }
     constexpr bool rows2 = PREFETCH && is_iq_g8_type<WType>();
     const int total_rows = rows2 ? (M * (E / 2)) : (M * E);
-    constexpr int WG_SG = MoeDownReduceScalarKernel<WType, PREFETCH>::WG_SG;
+    constexpr int WG_SG = MoeDownReduceScalarKernel<WType, PREFETCH, SIGN_XOR>::WG_SG;
     const int num_wgs = (total_rows + WG_SG - 1) / WG_SG;
 
     prof_emit(q.parallel_for(
         sycl::nd_range<1>(num_wgs * WG_SG * B70_SG, WG_SG * B70_SG),
-        MoeDownReduceScalarKernel<WType, PREFETCH>{
+        MoeDownReduceScalarKernel<WType, PREFETCH, SIGN_XOR>{
             W_down, act_in, exp_ids, exp_wts, out,
             rb, exp_bytes, total_rows, top_k, E, FF_exp, exp_lo, exp_hi, add_to_out
         }
@@ -10345,9 +10351,17 @@ inline void launch_moe_down_reduce_scalar(
     auto run = [&](auto tag) {
         constexpr uint32_t T = decltype(tag)::value;
         if constexpr (is_iq_g8_type<T>()) {
+            // Env is read once per process (static init); the choice is made at
+            // launch so the decode loop stays free of runtime sign branches.
             static const bool pf = env_flag("B70_MOE_PREFETCH", false);
+            static const bool sx = env_flag("B70_IQ_SIGN_XOR", false);
             if (pf && (E % 2 == 0) && (FF_exp % 256 == 0)) {
-                launch_moe_down_reduce_typed<T, true>(q, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
+                if (sx) launch_moe_down_reduce_typed<T, true, true>(q, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
+                else    launch_moe_down_reduce_typed<T, true, false>(q, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
+                return;
+            }
+            if (sx) {
+                launch_moe_down_reduce_typed<T, false, true>(q, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
                 return;
             }
         }

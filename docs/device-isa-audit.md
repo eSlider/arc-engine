@@ -122,9 +122,13 @@ fp16, keep fp32 `mad`).
 
 **What the live path can actually gain.** (a) `B70_MOE_PREFETCH=1` already ships
 per-type kernels (`moe_dot_rows_sg<WType,4>` loads `x` once per two output rows,
-gate+up) — black-box A/B on the real path. (b) Sign handling is `pred-mov` +
-`sel` (2 instructions per value, 12 % of the loop); an exact sign XOR would cut
-it to one, but must be proven bit-identical. (c) Larger and not bit-exact:
+gate+up) — black-box A/B on the real path. (b) Sign handling was `pred-mov` +
+`sel` (2 instructions per value, 12 % of the loop); an exact sign-bit XOR now
+replaces it behind `B70_IQ_SIGN_XOR=1` (`shared/gguf.hpp:523-548`; IGC folds the
+mask into `shl`+`bfn`). The host test proves bit-exactness over all sign
+bits/LUT entries/scales, and the GPU A/B on one binary measured **+2.3 %** decode
+(106.25/106.23 → 108.66/108.63 tok/s, accept and token md5 identical).
+(c) Larger and not bit-exact:
 integer-domain dot (`dpas`/`iv`) or a decoded-weight cache — with 4.1
 instructions per weight byte, issue is the ceiling, so only these can move it
 substantially.
