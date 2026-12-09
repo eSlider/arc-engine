@@ -22,6 +22,20 @@ rule in `llama-sycl-dg2.md`).
 | `ngram-simple` n=8 | 620.2 | **69.56** (2.31×, 263/277 drafts) | 30.04 (0 drafts, byte-identical output) |
 | `ngram-simple`, 1 200-token rewrite | 469 | **66.3** (2.24×) | — |
 
+### Client side (opencode2, 2026-12-09)
+
+| run | wall | prompt tokens |
+|---|---|---|
+| first turn of a session | 27.2 s | 10 126 (21.1 s prefill @ 478 t/s) |
+| follow-up turn, same session | 2.3–2.8 s | 43 (prefix cache hit) |
+| first turn with the 49 skills removed | 27.2 s | 10 126 — identical |
+
+The 10.1k prompt is opencode's own system prompt plus tool schemas; our skills
+cost nothing at this size. The whole first-turn cost is that prefill, and the
+prefix cache (`--cache-ram 16384`, checkpoints every 2048) makes every later turn
+~0.6 s. The config default model is `deepseek/deepseek-flash`, so the local model
+must be selected explicitly (`--model arc/qwen4-35b-a3b`).
+
 ### Agent level (opencode2, ~10.1k-token prompt)
 
 | stage | wall time |
