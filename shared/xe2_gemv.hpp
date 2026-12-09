@@ -3233,6 +3233,58 @@ struct XmxExactGemmKernel {
                     }
                 }
             }
+        } else if constexpr (WType == GGML_IQ4_XS) {
+            // IQ4_XS: 256-element block = f16 super-scale d, 6-bit scale pair (scales_h/scales_l),
+            // 128 nibbles. Every 32-value group (8 per block) shares one dl = d * (ls - 32) and
+            // the 16-byte qs holds the low nibbles in the first 16 K and the high nibbles in the
+            // next 16, which is exactly two 16-K DPAS steps. The 16-entry codebook values are
+            // small integers (<= 127), so MatB carries them exactly and dl is folded into the
+            // fp32 accumulator once per group, the same contract Q4_K uses for d/dmin.
+            MatC c0, c1, c2, c3, cz;
+            jm::joint_matrix_fill(sg, cz, 0.0f);
+            auto get_c = [&](auto idx) -> MatC& {
+                constexpr int I = decltype(idx)::value;
+                if constexpr (I == 0) return c0; else if constexpr (I == 1) return c1;
+                else if constexpr (I == 2) return c2; else return c3;
+            };
+            constexpr int8_t kvalues_iq4nl[16] = {
+                -127, -104, -83, -65, -49, -35, -22, -10,
+                   1,   13,  25,  38,  53,  69,  89, 113
+            };
+            const int n_blocks = K / 256;
+            const int b_begin = USE_KSPLIT ? (k_begin / 256) : 0;
+            const int b_end   = USE_KSPLIT ? (k_end   / 256) : n_blocks;
+            for (int b = b_begin; b < b_end; ++b) {
+                const uint8_t* blk = wrow + static_cast<size_t>(b) * 136;
+                const float d = f16_bits_to_f32(rd_u16(blk));
+                const uint16_t scales_h = rd_u16(blk + 2);
+                const uint8_t* scales_l = blk + 4;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const int ls = static_cast<int>(((scales_l[ib >> 1] >> (4 * (ib & 1))) & 0x0Fu) |
+                                                    (((scales_h >> (2 * ib)) & 3u) << 4));
+                    const float dl = d * static_cast<float>(ls - 32);
+                    const uint8_t* qs = blk + 8 + ib * 16;
+                    // One 16-byte code load per 32-value group (8-byte aligned, not 16).
+                    const sycl::uint4 qv = load16_a2(qs);
+                    const uint32_t u[4] = {qv.x(), qv.y(), qv.z(), qv.w()};
+                    for (int step = 0; step < 2; ++step) {
+                        const int sh = step * 4;
+                        ElemT bv[16];
+                        #pragma unroll
+                        for (int e = 0; e < 16; ++e) {
+                            const int q = static_cast<int>((u[e >> 2] >> ((e & 3) * 8 + sh)) & 0xFu);
+                            bv[e] = int_to_elem(static_cast<int>(kvalues_iq4nl[q]));
+                        }
+                        int ei = 0;
+                        jm::joint_matrix_apply(sg, mb, [&](ElemT& x) { x = bv[ei++]; });
+                        dpas_step(b * 256 + ib * 32 + step * 16, get_c, cz, step == 0);
+                    }
+                    for_const<0, MT>([&](auto m_c) {
+                        jm::joint_matrix_apply(sg, get_tot(m_c), get_c(m_c),
+                                               [=](float& x, float& y) { x = __builtin_fmaf(dl, y, x); });
+                    });
+                }
+            }
         } else if constexpr (WType == GGML_F32) {
             // Exact 3-part FP32 weight split in-flight (w = B0 + B1 + B2) x 3-part X (P0 + P1 + P2)
             // 6-term triangular DPAS: B0*(P0+P1+P2) + B1*(P0+P1) + B2*P0 (omits only <= 2^-24 terms)
@@ -8898,6 +8950,15 @@ inline void launch_gemm(
         }
         if (K % 256 == 0) {
             if (wtype == GGML_Q4_K)   { dispatch_xmx_wide(std::integral_constant<uint32_t, GGML_Q4_K>{});   return; }
+            if (wtype == GGML_IQ4_XS) {
+                // E31: IQ4_XS on the dense XMX family (Q4_K's contract). B70_IQ4_XS_XMX=0 keeps the
+                // pre-E31 row-chunked GEMV dispatch as the A/B control.
+                static const bool use_iq4xs_xmx = env_flag("B70_IQ4_XS_XMX", true);
+                if (use_iq4xs_xmx) {
+                    dispatch_xmx_wide(std::integral_constant<uint32_t, GGML_IQ4_XS>{});
+                    return;
+                }
+            }
             if (wtype == GGML_Q4_K_P) { dispatch_xmx_wide(std::integral_constant<uint32_t, GGML_Q4_K_P>{}); return; }
             if (wtype == GGML_Q5_K) {
                 if (N <= 512) dispatch_xmx_small_n(std::integral_constant<uint32_t, GGML_Q5_K>{});
