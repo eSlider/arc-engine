@@ -137,6 +137,50 @@ remaining blocks are one kernel per device-wide dependency.
   the one place where the same "persistent kernel" idea pays: a device-to-device
   (or persistent peer) reduce would remove the host round trip, not a launch.
 
+## The TP collective, measured end to end (E33 / #632)
+
+The 14% above is the *whole* collective call, which on a pageable buffer also
+contains the driver's queue drain. Two timing-only builds bounded what is
+actually recoverable: `B70_TP_NOOP` (collective removed entirely — output stays a
+rank-local sum) and `B70_TP_NOBAR` (both PCIe hops kept, barrier + host reduce +
+peer read removed). Two cards, prod config, fixed `--mtp 7` so the verify batch
+is a constant 8 rows, `--gen 256`, medians of 2-4 interleaved runs (spread ≤0.06%):
+
+| build / switch | ms/step | vs base | what it drops |
+|---|---:|---:|---|
+| baseline | 35.31 | — | — |
+| `B70_TP_NOBAR` | 34.31 | −2.8% | barrier + host reduce + peer read |
+| `B70_TP_NOOP` | 32.75 | −7.3% | the whole collective, transfers included |
+
+So at an 8-row verify batch the ceiling for any collective work is **7.3% of the
+step**, split into ~1.0 ms/step (2.8%) of CPU rendezvous and ~1.6 ms/step (4.5%)
+of PCIe + wire pack/unpack. Both bracketing builds are measurement scaffolding and
+are not in the tree.
+
+### What did land: the decode wire is pinned (default on)
+
+`shared/tp_allreduce.hpp` now keeps the bf16 decode wire in `sycl::malloc_host`
+memory (`B70_TP_PINNED`, default on, `=0` disables). Level Zero can only DMA
+straight into `zeMemAllocHost` memory; for an ordinary pageable buffer the driver
+does a staging copy plus a queue drain on every hop, and a decode step pays it
+twice per layer (160 hops). 3 slices x `bf16_cap` elements per rank = 96 KiB at
+the 8-row x 2048 width. The prefill-sized partitioned path keeps its one shared
+pageable sum buffer (each rank writes its own slice into it).
+
+Same binary, prod config (`--mtp 7 --mtp-adaptive --mtp-tau 0.8 --mtp-tau-cum
+0.10 --mtp-depth-decay 0.95`, q8_0 balanced, cvec, `--gen 512`, ctx 32 768),
+interleaved A/B/A/B/A/B:
+
+| wire | step ms (3 reps) | tok/s | `TOKENS` md5 |
+|---|---:|---:|---|
+| pageable | 22.97 / 22.95 / 22.96 | 152.7 | `6835d88a` |
+| pinned | **22.50 / 22.51 / 22.48** | **155.9** | `6835d88a` |
+
+**−0.47 ms/step = −2.0% step time (+2.1% decode), bit-identical output.** That is
+the pageable staging copy alone; the barrier/host-reduce half (~2.8% at 8 rows)
+is untouched — removing it needs the device-side reduce described above, and
+`B70_TP_NOBAR` brackets what it is worth.
+
 ## Parity
 
 No engine behaviour changed (defaults untouched). Lossless f16 with `--mtp 0` vs

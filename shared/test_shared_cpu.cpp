@@ -1493,6 +1493,21 @@ static void test_tp_allreduce_phase_protocol() {
             pool.shutdown();
         }
     }
+    // Pinned decode-wire slices (B70_TP_PINNED): one host allocation per rank holds
+    // [partial phase 0][partial phase 1][local sum] of TP_WIRE_SLICES capacity-sized bf16 slices.
+    // Aliasing here would let a rank overwrite the ping-pong partial its peer is still reading, so
+    // the layout is asserted independently of any GPU.
+    {
+        const size_t cap = 16384u;   // 8 verify rows x n_embd 2048, the prod decode collective width
+        std::vector<uint16_t> wire(b70::tp_wire_slice_offset(b70::TP_WIRE_SLICES, cap, 0u), 0u);
+        assert(b70::TP_WIRE_SLICES == 3u);
+        for (size_t s = 0; s < b70::TP_WIRE_SLICES; ++s)
+            for (size_t i = 0; i < cap; ++i)
+                wire[b70::tp_wire_slice_offset(s, cap, i)] = static_cast<uint16_t>(s * 7u + (i % 977u));
+        for (size_t s = 0; s < b70::TP_WIRE_SLICES; ++s)
+            for (size_t i = 0; i < cap; ++i)
+                assert(wire[b70::tp_wire_slice_offset(s, cap, i)] == static_cast<uint16_t>(s * 7u + (i % 977u)));
+    }
     std::printf("[PASS] TP allreduce phase protocol: local 1-barrier & partitioned 2-barrier, proof %d phases, 0-ULP\n",
                 phases);
 }
