@@ -239,6 +239,23 @@ scripts/llama-bench.sh -- -m /models/qwen4-gsq/...gguf -dev Vulkan1 -ngl 99 \
   within noise), not carried.
 - **#33306** — enable Intel FA shaders on Mesa Xe1: only for *integrated* Xe1
   (Arc 130T etc.); the A770M is discrete and stays on the default FA path.
+- **#32706** — enable coopmat on Intel Alchemist dGPU: **adopted**. Prefill
+  +2.5% (pp512) and +1.6% (pp8192) in a same-binary `GGML_VK_DISABLE_COOPMAT`
+  A/B, decode unchanged, 10.1k agent prompt 21.2 → 20.8 s. See
+  `llama-vulkan-coop-alchemist.md`.
+- **#33745** — fused MoE expert kernels (gate+up, down+expert sum): rejected.
+  Author measures +5–10% on an RTX 5090, but here tg32 is unchanged
+  (30.41–30.60) and prose decode drops ~2% (29.07 vs 29.6–30.0): the DG2
+  decode is weight-bandwidth bound, not launch bound. The PR is also unmerged
+  and conflicting, and enabling it changes greedy output (different summation
+  order) on untested IQ types.
+- **#33923** — pinned host buffers per device: neutral (pp8192 556–559 vs
+  552–554, agent turn identical), because the host-imported PLE table is read
+  over PCIe either way.
+- **#30641** — q8/q4 KV on the Xe FA kernel: not applicable, the quantized KV
+  decode path is gated to `INTEL_XE2`; the A770M is Xe1.
+- **#33076** — clamp the matmul tile to medium on Intel Xe2 under ANV: not
+  applicable, Xe2 only.
 - **#25666** — AMD disables MMVQ for speculative steps; not applicable (Intel).
 - **issue #30240** — on DG2 the mat-vec-id kernel beats the matrix kernel up to
   ~128-256 rows, but our verification batches are 9-17 tokens and raising the

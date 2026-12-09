@@ -23,7 +23,10 @@ BACKEND="${ARC_BACKEND:-vulkan}"
 
 if [ -z "${LLAMA_BIN_DIR:-}" ]; then
   case "$BACKEND" in
-    vulkan) LLAMA_BIN_DIR="$DEFAULT_LLAMA_SRC/build-vk/bin" ;;
+    # build-iqmmq-coop = IQ-MMQ patch + coopmat on Alchemist (fastest measured);
+    # fall back to the stock Vulkan build if the patched one is not present.
+    vulkan) LLAMA_BIN_DIR="$DEFAULT_LLAMA_SRC/build-iqmmq-coop/bin"
+            [ -x "$LLAMA_BIN_DIR/llama-server" ] || LLAMA_BIN_DIR="$DEFAULT_LLAMA_SRC/build-vk/bin" ;;
     *)      LLAMA_BIN_DIR="$DEFAULT_LLAMA_SRC/build-dg2/bin" ;;
   esac
   [ -x "$LLAMA_BIN_DIR/llama-server" ] || LLAMA_BIN_DIR="$DEFAULT_LLAMA_SRC/build/bin"
