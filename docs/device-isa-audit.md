@@ -73,6 +73,16 @@ ctx 4K and 16K with ≥ 32 new tokens (the switch only affects the `M >= 32`
 branch). If Xmx wins, the fix is structural, not arithmetic: split HD 256 into
 2 SGs × 128 dims (halves `MatC`, drops the duplicated `q_slm`) or `BQ=4`.
 
+**Measured 2026-12-09 (A/B/A/B, prod flags, q8_0):** 4K / 3709 tok —
+Xmx 1177.3 / 1177.0 vs Fa2 1161.5 / 1162.2 (**Xmx +1.3 %**); 16K / 14 256 tok —
+1091.2 / 1091.3 vs 1087.9 / 1088.3 (**+0.3 %**). Inside an arm the spread is
+≤ 0.8 tok/s, so the delta is real but far below the 5 % bar. Parity: f16/mtp0
+identical (64/64, md5 `d5e4c3fe45e8`), but **q8_0 diverges from token 61**
+(`cdc4998b5d0d` vs `89ca7f8d86d6`) and 16K/mtp7 from token 15 — the two branches
+are not numerically equivalent on the prod KV format. **Verdict: reject the env
+switch.** The spill still deserves a structural fix (2 SG × 128 dims, `BQ=4`),
+not a mode toggle.
+
 ### F2 — the fused ESIMD gate/up is issue-bound on int4 unpack
 
 `MoeGateUpSwigluXeBit4EsimdKernel<32,16>` (and the FWHT variant) has **0 DPAS**
@@ -137,8 +147,14 @@ they cost time it is launch overhead (`docs/launch-overhead.md`), not ISA.
 1. `0x6400` unpack in `MoeGateUpSwigluXeBit4EsimdKernel` /
    `ShexpGateUpSwiglu…` / `GemvXeBit4EsimdKernel`, behind an env flag; assert
    bit-identical output first (MTP=0 vs MTP=1, `--verify-census`), then decode
-   tok/s on the fixed 1695-token prose prompt, 2 interleaved runs.
-2. Fa2 attention spill: `B70_FA2_XMX` A/B, then a structural fix if it wins.
+   tok/s on the fixed 1695-token prose prompt, 2 interleaved runs. **Caveat
+   (2026-12-09, #639):** the shipped checkpoint carries `IQ2_XXS`/`IQ3_S` expert
+   weights, so decode runs the scalar IQ `gate_up`/`down` kernels
+   (`gu_xmx=0 dn_xmx=0`), not this XeBit4 path — confirm the live kernel before
+   investing here.
+2. Fa2 attention spill: env switch **rejected** (+0.3…1.3 %, q8_0 parity drifts
+   from token 61) — go straight to the structural fix (2 SG × 128 dims or
+   `BQ=4`) with 0-ULP parity as the gate.
 3. Load look-ahead depth in the same ESIMD kernels (one group of look-ahead now;
    +2.8…3.6 % op-level is the observed class from `moe-prefetch.md`).
 4. Route M=16..32 to XMX (`B70_MOE_SMALL_M_MAX=8`).
