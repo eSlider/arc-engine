@@ -1,11 +1,11 @@
-# CI for vado/arc-engine. Keep in sync with .github/workflows/ci.yml
-# (public GitHub home: eSlider/arc-engine). Release publishing is GitHub-only
-# (.github/workflows/release.yml).
+# CI for vado/arc-engine (Gitea). Public GitHub home: eSlider/arc-engine
+# (.github/workflows/ci.yml always installs oneAPI and builds). Release
+# publishing is GitHub-only (.github/workflows/release.yml).
 #
 # Two independent gates:
 #   static — always runs, no GPU / SYCL needed (shell, provenance, host-only tests)
-#   build  — runs ONLY when the runner actually has Intel oneAPI; otherwise it is
-#            reported as skipped. A skipped build is never claimed as a pass.
+#   build  — runs ONLY when this self-hosted runner already has Intel oneAPI;
+#            otherwise skipped. GitHub CI does not skip: it installs oneAPI.
 name: CI
 
 on:

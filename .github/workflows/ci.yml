@@ -1,10 +1,10 @@
-# CI for eSlider/arc-engine (GitHub Actions) and vado/arc-engine (Gitea).
-# Gitea Actions also reads .gitea/workflows/; keep that copy in sync.
+# CI for eSlider/arc-engine (GitHub Actions). Gitea mirror: .gitea/workflows/ci.yml
+# (detect-and-skip build when the self-hosted runner has no oneAPI).
 #
 # Two independent gates:
 #   static — always runs, no GPU / SYCL needed (shell, provenance, host-only tests)
-#   build  — runs ONLY when the runner actually has Intel oneAPI; otherwise it is
-#            reported as skipped. A skipped build is never claimed as a pass.
+#   build  — always installs Intel oneAPI on ubuntu-26.04 and runs the G21 AOT
+#            build. A green CI badge means the binary actually compiled.
 name: CI
 
 on:
@@ -99,31 +99,40 @@ jobs:
           g++ -std=c++20 -O2 -DB70_SHARED_HOST_ONLY shared/test_shared_cpu.cpp -o /tmp/test_shared_cpu
           /tmp/test_shared_cpu
 
-  toolchain:
-    name: detect oneAPI
-    runs-on: ubuntu-latest
-    outputs:
-      available: ${{ steps.detect.outputs.available }}
-    steps:
-      - id: detect
-        run: |
-          if [ -f /opt/intel/oneapi/setvars.sh ] && command -v icpx >/dev/null 2>&1; then
-            echo "available=yes" >> "$GITHUB_OUTPUT"
-          else
-            echo "available=no" >> "$GITHUB_OUTPUT"
-            echo "Intel oneAPI (icpx) is not available on this runner: the AOT build job will be skipped."
-          fi
-
   build:
     name: G21 AOT build
-    needs: toolchain
-    if: needs.toolchain.outputs.available == 'yes'
-    runs-on: ubuntu-latest
+    # Pin 26.04: pinned libigc2 for AOT needs glibc >= 2.43.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build (bootstraps pinned ocloc + IGC)
+      - name: Install Intel oneAPI DPC++ (x64)
         run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y curl gnupg ca-certificates
+          curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+            | gpg --dearmor | sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg >/dev/null
+          echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
+            | sudo tee /etc/apt/sources.list.d/oneAPI.list
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            intel-oneapi-compiler-dpcpp-cpp \
+            intel-oneapi-compiler-dpcpp-cpp-runtime \
+            intel-oneapi-compiler-shared-runtime \
+            intel-oneapi-tbb-runtime \
+            || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y intel-oneapi-compiler-dpcpp-cpp
+
+      - name: Build (AOT G21 only, pinned ocloc + IGC)
+        run: |
+          set -euo pipefail
+          set +u
+          # shellcheck disable=SC1091
+          source /opt/intel/oneapi/setvars.sh
+          set -u
+          command -v icpx
+          chmod +x scripts/*.sh b70-engine/scripts/*.sh
           scripts/build.sh
           file build/b70_engine
           ldd build/b70_engine | tee /tmp/ldd.txt
