@@ -116,6 +116,37 @@ kernel/layout ideas (+1.7% and +1.4%) would be inside the same noise.
 | #33076 clamp matmul tile to medium | not applicable (Intel Xe2 under ANV) |
 | grid layout fixes (broadcast / split u32 arrays / packed u16) | 49.95 / 39.07 / 38.94 vs 38.40 baseline; no-gather bound is 65.05. Padding, splitting and 2-bit packing all land within 2%, because the cost is the divergent LDS transaction itself plus the per-value arithmetic, so none of it is adopted |
 
+## Context capacity (A770M, 16 GB, IQ2_S, KV q8_0, one slot)
+
+`qwen4exp.context_length` is 1 048 576, so VRAM is the binding limit. Measured by
+loading the real build with different `-c` / `-ub` (a failed load exits with
+`failed to allocate buffer for kv cache` or `failed to allocate compute pp
+buffers`):
+
+| ctx | `-ub 2048` | `-ub 1024` | `-ub 512` | `-ub 256` |
+|---|---|---|---|---|
+| 131 072 (128K) | ok | ok | ok | ok |
+| 196 608 (192K) | ok | ok | ok | ok |
+| 229 376 (224K) | fail (pp) | ok | — | — |
+| 262 144 (256K) | — | ok | ok | — |
+| 294 912 (288K) | — | — | ok | — |
+| 327 680 (320K) | — | — | fail (pp) | ok |
+| 344 064 (336K) | — | — | — | fail |
+| 393 216 (384K) | fail (kv) | — | fail (kv) | — |
+
+So the practical ceiling is **~320K with `-ub 256`**, 288K at 512, 256K at 1024,
+and 192K with the tuned `-ub 2048`. The KV cache is 10.6 KiB/token
+(`q8_0`: 10 full-attention layers × 2 kv heads × 256 dim × K+V × 1.0625 B),
+i.e. 1.36 GiB at 128K, 2.7 GiB at 256K, 3.4 GiB at 320K; the rest of the 16 GB
+goes to the 11.3 GiB compute model and the pp compute buffer, which is what the
+smaller `-ub` buys back.
+
+Depth costs prefill: a live 68.7k-token prompt prefilled at 427 → 298 t/s
+(2.3 min for 42k tokens) and then generated at 16.5 t/s instead of the 27 t/s
+at short context. With `--parallel 1` every other request is deferred until
+that finishes, which is what makes the service look hung (`/slots` →
+`is_processing: true`, `/metrics` → `requests_processing 1`).
+
 ## Remaining headroom
 
 The IQ mat-vec is LDS address-divergence bound: removing the gather entirely
