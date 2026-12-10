@@ -186,8 +186,12 @@ they cost time it is launch overhead (`docs/launch-overhead.md`), not ISA.
    is **not** applicable to IQ (multiplicative LUT scale, not an additive
    nibble bias) and stays opt-in for `GGML_XEBIT4` checkpoints only.
 2. Fa2 attention spill: env switch **rejected** (+0.3…1.3 %, q8_0 parity drifts
-   from token 61) — go straight to the structural fix (2 SG × 128 dims or
-   `BQ=4`) with 0-ULP parity as the gate.
+   from token 61). The structural split (2 SG × 128 dims, 8 heads/WG, same
+   arithmetic) was built and measured: spill 35 520 → 12 224 B, 15 251 → 8 870
+   instructions, **parity exact on f16 and q8_0**, but prefill only **+1.0 %**
+   at 4K / +0.5 % at 16K — rejected (< 2 %). Spill is not the prefill bottleneck:
+   the 0-spill Xmx twin sits in the same +1 % band. No further structural work
+   on Fa2 is justified by this data.
 3. Load look-ahead depth in the same ESIMD kernels (one group of look-ahead now;
    +2.8…3.6 % op-level is the observed class from `moe-prefetch.md`).
 4. Route M=16..32 to XMX (`B70_MOE_SMALL_M_MAX=8`).
