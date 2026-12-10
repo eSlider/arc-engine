@@ -171,6 +171,18 @@ trip, not host-side barrier plumbing. Side measurement: `B70_TP_DECODE_WIRE=f32`
 is still 3.7 % slower than the pinned bf16 wire, so the pack/unpack kernels pay
 for themselves.
 
+**Attempted 2026-12-10 (`B70_TP_BATCHED`, rejected at −1.53 %).** Letting the
+pack kernel write straight into the rank's pinned host slice and the unpack
+kernel read the host sum removes both queue appends (`d2h_enq` 1.98 → 0.00 µs,
+`h2d_enq` 2.16 → 0.02 µs per collective, `B70_TP_DIAG`): 16.354 → 16.097 ms/step,
+**−1.53 %**, identical `TOKENS` md5, prefill untouched. Not enough for the 2 %
+bar, and the rest is structural: waiting for the peer's D2H is correctness
+(~2.4 µs of skew), the AVX-512 host reduce is 0.9 µs (0.44 %), and even removing
+both lands at ≈1.97 %. The remaining 4.5 % of the NOOP ceiling is PCIe bytes plus
+160 pack/unpack launches — only kernel fusion or P2P removes it, neither is a
+host-side change. So the TP collective is closed for host-side work: the pinned
+bf16 wire is the only win that survives measurement.
+
 ### What did land: the decode wire is pinned (default on)
 
 `shared/tp_allreduce.hpp` now keeps the bf16 decode wire in `sycl::malloc_host`
