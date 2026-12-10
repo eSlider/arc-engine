@@ -320,17 +320,47 @@ inline float ue4m3_to_f32(uint8_t x) {
     return raw * 0.5f;
 }
 
+// Exact IEEE-754 negation by sign-bit flip. Unary minus on an IEEE-754 value is
+// defined as "flip bit 31": magnitude, exponent, the NaN payload and ±0 all
+// survive untouched, so this is bit-identical to -v for every 32-bit pattern
+// while costing one integer XOR on Xe instead of predicate + select.
+inline float f32_flip_sign(float v, uint32_t mask) {
+#ifndef B70_SHARED_HOST_ONLY
+    return sycl::bit_cast<float>(sycl::bit_cast<uint32_t>(v) ^ mask);
+#else
+    return std::bit_cast<float>(std::bit_cast<uint32_t>(v) ^ mask);
+#endif
+}
+
+// Apply weight sign bit `j` of a sign byte to a decoded value.
+//   SIGN_XOR == false : predicate + select on the value (setp + sel). The
+//                       full-block decoders used to multiply by a selected
+//                       ±1.0f; v * ±1.0f is exact, so both forms are bit-equal
+//                       and this one drops a multiply.
+//   SIGN_XOR == true  : shift the isolated bit to 31 and XOR (exact negation)
+// j is a per-unroll constant in the decoders, so `31 - j` folds to an immediate.
+template <bool SIGN_XOR>
+inline float iq_signed(float v, uint8_t signs, int j) {
+    if constexpr (SIGN_XOR) {
+        return f32_flip_sign(v, (static_cast<uint32_t>(signs) << (31 - j)) & 0x80000000u);
+    } else {
+        return (signs & kmask_iq2xs[j]) ? -v : v;
+    }
+}
+
 // -----------------------------------------------------------------------------
 // IQ1/IQ2/IQ3 block decoders — transcription of llama.cpp ggml-quants.c reference
 // (MIT License, Copyright (c) 2023-2026 The ggml authors; see shared/iq_tables.hpp).
 // Each decoder walks one 256-element block and calls store(i, value) with i in [0,256).
+// SIGN_XOR selects the sign application (see iq_signed); default keeps the
+// original predicate+select.
 // -----------------------------------------------------------------------------
 inline uint32_t iq_rd_u32(const uint8_t* p) {
     return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
            (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
 }
 
-template <typename Store>
+template <bool SIGN_XOR = false, typename Store>
 inline void iq_decode_iq2_xxs(const uint8_t* blk, Store&& store) {
     const float d = f16_bits_to_f32(rd_u16(blk));
     const uint8_t* qs = blk + 2;
@@ -342,14 +372,14 @@ inline void iq_decode_iq2_xxs(const uint8_t* blk, Store&& store) {
             const uint64_t grid = iq2xxs_grid[(a0 >> (8 * l)) & 0xFFu];
             const uint8_t  signs = ksigns_iq2xs[(a1 >> (7 * l)) & 127u];
             for (int j = 0; j < 8; ++j) {
-                const float g = static_cast<float>((grid >> (8 * j)) & 0xFFu);
-                store(ib32 * 32 + l * 8 + j, db * g * ((signs & kmask_iq2xs[j]) ? -1.0f : 1.0f));
+                const float v = db * static_cast<float>((grid >> (8 * j)) & 0xFFu);
+                store(ib32 * 32 + l * 8 + j, iq_signed<SIGN_XOR>(v, signs, j));
             }
         }
     }
 }
 
-template <typename Store>
+template <bool SIGN_XOR = false, typename Store>
 inline void iq_decode_iq2_xs(const uint8_t* blk, Store&& store) {
     const float d = f16_bits_to_f32(rd_u16(blk));
     for (int ib32 = 0; ib32 < 8; ++ib32) {
@@ -361,14 +391,14 @@ inline void iq_decode_iq2_xs(const uint8_t* blk, Store&& store) {
             const uint64_t grid = iq2xs_grid[q & 511u];
             const uint8_t  signs = ksigns_iq2xs[q >> 9];
             for (int j = 0; j < 8; ++j) {
-                const float g = static_cast<float>((grid >> (8 * j)) & 0xFFu);
-                store(ib32 * 32 + l * 8 + j, db[l / 2] * g * ((signs & kmask_iq2xs[j]) ? -1.0f : 1.0f));
+                const float v = db[l / 2] * static_cast<float>((grid >> (8 * j)) & 0xFFu);
+                store(ib32 * 32 + l * 8 + j, iq_signed<SIGN_XOR>(v, signs, j));
             }
         }
     }
 }
 
-template <typename Store>
+template <bool SIGN_XOR = false, typename Store>
 inline void iq_decode_iq2_s(const uint8_t* blk, Store&& store) {
     const float d = f16_bits_to_f32(rd_u16(blk));
     for (int ib32 = 0; ib32 < 8; ++ib32) {
@@ -381,14 +411,14 @@ inline void iq_decode_iq2_s(const uint8_t* blk, Store&& store) {
             const uint64_t grid = iq2s_grid[idx];
             const uint8_t  signs = blk[34 + 4 * ib32 + l];
             for (int j = 0; j < 8; ++j) {
-                const float g = static_cast<float>((grid >> (8 * j)) & 0xFFu);
-                store(ib32 * 32 + l * 8 + j, db[l / 2] * g * ((signs & kmask_iq2xs[j]) ? -1.0f : 1.0f));
+                const float v = db[l / 2] * static_cast<float>((grid >> (8 * j)) & 0xFFu);
+                store(ib32 * 32 + l * 8 + j, iq_signed<SIGN_XOR>(v, signs, j));
             }
         }
     }
 }
 
-template <typename Store>
+template <bool SIGN_XOR = false, typename Store>
 inline void iq_decode_iq3_xxs(const uint8_t* blk, Store&& store) {
     const float d = f16_bits_to_f32(rd_u16(blk));
     for (int ib32 = 0; ib32 < 8; ++ib32) {
@@ -400,16 +430,16 @@ inline void iq_decode_iq3_xxs(const uint8_t* blk, Store&& store) {
             const uint32_t g1 = iq3xxs_grid[q8[2 * l + 0]];
             const uint32_t g2 = iq3xxs_grid[q8[2 * l + 1]];
             for (int j = 0; j < 4; ++j) {
-                const float a = static_cast<float>((g1 >> (8 * j)) & 0xFFu);
-                const float b = static_cast<float>((g2 >> (8 * j)) & 0xFFu);
-                store(ib32 * 32 + l * 8 + j,     db * a * ((signs & kmask_iq2xs[j])     ? -1.0f : 1.0f));
-                store(ib32 * 32 + l * 8 + j + 4, db * b * ((signs & kmask_iq2xs[j + 4]) ? -1.0f : 1.0f));
+                const float a = db * static_cast<float>((g1 >> (8 * j)) & 0xFFu);
+                const float b = db * static_cast<float>((g2 >> (8 * j)) & 0xFFu);
+                store(ib32 * 32 + l * 8 + j,     iq_signed<SIGN_XOR>(a, signs, j));
+                store(ib32 * 32 + l * 8 + j + 4, iq_signed<SIGN_XOR>(b, signs, j + 4));
             }
         }
     }
 }
 
-template <typename Store>
+template <bool SIGN_XOR = false, typename Store>
 inline void iq_decode_iq3_s(const uint8_t* blk, Store&& store) {
     const float d = f16_bits_to_f32(rd_u16(blk));
     for (int p = 0; p < 4; ++p) {
@@ -428,10 +458,10 @@ inline void iq_decode_iq3_s(const uint8_t* blk, Store&& store) {
                 const uint32_t g2 = iq3s_grid[i2];
                 const uint8_t signs = sb[l];
                 for (int j = 0; j < 4; ++j) {
-                    const float a = static_cast<float>((g1 >> (8 * j)) & 0xFFu);
-                    const float b = static_cast<float>((g2 >> (8 * j)) & 0xFFu);
-                    store(base + l * 8 + j,     db[h] * a * ((signs & kmask_iq2xs[j])     ? -1.0f : 1.0f));
-                    store(base + l * 8 + j + 4, db[h] * b * ((signs & kmask_iq2xs[j + 4]) ? -1.0f : 1.0f));
+                    const float a = db[h] * static_cast<float>((g1 >> (8 * j)) & 0xFFu);
+                    const float b = db[h] * static_cast<float>((g2 >> (8 * j)) & 0xFFu);
+                    store(base + l * 8 + j,     iq_signed<SIGN_XOR>(a, signs, j));
+                    store(base + l * 8 + j + 4, iq_signed<SIGN_XOR>(b, signs, j + 4));
                 }
             }
         }
@@ -505,45 +535,22 @@ inline void iq_dequant_block(uint32_t wtype, const uint8_t* blk, float* dst) {
     }
 }
 
-template <uint32_t WType>
+// 256-element block dot product. SIGN_XOR selects the sign application in the
+// full-block decoders (same flag as the g8 group decoders); the fp32
+// accumulation order is the store order, identical for both settings.
+template <uint32_t WType, bool SIGN_XOR = false>
 inline float iq_dot_block(const uint8_t* blk, const float* x) {
     float acc = 0.0f;
     auto store = [&acc, x](int i, float v) { acc = mac(acc, v, x[i]); };
-    if constexpr (WType == GGML_IQ2_XXS)      iq_decode_iq2_xxs(blk, store);
-    else if constexpr (WType == GGML_IQ2_XS)  iq_decode_iq2_xs(blk, store);
-    else if constexpr (WType == GGML_IQ2_S)   iq_decode_iq2_s(blk, store);
-    else if constexpr (WType == GGML_IQ3_XXS) iq_decode_iq3_xxs(blk, store);
-    else if constexpr (WType == GGML_IQ3_S)   iq_decode_iq3_s(blk, store);
+    if constexpr (WType == GGML_IQ2_XXS)      iq_decode_iq2_xxs<SIGN_XOR>(blk, store);
+    else if constexpr (WType == GGML_IQ2_XS)  iq_decode_iq2_xs<SIGN_XOR>(blk, store);
+    else if constexpr (WType == GGML_IQ2_S)   iq_decode_iq2_s<SIGN_XOR>(blk, store);
+    else if constexpr (WType == GGML_IQ3_XXS) iq_decode_iq3_xxs<SIGN_XOR>(blk, store);
+    else if constexpr (WType == GGML_IQ3_S)   iq_decode_iq3_s<SIGN_XOR>(blk, store);
     else if constexpr (WType == GGML_IQ1_S)   iq_decode_iq1_s(blk, store);
     else if constexpr (WType == GGML_IQ1_M)   iq_decode_iq1_m(blk, store);
     else static_assert(WType == GGML_IQ2_XXS, "iq_dot_block: unsupported IQ type");
     return acc;
-}
-
-// Exact IEEE-754 negation by sign-bit flip. Unary minus on an IEEE-754 value is
-// defined as "flip bit 31": magnitude, exponent, the NaN payload and ±0 all
-// survive untouched, so this is bit-identical to -v for every 32-bit pattern
-// while costing one integer XOR on Xe instead of predicate + select.
-inline float f32_flip_sign(float v, uint32_t mask) {
-#ifndef B70_SHARED_HOST_ONLY
-    return sycl::bit_cast<float>(sycl::bit_cast<uint32_t>(v) ^ mask);
-#else
-    return std::bit_cast<float>(std::bit_cast<uint32_t>(v) ^ mask);
-#endif
-}
-
-// Apply weight sign bit `j` of a sign byte to a decoded value.
-//   SIGN_XOR == false : predicate + select (the original decoder path, kept
-//                       token-for-token so its codegen does not drift)
-//   SIGN_XOR == true  : shift the isolated bit to 31 and XOR (exact negation)
-// j is a per-unroll constant in the decoders, so `31 - j` folds to an immediate.
-template <bool SIGN_XOR>
-inline float iq_signed(float v, uint8_t signs, int j) {
-    if constexpr (SIGN_XOR) {
-        return f32_flip_sign(v, (static_cast<uint32_t>(signs) << (31 - j)) & 0x80000000u);
-    } else {
-        return (signs & kmask_iq2xs[j]) ? -v : v;
-    }
 }
 
 // Fused per-group (8 values) IQ decoder. Every 256-element IQ2/IQ3/IQ1 block is
