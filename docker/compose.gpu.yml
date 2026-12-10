@@ -1,0 +1,88 @@
+# llama.cpp (Vulkan, the tuned A770M stack) + the OpenAI gateway, no host build
+# directory: everything comes from `arc-llama` built by
+# `scripts/package-image.sh`.
+#
+#   ARC_MODELS_DIR=/opt/arc-llama/models docker compose -f docker/compose.gpu.yml up -d
+#
+# Ports: 18081 = llama-server (loopback), 18080 = gateway (what opencode talks
+# to). network_mode: host keeps both on 127.0.0.1, same as scripts/llama-serve.sh.
+services:
+  llama:
+    image: ${ARC_IMAGE:-arc-llama:iqmmq-coop}
+    container_name: arc-llama
+    restart: unless-stopped
+    network_mode: host
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "${RENDER_GID:-993}"
+      - "${VIDEO_GID:-44}"
+    volumes:
+      - ${ARC_MODELS_DIR:-/opt/arc-llama/models}:/models:ro
+    command:
+      - -m
+      - ${ARC_MODEL:-/models/qwen4-gsq/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf}
+      - --ple
+      - ${ARC_PLE:-/models/qwen4-gsq/ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf}
+      - --device
+      - ${ARC_DEVICE:-Vulkan1}
+      - -ngl
+      - "99"
+      - -c
+      - "131072"
+      - --cache-type-k
+      - q8_0
+      - --cache-type-v
+      - q8_0
+      - -fa
+      - "on"
+      - -b
+      - "2048"
+      - -ub
+      - "2048"
+      - --parallel
+      - "1"
+      - --poll
+      - "50"
+      - --jinja
+      - --cache-ram
+      - "16384"
+      - --ctx-checkpoints
+      - "16"
+      - --checkpoint-min-step
+      - "2048"
+      - --spec-type
+      - ngram-simple
+      - --spec-draft-n-max
+      - "8"
+      - --alias
+      - qwen4-35b-a3b
+      - --host
+      - 127.0.0.1
+      - --port
+      - "18081"
+      - --metrics
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:18081/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+
+  gateway:
+    image: ${ARC_GATEWAY_IMAGE:-arc-gateway:local}
+    container_name: arc-gateway
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      - llama
+    command:
+      - -listen
+      - 127.0.0.1:18080
+      - -upstream
+      - http://127.0.0.1:18081
+      - -model
+      - qwen4-35b-a3b
+      - -ctx
+      - "131072"
+      - -no-think
