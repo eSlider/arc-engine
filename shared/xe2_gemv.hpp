@@ -2225,7 +2225,7 @@ inline void launch_gemv_m1_r4(
 // -----------------------------------------------------------------------------
 // 2. M=1 SLM-Tiled GemvR2 (R=2 rows/SG, 16 SGs = 32 rows/WG) for 256-elem superblocks
 // -----------------------------------------------------------------------------
-template <uint32_t WType>
+template <uint32_t WType, bool SIGN_XOR = false>
 inline void launch_gemv_m1_slm_r2(
     sycl::queue& q,
     const uint8_t* W,
@@ -2418,13 +2418,13 @@ inline void launch_gemv_m1_slm_r2(
                         }
                         const uint8_t* blk0 = wr0 + static_cast<size_t>(b) * bb;
                         if (act0) {
-                            acc0 += iq_dot_group<WType>(blk0, lane, xg0)
-                                  + iq_dot_group<WType>(blk0, lane + B70_SG, xg1);
+                            acc0 += iq_dot_group<WType, SIGN_XOR>(blk0, lane, xg0)
+                                  + iq_dot_group<WType, SIGN_XOR>(blk0, lane + B70_SG, xg1);
                         }
                         if (act1) {
                             const uint8_t* blk1 = wr1 + static_cast<size_t>(b) * bb;
-                            acc1 += iq_dot_group<WType>(blk1, lane, xg0)
-                                  + iq_dot_group<WType>(blk1, lane + B70_SG, xg1);
+                            acc1 += iq_dot_group<WType, SIGN_XOR>(blk1, lane, xg0)
+                                  + iq_dot_group<WType, SIGN_XOR>(blk1, lane + B70_SG, xg1);
                         }
                         it.barrier(sycl::access::fence_space::local_space);
                     }
@@ -5115,7 +5115,7 @@ inline void launch_gdn_beta_alpha_xmx(
 // -----------------------------------------------------------------------------
 // 4. Batched SIMD16 Weight-Reusing GEMM (M > 1 fallback & K-quants)
 // -----------------------------------------------------------------------------
-template <uint32_t WType, int MAX_M>
+template <uint32_t WType, int MAX_M, bool SIGN_XOR = false>
 inline void launch_gemm_typed(
     sycl::queue& q,
     const uint8_t* W, const float* X, float* Y,
@@ -5126,7 +5126,7 @@ inline void launch_gemm_typed(
     if constexpr (MAX_M == 1) {
         if constexpr (WType == GGML_Q4_K || WType == GGML_Q5_K || WType == GGML_IQ4_XS || WType == GGML_Q6_K ||
                       is_iq_g8_type<WType>()) {
-            launch_gemv_m1_slm_r2<WType>(q, W, X, Y, N, K, bias, add_to_y);
+            launch_gemv_m1_slm_r2<WType, SIGN_XOR>(q, W, X, Y, N, K, bias, add_to_y);
         } else {
             launch_gemv_m1_r4<WType>(q, W, X, Y, N, K, bias, add_to_y);
         }
@@ -5351,8 +5351,8 @@ inline void launch_gemm_typed(
                 for (int b = 0; b < n_blocks; ++b) {
                     const uint8_t* blk = wrow + static_cast<size_t>(b) * bb;
                     float w0[8], w1[8];
-                    iq_decode_group<WType>(blk, lane, w0);
-                    iq_decode_group<WType>(blk, lane + B70_SG, w1);
+                    iq_decode_group<WType, SIGN_XOR>(blk, lane, w0);
+                    iq_decode_group<WType, SIGN_XOR>(blk, lane + B70_SG, w1);
                     const int xoff0 = b * 256 + lane * 8;
                     const int xoff1 = xoff0 + 128;
                     for (int m = 0; m < M; ++m) {
@@ -8768,7 +8768,8 @@ inline void launch_gdn_beta_alpha_fused(
 // stride over 256-element blocks and compute each block dot by decoding the
 // codebook entry on the fly. Kept as the correctness reference for the 8-value
 // group kernels (launch_gemm now dispatches those); not on the hot path.
-template <uint32_t WType>
+// SIGN_XOR selects the sign application inside iq_dot_block (see iq_signed).
+template <uint32_t WType, bool SIGN_XOR = false>
 inline void launch_gemv_iq_generic(
     sycl::queue& q,
     const uint8_t* W,
@@ -8798,7 +8799,7 @@ inline void launch_gemv_iq_generic(
             const float* xm = X + static_cast<size_t>(m) * K;
             float acc = 0.0f;
             for (int b = lane; b < nb; b += B70_SG) {
-                acc += iq_dot_block<WType>(wrow + static_cast<size_t>(b) * blk_bytes, xm + static_cast<size_t>(b) * 256);
+                acc += iq_dot_block<WType, SIGN_XOR>(wrow + static_cast<size_t>(b) * blk_bytes, xm + static_cast<size_t>(b) * 256);
             }
             const float tot = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
             if (lane == 0) {
@@ -8987,8 +8988,9 @@ inline void launch_gemm(
         if (wtype == GGML_Q5_K && (K % 256 == 0))  { launch_gemv_kpar<GGML_Q5_K>(q, W, X, Y, N, K, M, bias, add_to_y); return; }
     }
 
-    auto dispatch_m = [&](auto tag) {
+    auto dispatch_chunks = [&](auto tag, auto st) {
         constexpr uint32_t T = decltype(tag)::value;
+        constexpr bool S = decltype(st)::value;
         int off = 0;
         while (off < M) {
             int rem = M - off;
@@ -9021,18 +9023,28 @@ inline void launch_gemm(
                 }
             }
             if (rem == 1) {
-                launch_gemm_typed<T, 1>(q, W, X + static_cast<size_t>(off) * K, Y + static_cast<size_t>(off) * N, N, K, 1, bias, add_to_y);
+                launch_gemm_typed<T, 1, S>(q, W, X + static_cast<size_t>(off) * K, Y + static_cast<size_t>(off) * N, N, K, 1, bias, add_to_y);
                 off += 1;
             } else if (::b70::verify_mode_on()) {
                 // Verify mode: same M=1 typed kernel per row as serial decode.
-                launch_gemm_typed<T, 1>(q, W, X + static_cast<size_t>(off) * K, Y + static_cast<size_t>(off) * N, N, K, 1, bias, add_to_y);
+                launch_gemm_typed<T, 1, S>(q, W, X + static_cast<size_t>(off) * K, Y + static_cast<size_t>(off) * N, N, K, 1, bias, add_to_y);
                 off += 1;
             } else {
                 int chunk = rem > 8 ? 8 : rem;
-                launch_gemm_typed<T, 8>(q, W, X + static_cast<size_t>(off) * K, Y + static_cast<size_t>(off) * N, N, K, chunk, bias, add_to_y);
+                launch_gemm_typed<T, 8, S>(q, W, X + static_cast<size_t>(off) * K, Y + static_cast<size_t>(off) * N, N, K, chunk, bias, add_to_y);
                 off += chunk;
             }
         }
+    };
+    auto dispatch_m = [&](auto tag) {
+        constexpr uint32_t T = decltype(tag)::value;
+        if constexpr (is_iq_g8_type<T>()) {
+            // Env is read once per process (static init); the choice is made at
+            // launch so the decode loop stays free of runtime sign branches.
+            static const bool sx = env_flag("B70_IQ_SIGN_XOR", false);
+            if (sx) { dispatch_chunks(tag, std::true_type{}); return; }
+        }
+        dispatch_chunks(tag, std::false_type{});
     };
     switch (wtype) {
         case GGML_Q4_0_P: {
@@ -13622,7 +13634,7 @@ inline bool moe_iq_grouped_supported(uint32_t wtype, int K) {
 
 constexpr int kMoeIqMt = 16; // tokens per expert tile (register-bounded)
 
-template <uint32_t WType, bool USE_GEGLU>
+template <uint32_t WType, bool USE_GEGLU, bool SIGN_XOR = false>
 struct MoeIqGroupedGateUpKernel {
     static constexpr int WG_SG = 8;
     const uint8_t* W_gate;
@@ -13693,8 +13705,8 @@ struct MoeIqGroupedGateUpKernel {
             for (int h = 0; h < 2; ++h) {
                 const int gq = lane + h * B70_SG;
                 float wg[8], wu[8];
-                iq_decode_group<WType>(gb, gq, wg);
-                iq_decode_group<WType>(ub, gq, wu);
+                iq_decode_group<WType, SIGN_XOR>(gb, gq, wg);
+                iq_decode_group<WType, SIGN_XOR>(ub, gq, wu);
                 const int xoff = b * 256 + gq * 8;
                 #pragma unroll
                 for (int i = 0; i < kMoeIqMt; ++i) {
@@ -13734,7 +13746,7 @@ struct MoeIqGroupedGateUpKernel {
     }
 };
 
-template <uint32_t WType>
+template <uint32_t WType, bool SIGN_XOR = false>
 struct MoeIqGroupedDownKernel {
     static constexpr int WG_SG = 8;
     static constexpr int R = 2; // rows per subgroup: one activation load feeds two rows
@@ -13792,8 +13804,8 @@ struct MoeIqGroupedDownKernel {
             for (int h = 0; h < 2; ++h) {
                 const int gq = lane + h * B70_SG;
                 float w0[8], w1[8];
-                iq_decode_group<WType>(wb0, gq, w0);
-                if (row1_ok) iq_decode_group<WType>(wb1, gq, w1);
+                iq_decode_group<WType, SIGN_XOR>(wb0, gq, w0);
+                if (row1_ok) iq_decode_group<WType, SIGN_XOR>(wb1, gq, w1);
                 const int xoff = b * 256 + gq * 8;
                 #pragma unroll
                 for (int i = 0; i < kMoeIqMt; ++i) {
@@ -13874,6 +13886,10 @@ inline void launch_moe_ffn_iq_grouped(
     launch_moe_group_plan(q, exp_ids, M, top_k, exp_lo, exp_hi, kMoeIqMt, plan);
 
     // 2. Weight-once Grouped Gate+Up+Act -> d_moe_act_scratch[slot, FF_exp]
+    // Env is read once per process (static init); the choice is made at launch
+    // so the decode loop stays free of runtime sign branches (same as the
+    // scalar MoE kernels).
+    static const bool sx = env_flag("B70_IQ_SIGN_XOR", false);
     auto run_gu = [&](auto tag) {
         constexpr uint32_t T = decltype(tag)::value;
         const size_t rb = ggml_row_bytes(T, E);
@@ -13881,25 +13897,30 @@ inline void launch_moe_ffn_iq_grouped(
         const size_t exp_bytes_up   = rb * static_cast<size_t>(FF_exp);
         constexpr int WG_SG = MoeIqGroupedGateUpKernel<T, false>::WG_SG;
         const int gn = (FF_exp + WG_SG - 1) / WG_SG;
-        if (use_geglu) {
-            prof_emit(q.parallel_for(
-                sycl::nd_range<2>(sycl::range<2>(max_tiles, gn * WG_SG * B70_SG), sycl::range<2>(1, WG_SG * B70_SG)),
-                MoeIqGroupedGateUpKernel<T, true>{
-                    W_gate, W_up, X, plan.d_num_tiles, plan.d_tile_exp, plan.d_tile_start,
-                    plan.d_tile_len, plan.d_sorted_tok, plan.d_sorted_slot, d_moe_act_scratch,
-                    rb, exp_bytes_gate, exp_bytes_up, FF_exp, E
-                }
-            ));
-        } else {
-            prof_emit(q.parallel_for(
-                sycl::nd_range<2>(sycl::range<2>(max_tiles, gn * WG_SG * B70_SG), sycl::range<2>(1, WG_SG * B70_SG)),
-                MoeIqGroupedGateUpKernel<T, false>{
-                    W_gate, W_up, X, plan.d_num_tiles, plan.d_tile_exp, plan.d_tile_start,
-                    plan.d_tile_len, plan.d_sorted_tok, plan.d_sorted_slot, d_moe_act_scratch,
-                    rb, exp_bytes_gate, exp_bytes_up, FF_exp, E
-                }
-            ));
-        }
+        auto launch = [&](auto st) {
+            constexpr bool S = decltype(st)::value;
+            if (use_geglu) {
+                prof_emit(q.parallel_for(
+                    sycl::nd_range<2>(sycl::range<2>(max_tiles, gn * WG_SG * B70_SG), sycl::range<2>(1, WG_SG * B70_SG)),
+                    MoeIqGroupedGateUpKernel<T, true, S>{
+                        W_gate, W_up, X, plan.d_num_tiles, plan.d_tile_exp, plan.d_tile_start,
+                        plan.d_tile_len, plan.d_sorted_tok, plan.d_sorted_slot, d_moe_act_scratch,
+                        rb, exp_bytes_gate, exp_bytes_up, FF_exp, E
+                    }
+                ));
+            } else {
+                prof_emit(q.parallel_for(
+                    sycl::nd_range<2>(sycl::range<2>(max_tiles, gn * WG_SG * B70_SG), sycl::range<2>(1, WG_SG * B70_SG)),
+                    MoeIqGroupedGateUpKernel<T, false, S>{
+                        W_gate, W_up, X, plan.d_num_tiles, plan.d_tile_exp, plan.d_tile_start,
+                        plan.d_tile_len, plan.d_sorted_tok, plan.d_sorted_slot, d_moe_act_scratch,
+                        rb, exp_bytes_gate, exp_bytes_up, FF_exp, E
+                    }
+                ));
+            }
+        };
+        if (sx) launch(std::true_type{});
+        else    launch(std::false_type{});
     };
     switch (w_gu_type) {
         case GGML_IQ2_XXS: run_gu(std::integral_constant<uint32_t, GGML_IQ2_XXS>{}); break;
@@ -13921,13 +13942,18 @@ inline void launch_moe_ffn_iq_grouped(
         constexpr int WG_SG = MoeIqGroupedDownKernel<T>::WG_SG;
         constexpr int RG = MoeIqGroupedDownKernel<T>::R;
         const int gn = (E + WG_SG * RG - 1) / (WG_SG * RG);
-        prof_emit(q.parallel_for(
-            sycl::nd_range<2>(sycl::range<2>(max_tiles, gn * WG_SG * B70_SG), sycl::range<2>(1, WG_SG * B70_SG)),
-            MoeIqGroupedDownKernel<T>{
-                W_down, d_moe_act_scratch, plan.d_num_tiles, plan.d_tile_exp, plan.d_tile_start,
-                plan.d_tile_len, plan.d_sorted_slot, d_down_slot, rb, exp_bytes, E, FF_exp
-            }
-        ));
+        auto launch = [&](auto st) {
+            constexpr bool S = decltype(st)::value;
+            prof_emit(q.parallel_for(
+                sycl::nd_range<2>(sycl::range<2>(max_tiles, gn * WG_SG * B70_SG), sycl::range<2>(1, WG_SG * B70_SG)),
+                MoeIqGroupedDownKernel<T, S>{
+                    W_down, d_moe_act_scratch, plan.d_num_tiles, plan.d_tile_exp, plan.d_tile_start,
+                    plan.d_tile_len, plan.d_sorted_slot, d_down_slot, rb, exp_bytes, E, FF_exp
+                }
+            ));
+        };
+        if (sx) launch(std::true_type{});
+        else    launch(std::false_type{});
     };
     switch (w_down_type) {
         case GGML_IQ2_XXS: run_dn(std::integral_constant<uint32_t, GGML_IQ2_XXS>{}); break;
