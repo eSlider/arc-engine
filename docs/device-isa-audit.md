@@ -127,7 +127,14 @@ gate+up) — black-box A/B on the real path. (b) Sign handling was `pred-mov` +
 replaces it behind `B70_IQ_SIGN_XOR=1` (`shared/gguf.hpp:523-548`; IGC folds the
 mask into `shl`+`bfn`). The host test proves bit-exactness over all sign
 bits/LUT entries/scales, and the GPU A/B on one binary measured **+2.3 %** decode
-(106.25/106.23 → 108.66/108.63 tok/s, accept and token md5 identical).
+(106.25/106.23 → 108.66/108.63 tok/s, accept and token md5 identical). The same
+flag now also covers the grouped prefill path (`MoeIqGrouped*`, dense IQ g8,
+`iq_dot_block`): grouped kernels lose 106–119 instructions (−4.1…−4.4 %), and the
+deployed binary measured **+2.3 % prefill** at 9493 tokens (1105.9 → 1131.5
+tok/s) with decode unchanged. Lifting the grouped pair cap
+(`M*top_k <= 8192`) adds nothing — 0.0 % at 14K — because the TP pipeline already
+feeds 512-row chunks; the VRAM ceiling (`B70_TP_PIPE_MB_CAP=1024`) is reached
+first.
 (c) Larger and not bit-exact:
 integer-domain dot (`dpas`/`iv`) or a decoded-weight cache — with 4.1
 instructions per weight byte, issue is the ceiling, so only these can move it
