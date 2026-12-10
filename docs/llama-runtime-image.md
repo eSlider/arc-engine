@@ -82,3 +82,41 @@ explains the 3–10 % lower decode.
   `USER 1000:1000` once the model directory is owned by the runtime uid.
 - The model transfer is out-of-band: rsync over SSH at ~11.5 MB/s, 35 minutes
   for 24.9 GB.
+
+## opencode2 on the remote box
+
+opencode needs no install there: the workstation binary (v2.5.1) is copied to
+`/root/.opencode/bin/opencode-arc`, with its own config so the host's existing
+opencode setup is untouched:
+
+- config `/root/.config/opencode-arc/opencode/opencode.jsonc` — same `arc`
+  provider block as the workstation, `baseURL http://127.0.0.1:18080/v1`
+- data `/root/.local/share/opencode-arc`
+- wrapper `/usr/local/bin/qwen` — runs `opencode-arc --standalone run --model
+  arc/qwen4-35b-a3b`, or passes a subcommand through (`qwen session`, `qwen -c`)
+
+`--standalone` is mandatory: without it the CLI attaches to a background
+opencode service, which answers `Location not found: <cwd>` for directories it
+never registered. The wrapper sets it.
+
+```bash
+ssh naj-arc-edelweiss
+cd /tmp/arctest && qwen "Read hello.txt and reply with its exact contents."
+qwen -c "How many lines did you read?"        # follow-up in the same session
+```
+
+Measured on the remote (A770M, llama-server on 18081, decode 27 t/s):
+
+| run | wall | prompt | notes |
+|---|---|---|---|
+| new session, cold llama cache | 49.6 s | 5 122 tok, 8.6 s prefill (594 t/s) | first run after `docker restart arc-llama` |
+| new session, warm prefix | 3.2–4.0 s | 5 122 tok, prefix cache hit | three runs, identical answer |
+| follow-up in the session | 1.0–1.4 s | 43 tok | |
+| edit task (3 doc comments in a Go file) | 27.3 s | 5 1xx tok | tool calls + validation, correct output |
+
+The remote prompt is **5 122 tokens against 10 126 on the workstation**, because
+the workstation's `~/.config/opencode` carries the skills/plugins that add to
+the system prompt; the remote config dir holds only the provider block. Note
+also that the workstation "first turn 21–27 s" figures were taken right after a
+server restart; with a warm server a new session there is 2.7 s and a follow-up
+1.0 s, i.e. the same shape as the remote.
