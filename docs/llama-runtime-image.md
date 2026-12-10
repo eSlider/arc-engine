@@ -83,40 +83,88 @@ explains the 3–10 % lower decode.
 - The model transfer is out-of-band: rsync over SSH at ~11.5 MB/s, 35 minutes
   for 24.9 GB.
 
-## opencode2 on the remote box
+## opencode on the remote box
 
-opencode needs no install there: the workstation binary (v2.5.1) is copied to
-`/root/.opencode/bin/opencode-arc`, with its own config so the host's existing
-opencode setup is untouched:
+Two ways to use it, both verified here:
 
-- config `/root/.config/opencode-arc/opencode/opencode.jsonc` — same `arc`
-  provider block as the workstation, `baseURL http://127.0.0.1:18080/v1`
-- data `/root/.local/share/opencode-arc`
-- wrapper `/usr/local/bin/qwen` — runs `opencode-arc --standalone run --model
-  arc/qwen4-35b-a3b`, or passes a subcommand through (`qwen session`, `qwen -c`)
+**1. The host's normal `opencode` (this is what you want day to day).**
+`/root/.config/opencode/opencode.jsonc` now carries the `arc` provider next to
+the existing deepseek default:
 
-`--standalone` is mandatory: without it the CLI attaches to a background
-opencode service, which answers `Location not found: <cwd>` for directories it
-never registered. The wrapper sets it.
+```jsonc
+"providers": {
+  "arc": {
+    "name": "Arc A770M (llama.cpp, naj-arc)",
+    "package": "@opencode/ai/providers/openai-compatible",
+    "settings": { "baseURL": "http://127.0.0.1:18080/v1" },
+    "models": { "qwen4-35b-a3b": { ... } }
+  }
+}
+```
 
 ```bash
 ssh naj-arc-edelweiss
-cd /tmp/arctest && qwen "Read hello.txt and reply with its exact contents."
+cd /tmp/arctest
+opencode models | grep arc          # arc/qwen4-35b-a3b
+opencode run --model arc/qwen4-35b-a3b "Read hello.txt and reply with its exact contents."
+```
+
+The host ran opencode **v2.0.26**; it was replaced with v2.5.1 (the workstation
+build) and the old binary kept at `opencode-v2.0.26.bak`, config backed up as
+`opencode.jsonc.bak-<ts>`.
+
+**`opencode models` lists what the background service knows, not what the
+config in front of you says.** A new provider therefore appears only after
+`opencode service restart` (or run the CLI with `--standalone`, which reads the
+config directly). This is why adding the provider alone showed nothing until
+the service was restarted.
+
+**2. Isolated copy (no changes to the host config).** `/usr/local/bin/qwen`
+runs the same binary with its own config dir and data dir:
+
+- config `/root/.config/opencode-arc/opencode/opencode.jsonc` (`baseURL` same)
+- data `/root/.local/share/opencode-arc`
+- wrapper adds `--standalone`, so it never touches the background service
+
+```bash
+qwen "Read hello.txt and reply with its exact contents."
 qwen -c "How many lines did you read?"        # follow-up in the same session
 ```
 
-Measured on the remote (A770M, llama-server on 18081, decode 27 t/s):
+`--standalone` is also the workaround for the failure mode `Location not found:
+<cwd>`: that error comes from the background service, which rejects directories
+it never registered.
 
-| run | wall | prompt | notes |
-|---|---|---|---|
-| new session, cold llama cache | 49.6 s | 5 122 tok, 8.6 s prefill (594 t/s) | first run after `docker restart arc-llama` |
-| new session, warm prefix | 3.2–4.0 s | 5 122 tok, prefix cache hit | three runs, identical answer |
-| follow-up in the session | 1.0–1.4 s | 43 tok | |
-| edit task (3 doc comments in a Go file) | 27.3 s | 5 1xx tok | tool calls + validation, correct output |
+Measured on the remote (A770M, decode 27 t/s):
+
+| run | wall | prompt |
+|---|---|---|
+| new session, cold llama cache (after `docker restart arc-llama`) | 49.6 s | 5 122 tok, 8.6 s prefill = 594 t/s |
+| new session, warm prefix — default config and `qwen` | **2.3–4.0 s** | 5 122 tok, prefix cache hit |
+| follow-up in the session | 1.0–1.4 s | 43 tok |
+| edit task (3 doc comments in a Go file) | 27.3 s | tool calls + validation, correct output |
 
 The remote prompt is **5 122 tokens against 10 126 on the workstation**, because
 the workstation's `~/.config/opencode` carries the skills/plugins that add to
-the system prompt; the remote config dir holds only the provider block. Note
-also that the workstation "first turn 21–27 s" figures were taken right after a
-server restart; with a warm server a new session there is 2.7 s and a follow-up
-1.0 s, i.e. the same shape as the remote.
+the system prompt; the remote config holds only the provider block. The
+workstation "first turn 21–27 s" figures were taken right after a server
+restart; with a warm server a new session there is 2.7 s and a follow-up 1.0 s,
+the same shape as the remote.
+
+### Where the model actually runs
+
+The model runs **on naj-arc** in the `arc-llama` container, so opencode there
+talks to `127.0.0.1:18080`. The workstation cannot be reached from naj-arc
+directly: the workstation is behind NAT and its llama-server binds loopback
+only. To serve naj-arc's opencode from the workstation instead, the workstation
+must open a reverse tunnel and the remote `baseURL` must point at it:
+
+```bash
+# on the workstation
+ssh -N -R 127.0.0.1:19080:127.0.0.1:18080 naj-arc-edelweiss
+# in naj-arc opencode.jsonc
+"baseURL": "http://127.0.0.1:19080/v1"
+```
+
+That tunnel dies with the SSH session (use `autossh`/systemd if it must
+survive), which is why running the model on naj-arc is the default.
