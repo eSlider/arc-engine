@@ -157,6 +157,20 @@ step**, split into ~1.0 ms/step (2.8%) of CPU rendezvous and ~1.6 ms/step (4.5%)
 of PCIe + wire pack/unpack. Both bracketing builds are measurement scaffolding and
 are not in the tree.
 
+**Attempted 2026-12-10 (`B70_TP_NOBAR` as an epoch rendezvous, rejected).**
+Replacing the phased barrier with a per-rank data-ready epoch (release/acquire
+publish of `seq`, no RMW counter, no leader store; same slot-reuse proof, same
+summation order) removed only the barrier *mechanics*: 0.16–0.70 µs per
+collective, ≈0.2 % of the step, measured −0.13 % on 8 interleaved decode runs
+(16.358 vs 16.337 ms/step) with identical `TOKENS` md5. `B70_TP_DIAG` shows why:
+the wait is peer-D2H skew (2.4–7.3 µs), and the sum needs both ranks' data, so
+the wait is correctness, not plumbing. The whole post-D2H block is 0.45 ms/step
+(2.8 %) and consists of skew + reduce + queue; the barrier is ~0.3 % of it. The
+next lever is a device-side/persistent-peer reduce that removes the host round
+trip, not host-side barrier plumbing. Side measurement: `B70_TP_DECODE_WIRE=f32`
+is still 3.7 % slower than the pinned bf16 wire, so the pack/unpack kernels pay
+for themselves.
+
 ### What did land: the decode wire is pinned (default on)
 
 `shared/tp_allreduce.hpp` now keeps the bf16 decode wire in `sycl::malloc_host`
