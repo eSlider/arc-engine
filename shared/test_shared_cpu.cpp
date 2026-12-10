@@ -1785,6 +1785,72 @@ static void test_iq_sign_xor_bit_exact() {
             assert(bits(b70::iq_dot_group<T, false>(blk.data(), gq, xs.data() + gq * 8)) ==
                    bits(b70::iq_dot_group<T, true>(blk.data(), gq, xs.data() + gq * 8)));
         }
+
+        // Full-block dot (K=256, iq_dot_block): the full-block decoders take the
+        // same flag. Same x, same store order -> the fp32 reduction order is
+        // identical, so the two settings must produce the same 32 bits.
+        const float ba = b70::iq_dot_block<T, false>(blk.data(), xs.data());
+        const float bb = b70::iq_dot_block<T, true>(blk.data(), xs.data());
+        if (bits(ba) != bits(bb)) {
+            std::fprintf(stderr, "IQ DOT_BLOCK SIGN MISMATCH type=%u %08x != %08x\n",
+                         T, bits(ba), bits(bb));
+            assert(false);
+        }
+
+        // Grouped prefill path (MoeIqGroupedGateUpKernel / MoeIqGroupedDownKernel
+        // in shared/xe2_gemv.hpp). The kernels are device code, but their whole
+        // arithmetic is host-reproducible: decode an 8-value group ONCE per
+        // (row, group) and run the same 8-mac chain from 0 into the lane partial,
+        // summed over groups in ascending h = (lane, lane+16) order, two tokens
+        // per tile (gate and up share one x read). If the decode is bit-equal the
+        // kernel is bit-equal too, because nothing else in the loop changes.
+        float xt[2][256];
+        for (int t = 0; t < 2; ++t) {
+            for (int i = 0; i < 256; ++i) {
+                xt[t][i] = std::sin(0.31f * static_cast<float>(i) +
+                                    0.7f * static_cast<float>(t)) * 1.75f;
+            }
+        }
+        float gu_f[2][3], gu_t[2][3];   // [token][0=gate, 1=up, 2=down], per lane partial
+        auto grouped_run = [&](auto st, float (&out)[2][3]) {
+            constexpr bool S = decltype(st)::value;
+            for (int t = 0; t < 2; ++t) {
+                out[t][0] = 0.0f; out[t][1] = 0.0f; out[t][2] = 0.0f;
+            }
+            for (int h = 0; h < 2; ++h) {
+                for (int lane = 0; lane < 16; ++lane) {
+                    const int gq = lane + h * 16;
+                    float wg[8], wu[8], wd[8];
+                    b70::iq_decode_group<T, S>(blk.data(), gq, wg);   // gate row
+                    b70::iq_decode_group<T, S>(blk.data(), gq, wu);   // up row
+                    b70::iq_decode_group<T, S>(blk.data(), gq, wd);   // down row0/row1
+                    for (int t = 0; t < 2; ++t) {
+                        const float* x = xt[t] + static_cast<size_t>(gq) * 8;
+                        float g = 0.0f, u = 0.0f, d = 0.0f;
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            g = b70::mac(g, wg[j], x[j]);
+                            u = b70::mac(u, wu[j], x[j]);
+                            d = b70::mac(d, wd[j], x[j]);
+                        }
+                        out[t][0] += g;   // gate: ag[i] += gsum
+                        out[t][1] += u;   // up:   au[i] += usum
+                        out[t][2] += d;   // down: acc0[i] += g0 (row1 is the same chain)
+                    }
+                }
+            }
+        };
+        grouped_run(std::false_type{}, gu_f);
+        grouped_run(std::true_type{},  gu_t);
+        for (int t = 0; t < 2; ++t) {
+            for (int r = 0; r < 3; ++r) {
+                if (bits(gu_f[t][r]) != bits(gu_t[t][r])) {
+                    std::fprintf(stderr, "IQ GROUPED SIGN MISMATCH type=%u tok=%d out=%d %08x != %08x\n",
+                                 T, t, r, bits(gu_f[t][r]), bits(gu_t[t][r]));
+                    assert(false);
+                }
+            }
+        }
     };
 
     // 2. Live decode types, exhaustive over the sign field and a spread of LUT
@@ -1897,7 +1963,7 @@ static void test_iq_sign_xor_bit_exact() {
 
     std::printf("[PASS] IQ sign XOR (bit-exact vs predicate+select: 8 sign bits x 6 sign bytes x 200k patterns, "
                 "IQ2_XXS 128 sign-LUT x 16 grid x 10 scales, IQ3_S 256 sign bytes x 16 LUT x 10 scales, "
-                "5 more IQ types, 16-lane row dots)\n");
+                "5 more IQ types, 16-lane row dots, K=256 block dots, grouped gate/up/down lane sums)\n");
 }
 
 static void test_planar_kquant_repack_and_dequant() {
