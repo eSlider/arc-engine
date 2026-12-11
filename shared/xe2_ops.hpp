@@ -2438,6 +2438,240 @@ struct GqaFlashDecode256SplitKernel {
     }
 };
 
+// Shared-KV decode tile: one WG per (m, split, kv-head), NSG subgroups = the NSG Q-heads of that
+// kv-head. The split-K grid, split boundaries and key order are those of
+// GqaFlashDecode256SplitKernel; only WHERE the K/V row comes from changes: the WG stages BK rows
+// into fp32 SLM ONCE (q8_0 dequantised with the same per-32-block scale product, f16 converted)
+// and the NSG subgroups reuse it. The hot-loop arithmetic is the exact expression of the prod
+// kernel (same lane dot reassociation, same V accumulate, same `score > max_s` online softmax),
+// so the result is bit-identical. B70_GQA_DECODE_TILED=1 selects it (GQA ratio from the args).
+template <bool Q8_KV, int NSG, bool TREE = false>
+struct GqaFlashDecode256SplitKTiledKernel {
+    static constexpr int SG = 16;
+    static constexpr int HD = 256;
+    static constexpr int BK = 16;
+
+    const float* Q;
+    const sycl::half* k_f16;
+    const sycl::half* v_f16;
+    const int8_t* k_q8;
+    const sycl::half* k_sc;
+    const int8_t* v_q8;
+    const sycl::half* v_sc;
+    float* part_o;
+    float* part_ms;
+    float* out;
+    int M, pos0, n_heads, n_kv_heads, gqa_ratio, n_h_groups, n_splits;
+    float scale;
+    DdTreePlan tree{};
+    sycl::local_accessor<float, 1> k_slm; // BK * HD fp32
+    sycl::local_accessor<float, 1> v_slm; // BK * HD fp32
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        using f4  = sycl::vec<float, 4>;
+        using h4  = sycl::vec<sycl::half, 4>;
+        using c4  = sycl::vec<int8_t, 4>;
+
+        auto sg = it.get_sub_group();
+        const int wg_id = static_cast<int>(it.get_group(0));
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane  = static_cast<int>(sg.get_local_linear_id());
+        const int tid   = sg_id * SG + lane;
+
+        const int sp    = wg_id % n_splits;
+        const int tmp   = wg_id / n_splits;
+        const int h_grp = tmp % n_h_groups;
+        const int m     = tmp / n_h_groups;
+
+        const int qh  = h_grp * NSG + sg_id;
+        // The launcher only takes this kernel when NSG divides gqa_ratio, so all NSG Q-heads of the
+        // WG share the same kv-head and the tile is valid for every subgroup.
+        const int kvh = (h_grp * NSG) / gqa_ratio;
+        const int kv_dim  = n_kv_heads * HD;
+        const int kv_blks = kv_dim >> 5;
+        const int hd_blks = HD >> 5;
+        int row_off = m;
+        [[maybe_unused]] uint32_t anc_m = 0u;
+        if constexpr (TREE) {
+            row_off = ddt_depth(tree, m);
+            anc_m = ddt_anc(tree, m);
+        }
+        const int seq_len = pos0 + row_off + 1;
+
+        const int blk  = (n_splits == 1) ? seq_len : fd256_block_size(seq_len);
+        const int t_lo = sp * blk;
+        const int t_hi = (t_lo + blk < seq_len) ? (t_lo + blk) : seq_len;
+
+        const size_t head_idx = static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(qh);
+        if (t_lo >= t_hi && n_splits > 1) {
+            if (lane == 0) {
+                const size_t sp_idx = head_idx * static_cast<size_t>(n_splits) + static_cast<size_t>(sp);
+                part_ms[sp_idx * 2 + 0] = -1e38f;
+                part_ms[sp_idx * 2 + 1] = 0.0f;
+            }
+            return;
+        }
+        const int d0 = lane * 8;
+        const int d1 = 128 + lane * 8;
+
+        const float* qptr = Q + head_idx * HD;
+        const f4 q0 = *reinterpret_cast<const f4*>(qptr + d0);
+        const f4 q1 = *reinterpret_cast<const f4*>(qptr + d0 + 4);
+        const f4 q2 = *reinterpret_cast<const f4*>(qptr + d1);
+        const f4 q3 = *reinterpret_cast<const f4*>(qptr + d1 + 4);
+
+        f4 a0(0.0f), a1(0.0f), a2(0.0f), a3(0.0f);
+        float max_s = -1e38f;
+        float sum_e = 0.0f;
+
+        for (int base = t_lo; base < t_hi; base += BK) {
+            const int cnt = (base + BK <= t_hi) ? BK : (t_hi - base);
+            // Cooperative staging of cnt K and V rows: one thread per (row, 32-element block) for
+            // q8_0 (the per-32 scale is applied once), one per (row, half4) for f16. The stored
+            // float is exactly the value the prod kernel forms per element, so the consumers below
+            // keep their arithmetic unchanged.
+            if constexpr (Q8_KV) {
+                constexpr int BLK32 = HD / 32; // 8
+                for (int e = tid; e < cnt * BLK32; e += NSG * SG) {
+                    const int j = e / BLK32;
+                    const int d = (e % BLK32) * 32;
+                    int t = base + j;
+                    if constexpr (TREE) {
+                        if (t >= pos0) t = pos0 + static_cast<int>(ddt_anc_at_depth(anc_m, t - pos0));
+                    }
+                    const size_t row = static_cast<size_t>(t) * static_cast<size_t>(kv_dim)
+                                     + static_cast<size_t>(kvh) * HD + static_cast<size_t>(d);
+                    const size_t sc  = static_cast<size_t>(t) * static_cast<size_t>(kv_blks)
+                                     + static_cast<size_t>(kvh) * hd_blks + static_cast<size_t>(d >> 5);
+                    const float ks = static_cast<float>(k_sc[sc]);
+                    const float vs = static_cast<float>(v_sc[sc]);
+                    const int8_t* kb = k_q8 + row;
+                    const int8_t* vb = v_q8 + row;
+                    float* ko = &k_slm[j * HD + d];
+                    float* vo = &v_slm[j * HD + d];
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const c4 kx = *reinterpret_cast<const c4*>(kb + i * 4);
+                        const c4 vx = *reinterpret_cast<const c4*>(vb + i * 4);
+                        *reinterpret_cast<f4*>(ko + i * 4) =
+                            f4(ks * static_cast<float>(kx[0]), ks * static_cast<float>(kx[1]),
+                               ks * static_cast<float>(kx[2]), ks * static_cast<float>(kx[3]));
+                        *reinterpret_cast<f4*>(vo + i * 4) =
+                            f4(vs * static_cast<float>(vx[0]), vs * static_cast<float>(vx[1]),
+                               vs * static_cast<float>(vx[2]), vs * static_cast<float>(vx[3]));
+                    }
+                }
+            } else {
+                constexpr int D4 = HD / 4; // 64
+                for (int e = tid; e < cnt * D4; e += NSG * SG) {
+                    const int j = e / D4;
+                    const int d = (e % D4) * 4;
+                    int t = base + j;
+                    if constexpr (TREE) {
+                        if (t >= pos0) t = pos0 + static_cast<int>(ddt_anc_at_depth(anc_m, t - pos0));
+                    }
+                    const size_t row = static_cast<size_t>(t) * static_cast<size_t>(kv_dim)
+                                     + static_cast<size_t>(kvh) * HD + static_cast<size_t>(d);
+                    const h4 kx = *reinterpret_cast<const h4*>(k_f16 + row);
+                    const h4 vx = *reinterpret_cast<const h4*>(v_f16 + row);
+                    *reinterpret_cast<f4*>(&k_slm[j * HD + d]) =
+                        f4(static_cast<float>(kx[0]), static_cast<float>(kx[1]),
+                           static_cast<float>(kx[2]), static_cast<float>(kx[3]));
+                    *reinterpret_cast<f4*>(&v_slm[j * HD + d]) =
+                        f4(static_cast<float>(vx[0]), static_cast<float>(vx[1]),
+                           static_cast<float>(vx[2]), static_cast<float>(vx[3]));
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+
+            for (int j = 0; j < cnt; ++j) {
+                const float* kp = &k_slm[j * HD];
+                const float dot =
+                    (q0[0] * kp[d0]     + q0[1] * kp[d0 + 1] +
+                     q0[2] * kp[d0 + 2] + q0[3] * kp[d0 + 3]) +
+                    (q1[0] * kp[d0 + 4] + q1[1] * kp[d0 + 5] +
+                     q1[2] * kp[d0 + 6] + q1[3] * kp[d0 + 7]) +
+                    (q2[0] * kp[d1]     + q2[1] * kp[d1 + 1] +
+                     q2[2] * kp[d1 + 2] + q2[3] * kp[d1 + 3]) +
+                    (q3[0] * kp[d1 + 4] + q3[1] * kp[d1 + 5] +
+                     q3[2] * kp[d1 + 6] + q3[3] * kp[d1 + 7]);
+
+                const float* vp = &v_slm[j * HD];
+
+                const float score = sycl::reduce_over_group(sg, dot, sycl::plus<float>()) * scale;
+                if (score > max_s) {
+                    const float alpha = (sum_e > 0.0f) ? sycl::exp(max_s - score) : 0.0f;
+                    sum_e = sum_e * alpha + 1.0f;
+                    max_s = score;
+                    a0[0] = a0[0] * alpha + vp[d0];
+                    a0[1] = a0[1] * alpha + vp[d0 + 1];
+                    a0[2] = a0[2] * alpha + vp[d0 + 2];
+                    a0[3] = a0[3] * alpha + vp[d0 + 3];
+                    a1[0] = a1[0] * alpha + vp[d0 + 4];
+                    a1[1] = a1[1] * alpha + vp[d0 + 5];
+                    a1[2] = a1[2] * alpha + vp[d0 + 6];
+                    a1[3] = a1[3] * alpha + vp[d0 + 7];
+                    a2[0] = a2[0] * alpha + vp[d1];
+                    a2[1] = a2[1] * alpha + vp[d1 + 1];
+                    a2[2] = a2[2] * alpha + vp[d1 + 2];
+                    a2[3] = a2[3] * alpha + vp[d1 + 3];
+                    a3[0] = a3[0] * alpha + vp[d1 + 4];
+                    a3[1] = a3[1] * alpha + vp[d1 + 5];
+                    a3[2] = a3[2] * alpha + vp[d1 + 6];
+                    a3[3] = a3[3] * alpha + vp[d1 + 7];
+                } else {
+                    const float beta = sycl::exp(score - max_s);
+                    sum_e += beta;
+                    a0[0] += beta * vp[d0];
+                    a0[1] += beta * vp[d0 + 1];
+                    a0[2] += beta * vp[d0 + 2];
+                    a0[3] += beta * vp[d0 + 3];
+                    a1[0] += beta * vp[d0 + 4];
+                    a1[1] += beta * vp[d0 + 5];
+                    a1[2] += beta * vp[d0 + 6];
+                    a1[3] += beta * vp[d0 + 7];
+                    a2[0] += beta * vp[d1];
+                    a2[1] += beta * vp[d1 + 1];
+                    a2[2] += beta * vp[d1 + 2];
+                    a2[3] += beta * vp[d1 + 3];
+                    a3[0] += beta * vp[d1 + 4];
+                    a3[1] += beta * vp[d1 + 5];
+                    a3[2] += beta * vp[d1 + 6];
+                    a3[3] += beta * vp[d1 + 7];
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+        }
+
+        if (n_splits == 1) {
+            const float inv = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+            float* optr = out + head_idx * HD;
+            *reinterpret_cast<f4*>(optr + d0)     = a0 * inv;
+            *reinterpret_cast<f4*>(optr + d0 + 4) = a1 * inv;
+            *reinterpret_cast<f4*>(optr + d1)     = a2 * inv;
+            *reinterpret_cast<f4*>(optr + d1 + 4) = a3 * inv;
+        } else {
+            const size_t sp_idx = head_idx * static_cast<size_t>(n_splits) + static_cast<size_t>(sp);
+            float* pptr = part_o + sp_idx * HD;
+            *reinterpret_cast<f4*>(pptr + d0)     = a0;
+            *reinterpret_cast<f4*>(pptr + d0 + 4) = a1;
+            *reinterpret_cast<f4*>(pptr + d1)     = a2;
+            *reinterpret_cast<f4*>(pptr + d1 + 4) = a3;
+            if (lane == 0) {
+                part_ms[sp_idx * 2 + 0] = max_s;
+                part_ms[sp_idx * 2 + 1] = sum_e;
+            }
+        }
+    }
+};
+
 template <bool MAX16>
 struct GqaFlashDecode256ReduceKernel {
     static constexpr int SG = 16;
@@ -2562,11 +2796,29 @@ inline void launch_gqa_flash_decode_256_nsg(
 
     const size_t total_wgs = static_cast<size_t>(base_wgs) * static_cast<size_t>(n_splits);
     constexpr size_t WG_SZ = static_cast<size_t>(NSG) * static_cast<size_t>(SplitK::SG);
-    prof_emit(q.parallel_for(
-        sycl::nd_range<1>(total_wgs * WG_SZ, WG_SZ),
-        SplitK{Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, part_o, part_ms, out,
-               M, pos0, n_heads, n_kv_heads, gqa_ratio, n_h_groups, n_splits, scale, tree}
-    ));
+    // One shared K/V tile per WG: valid only when every Q-head of the WG maps to the same kv-head,
+    // i.e. NSG divides the GQA ratio (8 divides 8/16, 4 divides 4/12/20...). Other ratios keep the
+    // per-subgroup-read split-K kernel.
+    static const bool tiled_kv = env_flag("B70_GQA_DECODE_TILED", false);
+    if (tiled_kv && (gqa_ratio % NSG) == 0) {
+        using Tiled = GqaFlashDecode256SplitKTiledKernel<Q8_KV, NSG, TREE>;
+        prof_emit(q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> k_slm(Tiled::BK * Tiled::HD, h);
+            sycl::local_accessor<float, 1> v_slm(Tiled::BK * Tiled::HD, h);
+            h.parallel_for(
+                sycl::nd_range<1>(total_wgs * WG_SZ, WG_SZ),
+                Tiled{Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, part_o, part_ms, out,
+                      M, pos0, n_heads, n_kv_heads, gqa_ratio, n_h_groups, n_splits, scale, tree,
+                      k_slm, v_slm}
+            );
+        }));
+    } else {
+        prof_emit(q.parallel_for(
+            sycl::nd_range<1>(total_wgs * WG_SZ, WG_SZ),
+            SplitK{Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, part_o, part_ms, out,
+                   M, pos0, n_heads, n_kv_heads, gqa_ratio, n_h_groups, n_splits, scale, tree}
+        ));
+    }
     if (n_splits > 1) {
         const size_t red_wgs = static_cast<size_t>(M) * static_cast<size_t>(n_heads);
         if (n_splits <= 16) {
