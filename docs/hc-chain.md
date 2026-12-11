@@ -121,3 +121,17 @@ not GPU idle; see [launch-overhead.md](launch-overhead.md)). Launch counts per
 profile runs above settled at 3.70 / 3.54 / 3.64 tok/step, so compare `=0` with
 `=1` on the same binary, not either with the base.
 
+
+## Fusing the three HC kernels into one: tried, rejected (2026-12-11)
+
+One kernel per mix (`hc_up` + `hc_down_inject` + `hc_combine`, two device-wide
+barriers, resident 20 WG x 256 threads, `B70_HC_FUSED`) does remove launches:
+243.1 -> 87.1 HC launches/step (1179 -> 1037 total), which at the 1.75 us launch
+floor is worth ~0.27 ms/step. But the fused kernel itself costs **2.46x** the
+three separate ones (47.5 us vs ~18.9 us per mix): one WG per Xe-core forces each
+phase into a single wave, and the two grid barriers cost more than the launches
+saved. Net effect on the step is **+23 %** (16.49 -> 20.31 ms/step); the apparent
+tok/s gain in a single run came only from a different MTP acceptance pattern
+(52.0 % -> 61.8 %), which is the accept trap from gotchas 8.12, not a kernel win.
+Parity also fails on the q8_0 verify path (`TOKENS` md5 differs at M>1), while
+f16/M=1 is identical. Rejected; the flag stays off.
