@@ -6524,6 +6524,165 @@ struct GqaSparseAttn256Gqa8Kernel {
     }
 };
 
+// GQA-8 Shared-KV Q8_0 Sparse Attention for HD=256 prefill (M >= 16, grf_size<128>, 0 B spill).
+// One WG per (m, kvh): the 8 SGs own the 8 Q-heads of the GQA group and cooperatively stage BK
+// selected K and V rows into fp32 SLM ONCE - the same 8x cut in K/V DRAM traffic that
+// GqaSparseAttn256Gqa8Kernel gives f16 KV, which the q8_0 path never had (it fell back to the
+// 16-way split-K kernel, re-reading every K/V byte once per head). Staging to fp32 keeps the
+// per-element math bit-identical to the split-K kernel: dot += q * (sc * int8) both times.
+// The hot loop reads K/V as float4 (one 256 B coalesced SLM transaction per instruction) and
+// writes/accumulates V per dim, so only the QK dot reassociates its 256-term sum.
+template <int BK_>
+struct GqaSparseAttn256Gqa8Q8Kernel {
+    static constexpr int BK = BK_;
+    static constexpr int SG = 16;
+    static constexpr int NSG = 8;
+    static constexpr int HD = 256;
+    static constexpr int V4 = HD / (SG * 4);   // 4 float4 per lane: this lane owns d in [lane*16, lane*16+16)
+
+    const float* Q;
+    const int8_t* k_q8;
+    const sycl::half* k_sc;
+    const int8_t* v_q8;
+    const sycl::half* v_sc;
+    const int32_t* top_blocks;
+    float* out;
+    int M, pos0, kpool, n_top_pool, n_heads, n_kv_heads;
+    float scale;
+    sycl::local_accessor<float, 1> k_slm; // BK * HD fp32
+    sycl::local_accessor<float, 1> v_slm; // BK * HD fp32
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        using c4 = sycl::vec<int8_t, 4>;
+        using f4 = sycl::vec<float, 4>;
+
+        auto sg = it.get_sub_group();
+        const int wg_id = static_cast<int>(it.get_group(0));
+        const int sg_id = static_cast<int>(sg.get_group_linear_id()); // 0..7 -> Q-head inside the GQA group
+        const int lane  = static_cast<int>(sg.get_local_linear_id());
+        const int tid   = sg_id * SG + lane; // 0..127
+
+        const int m   = wg_id / n_kv_heads;
+        const int kvh = wg_id % n_kv_heads;
+        const int qh  = kvh * NSG + sg_id;
+        const int kv_dim  = n_kv_heads * HD;
+        const int kv_blks = kv_dim / 32;
+        const int hd_blks = HD / 32;
+
+        const int p = pos0 + m;
+        const int seq_len = p + 1;
+        const int nv = seq_len / kpool;
+        const int n_tail = seq_len % kpool;
+        const bool use_sparse = (nv > n_top_pool);
+        const int n_top_toks = n_top_pool * kpool;
+        const int n_attend = use_sparse ? (n_top_toks + n_tail) : seq_len;
+        const int32_t* tb = top_blocks + static_cast<size_t>(m) * n_top_pool;
+
+        // This SG owns Q-head qh over the 16 dims [lane*16, lane*16+16): the K/V row is then read as
+        // 4 float4 per lane (one coalesced 256 B SLM transaction per instruction) instead of 16 strided
+        // scalar loads, and V/acc keep the exact per-dim arithmetic of the split-K kernel.
+        const int d0 = lane * (4 * V4);
+        const float* qptr = Q + (static_cast<size_t>(m) * n_heads + qh) * HD + d0;
+        f4 q4[V4];
+        f4 a4[V4];
+        #pragma unroll
+        for (int i = 0; i < V4; ++i) {
+            q4[i] = *reinterpret_cast<const f4*>(qptr + i * 4);
+            a4[i] = f4(0.0f);
+        }
+
+        float max_s = -1e38f;
+        float sum_e = 0.0f;
+
+        for (int base = 0; base < n_attend; base += BK) {
+            const int cnt = (base + BK <= n_attend) ? BK : (n_attend - base);
+            // Cooperative load of cnt K and V rows: int8 -> fp32 SLM with the per-32-block scale folded
+            // in (the exact product the split-K kernel forms per element, so downstream math is unchanged).
+            // One thread per (row, 32-element block): the q8_0 scale is constant inside a block, so it is
+            // loaded and applied once per 32 values, and the row/token index is resolved once per row -
+            // the runtime 64/32 divisions never enter the element loop.
+            {
+                const int j_row   = tid >> 3;             // ROWS_PER_THREAD=16 tile rows, 8 threads each
+                const int d_block = (tid & 7) * 32;       // 8 blocks of 32 dims per row
+                if (j_row < cnt) {
+                    const int idx = base + j_row;
+                    int t;
+                    if (!use_sparse) {
+                        t = idx;
+                    } else if (idx < n_top_toks) {
+                        t = tb[idx / kpool] * kpool + (idx % kpool);
+                    } else {
+                        t = nv * kpool + (idx - n_top_toks);
+                    }
+                    const size_t row_off = static_cast<size_t>(t) * kv_dim + static_cast<size_t>(kvh) * HD + d_block;
+                    const size_t sc_off  = static_cast<size_t>(t) * kv_blks + static_cast<size_t>(kvh) * hd_blks
+                                         + (d_block >> 5);
+                    const float ks = static_cast<float>(k_sc[sc_off]);
+                    const float vs = static_cast<float>(v_sc[sc_off]);
+                    const int8_t* kb = k_q8 + row_off;
+                    const int8_t* vb = v_q8 + row_off;
+                    float* kout = &k_slm[j_row * HD + d_block];
+                    float* vout = &v_slm[j_row * HD + d_block];
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const c4 kx = *reinterpret_cast<const c4*>(kb + i * 4);
+                        const c4 vx = *reinterpret_cast<const c4*>(vb + i * 4);
+                        *reinterpret_cast<f4*>(kout + i * 4) =
+                            f4(ks * static_cast<float>(kx[0]), ks * static_cast<float>(kx[1]),
+                               ks * static_cast<float>(kx[2]), ks * static_cast<float>(kx[3]));
+                        *reinterpret_cast<f4*>(vout + i * 4) =
+                            f4(vs * static_cast<float>(vx[0]), vs * static_cast<float>(vx[1]),
+                               vs * static_cast<float>(vx[2]), vs * static_cast<float>(vx[3]));
+                    }
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+
+            for (int j = 0; j < cnt; ++j) {
+                const float* kp = &k_slm[j * HD + d0];
+                f4 k0 = *reinterpret_cast<const f4*>(kp);
+                f4 k1 = *reinterpret_cast<const f4*>(kp + 4);
+                f4 k2 = *reinterpret_cast<const f4*>(kp + 8);
+                f4 k3 = *reinterpret_cast<const f4*>(kp + 12);
+                f4 p01 = q4[0] * k0 + q4[1] * k1;
+                f4 p23 = q4[2] * k2 + q4[3] * k3;
+                f4 ps  = p01 + p23;
+                const float dot = (ps[0] + ps[1]) + (ps[2] + ps[3]);
+                const float score = sycl::reduce_over_group(sg, dot, sycl::plus<float>()) * scale;
+                // exp2(x*log2e) instead of expf: one MUFU.EX2 per call instead of IGC's two-MUFU
+                // range-reduced expf (~12 instructions). alpha is exactly 1 when the running max holds
+                // and exactly 0 on the first key, so the old "sum_e > 0" guard is not needed.
+                const float new_max = (score > max_s) ? score : max_s;
+                const float alpha = sycl::exp2((max_s - new_max) * 1.4426950408889634f);
+                const float beta  = sycl::exp2((score - new_max) * 1.4426950408889634f);
+                sum_e = sum_e * alpha + beta;
+                max_s = new_max;
+
+                const float* vp = &v_slm[j * HD + d0];
+                #pragma unroll
+                for (int i = 0; i < V4; ++i) {
+                    a4[i] = a4[i] * alpha + beta * (*reinterpret_cast<const f4*>(vp + i * 4));
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+        }
+
+        const float inv = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+        float* optr = out + (static_cast<size_t>(m) * n_heads + qh) * HD + d0;
+        #pragma unroll
+        for (int i = 0; i < V4; ++i) {
+            *reinterpret_cast<f4*>(optr + i * 4) = a4[i] * inv;
+        }
+    }
+};
+
 // Direct Sparse QSA GQA Attention (HD=256 compile-time unrolled, 0 B spill / 0 B private!)
 // Attends ONLY over the <= n_top_pool*kpool + n_tail selected positions (no O(n_kv) dense mask!).
 // Wave-8I TREE = true (DDTree verify, M <= 8 -> generic kernel only): row m sits at logical position pos0 + depth(m);
@@ -6543,6 +6702,27 @@ inline void launch_qsa_sparse_attn_256(
 ) {
     if constexpr (TREE) {
         if (M != tree.n || M < 2 || M > kDdTreeRows) throw std::invalid_argument("launch_qsa_sparse_attn_256: tree rows");
+    }
+    if constexpr (Q8_KV && !TREE) {
+        // q8_0 KV used to fall through to the 16-way split-K kernel below, which re-reads every
+        // K/V byte once per Q-head: for GQA-8 that is 8x the DRAM traffic of the shared-KV tile.
+        // Default on: +5.9 % prefill at 14 256 tok (qsa_attn 267.3 -> 164.3 ms/step), TOKENS md5
+        // identical on q8_0 and f16. B70_QSA_TILED=0 restores the split-K path.
+        static const bool tiled_q8 = env_flag("B70_QSA_TILED", true);
+        if (tiled_q8 && M >= 16 && n_kv_heads > 0 && n_heads == n_kv_heads * 8) {
+            using KType = GqaSparseAttn256Gqa8Q8Kernel<16>;
+            const size_t total_wg = static_cast<size_t>(M) * static_cast<size_t>(n_kv_heads);
+            prof_emit(q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<float, 1> k_slm(KType::BK * KType::HD, h);
+                sycl::local_accessor<float, 1> v_slm(KType::BK * KType::HD, h);
+                h.parallel_for(
+                    sycl::nd_range<1>(total_wg * KType::NSG * KType::SG, KType::NSG * KType::SG),
+                    KType{Q, k_q8, k_sc, v_q8, v_sc, top_blocks, out, M, pos0, kpool, n_top_pool,
+                          n_heads, n_kv_heads, scale, k_slm, v_slm}
+                );
+            }));
+            return;
+        }
     }
     if constexpr (!Q8_KV && !TREE) {
         if (M >= 16 && n_kv_heads > 0 && (n_heads == n_kv_heads * 8)) {
