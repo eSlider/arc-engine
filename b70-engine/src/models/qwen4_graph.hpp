@@ -20,6 +20,8 @@
 #include "../../../shared/safetensors.hpp"
 #include "../../../shared/tp_allreduce.hpp"
 #include "../../../shared/xe2_gemv.hpp"
+#include "../../../shared/xe2_kquant_moe_dpas_m8.hpp"
+#include "../../../shared/xe2_iq3_moe_dpas_m8.hpp"
 #include "../../../shared/xe2_ops.hpp"
 #include "../../../shared/checkpoint.hpp"
 
@@ -134,6 +136,8 @@ public:
         // MoE FFN (256x8 routed + sigmoid-gated shared expert)
         DevWeight w_router;
         bool fused_moe_gu = false;
+        bool iq3_gu_xmx_repacked = false;  // gate/up and down converted together (Wave-15K)
+        bool iq3_dn_xmx_repacked = false;
         DevWeight w_gate_exps;
         DevWeight w_up_exps;
         DevWeight w_down_exps;
@@ -152,6 +156,37 @@ public:
         float* mtp_enorm = nullptr;       // [E]
         float* mtp_hnorm = nullptr;       // [hc*E]
         HCWeights mtp_hc_head;
+    };
+
+    // Wave-15J/15K: one in-order compute queue reuses this allocation for every layer and
+    // eight-row slice. On IQ3 ranks the lookup grids overlay the PackX buffer, and the PackX
+    // activations overlay the down-slot buffer (PackX runs before GU; DN writes the slots after).
+    struct KquantMoeStorage {
+        static constexpr int rows = 8, slots = rows * 8, emb = 2048, max_ff = 512;
+        union {
+            alignas(16) float slot_out[slots * emb];
+            sycl::half iq3_px[rows * emb];
+        };
+        struct Iq3Grids {
+            uint32_t s[iq3_moe_dpas::iq3s_hf.size()];
+            uint32_t xxs[iq3_moe_dpas::iq3xxs_hf.size()];
+        };
+        union {
+            sycl::half px[rows * emb];
+            Iq3Grids grids;
+        };
+        static_assert(sizeof(Iq3Grids) <= sizeof(px));
+        float sx[rows * (emb / 32)];
+        sycl::half act[slots * max_ff];
+        int32_t experts[slots], counts[slots], tokens[slots * rows], slot_ids[slots * rows], unique;
+
+        static iq3_moe_dpas::MoeIq3ScratchM8 view(KquantMoeStorage* s) {
+            kquant_moe_dpas::MoeDpasScratchM8 ws{
+                .d_n_unique = &s->unique, .d_u_exp = s->experts, .d_u_cnt = s->counts,
+                .d_u_tok = s->tokens, .d_u_slot = s->slot_ids, .d_px = s->iq3_px,
+                .d_sx_t = s->sx, .d_act_hf = s->act, .d_down_slot = s->slot_out};
+            return {ws, s->grids.s, s->grids.xxs};
+        }
     };
 
     struct RankState {
@@ -230,6 +265,7 @@ public:
         int32_t* d_exp_ids = nullptr;
         float* d_exp_wts = nullptr;
         float* d_moe_act = nullptr;
+        KquantMoeStorage* kquant_moe_storage = nullptr;  // Wave-15K IQ3_S DPAS scratch (non-lossless)
 
         // LM head & MTP scratch
         float* d_logits = nullptr;        // [MAX_LOGIT_BATCH, v_count]
@@ -561,6 +597,9 @@ public:
     // (initialized at construction; an explicit `O speed_topk 0` / `O speed_delta_milli 0` zeroes them).
     // quality_mode is the label: any active pruning / relaxed acceptance makes it Speed.
     QualityMode quality_mode = QualityMode::Lossless;
+    // Wave-15K: IQ3_S/IQ3_XXS MoE ESIMD DPAS. Opt-in (default off); only Qwen4 balanced/speed.
+    const bool iq3_moe_enabled = env_flag("B70_IQ3_MOE_DPAS", false);
+    bool moe_layout_valid = true;
     // Wave-8G TP decode wire request (auto: f32 in lossless, bf16 in balanced / speed); see use_bf16_wire().
     DecodeWire decode_wire_req = DecodeWire::Auto;
     bool in_prefill_chunk = false;   // Wave-8G: short/tail prefill chunks (M <= 8) stay FP32
@@ -3725,6 +3764,110 @@ public:
     bool supports_mtp() const override { return mtp_draft > 0 || spec_max > 0; }
     int mtp_draft_count() const override { return (spec_max > 0) ? spec_max : mtp_draft; }
     void set_spec_stats(bool on) override { df2_stats = df2_stats || on; }
+
+private:
+    // Wave-15K layout is qualified only for the Qwen4 IQ3_S/IQ3_XXS shapes: E = 2048,
+    // FF_local in {256, 512}, at most 512 experts per rank, top_k <= 8.
+    bool iq3_moe_eligible(int r, const LayerShard& lw) const {
+        if (!iq3_moe_enabled) return false;
+        const auto& gate = lw.w_gate_exps;
+        const auto& down = lw.w_down_exps;
+        const int ff = lw.moe_ff_loc, e = cfg.n_embd;
+        const int lo = lw.moe_e_lo, hi = lw.moe_e_hi;
+        if (!lw.is_moe || e != KquantMoeStorage::emb ||
+            (ff != 256 && ff != KquantMoeStorage::max_ff) ||
+            lo < 0 || hi <= lo || hi > cfg.expert_count) return false;
+        const auto& q = devs[r].q;
+        const auto& rk = ranks[r];
+        if (!iq3_moe_dpas::can_launch_iq3_moe_dpas_m8(
+                q, gate.type, down.type, 1, cfg.expert_used_count, e, ff, e,
+                lo, hi, gate.ptr, down.ptr, rk.d_cur, rk.d_partial)) return false;
+
+        auto has_layout = [ne = hi - lo](const DevWeight& w, uint32_t type, int n, int k) {
+            const size_t row = ggml_row_bytes(type, k);
+            return w.ptr && (reinterpret_cast<uintptr_t>(w.ptr) & 15u) == 0 && w.type == type &&
+                   w.K == k && w.N == n && w.n_experts == ne && w.row_bytes == row &&
+                   w.expert_bytes == size_t(n) * row && w.nbytes == size_t(ne) * w.expert_bytes;
+        };
+        return has_layout(gate, gate.type, lw.fused_moe_gu ? 2 * ff : ff, e) &&
+               (lw.fused_moe_gu || has_layout(lw.w_up_exps, gate.type, ff, e)) &&
+               has_layout(down, down.type, e, ff);
+    }
+
+    void release_kquant_moe_storage(int r) {
+        auto*& storage = ranks[r].kquant_moe_storage;
+        if (!storage) return;
+        auto& d = devs[r];
+        const auto allocation = std::find(d.allocs.begin(), d.allocs.end(), storage);
+        sycl::free(storage, d.ctx);
+        if (allocation != d.allocs.end()) d.allocs.erase(allocation);
+        d.total_vram_bytes -= sizeof(KquantMoeStorage);
+        storage = nullptr;
+    }
+
+    // Mode changes are serialized between requests. Complete all allocations before
+    // changing any bytes so reserve/OOM failures leave the old mode usable.
+    void set_moe_quality_layout(QualityMode next) {
+        if (!moe_layout_valid) throw std::runtime_error("Interrupted MoE weight conversion; reload Qwen4");
+        const bool pack = next != QualityMode::Lossless;
+        if (!iq3_moe_enabled || cfg.is_xebit4_hf || !has_moe ||
+            pack == (quality_mode != QualityMode::Lossless)) return;
+        std::vector<std::vector<LayerShard*>> changed(tp);
+        bool any = false;
+        for (int r = 0; r < tp; ++r) {
+            for (auto& lw : ranks[r].layers) {
+                if (pack ? iq3_moe_eligible(r, lw) : (lw.iq3_gu_xmx_repacked || lw.iq3_dn_xmx_repacked)) {
+                    changed[r].push_back(&lw);
+                    any = true;
+                }
+            }
+        }
+        if (!any) return;
+        if (pack) {
+            try {
+                for (int r = 0; r < tp; ++r) {
+                    if (changed[r].empty()) continue;
+                    auto& d = devs[r];
+                    d.allocs.reserve(d.allocs.size() + 1);
+                    auto* storage = ranks[r].kquant_moe_storage = d.alloc_dev<KquantMoeStorage>(1);
+                    d.q.memcpy(storage->grids.s, iq3_moe_dpas::iq3s_hf.data(), sizeof(storage->grids.s));
+                    d.q.memcpy(storage->grids.xxs, iq3_moe_dpas::iq3xxs_hf.data(), sizeof(storage->grids.xxs));
+                    d.q.wait_and_throw();
+                }
+            } catch (...) {
+                for (int r = 0; r < tp; ++r) {
+                    try { devs[r].q.wait(); } catch (...) {}
+                    release_kquant_moe_storage(r);
+                }
+                throw;
+            }
+        }
+        // A device failure in an in-place write can leave even one tensor in an
+        // unknown layout. Never resume inference on those bytes after reset.
+        moe_layout_valid = false;
+        allreduce.run_parallel([&](int r) {
+            auto convert = [&](DevWeight& w) {
+                auto& q = devs[r].q;
+                const bool ok = pack
+                    ? iq3_moe_dpas::repack_iq3_to_xmx_gpu_inplace(q, w.type, w.ptr, w.n_experts, w.N, w.K)
+                    : iq3_moe_dpas::unrepack_iq3_from_xmx_gpu_inplace(q, w.type, w.ptr, w.n_experts, w.N, w.K);
+                if (!ok) throw std::runtime_error("Qwen4 MoE IQ3 weight conversion failed");
+            };
+            for (LayerShard* lw : changed[r]) {
+                convert(lw->w_gate_exps);
+                if (!lw->fused_moe_gu) convert(lw->w_up_exps);
+                convert(lw->w_down_exps);
+                lw->iq3_gu_xmx_repacked = pack;
+                lw->iq3_dn_xmx_repacked = pack;
+            }
+        });
+        if (!pack) {
+            for (int r = 0; r < tp; ++r) release_kquant_moe_storage(r);
+        }
+        moe_layout_valid = true;
+    }
+
+public:
     bool set_runtime_option(const std::string& key, int val) override {
         if (key == "df2_adaptive") {
             df2_adaptive = (val != 0);
@@ -3790,7 +3933,10 @@ public:
             } else {
                 speed_topk_cfg = val;  // 0 = every expert
                 speed_topk_explicit = true;
-                if (val > 0 && val < cfg.expert_used_count) quality_mode = QualityMode::Speed;
+                if (val > 0 && val < cfg.expert_used_count) {
+                    set_moe_quality_layout(QualityMode::Speed);
+                    quality_mode = QualityMode::Speed;
+                }
             }
             speed_topk = speed_topk_for(quality_mode);
             speed_topk_pending = false;
@@ -3801,7 +3947,10 @@ public:
             if (val < 0 || val > kSpeedDeltaMilliMax) return false;
             speed_delta = static_cast<float>(val) / 1000.0f;
             speed_delta_cfg = speed_delta;
-            if (val > 0) quality_mode = QualityMode::Speed;
+            if (val > 0) {
+                set_moe_quality_layout(QualityMode::Speed);
+                quality_mode = QualityMode::Speed;
+            }
             return true;
         }
         return false;
@@ -3824,6 +3973,7 @@ public:
         }
         if (delta_cfg >= 0.0f) speed_delta_cfg = delta_cfg;  // NaN fails the test and keeps the old value
         const QualityMode qm = static_cast<QualityMode>(mode);
+        set_moe_quality_layout(qm);
         speed_topk = speed_topk_for(qm);
         speed_topk_pending = false;
         speed_delta = (qm == QualityMode::Speed) ? speed_delta_cfg : 0.0f;
@@ -4991,6 +5141,7 @@ private:
         float* p_out = partial_override ? partial_override : rk.d_partial;
         ProfAccum* pr = prof_for_rank(r);
         if (lw.is_moe) {
+            if (!moe_layout_valid) throw std::runtime_error("Interrupted MoE weight conversion; reload Qwen4");
             const int e_lo   = lw.moe_e_lo;
             const int e_hi   = lw.moe_e_hi;
             const int l_ff   = lw.moe_ff_loc;
@@ -5101,7 +5252,31 @@ private:
             const double gu_exp_bytes = static_cast<double>(lw.w_gate_exps.expert_bytes) +
                                         (lw.fused_moe_gu ? 0.0 : static_cast<double>(lw.w_up_exps.expert_bytes));
             const double dn_exp_bytes = static_cast<double>(lw.w_down_exps.expert_bytes);
-            if (Md == 1 || (Md <= 7 && lw.w_gate_exps.type == GGML_XEBIT4)) {
+            if (lw.iq3_gu_xmx_repacked || lw.iq3_dn_xmx_repacked) {
+                // A repacked tensor must use the IQ3 reader for every M (8-row slices). Quality
+                // layout is armed only outside lossless, and both flags always move together here.
+                if (quality_mode == QualityMode::Lossless || !iq3_moe_enabled || !rk.kquant_moe_storage ||
+                    (lw.iq3_gu_xmx_repacked != lw.iq3_dn_xmx_repacked))
+                    throw std::logic_error("Qwen4 MoE layout does not match the active mode");
+                const auto ws = KquantMoeStorage::view(rk.kquant_moe_storage);
+                const uint8_t* up = lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr;
+                for (int m0 = 0; m0 < M; m0 += KquantMoeStorage::rows) {
+                    const int rows = std::min(KquantMoeStorage::rows, M - m0);
+                    const size_t row = size_t(m0) * cfg.n_embd, pair = size_t(m0) * eff_top_k;
+                    const auto ev = iq3_moe_dpas::launch_iq3_moe_ffn_dpas_m8(
+                        q, lw.w_gate_exps.type, lw.w_down_exps.type, lw.w_gate_exps.ptr, up,
+                        lw.w_down_exps.ptr, rk.d_cur + row, rk.d_exp_ids + pair, rk.d_exp_wts + pair,
+                        p_out + row, ws, rows, eff_top_k, cfg.n_embd, l_ff, cfg.n_embd,
+                        false, e_lo, e_hi);
+                    if (pr) {
+                        const double experts = std::min<double>(l_exp, double(rows * eff_top_k) / l_ep_w);
+                        pr->add_event(l_gu, ev.pack, 0);
+                        pr->add_event(l_gu, ev.gate_up, experts * gu_exp_bytes);
+                        pr->add_event(l_dn, ev.down, experts * dn_exp_bytes);
+                        pr->add_event(l_dn, ev.reduce, 0);
+                    }
+                }
+            } else if (Md == 1 || (Md <= 7 && lw.w_gate_exps.type == GGML_XEBIT4)) {
                 bool moe_act_rot = false;
                 bool moe_w8g_grouped = false;  // Wave-8G grouped M = 6..8 gate-up ran; down must use the grouped path
                 if (lw.w_gate_exps.type == GGML_XEBIT4 && lw.w_down_exps.type == GGML_XEBIT4 && lw.fused_moe_gu) {
