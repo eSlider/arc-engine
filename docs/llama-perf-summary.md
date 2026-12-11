@@ -35,6 +35,20 @@ is slightly worse on both (65.6 t/s on copies), and `--spec-draft-n-max` 2 or 4
 generates the same drafts. Net for the agent mix it is still worth it: +130 % on
 rewrites versus −11 % on edit payloads, and exactly neutral on prose.
 
+**The penalty grows with depth.** The same edit-style task at a 22k-token
+context (one slot, KV `q8_0`, `-ub 2048`, identical elsewhere):
+
+| spec | prefill | decode | drafts |
+|---|---|---|---|
+| `ngram-simple` n=8 | 324 t/s | **15.7 t/s** | 14/96 accepted (15 %) |
+| off | 323 t/s | **23.9 t/s** | — |
+
+−34 % instead of −11 %, because a rejected draft still pays a 9-token
+verification pass whose attention cost scales with depth. Long, edit-heavy
+sessions (agent tool calls with unique payloads) should therefore run with
+`--spec-type none`; keep n-gram drafting for copy/rewrite work at short
+context. The decision is a session-level trade, not a global one.
+
 ### Client side (opencode2, 2026-12-09)
 
 | run | wall | prompt tokens |
