@@ -169,6 +169,25 @@ tok/s at batch 16/32.
 `launch_moe_weighted_reduce` 181 instructions, all streaming, no barriers. If
 they cost time it is launch overhead (`docs/launch-overhead.md`), not ISA.
 
+### F6 — the q8_0 sparse-prefill attention was the split-K fallback (fixed)
+
+`launch_qsa_sparse_attn_256` gated its fast shared-KV path on `!Q8_KV`, and prod
+runs `--kv q8_0`, so every sparse-prefill token took the 16-way split-K
+fallback: one workgroup per (m, q-head), each of the 8 GQA heads re-reading the
+same K/V (8x duplication) plus per-element scale loads — 145 instructions per
+key per subgroup, 51 global loads, 402 `send.slm`; 898 instructions in the
+kernel. (The `launch_qsa_attn_wide` row in the census is the wide-batch decode
+twin of the same body, not the live prefill kernel.)
+
+Fixed by `GqaSparseAttn256Gqa8Q8Kernel<BK=16>`: one WG per (m, kv-head), the 16
+selected keys dequantized to fp32 SLM once, hot loop reading `float4` —
+25 instructions per key, 0 global loads, 26 SLM messages, 252 instructions.
+`qsa_attn` 267 -> 164 ms/step; prefill **+3.4 % / +5.6 % / +6.0 %** at 3 961 /
+9 493 / 14 256 tokens, `TOKENS` md5 identical on q8_0 and f16, decode unchanged.
+Default on (`B70_QSA_TILED=0` reverts). The remaining 164 ms is the sequential
+online-softmax chain (group-reduce + EX2 per key), i.e. an algorithm change, not
+a defect.
+
 ## Where not to spend time
 
 - Adding prefetch: none exists in the binary and the measurement says neutral.
