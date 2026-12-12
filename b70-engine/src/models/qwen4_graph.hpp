@@ -22,6 +22,7 @@
 #include "../../../shared/xe2_gemv.hpp"
 #include "../../../shared/xe2_kquant_moe_dpas_m8.hpp"
 #include "../../../shared/xe2_iq3_moe_dpas_m8.hpp"
+#include "../../../shared/xe2_q8p_dpas_m8.hpp"
 #include "../../../shared/xe2_ops.hpp"
 #include "../../../shared/checkpoint.hpp"
 
@@ -599,6 +600,8 @@ public:
     QualityMode quality_mode = QualityMode::Lossless;
     // Wave-15K: IQ3_S/IQ3_XXS MoE ESIMD DPAS. Opt-in (default off); only Qwen4 balanced/speed.
     const bool iq3_moe_enabled = env_flag("B70_IQ3_MOE_DPAS", false);
+    // Wave-15R: zero-repack Q8_0_P ESIMD DPAS for the M = 5..8 verify band.
+    const bool q8p_m8_enabled = env_flag("B70_Q8P_DPAS_M8", false);
     bool moe_layout_valid = true;
     // Wave-8G TP decode wire request (auto: f32 in lossless, bf16 in balanced / speed); see use_bf16_wire().
     DecodeWire decode_wire_req = DecodeWire::Auto;
@@ -4178,6 +4181,21 @@ private:
                (weight_type == GGML_Q8_0_P || weight_type == GGML_Q8_0 || weight_type == GGML_Q5_K);
     }
 
+    bool use_q8p_m8(int M, bool wide) const {
+        return q8p_m8_enabled && quality_mode != QualityMode::Lossless && !cfg.is_xebit4_hf &&
+               !wide && M >= 5 && M <= 8;
+    }
+
+    // Carbon consumes FP32 activations directly. The fallback owns its usual
+    // normalized-input scratch and decides whether it can reuse a prior pack.
+    void launch_q8p_or_normed(sycl::queue& q, uint32_t wtype, const uint8_t* W, const float* x, float* y,
+                              int n, int k, int M, bool wide, bool reuse,
+                              const float* bias = nullptr, bool add = false) const {
+        if (wtype == GGML_Q8_0_P && use_q8p_m8(M, wide) &&
+            q8p_dpas::launch_q8p_dpas_m8(q, wtype, W, x, y, n, k, M, bias, add)) return;
+        launch_gemm_normed_xmx(q, wtype, W, x, y, n, k, M, reuse, bias, add, !wide);
+    }
+
     CurPack run_hc_mix_rank(int r, const float* x_hc, const HCWeights& hw, int M, bool want_inject,
                          const char* prof_override = nullptr, bool skip_norm = false,
                          bool reuse_xn_p = false, bool emit_cur_fp16 = false,
@@ -4474,12 +4492,22 @@ private:
              (lw.wq.type == GGML_Q8_0   && (cfg.n_embd % 32 == 0)) ||
              (lw.wq.type == GGML_BF16   && (cfg.n_embd % 32 == 0)) ||
              (lw.wq.type == GGML_Q5_K   && (cfg.n_embd % 256 == 0)));
+        // At M=8 the original path can fuse Q/K/V. Only split that launch
+        // when all three physical shards and destinations pass Carbon's checks.
+        auto q8p_surface = [&](const DevWeight& w, float* out, int n) {
+            return w.N == n && q8p_dpas::can_launch_q8p_dpas_m8(
+                q, w.type, w.ptr, rk.d_cur, out, n, cfg.n_embd, M);
+        };
+        const bool split_q8p = can_fuse_qkv_xmx && lw.wq.type == GGML_Q8_0_P && use_q8p_m8(M, wide) &&
+            q8p_surface(lw.wq, rk.d_qfull, 2 * q_dim_loc) &&
+            q8p_surface(lw.wk, rk.d_k, kv_dim_loc) &&
+            q8p_surface(lw.wv, rk.d_v, kv_dim_loc);
         if (can_fuse_qkv_bf16_esimd) {
             ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes + lw.wk.nbytes + lw.wv.nbytes));
             launch_qkv_bf16_esimd(q, lw.wq.ptr, lw.wk.ptr, lw.wv.ptr,
                                   rk.d_cur, rk.d_qfull, rk.d_k, rk.d_v,
                                   2 * q_dim_loc, kv_dim_loc, cfg.n_embd, M);
-        } else if (can_fuse_qkv_xmx) {
+        } else if (can_fuse_qkv_xmx && !split_q8p) {
             ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes + lw.wk.nbytes + lw.wv.nbytes));
             launch_qkv_xmx_shared(q, lw.wq.type, lw.wq.ptr, lw.wk.ptr, lw.wv.ptr,
                                   rk.d_cur, rk.d_qfull, rk.d_k, rk.d_v,
@@ -4509,15 +4537,17 @@ private:
         } else {
             if (!kv_only) {
                 ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes));
-                launch_gemm_normed_xmx(q, lw.wq.type, lw.wq.ptr, rk.d_cur, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M, q_reuse, nullptr, false, !wide);
+                launch_q8p_or_normed(q, lw.wq.type, lw.wq.ptr, rk.d_cur, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M, wide, q_reuse);
             }
             {
                 ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wk.nbytes));
-                launch_gemm_normed_xmx(q, lw.wk.type, lw.wk.ptr, rk.d_cur, rk.d_k, kv_dim_loc, cfg.n_embd, M, (lw.wq.type == lw.wk.type) && (!kv_only || q_reuse), nullptr, false, !wide);
+                launch_q8p_or_normed(q, lw.wk.type, lw.wk.ptr, rk.d_cur, rk.d_k, kv_dim_loc, cfg.n_embd, M, wide,
+                                     (lw.wq.type == lw.wk.type) && (!kv_only || q_reuse));
             }
             {
                 ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wv.nbytes));
-                launch_gemm_normed_xmx(q, lw.wv.type, lw.wv.ptr, rk.d_cur, rk.d_v, kv_dim_loc, cfg.n_embd, M, lw.wk.type == lw.wv.type, nullptr, false, !wide);
+                launch_q8p_or_normed(q, lw.wv.type, lw.wv.ptr, rk.d_cur, rk.d_v, kv_dim_loc, cfg.n_embd, M, wide,
+                                     lw.wk.type == lw.wv.type);
             }
         }
 
@@ -4738,7 +4768,7 @@ private:
             {
                 ScopedProfSink _(pr, l_out, static_cast<double>(lw.wo.nbytes));
                 float* p_out = partial_override ? partial_override : rk.d_partial;
-                launch_gemm_normed_xmx(q, lw.wo.type, lw.wo.ptr, rk.d_attn, p_out, cfg.n_embd, q_dim_loc, M, false, nullptr, false, !wide);
+                launch_q8p_or_normed(q, lw.wo.type, lw.wo.ptr, rk.d_attn, p_out, cfg.n_embd, q_dim_loc, M, wide, false);
             }
         }
     }
