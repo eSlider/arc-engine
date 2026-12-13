@@ -19,6 +19,8 @@ services:
       - "${VIDEO_GID:-44}"
     volumes:
       - ${ARC_MODELS_DIR:-/opt/arc-llama/models}:/models:ro
+    # 256K context costs ~6% prefill versus 128K at -ub 2048 (381 vs 404 t/s at
+    # 23k depth); 288K needs -ub 512 and loses ~19%, so 256K is the balance.
     command:
       - -m
       - ${ARC_MODEL:-/models/qwen4-gsq/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf}
@@ -29,17 +31,17 @@ services:
       - -ngl
       - "99"
       - -c
-      - "131072"
+      - "${ARC_CTX:-262144}"
       - --cache-type-k
-      - q8_0
+      - ${ARC_KV:-q8_0}
       - --cache-type-v
-      - q8_0
+      - ${ARC_KV:-q8_0}
       - -fa
       - "on"
       - -b
       - "2048"
       - -ub
-      - "2048"
+      - "${ARC_UB:-1024}"
       - --parallel
       - "1"
       - --poll
@@ -52,9 +54,9 @@ services:
       - --checkpoint-min-step
       - "2048"
       - --spec-type
-      - ngram-simple
+      - ${ARC_SPEC:-ngram-simple}
       - --spec-draft-n-max
-      - "8"
+      - ${ARC_SPEC_N:-8}
       - --alias
       - qwen4-35b-a3b
       - --host

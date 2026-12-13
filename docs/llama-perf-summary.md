@@ -1,7 +1,7 @@
 # Perf summary: Qwen4-35B-A3B IQ2_S on the Arc A770M
 
 Final configuration: llama.cpp Vulkan (`build-iqmmq-coop` = IQ-MMQ patch +
-coopmat on Alchemist), 128K context, one slot,
+coopmat on Alchemist), 256K context (`-ub 1024`), one slot,
 KV `q8_0`, `-ub/-b 2048`, `-fa on`, `--spec-type ngram-simple --spec-draft-n-max 8`.
 Every number below was taken with the serve stack stopped (see the operating
 rule in `llama-sycl-dg2.md`).
@@ -129,6 +129,21 @@ kernel/layout ideas (+1.7% and +1.4%) would be inside the same noise.
 | #30641 q8/q4 KV on the Xe FA kernel | not applicable: the PR only enables quantized KV for `INTEL_XE2` decode, the A770M is Xe1 |
 | #33076 clamp matmul tile to medium | not applicable (Intel Xe2 under ANV) |
 | grid layout fixes (broadcast / split u32 arrays / packed u16) | 49.95 / 39.07 / 38.94 vs 38.40 baseline; no-gather bound is 65.05. Padding, splitting and 2-bit packing all land within 2%, because the cost is the divergent LDS transaction itself plus the per-value arithmetic, so none of it is adopted |
+
+## Context / speed profiles (measured 2026-12-13, warm server)
+
+| profile | ctx | `-ub` | prefill 3.2k | prefill 5k | decode | notes |
+|---|---|---|---|---|---|---|
+| previous default | 128K | 2048 | 640.9 | 628 | 25.7–29.1 | fastest prefill |
+| zero-cost +50% | 192K | 2048 | ≈same | ≈same | same | KV +0.7 GiB |
+| **current default** | **256K** | **1024** | **540.9** | **576** | 25.1–28.5 | KV 2.7 GiB; 55k prompt OK (202 t/s, 19.2 decode) |
+| more ctx, slower | 288K | 512 | — | 272 @23k | 23.1 | −19% prefill at depth |
+| max that loads | 320K | 256 | — | — | — | prefill penalty not worth it |
+
+Quality is unchanged at 256K: the same prompt against 128K and 256K returns the
+same Go file with a two-character greedy diff (md5 `33a8fd8177` vs `0cdb1066d3`,
+identical head and tail, `kv q8_0` in both). The cost is prefill only, ~8–15 %
+on agent-sized prompts.
 
 ## Context capacity (A770M, 16 GB, IQ2_S, KV q8_0, one slot)
 

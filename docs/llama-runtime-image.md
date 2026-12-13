@@ -31,9 +31,13 @@ scp docker/compose.gpu.yml host:/opt/arc-llama/docker-compose.yml
 cd /opt/arc-llama && docker compose up -d
 ```
 
-`docker/compose.gpu.yml` carries the exact measured flags: 128K, KV `q8_0`,
-`-fa on`, `-ub/-b 2048`, one slot, `--ple <ngram table>`, `ngram-simple`/8,
-`--poll 50`, plus the gateway on 18080 in front of llama-server on 18081.
+`docker/compose.gpu.yml` carries the exact measured flags: 256K context
+(`-ub/-b 1024`), KV `q8_0`, `-fa on`, one slot, `--ple <ngram table>`,
+`ngram-simple`/8, `--poll 50`, plus the gateway on 18080 in front of
+llama-server on 18081. Context, KV type, ub and spec are env-overridable
+(`ARC_CTX`, `ARC_KV`, `ARC_UB`, `ARC_SPEC`, `ARC_SPEC_N`); 192K at `-ub 2048`
+is the zero-prefill-cost alternative, 288–320K needs `-ub 512`/`256` and loses
+20–30% prefill (profile table in `llama-perf-summary.md`).
 Both bind loopback, `network_mode: host`, one `--device /dev/dri` and the
 `render`/`video` group ids.
 
