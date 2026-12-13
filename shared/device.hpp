@@ -1498,6 +1498,9 @@ struct DeviceContext {
         if (q_ti.shape.size() != 2 || u_ti.shape.size() != 2 || d_ti.shape.size() != 1) {
             throw std::runtime_error("upload_sf_xebit4_2d: rank mismatch for " + q_ti.name);
         }
+        if (q_ti.xebit_bits != 4) {
+            throw std::runtime_error("upload_sf_xebit4_2d: only 4-bit tiers are supported here: " + q_ti.name);
+        }
         const int K_full = static_cast<int>(q_ti.shape[0]) * 8;
         const int N_full = static_cast<int>(q_ti.shape[1]);
         if (n0 < 0 || n0 >= N_full || k0 < 0 || k0 >= K_full)
@@ -1587,6 +1590,7 @@ struct DeviceContext {
         int had_seed, int had_block, std::vector<uint8_t>& stage
     ) {
         if (q_ti.shape.size() != 2) throw std::runtime_error("Expected 2D XeBit4 shortlist: " + q_ti.name);
+        if (q_ti.xebit_bits != 4) throw std::runtime_error("Expected a 4-bit XeBit shortlist: " + q_ti.name);
         const int K_full = static_cast<int>(q_ti.shape[0]) * 8;
         const int N_full = static_cast<int>(q_ti.shape[1]);
         if (n_rows <= 0 || !row_ids) throw std::out_of_range("Invalid XeBit4 row list");
@@ -1661,6 +1665,8 @@ struct DeviceContext {
     ) {
         if (segs.empty() || !segs[0].q_ti || segs[0].q_ti->shape.size() != 2)
             throw std::runtime_error("upload_sf_xebit4_2d_concat_n: invalid segments");
+        if (segs[0].q_ti->xebit_bits != 4)
+            throw std::runtime_error("upload_sf_xebit4_2d_concat_n: only 4-bit tiers are supported here");
         const int K_full = static_cast<int>(segs[0].q_ti->shape[0]) * 8;
         int N_tot = 0;
         for (const auto& s : segs) {
@@ -1741,10 +1747,13 @@ struct DeviceContext {
         return w;
     }
 
-    // Upload 3D MoE XeBit4 (q_pack[E, K/8, N], u_pack[E, K/64, N], d_row[E, N]) with:
+    // Upload 3D MoE XeBit (q_pack[E, q_rows, N], u_pack[E, K/64, N], d_row[E, N]) with:
     //   - expert slice [exp0 .. exp0+exp_cnt)
     //   - optional gate+up paired row slice (when is_gate_up_split: takes [ff0..ff0+ff_loc) AND [ff_full+ff0..ff_full+ff0+ff_loc))
     //   - optional column slice [k0 .. k0+k_cnt) (for down_proj on TP>1 with moe_ff_ways>1)
+    // 4-bit tiers copy q_pack rows verbatim. 3-bit tiers keep the native q_pack layout (GGML_XEBIT3, 25% fewer
+    // q_pack bytes than the 4-bit layout) unless B70_XEBIT3_EXPAND=1 asks for the load-time 3->4-bit nibble
+    // expansion that runs the existing XeBit4 kernels (same VRAM layout, +33% q_pack bytes).
     DevWeight upload_sf_xebit4_3d_moe(
         const SFTensorInfo& q_ti, const SFTensorInfo& u_ti, const SFTensorInfo& d_ti,
         int had_seed, int had_block,
@@ -1757,36 +1766,45 @@ struct DeviceContext {
         if (q_ti.shape.size() != 3 || u_ti.shape.size() != 3 || d_ti.shape.size() != 2) {
             throw std::runtime_error("upload_sf_xebit4_3d_moe: rank mismatch for " + q_ti.name);
         }
-        const int E_full = static_cast<int>(q_ti.shape[0]);
-        const int K_full = static_cast<int>(q_ti.shape[1]) * 8;
+        const int bits = q_ti.xebit_bits;
+        if (bits != 3 && bits != 4)
+            throw std::runtime_error("upload_sf_xebit4_3d_moe: unset packing tier for " + q_ti.name);
+        const bool expand3 = (bits == 3) && env_flag("B70_XEBIT3_EXPAND", false);
+        const int K_full = static_cast<int>(u_ti.shape[1]) * 64;
         const int N_full = static_cast<int>(q_ti.shape[2]);
-        if (exp0 < 0 || exp0 >= E_full || k0 < 0 || k0 >= K_full)
-            throw std::out_of_range("Invalid XeBit4 expert slice origin: " + q_ti.name);
-        if (exp_cnt <= 0) exp_cnt = E_full - exp0;
+        const int q_rows_full = static_cast<int>(q_ti.shape[1]);
+        if (q_rows_full != K_full * bits / 32)
+            throw std::runtime_error("upload_sf_xebit4_3d_moe: q_pack rows do not match the packing tier: " + q_ti.name);
+        if (exp0 < 0 || exp0 >= static_cast<int>(q_ti.shape[0]) || k0 < 0 || k0 >= K_full)
+            throw std::out_of_range("Invalid XeBit expert slice origin: " + q_ti.name);
+        if (exp_cnt <= 0) exp_cnt = static_cast<int>(q_ti.shape[0]) - exp0;
         if (k_cnt <= 0) k_cnt = K_full - k0;
-        if (exp_cnt > E_full - exp0 || k_cnt > K_full - k0 || k0 % 64 || k_cnt % 64 ||
+        if (exp_cnt > static_cast<int>(q_ti.shape[0]) - exp0 || k_cnt > K_full - k0 || k0 % 64 || k_cnt % 64 ||
+            (!expand3 && bits == 3 && (k0 % 32 || k_cnt % 32)) ||
             (is_gate_up_split && (ff_full <= 0 || 2LL * ff_full != N_full ||
                                   ff0 < 0 || ff_loc <= 0 || ff_loc > ff_full - ff0)))
-            throw std::out_of_range("Invalid XeBit4 expert slice: " + q_ti.name);
+            throw std::out_of_range("Invalid XeBit expert slice: " + q_ti.name);
         const int N_out = is_gate_up_split ? (2 * ff_loc) : N_full;
+        const int out_bits = expand3 ? 4 : bits;
 
         DevWeight w;
-        w.type = GGML_XEBIT4;
+        w.type = (out_bits == 3) ? GGML_XEBIT3 : GGML_XEBIT4;
         w.N = N_out;
         w.K = k_cnt;
         w.n_experts = exp_cnt;
-        w.row_bytes = ggml_row_bytes(GGML_XEBIT4, static_cast<uint64_t>(k_cnt));
-        w.expert_bytes = xebit4_expert_bytes(N_out, k_cnt);
+        w.row_bytes = ggml_row_bytes(w.type, static_cast<uint64_t>(k_cnt));
+        w.expert_bytes = xebit_expert_bytes(N_out, k_cnt, out_bits);
         w.nbytes = w.expert_bytes * static_cast<size_t>(exp_cnt);
         w.ptr = alloc_dev<uint8_t>(w.nbytes);
 
-        const size_t u_off = xebit4_u_offset(N_out, k_cnt);
-        const size_t d_off = xebit4_d_offset(N_out, k_cnt);
-        const size_t q_exp_src_b = static_cast<size_t>(K_full / 8) * static_cast<size_t>(N_full) * 4u;
+        const size_t u_off = xebit_u_offset(N_out, k_cnt, out_bits);
+        const size_t d_off = xebit_d_offset(N_out, k_cnt, out_bits);
+        const size_t q_exp_src_b = static_cast<size_t>(q_rows_full) * static_cast<size_t>(N_full) * 4u;
         const size_t u_exp_src_b = static_cast<size_t>(K_full / 64) * static_cast<size_t>(N_full) * 2u;
         const size_t d_exp_src_b = static_cast<size_t>(N_full) * 4u;
 
-        const int qr0 = k0 / 8, qr_cnt = k_cnt / 8;
+        const int qr0 = expand3 ? (k0 / 8) : (k0 * bits / 32);
+        const int qr_cnt = expand3 ? (k_cnt / 8) : (k_cnt * bits / 32);
         const int ur0 = k0 / 64, ur_cnt = k_cnt / 64;
         const size_t max_e = sf_stage_capacity(stage, w.expert_bytes);
         for (int e = 0; e < exp_cnt; ) {
@@ -1798,19 +1816,36 @@ struct DeviceContext {
                 const uint8_t* usrc = u_ti.host_ptr + eid * u_exp_src_b;
                 const uint8_t* dsrc = d_ti.host_ptr + eid * d_exp_src_b;
                 if (!is_gate_up_split) {
-                    const size_t qb = static_cast<size_t>(qr_cnt) * static_cast<size_t>(N_full) * 4u;
+                    const size_t q_row_b = static_cast<size_t>(N_full) * 4u;
+                    if (!expand3) {
+                        // Both 4-bit and native 3-bit: q_pack rows are contiguous per expert, copy verbatim.
+                        const size_t qb = static_cast<size_t>(qr_cnt) * q_row_b;
+                        std::memcpy(edst, qsrc + static_cast<size_t>(qr0) * q_row_b, qb);
+                    } else {
+                        for (int r = 0; r < qr_cnt; ++r) {
+                            const int gr = qr0 + r;
+                            xebit3_row_to_xebit4(qsrc, N_full, gr / 4, gr % 4, 0, N_full,
+                                                 reinterpret_cast<uint32_t*>(edst) + static_cast<size_t>(r) * N_full);
+                        }
+                    }
                     const size_t ub = static_cast<size_t>(ur_cnt) * static_cast<size_t>(N_full) * 2u;
-                    std::memcpy(edst,         qsrc + static_cast<size_t>(qr0) * static_cast<size_t>(N_full) * 4u, qb);
                     std::memcpy(edst + u_off, usrc + static_cast<size_t>(ur0) * static_cast<size_t>(N_full) * 2u, ub);
                     std::memcpy(edst + d_off, dsrc, d_exp_src_b);
                 } else {
                     const size_t half_q_b = static_cast<size_t>(ff_loc) * 4u;
-                    for (int r = 0; r < qr_cnt; ) {
+                    for (int r = 0; r < qr_cnt; ++r) {
                         uint8_t* dr = edst + static_cast<size_t>(r) * (2u * half_q_b);
                         const uint8_t* sr = qsrc + static_cast<size_t>(qr0 + r) * static_cast<size_t>(N_full) * 4u;
-                        std::memcpy(dr,            sr + static_cast<size_t>(ff0) * 4u, half_q_b);
-                        std::memcpy(dr + half_q_b, sr + static_cast<size_t>(ff_full + ff0) * 4u, half_q_b);
-                        ++r;
+                        if (!expand3) {
+                            std::memcpy(dr,            sr + static_cast<size_t>(ff0) * 4u, half_q_b);
+                            std::memcpy(dr + half_q_b, sr + static_cast<size_t>(ff_full + ff0) * 4u, half_q_b);
+                        } else {
+                            const int gr = qr0 + r;
+                            xebit3_row_to_xebit4(qsrc, N_full, gr / 4, gr % 4, ff0, ff_loc,
+                                                 reinterpret_cast<uint32_t*>(dr));
+                            xebit3_row_to_xebit4(qsrc, N_full, gr / 4, gr % 4, ff_full + ff0, ff_loc,
+                                                 reinterpret_cast<uint32_t*>(dr + half_q_b));
+                        }
                     }
                     const size_t half_u_b = static_cast<size_t>(ff_loc) * 2u;
                     for (int r = 0; r < ur_cnt; ++r) {

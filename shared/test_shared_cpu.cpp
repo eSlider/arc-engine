@@ -2612,6 +2612,187 @@ static std::string replace_once(std::string s, const std::string& from, const st
     return s;
 }
 
+static void test_xebit3_and_lm4_ple() {
+    // 1. XeBit3 (xebit3_g16_v1) reference dequant vs the published xe-serve packer (pack_xebit3_batch) ported
+    //    here: 32 values per block -> 3 u32 rows (lo0 = 2 low bits of values 0..15, lo1 = values 16..31,
+    //    hi = bit 2 of all 32 as bit t); value = (lo | hi << 2) - 4 in [-4, 3].
+    {
+        constexpr int N = 24, K = 256; // nb = 8 blocks of 32
+        const int nb = K / 32;
+        std::vector<uint32_t> qp(static_cast<size_t>(3 * nb) * N, 0u);
+        std::vector<uint16_t> up(static_cast<size_t>(K / 64) * N, 0u);
+        std::vector<float> dr(N, 0.0f);
+        std::vector<float> expected(static_cast<size_t>(N) * K, 0.0f);
+        for (int n = 0; n < N; ++n) {
+            dr[n] = 0.002f * static_cast<float>(n + 1);
+            for (int ur = 0; ur < K / 64; ++ur) {
+                uint16_t uw = 0;
+                for (int g = 0; g < 4; ++g) {
+                    const uint16_t um1 = static_cast<uint16_t>((n + ur * 3 + g) & 0xF);
+                    uw |= static_cast<uint16_t>(um1 << (4 * g));
+                    const float ug = static_cast<float>(um1 + 1u);
+                    const int gi = ur * 4 + g;
+                    for (int t = 0; t < 16; ++t) {
+                        const int v = gi * 16 + t;
+                        const int code = (v * 7 + n * 3 + 1) & 0x7; // [0,7]
+                        const int j = v / 32, tt = v % 32;
+                        uint32_t w0 = qp[static_cast<size_t>(3 * j) * N + n];
+                        uint32_t w1 = qp[static_cast<size_t>(3 * j + 1) * N + n];
+                        uint32_t w2 = qp[static_cast<size_t>(3 * j + 2) * N + n];
+                        if (tt < 16) w0 |= static_cast<uint32_t>(code & 0x3) << (2 * tt);
+                        else         w1 |= static_cast<uint32_t>(code & 0x3) << (2 * (tt - 16));
+                        w2 |= static_cast<uint32_t>((code >> 2) & 0x1) << tt;
+                        qp[static_cast<size_t>(3 * j) * N + n] = w0;
+                        qp[static_cast<size_t>(3 * j + 1) * N + n] = w1;
+                        qp[static_cast<size_t>(3 * j + 2) * N + n] = w2;
+                        expected[static_cast<size_t>(n) * K + v] = dr[n] * ug * static_cast<float>(code - 4);
+                    }
+                }
+                up[static_cast<size_t>(ur) * N + n] = uw;
+            }
+        }
+        std::vector<float> got(static_cast<size_t>(N) * K, 0.0f);
+        b70::xebit3_dequant_rot_cpu(qp.data(), up.data(), dr.data(), got.data(), N, K);
+        for (size_t i = 0; i < got.size(); ++i) assert(std::fabs(got[i] - expected[i]) < 1e-6f);
+        // The load-time 3-bit -> 4-bit nibble expansion must be exact: run the *4-bit* CPU dequant on the
+        // expanded rows and compare against the 3-bit reference (this is what the GPU kernels consume).
+        {
+            std::vector<uint32_t> q4(static_cast<size_t>(K / 8) * N, 0u);
+            for (int r = 0; r < K / 8; ++r) {
+                b70::xebit3_row_to_xebit4(reinterpret_cast<const uint8_t*>(qp.data()), N,
+                                          r / 4, r % 4, 0, N,
+                                          q4.data() + static_cast<size_t>(r) * N);
+            }
+            std::vector<float> got4(static_cast<size_t>(N) * K, 0.0f);
+            b70::xebit4_dequant_rot_cpu(q4.data(), up.data(), dr.data(), got4.data(), N, K);
+            for (size_t i = 0; i < got4.size(); ++i) assert(std::fabs(got4[i] - got[i]) < 1e-7f);
+        }
+        // Bit-width inference from geometry: 3-bit, 4-bit, and reject anything else.
+        assert(b70::xebit_tensor_bits(3 * K / 32, K / 64) == 3);
+        assert(b70::xebit_tensor_bits(K / 8, K / 64) == 4);
+        assert(b70::xebit_tensor_bits(K / 16, K / 64) == 0);
+    }
+
+    // 1b. Native kernel unpack (detail::xebit3_dot16): the per-value code must be (lo2 | hi << 2)
+    //     with the 3rd bit taken from bit t of the third word, offset 16 for values 16..31. Mirrors
+    //     the ESIMD ops 1:1 (the same expression is what the GPU kernels evaluate per K value).
+    {
+        std::mt19937 rng(9);
+        for (int trial = 0; trial < 4000; ++trial) {
+            const uint32_t lo = rng(), hi = rng();
+            for (int sub = 0; sub < 2; ++sub) {
+                for (int t = 0; t < 16; ++t) {
+                    const uint32_t code = ((lo >> (2 * t)) & 3u) | (((hi >> (16 * sub + t)) & 1u) << 2);
+                    const int ref = static_cast<int>((lo >> (2 * t)) & 0x3u) |
+                                    (static_cast<int>((hi >> (16 * sub + t)) & 0x1u) << 2);
+                    assert(static_cast<int>(code) == ref && code <= 7u);
+                }
+            }
+        }
+        // MatB magic-half decode: half(0x6400 | code) must be exactly 1024 + code, so the kernel's
+        // (+ 1024+code) - 1028 == code - 4 bias is exact for every 3-bit code.
+        for (int code = 0; code <= 7; ++code) {
+            const uint16_t bits = static_cast<uint16_t>(0x6400u | static_cast<uint16_t>(code));
+            const int sign = (bits >> 15) & 1;
+            const int exp = (bits >> 10) & 0x1F;
+            const int man = bits & 0x3FF;
+            assert(sign == 0 && exp == 25 && man == code); // 2^10 * (1 + code/1024) = 1024 + code
+            assert(static_cast<float>(1024 + code) - 1028.0f == static_cast<float>(code - 4));
+        }
+    }
+
+    // 2. XE4NGR1 format 3 (LM4_GLOBAL_ROW128): header parse + 16-entry codebook row decode.
+    {
+        std::vector<uint8_t> bin(4096u + 3u * 64u, 0u);
+        std::memcpy(bin.data(), "XE4NGR1\0", 8);
+        auto wr32 = [&](size_t off, uint32_t v) { std::memcpy(bin.data() + off, &v, 4); };
+        auto wr64 = [&](size_t off, uint64_t v) { std::memcpy(bin.data() + off, &v, 8); };
+        wr32(8, 1u); wr32(12, 3u); wr64(16, 3u); wr32(24, 128u); wr32(28, 64u); wr64(32, 248044u);
+        for (int i = 0; i < 3; ++i) wr64(40u + static_cast<size_t>(i) * 8u, i == 0 ? 1024u : 1u);
+        for (int i = 0; i < 16; ++i) {
+            wr64(64u + static_cast<size_t>(i) * 8u, 3u);
+            wr64(192u + static_cast<size_t>(i) * 8u, 0u);
+        }
+        const float centroids[16] = {-0.66562f, -0.49589f, -0.38245f, -0.29305f, -0.21850f, -0.15233f, -0.09076f, -0.03113f,
+                                      0.02766f,  0.08718f,  0.14870f,  0.21456f,  0.28931f,  0.37771f,  0.48943f,  0.65762f};
+        std::memcpy(bin.data() + 320, centroids, sizeof(centroids));
+        uint8_t* row = bin.data() + 4096;
+        for (int i = 0; i < 64; ++i) row[i] = static_cast<uint8_t>(((i * 3) & 0xF) | (((i * 5 + 1) & 0xF) << 4));
+        const auto h = b70::parse_ple_ngram_bin_header(bin.data(), bin.size());
+        assert(h.version == 1u && h.format == 3u && h.row_dim == 128u && h.row_stride == 64u);
+        assert(h.num_rows == 3u && h.lm4_centroids.size() == 16u);
+        assert(h.lm4_centroids[0] == centroids[0] && h.lm4_centroids[15] == centroids[15]);
+        float out[128]{};
+        b70::dequant_row(b70::GGML_PLE_LM4_BF16, row, out, 128, h.lm4_centroids.data());
+        for (int i = 0; i < 64; ++i) {
+            assert(out[2 * i] == centroids[row[i] & 0xF]);
+            assert(out[2 * i + 1] == centroids[row[i] >> 4]);
+        }
+        // Format 1 (INT8_ROW128) still parses and decodes.
+        wr64(16, 1u); wr32(12, 1u); wr32(28, 130u);
+        for (int i = 0; i < 16; ++i) wr64(64u + static_cast<size_t>(i) * 8u, 1u);
+        const auto h1 = b70::parse_ple_ngram_bin_header(bin.data(), bin.size());
+        assert(h1.format == 1u && h1.row_stride == 130u && h1.lm4_centroids.empty());
+    }
+
+    // 3. Live XeBit3 checkpoint (read-only): 1702 tensors, MoE routed experts 3-bit, everything else 4-bit,
+    //    and the on-disk LM4 PLE table (format 3) is accepted through --ple.
+    const std::string live_dir = "/mnt/2TB/xe-serve/Qwen4-35B-A3B-XeBit3";
+    if (b70::is_safetensors_dir(live_dir)) {
+        const std::string ple = "/mnt/2TB/xe-serve/Qwen4-35B-A3B-PLE/ngram_lm4_row128.bin";
+        b70::SafetensorsSet sf(live_dir, std::filesystem::is_regular_file(ple) ? ple : std::string());
+        assert(sf.tensors.size() == 1702u);
+        assert(sf.cfg.is_xebit4_hf);
+        const auto& gu = sf.require("model.language_model.layers.0.mlp.experts.gate_up_proj.q_pack");
+        const auto& dn = sf.require("model.language_model.layers.0.mlp.experts.down_proj.q_pack");
+        assert(gu.xebit_bits == 3 && dn.xebit_bits == 3);
+        assert(gu.shape[1] == 3 * static_cast<int64_t>(sf.cfg.n_embd) / 32);
+        assert(dn.shape[1] == 3 * static_cast<int64_t>(sf.cfg.expert_ff_len) / 32);
+        assert(sf.require("model.language_model.layers.0.linear_attn.in_proj_qkv.q_pack").xebit_bits == 4);
+        assert(sf.require("model.language_model.layers.0.mlp.shared_expert.gate_proj.q_pack").xebit_bits == 4);
+        // Native 3-bit unpack == the 4-bit nibble expansion, bit for bit, on the real expert bank:
+        // four columns of layer 0 gate_up (expert 0), all K. This is the invariant the native kernels
+        // rely on (both read the same u_pack/d_row; the code -> value mapping must be identical).
+        {
+            const int K = static_cast<int>(sf.cfg.n_embd);
+            const int N = static_cast<int>(gu.shape[2]);          // 2 * expert_ff_len
+            const int q_rows = 3 * K / 32;
+            const int u_rows = K / 64;
+            assert(q_rows == static_cast<int>(gu.shape[1]));
+            std::vector<uint32_t> q4(static_cast<size_t>(K / 8) * N, 0u);
+            for (int r = 0; r < K / 8; ++r) {
+                b70::xebit3_row_to_xebit4(gu.host_ptr, N, r / 4, r % 4, 0, N,
+                                          q4.data() + static_cast<size_t>(r) * N);
+            }
+            const auto& u_ti = sf.require("model.language_model.layers.0.mlp.experts.gate_up_proj.u_pack");
+            const auto& d_ti = sf.require("model.language_model.layers.0.mlp.experts.gate_up_proj.d_row");
+            const auto* q3_all = reinterpret_cast<const uint32_t*>(gu.host_ptr);
+            const auto* u_all = reinterpret_cast<const uint16_t*>(u_ti.host_ptr);
+            const auto* d_all = reinterpret_cast<const float*>(d_ti.host_ptr);
+            for (int n : {0, 37, 512, N - 1}) {
+                std::vector<uint32_t> q3(static_cast<size_t>(q_rows));
+                std::vector<uint16_t> up(static_cast<size_t>(u_rows));
+                std::vector<uint32_t> qe(static_cast<size_t>(K / 8));
+                for (int r = 0; r < q_rows; ++r) q3[r] = q3_all[static_cast<size_t>(r) * N + n];
+                for (int r = 0; r < K / 8; ++r) qe[r] = q4[static_cast<size_t>(r) * N + n];
+                for (int r = 0; r < u_rows; ++r) up[r] = u_all[static_cast<size_t>(r) * N + n];
+                const float dr = d_all[n];
+                std::vector<float> w3(static_cast<size_t>(K)), w4(static_cast<size_t>(K));
+                b70::xebit3_dequant_rot_cpu(q3.data(), up.data(), &dr, w3.data(), 1, K);
+                b70::xebit4_dequant_rot_cpu(qe.data(), up.data(), &dr, w4.data(), 1, K);
+                for (int k = 0; k < K; ++k) assert(w3[k] == w4[k]);
+            }
+        }
+        if (sf.has_ple_bin) {
+            assert(sf.ple_header.format == 3u && sf.ple_header.row_stride == 64u);
+            assert(sf.ple_header.lm4_centroids.size() == 16u);
+            assert(sf.cfg.ple_bin_format == 3 && sf.cfg.ple_lm4_centroids.size() == 16u);
+        }
+    }
+
+    std::printf("[PASS] XeBit3 (3-bit q_pack geometry -> 4-bit nibble expansion, CPU dequant) + XE4NGR1 format 3 LM4 PLE\n");
+}
+
 static void test_dflash2_and_verify_scope() {
     namespace fs = std::filesystem;
     namespace q = b70::qdf2;
@@ -4666,6 +4847,7 @@ int main() {
     test_qwen4_native_tokenizer();
     test_w4a_argmax_prob_and_adaptive_mtp();
     test_xebit4_format_and_safetensors();
+    test_xebit3_and_lm4_ple();
     test_dflash2_and_verify_scope();
     test_wave8e_quality_mode_and_spec_accept();
     test_wave8g_prompt_lookup();

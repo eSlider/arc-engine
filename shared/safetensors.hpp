@@ -421,8 +421,75 @@ inline void xebit4_dequant_rot_cpu(
     }
 }
 
+// Reference CPU dequantization of column-major XeBit3 (xebit3_g16_v1: q_pack[3K/32, N], u_pack[K/64, N], d_row[N])
+// into row-major rotated FP32 weights W_rot[N, K]. Layout (xe-serve pack_xebit3_batch / xebit3_kernels.cl):
+//   32 values per block, 3 u32 rows per block: row 3j = 2 low bits of values 0..15, row 3j+1 = low bits of
+//   values 16..31, row 3j+2 = bit 2 of all 32 values (bit t). value = (low | bit2 << 2) - 4 in [-4, 3].
+// Scale is unchanged from XeBit4: d_row[n] * ((u_pack[K/64][n] nibble g) + 1) per group of 16.
+inline void xebit3_dequant_rot_cpu(
+    const uint32_t* q_pack, const uint16_t* u_pack, const float* d_row,
+    float* out_w_rot, int N, int K
+) {
+    if (K <= 0 || (K % 32) != 0) throw std::runtime_error("xebit3_dequant_rot_cpu: K must be a multiple of 32");
+    const int nb = K / 32;
+    for (int n = 0; n < N; ++n) {
+        const float dr = d_row[n];
+        for (int j = 0; j < nb; ++j) {
+            const uint32_t w0 = q_pack[static_cast<size_t>(3 * j) * N + n];
+            const uint32_t w1 = q_pack[static_cast<size_t>(3 * j + 1) * N + n];
+            const uint32_t w2 = q_pack[static_cast<size_t>(3 * j + 2) * N + n];
+            for (int t = 0; t < 32; ++t) {
+                const uint32_t lo = (t < 16) ? ((w0 >> (2 * t)) & 0x3u)
+                                             : ((w1 >> (2 * (t - 16))) & 0x3u);
+                const int code = static_cast<int>(lo | (((w2 >> t) & 0x1u) << 2));
+                const int v = 32 * j + t;
+                const int gi = v / 16;               // group of 16 inside K
+                const uint32_t u = (u_pack[static_cast<size_t>(gi / 4) * N + n] >> (4 * (gi % 4))) & 0xFu;
+                out_w_rot[static_cast<size_t>(n) * K + v] = dr * static_cast<float>(u + 1u) * static_cast<float>(code - 4);
+            }
+        }
+    }
+}
+
+// Expand one 4-bit XeBit4 output row (8 values = one u32, split-half nibbles) from a 3-bit XeBit3 block.
+// Row r covers K values [8r, 8r+8); block j = r/4, sub = r%4 (xe-serve pack_xebit3_batch / xebit3_kernels.cl).
+// `q_expert` points at one expert's q_pack (3K/32 rows x N u32). Values stay exact: nibble = code + 4, so the
+// existing 4-bit kernels' (nibble - 8) yields the true 3-bit value (code - 4).
+inline void xebit3_row_to_xebit4(
+    const uint8_t* q_expert, int N_full, int j, int sub, int n0, int n_cnt, uint32_t* dst
+) {
+    const uint32_t* base = reinterpret_cast<const uint32_t*>(q_expert);
+    const uint32_t* lo_row = base + static_cast<size_t>(3 * j + (sub < 2 ? 0 : 1)) * static_cast<size_t>(N_full);
+    const uint32_t* hi_row = base + static_cast<size_t>(3 * j + 2) * static_cast<size_t>(N_full);
+    const int lo_shift = (sub % 2) * 16;
+    const int hi_shift = sub * 8; // w2 stores bit 2 of all 32 block values at bit t (t = 8*sub + [0..7])
+    for (int n = 0; n < n_cnt; ++n) {
+        const uint32_t lo = lo_row[static_cast<size_t>(n0 + n)];
+        const uint32_t hi = hi_row[static_cast<size_t>(n0 + n)];
+        uint32_t w = 0;
+        for (int b = 0; b < 4; ++b) {
+            const uint32_t c_lo = ((lo >> (lo_shift + 2 * b)) & 0x3u) |
+                                  (((hi >> (hi_shift + b)) & 0x1u) << 2);
+            const uint32_t c_hi = ((lo >> (lo_shift + 2 * (b + 4))) & 0x3u) |
+                                  (((hi >> (hi_shift + b + 4)) & 0x1u) << 2);
+            w |= (c_lo + 4u) << (8 * b);
+            w |= (c_hi + 4u) << (8 * b + 4);
+        }
+        dst[n] = w;
+    }
+}
+
+// Infers the XeBit tier of a packed 2D/3D weight from its q/u geometry (3 or 4 bits).
+inline int xebit_tensor_bits(int64_t q_rows, int64_t u_rows) {
+    if (q_rows <= 0 || u_rows <= 0) return 0;
+    const int64_t K = u_rows * 64;
+    if ((q_rows * 32) % K != 0) return 0;
+    const int64_t bits = (q_rows * 32) / K;
+    return (bits == 3 || bits == 4) ? static_cast<int>(bits) : 0;
+}
+
 // -----------------------------------------------------------------------------
-// 4. PLE ngram_int8_row128.bin (XE4NGR1) Header Parser
+// 4. PLE ngram_int8_row128.bin / ngram_lm4_row128.bin (XE4NGR1) Header Parser
 // -----------------------------------------------------------------------------
 struct PleNgramBinHeader {
     uint32_t version = 0;
@@ -434,6 +501,7 @@ struct PleNgramBinHeader {
     std::vector<uint64_t> multipliers;
     std::vector<uint32_t> vocab_sizes;
     std::vector<uint32_t> head_offsets;
+    std::vector<float> lm4_centroids; // format 3 (LM4_GLOBAL_ROW128) only: 16 FP32 codebook entries
     uint64_t data_offset = 4096;
 };
 
@@ -457,11 +525,24 @@ inline PleNgramBinHeader parse_ple_ngram_bin_header(const uint8_t* data, size_t 
     h.row_dim      = rd_u32_le(24);
     h.row_stride   = rd_u32_le(28);
     h.bos_token_id = rd_u64_le(32);
-    if (h.version != 1u || h.format != 1u || h.row_dim != 128u || h.row_stride != 130u) {
+    // Version 1 carries both formats: format 1 = INT8_ROW128 (row_dim int8 + 2B BF16 scale),
+    // format 3 = LM4_GLOBAL_ROW128 (row_dim nibble codebook indices, 16 FP32 centroids in reserved[8] @ 320).
+    const bool fmt1 = (h.format == 1u && h.row_dim == 128u && h.row_stride == 130u);
+    const bool fmt3 = (h.format == 3u && h.row_dim == 128u && h.row_stride == 64u);
+    if (h.version != 1u || (!fmt1 && !fmt3)) {
         throw std::runtime_error("Unsupported XE4NGR1 header: ver=" + std::to_string(h.version) +
                                  " fmt=" + std::to_string(h.format) +
                                  " dim=" + std::to_string(h.row_dim) +
                                  " stride=" + std::to_string(h.row_stride));
+    }
+    if (fmt3) {
+        h.lm4_centroids.resize(16);
+        for (int i = 0; i < 16; ++i) {
+            float c = 0.0f;
+            std::memcpy(&c, data + 320u + static_cast<size_t>(i) * 4u, 4);
+            if (!std::isfinite(c)) throw std::runtime_error("XE4NGR1 LM4 codebook has a non-finite centroid");
+            h.lm4_centroids[static_cast<size_t>(i)] = c;
+        }
     }
     if (h.num_rows == 0 || h.num_rows > (file_size - 4096u) / h.row_stride ||
         h.bos_token_id > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
@@ -545,6 +626,7 @@ struct SFTensorInfo {
     std::string name;
     std::string dtype; // "BF16", "F32", "F16", "I32", "U16", "I16", "I64", "U8"
     uint32_t ggml_type = GGML_BF16;
+    int xebit_bits = 0; // 3 or 4 for XeBit q_pack tensors (0 = not an XeBit weight)
     std::vector<int64_t> shape;
     const uint8_t* host_ptr = nullptr;
     size_t nbytes = 0;
@@ -637,7 +719,9 @@ public:
         // 2. Discover and mmap safetensors shards (mark PLE-containing shards MADV_RANDOM to avoid 41GB page-cache thrash)
         map_shards(root);
         if (is_xebit4) {
-            for (const auto& [name, q] : tensors) {
+            // Bit-width is derived from the packed geometry (never from config): q_pack rows * 32 == K * bits,
+            // with K = u_pack rows * 64. XeBit4 => q_rows = K/8, XeBit3 => q_rows = 3K/32.
+            for (auto& [name, q] : tensors) {
                 if (!name.ends_with(".q_pack")) continue;
                 const std::string prefix = name.substr(0, name.size() - 7);
                 const auto& u = require(prefix + ".u_pack");
@@ -646,17 +730,32 @@ public:
                 if ((rank != 2 && rank != 3) || q.dtype != "I32" ||
                     u.dtype != "U16" || d.dtype != "F32")
                     throw std::runtime_error("Invalid XeBit4 component rank or dtype: " + prefix);
-                const int64_t packed_k = q.shape[rank - 2];
-                if (packed_k <= 0 || packed_k > std::numeric_limits<int>::max() / 8 || packed_k % 8 != 0 ||
-                    q.shape.back() <= 0 || (rank == 3 && q.shape.front() <= 0))
+                if (u.shape.size() != rank || d.shape.size() + 1 != rank)
+                    throw std::runtime_error("Invalid XeBit4 component rank: " + prefix);
+                const int64_t q_rows = q.shape[rank - 2];
+                const int64_t u_rows = u.shape[rank - 2];
+                if (q_rows <= 0 || u_rows <= 0 || u_rows > std::numeric_limits<int64_t>::max() / 64)
                     throw std::runtime_error("Invalid XeBit4 dimensions: " + prefix);
+                if (q.shape.back() <= 0 || (rank == 3 && q.shape.front() <= 0))
+                    throw std::runtime_error("Invalid XeBit4 dimensions: " + prefix);
+                const int64_t K = u_rows * 64;
+                if (K > std::numeric_limits<int>::max())
+                    throw std::runtime_error("XeBit4 K out of range: " + prefix);
+                if ((q_rows * 32) % K != 0)
+                    throw std::runtime_error("XeBit4 q_pack rows are not a whole 3/4-bit packing: " + prefix);
+                const int64_t bits = (q_rows * 32) / K;
+                if (bits != 3 && bits != 4)
+                    throw std::runtime_error("Unsupported XeBit packing (" + std::to_string(bits) + "-bit): " + prefix);
+                if (bits == 3 && name.find(".mlp.experts.") == std::string::npos)
+                    throw std::runtime_error("XeBit3 packing is only supported for MoE expert weights: " + prefix);
                 auto expected = q.shape;
-                expected[rank - 2] /= 8;
+                expected[rank - 2] = u_rows;
                 if (u.shape != expected) throw std::runtime_error("XeBit4 U shape mismatch: " + prefix);
                 expected.erase(expected.end() - 2);
                 if (d.shape != expected) throw std::runtime_error("XeBit4 D shape mismatch: " + prefix);
-                if (!sha_map->find(std::to_string(packed_k * 8)))
+                if (!sha_map->find(std::to_string(K)))
                     throw std::runtime_error("Missing hadamard_sign_sha256 for " + prefix);
+                q.xebit_bits = static_cast<int>(bits);
             }
         }
 
@@ -790,19 +889,23 @@ public:
 
             std::string ng_path = ple_override;
             if (ng_path.empty()) {
-                fs::path cand = root / "ngram_int8_row128.bin";
-                if (fs::is_regular_file(cand)) ng_path = cand.string();
+                for (const char* cand_name : {"ngram_int8_row128.bin", "ngram_lm4_row128.bin"}) {
+                    fs::path cand = root / cand_name;
+                    if (fs::is_regular_file(cand)) { ng_path = cand.string(); break; }
+                }
             }
 
             if (!ng_path.empty() || is_xebit4) {
                 if (ng_path.empty()) {
-                    throw std::runtime_error("SafetensorsSet: missing ngram_int8_row128.bin (place in model dir or pass --ple <path>)");
+                    throw std::runtime_error("SafetensorsSet: missing ngram_{int8,lm4}_row128.bin (place in model dir or pass --ple <path>)");
                 }
                 cfg.n_embd_per_layer = split_parts;
                 ple_bin_path = ng_path;
                 MappedFile ng_hdr_mf(ple_bin_path, /*random_access=*/true);
                 ple_header = parse_ple_ngram_bin_header(ng_hdr_mf.data, ng_hdr_mf.size);
                 has_ple_bin = true;
+                cfg.ple_bin_format = static_cast<int>(ple_header.format);
+                cfg.ple_lm4_centroids = ple_header.lm4_centroids;
                 cfg.ple_eos_token_id = static_cast<int>(ple_header.bos_token_id);
                 cfg.ple_layer_multipliers = ple_header.multipliers;
                 cfg.ple_head_offsets = ple_header.head_offsets;
