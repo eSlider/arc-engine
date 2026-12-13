@@ -136,3 +136,27 @@ Prior art: `p3psi-boo/ucor-xe` is a DG2-targeted engine whose 18 kernel files
 all compile for `dg2_g10` because it avoids 2-D block IO entirely (weights laid
 out for 1-D `intel_sub_group_block_read*` + SLM staging). No license, so the
 idea is reusable, not the code.
+
+## Fork update: all 27 kernel modules build for DG2
+
+Commit `ce1e621` on `eSlider/xe-serve` branch `dg2`: **27/27 modules build for
+`acm_g10`**, and the two Xe2 targets still build 27/27. What fixed IGC's
+`malloc(): invalid size (unsorted)`:
+
+1. the emulation helpers are `noinline` — inlining them into a whole module
+   reproduces the crash;
+2. kernels written directly against the Xe2 LSC *flat* block-read builtins crash
+   DG2 codegen even when unreachable, so they are guarded out for `acm_g10`
+   (`xebit3` 256M prefill, and the flat-only prefill kernels in `hf_int4`,
+   `qwen4_i8_tiers`, `qwen4_moe_kernels`);
+3. the `#if` guard must include the kernel's `intel_reqd_sub_group_size`
+   attribute line, or the attribute lands on the next declaration.
+
+Remaining spills on DG2 (throughput, not correctness): `xe2_ops` 8/64 (4192 B),
+`qwen3_verify_shared_kv` 1/1 (8192 B), `qwen4_dflash2` 2/29 (1376 B),
+`xebit3_kernels` 2/11 (3168 B), `qwen4_moe_kernels` 12/86 (12896 B),
+`hf_int4_kernels` 12/74 (7456 B), `qwen4_i8_tiers` 3/31 (8064 B); the XeBit DPAS
+decode kernels are 0-spill.
+
+Still unproven: loading a real XeBit checkpoint and producing a token, plus
+numeric parity. That is the next milestone.
