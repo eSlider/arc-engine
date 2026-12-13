@@ -225,6 +225,12 @@ another bench/test is running, stops the serve stack, runs `llama-bench`, and
 restores the server (`--no-restore` to keep it down). One `--parallel 1` slot,
 always; no background benches, no second model load, no SPEC runs in parallel.
 
+**Never the iGPU.** The Iris Xe (ADL, `pci=0x46a6`, Vulkan0 / Level Zero device 0)
+must not run inference: it is integrated, shares system memory, and has no XMX.
+`scripts/llama-serve.sh` passes `--device Vulkan1`, `scripts/llama-bench.sh`
+injects `-dev Vulkan1`, and the xe-serve fork refuses integrated devices
+outright. Benchmarks that silently landed on Vulkan0 would be meaningless.
+
 ```bash
 scripts/llama-bench.sh -- -m /models/qwen4-gsq/...gguf -dev Vulkan1 -ngl 99 \
   -ctk q8_0 -ctv q8_0 -ub 2048 -p 8192 -n 32 -r 1 -fa on
