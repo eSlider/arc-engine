@@ -109,3 +109,30 @@ Xe-cores: an Xe1 re-port, not a patch.
   regime where switching engines wins for us today.
 - Nothing to adopt in llama.cpp beyond what we already do (n-gram drafting,
   MoE-aware mat-vec, KV int8-equivalent q8_0).
+
+## Fork status: `eSlider/xe-serve`, branch `dg2`
+
+Started 2026-12-13, first commit `9d77eaa` (pushed, not upstreamed).
+
+Working already:
+- DG2 detected as `arch=acm_g10` (`ip 12.55/56/57`, PCI `0x5690-0x56CF`) instead
+  of `spirv-jit`; `--list-devices` on the A770M shows `arch=acm_g10`.
+- `KERNEL_DEVS`/`KERNEL_GATE_FREE_DEVS`/`ALLOW_MISSING_KERNELS` build knobs and
+  `-DXE_TARGET_DG2` for the DG2 pass; the Dockerfile forwards them.
+- 8 of 27 kernel modules compile for `acm_g10` unchanged; the DG2 emulation of
+  the 2-D block IO API (`kernels/dg2_block_io.h`, per `SPV_INTEL_2d_block_io`
+  mapping, per-lane loads, prefetch as no-op) compiles standalone for all six
+  helper forms.
+- Integrated GPUs are refused in `L0Runtime` and in `main` (empty arch tag
+  requires `--force-spirv`), so an iGPU cannot be selected by `--device 0`.
+
+Blocker at this commit: compiling a whole module with the helpers inlined
+(`xebit3_kernels.cl`) crashes ocloc/IGC with `malloc(): invalid size` — a
+compiler bug, not a source error (the same file compiles for `bmg_g21`). Next:
+bisect the entry point, try `noinline`, split the module, then port
+`qwen4_ops`/`qwen4_moe_kernels`/`qwen4_i8_tiers`/`hf_int4_kernels`.
+
+Prior art: `p3psi-boo/ucor-xe` is a DG2-targeted engine whose 18 kernel files
+all compile for `dg2_g10` because it avoids 2-D block IO entirely (weights laid
+out for 1-D `intel_sub_group_block_read*` + SLM staging). No license, so the
+idea is reusable, not the code.
