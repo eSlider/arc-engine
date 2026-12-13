@@ -45,7 +45,7 @@ PLE_HOST="${ARC_PLE:-$MODELS_HOST/qwen4-gsq/ngram/Qwen4-35B-A3B-ngram-IQ4_NL.ggu
 
 UPSTREAM_PORT="${ARC_UPSTREAM_PORT:-18081}"
 PORT="${ARC_PORT:-18080}"
-CTX="${ARC_CTX:-131072}"
+CTX="${ARC_CTX:-262144}"   # 256K: -6% prefill vs 128K, see docs/llama-perf-summary.md
 KV="${ARC_KV:-q8_0}"
 EFFORT="${ARC_EFFORT:-off}"
 POLL="${ARC_POLL:-50}"
@@ -55,7 +55,7 @@ POLL="${ARC_POLL:-50}"
 SPEC="${ARC_SPEC:-ngram-simple}"
 SPEC_N="${ARC_SPEC_N:-8}"
 NGL="${ARC_NGL:-99}"
-UB="${ARC_UB:-2048}"
+UB="${ARC_UB:-1024}"       # 1024 is what makes 256K fit; 2048 caps at 192K
 BATCH="${ARC_BATCH:-2048}"
 PARALLEL="${ARC_PARALLEL:-1}"
 MODEL_ID="${ARC_MODEL_ID:-qwen4-35b-a3b}"
