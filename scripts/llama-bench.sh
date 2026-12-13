@@ -33,6 +33,10 @@ for g in render video; do
   [ -n "$gid" ] && DEV+=(--group-add "$gid")
 done
 
+# Never touch the Iris Xe iGPU: Vulkan0 is the integrated ADL GPU, Vulkan1 is
+# the A770M. Callers may still override with their own -dev in "$@" (last wins).
+DEVARG="-dev ${ARC_DEVICE:-Vulkan1}"
+
 ENVS=()
 for kv in ${ARC_DOCKER_ENV:-}; do ENVS+=(-e "$kv"); done
 
@@ -43,7 +47,7 @@ docker run --rm "${DEV[@]}" \
   -v "$BIN_DIR":/llama/bin:ro \
   -v "$MODELS":/models:ro \
   "$IMAGE" \
-  bash -lc "source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1; export LD_LIBRARY_PATH=/llama/bin:\$LD_LIBRARY_PATH; /llama/bin/llama-bench $*" || status=$?
+  bash -lc "source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1; export LD_LIBRARY_PATH=/llama/bin:\$LD_LIBRARY_PATH; /llama/bin/llama-bench ${DEVARG} $*" || status=$?
 
 if [ "$RESTORE" = 1 ]; then
   "$ROOT/scripts/llama-serve.sh" > /tmp/opencode/serve-restore.log 2>&1 &
