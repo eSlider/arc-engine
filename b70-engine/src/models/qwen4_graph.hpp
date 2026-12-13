@@ -690,6 +690,11 @@ public:
     int ple_head_dim = 128;
     int ple_emb_dim = 2048;
     float ple_scale = 1.0f;
+    std::array<float, 16> ple_lm4_lut{}; // XE4NGR1 format 3 codebook (unused for format 1)
+
+    inline void ple_dequant_row(const uint8_t* src, float* dst) const {
+        dequant_row(ple_table_type, src, dst, ple_head_dim, ple_lm4_lut.data());
+    }
 
     inline uint64_t ple_row_file_off(int32_t row, int& out_fidx) const {
         if (ple_is_sharded) {
@@ -1007,7 +1012,7 @@ public:
                 }
                 if (use_cache && self->ple_cache.lookup(row, raw_local)) {
                     float* dst = self->ple_host_buf.data() + static_cast<size_t>(i) * self->ple_head_dim;
-                    dequant_row(self->ple_table_type, raw_local, dst, self->ple_head_dim);
+                    self->ple_dequant_row(raw_local, dst);
                     if (self->ple_scale != 1.0f) {
                         for (int d = 0; d < self->ple_head_dim; ++d) dst[d] *= self->ple_scale;
                     }
@@ -1065,7 +1070,7 @@ public:
                 }
                 if (use_cache) self->ple_cache.insert(pending[k].row_id, src);
                 float* dst = self->ple_host_buf.data() + static_cast<size_t>(pending[k].dst_idx) * self->ple_head_dim;
-                dequant_row(self->ple_table_type, src, dst, self->ple_head_dim);
+                self->ple_dequant_row(src, dst);
                 if (self->ple_scale != 1.0f) {
                     for (int d = 0; d < self->ple_head_dim; ++d) dst[d] *= self->ple_scale;
                 }
@@ -1073,7 +1078,7 @@ public:
             for (int d_i = 0; d_i < n_dups; ++d_i) {
                 const uint8_t* src = raw_buf.data() + static_cast<size_t>(dups[d_i].src_slot) * SLOT_BYTES;
                 float* dst = self->ple_host_buf.data() + static_cast<size_t>(dups[d_i].dst_idx) * self->ple_head_dim;
-                dequant_row(self->ple_table_type, src, dst, self->ple_head_dim);
+                self->ple_dequant_row(src, dst);
                 if (self->ple_scale != 1.0f) {
                     for (int d = 0; d < self->ple_head_dim; ++d) dst[d] *= self->ple_scale;
                 }
@@ -2311,7 +2316,15 @@ public:
                 ple_is_sharded = false;
                 ple_head_dim   = static_cast<int>(sf.ple_header.row_dim);
                 ple_emb_dim    = ple_head_dim * cfg.ple_n_heads;
-                ple_table_type = GGML_PLE_INT8_BF16;
+                if (sf.ple_header.format == 3u) {
+                    if (sf.ple_header.lm4_centroids.size() != 16u) {
+                        throw std::runtime_error("Qwen4Graph: LM4 PLE table is missing its 16-entry codebook");
+                    }
+                    std::copy(sf.ple_header.lm4_centroids.begin(), sf.ple_header.lm4_centroids.end(), ple_lm4_lut.begin());
+                    ple_table_type = GGML_PLE_LM4_BF16;
+                } else {
+                    ple_table_type = GGML_PLE_INT8_BF16;
+                }
                 ple_row_bytes  = static_cast<size_t>(sf.ple_header.row_stride);
                 ple_n_rows     = static_cast<int64_t>(sf.ple_header.num_rows);
                 ple_scale      = 1.0f;
@@ -2864,8 +2877,17 @@ public:
                 const auto& su_u = sf.require(pfx + "mlp.shared_expert.up_proj.u_pack");
                 const auto& su_d = sf.require(pfx + "mlp.shared_expert.up_proj.d_row");
 
-                gu_q.expect("I32", {cfg.expert_count, cfg.n_embd / 8, 2LL * cfg.expert_ff_len});
-                dn_q.expect("I32", {cfg.expert_count, cfg.expert_ff_len / 8, cfg.n_embd});
+                const int64_t gu_K = gu_u.shape[1] * 64;
+                const int64_t dn_K = dn_u.shape[1] * 64;
+                if (gu_q.xebit_bits != 3 && gu_q.xebit_bits != 4)
+                    throw std::runtime_error("Qwen4 XeBit MoE gate_up_proj has an unset packing tier");
+                if (dn_q.xebit_bits != gu_q.xebit_bits)
+                    throw std::runtime_error("Qwen4 XeBit MoE gate_up/down packing tiers differ");
+                if (gu_q.xebit_bits == 3 && !env_flag("B70_XEBIT3", false) && !env_flag("B70_XEBIT3_EXPAND", false))
+                    throw std::runtime_error("Qwen4 XeBit3 MoE weights found; set B70_XEBIT3=1 (native 3-bit kernels) "
+                                             "or B70_XEBIT3_EXPAND=1 (3->4-bit expansion fallback) to load the 3-bit tier");
+                gu_q.expect("I32", {cfg.expert_count, gu_K * gu_q.xebit_bits / 32, 2LL * cfg.expert_ff_len});
+                dn_q.expect("I32", {cfg.expert_count, dn_K * dn_q.xebit_bits / 32, cfg.n_embd});
                 const int sff_full = static_cast<int>(sg_q.shape[1]);
                 if (sff_full > 0 && shexp_ff == 0) shexp_ff = sff_full;
                 int shexp_ways = 1;
@@ -5306,14 +5328,14 @@ private:
                         pr->add_event(l_dn, ev.reduce, 0);
                     }
                 }
-            } else if (Md == 1 || (Md <= 7 && lw.w_gate_exps.type == GGML_XEBIT4)) {
+            } else if (Md == 1 || (Md <= 7 && xebit_bits_of(lw.w_gate_exps.type) > 0)) {
                 bool moe_act_rot = false;
                 bool moe_w8g_grouped = false;  // Wave-8G grouped M = 6..8 gate-up ran; down must use the grouped path
-                if (lw.w_gate_exps.type == GGML_XEBIT4 && lw.w_down_exps.type == GGML_XEBIT4 && lw.fused_moe_gu) {
+                const int xb = xebit_bits_of(lw.w_gate_exps.type);
+                if (xb > 0 && lw.w_down_exps.type == lw.w_gate_exps.type && lw.fused_moe_gu) {
                     ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
-                    // Wave-8G: unique-expert grouped gate-up (writes the unrotated activation; X_rot stays FWHT(d_cur)
-                    // for the shared-expert gate-up below). Per-row bits equal the M = 1 kernels.
-                    if ((cfg.n_embd % 32) == 0 && (l_ff / 64) >= 4) {
+                    // Wave-8G grouped gate-up is 4-bit only; native 3-bit rows run the per-pair kernels.
+                    if (xb == 4 && (cfg.n_embd % 32) == 0 && (l_ff / 64) >= 4) {
                         moe_w8g_grouped = try_launch_xebit4_moe_grouped_gu_w8g(
                             q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
                             M, eff_top_k, l_ff, cfg.n_embd, cfg.n_embd, e_lo, e_hi,
@@ -5322,12 +5344,14 @@ private:
                     if (!moe_w8g_grouped) {
                         moe_act_rot = launch_xebit4_moe_gate_up_act_fwht_esimd(
                             q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
-                            M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi, /*reuse_rot=*/cur_pack == CurPack::xebit_rotated);
+                            M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi,
+                            /*reuse_rot=*/cur_pack == CurPack::xebit_rotated, xb);
                     }
                     if (!moe_w8g_grouped && !moe_act_rot) {
                         launch_xebit4_moe_gate_up_act_esimd(
                             q, lw.w_gate_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
-                            M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi, /*reuse_rot=*/cur_pack == CurPack::xebit_rotated);
+                            M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi,
+                            /*reuse_rot=*/cur_pack == CurPack::xebit_rotated, xb);
                     }
                 } else {
                     ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
@@ -5336,9 +5360,9 @@ private:
                                            rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
                                            M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi);
                 }
-                // For XeBit4 M<=7: run fused shared-expert Gate+Up+SwiGLU immediately while x_rot_f32 holds FWHT(d_cur)!
+                // For XeBit M<=7: run fused shared-expert Gate+Up+SwiGLU immediately while x_rot_f32 holds FWHT(d_cur)!
                 if (!shexp_gu_done && lw.has_shexp && lw.fused_shexp_gu &&
-                    lw.w_gate_exps.type == GGML_XEBIT4 && lw.w_gate_shexp.type == GGML_XEBIT4) {
+                    xb > 0 && lw.w_gate_shexp.type == GGML_XEBIT4) {
                     const int sff = lw.w_gate_shexp.N / 2;
                     ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_gate_shexp.nbytes));
                     launch_xebit4_shexp_gate_up_swiglu(q, lw.w_gate_shexp.ptr, rk.d_cur, rk.d_act,
@@ -5351,10 +5375,10 @@ private:
                         launch_xebit4_moe_grouped_down_w8g(
                             q, lw.w_down_exps.ptr, rk.d_moe_act, rk.d_exp_wts, p_out,
                             M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi);
-                    } else if (lw.w_down_exps.type == GGML_XEBIT4) {
+                    } else if (xb > 0) {
                         launch_xebit4_moe_down_reduce_esimd(
                             q, lw.w_down_exps.ptr, rk.d_moe_act, rk.d_exp_ids, rk.d_exp_wts, p_out,
-                            M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi, /*act_already_rot=*/moe_act_rot);
+                            M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi, /*act_already_rot=*/moe_act_rot, xb);
                     } else {
                         launch_moe_down_reduce(q, lw.w_down_exps.type, lw.w_down_exps.ptr,
                                                rk.d_moe_act, rk.d_exp_ids, rk.d_exp_wts, p_out,
@@ -5809,7 +5833,7 @@ private:
             }
             if (use_cache && ple_cache.lookup(row, raw_local)) {
                 float* dst = ple_host_buf.data() + static_cast<size_t>(i) * ple_head_dim;
-                dequant_row(ple_table_type, raw_local, dst, ple_head_dim);
+                ple_dequant_row(raw_local, dst);
                 if (ple_scale != 1.0f) {
                     for (int d = 0; d < ple_head_dim; ++d) dst[d] *= ple_scale;
                 }
@@ -5857,7 +5881,7 @@ private:
                     last_row = row;
                 }
                 float* dst = ple_host_buf.data() + static_cast<size_t>(i) * ple_head_dim;
-                dequant_row(ple_table_type, raw_local, dst, ple_head_dim);
+                ple_dequant_row(raw_local, dst);
                 if (ple_scale != 1.0f) {
                     for (int d = 0; d < ple_head_dim; ++d) dst[d] *= ple_scale;
                 }
@@ -5870,7 +5894,7 @@ private:
             const int32_t row = rows[i];
             const uint8_t* src = ple_row_mmap_ptr(row);
             float* dst = ple_host_buf.data() + static_cast<size_t>(i) * ple_head_dim;
-            dequant_row(ple_table_type, src, dst, ple_head_dim);
+            ple_dequant_row(src, dst);
             if (use_cache) ple_cache.insert(row, src);
             if (ple_scale != 1.0f) {
                 for (int d = 0; d < ple_head_dim; ++d) dst[d] *= ple_scale;

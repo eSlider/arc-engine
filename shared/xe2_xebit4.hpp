@@ -2907,6 +2907,68 @@ inline void launch_xebit4_gemm(
 }
 
 // -----------------------------------------------------------------------------
+// Native XeBit3 (xebit3_g16_v1) unpack helpers — used by every MoE entry point when the
+// expert bank is uploaded as GGML_XEBIT3 (B70_XEBIT3=1, no 3->4-bit expansion).
+// Block of 32 K values = 3 u32 rows per column: row 3j = 2 low bits of values 0..15,
+// row 3j+1 = 2 low bits of values 16..31, row 3j+2 = bit 2 of all 32 values (bit t).
+// code = (lo2 | hi << 2) in [0,7], value = code - 4 (xebit3_dequant_rot_cpu is the reference).
+// -----------------------------------------------------------------------------
+namespace detail {
+
+// Dot product of one 16-value XeBit3 group with the 16 rotated activations in `xv`: sum(code * x).
+// `q_col` points at the expert's q_pack column n0 (row r is q_col + r * stride), group g of u-row
+// `ur` covers K values [ur*64 + 16g, +16) = block j = ur*2 + g/2, half sub = g&1. code = (lo2 | hi<<2)
+// in [0,7] exactly as xebit3_dequant_rot_cpu; the caller applies -4*sx and the u_pack/d_row scaling
+// exactly like the 4-bit kernels do with (nibble - 8).
+template <int NT>
+SYCL_ESIMD_FUNCTION inline sycl::ext::intel::esimd::simd<float, NT> xebit3_dot16(
+    const uint32_t* q_col, size_t stride, int j, int sub,
+    const sycl::ext::intel::esimd::simd<float, 16>& xv
+) {
+    namespace es = sycl::ext::intel::esimd;
+    const es::simd<uint32_t, NT> lo = es::block_load<uint32_t, NT>(q_col + static_cast<size_t>(3 * j + sub) * stride);
+    const es::simd<uint32_t, NT> hi = es::block_load<uint32_t, NT>(q_col + static_cast<size_t>(3 * j + 2) * stride);
+    es::simd<float, NT> acc = 0.0f;
+    #pragma unroll
+    for (int t = 0; t < 16; ++t) {
+        const es::simd<uint32_t, NT> code =
+            ((lo >> (2 * t)) & 3u) | (((hi >> (16 * sub + t)) & 1u) << 2);
+        acc += es::simd<float, NT>(code) * static_cast<float>(xv[t]);
+    }
+    return acc;
+}
+
+// Packed FP16 MatB (16 K values x 16 N columns) for one XeBit3 group: half2 magic 0x6400 gives
+// (1024 + code), the +(-1028) bias turns it into code - 4, then * ug (u_pack group scale + 1).
+inline void unpack_xebit3_matb(
+    sycl::sub_group sg,
+    sycl::ext::oneapi::experimental::matrix::joint_matrix<
+        sycl::sub_group, sycl::half, sycl::ext::oneapi::experimental::matrix::use::b, 16, 16,
+        sycl::ext::oneapi::experimental::matrix::layout::ext_intel_packed>& mb,
+    uint32_t lo, uint32_t hi, int hi_shift, int ug
+) {
+    const sycl::half2 h_sub(static_cast<sycl::half>(-1028.0f));
+    const sycl::half2 h_ug(static_cast<sycl::half>(ug));
+    auto dec2 = [&](uint32_t pair_u32) -> sycl::half2 {
+        return (sycl::bit_cast<sycl::half2>(pair_u32 | 0x64006400u) + h_sub) * h_ug;
+    };
+    sycl::half bv[16];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int t0 = 2 * i, t1 = t0 + 1;
+        const uint32_t c0 = ((lo >> (2 * t0)) & 0x3u) | (((hi >> (hi_shift + t0)) & 0x1u) << 2);
+        const uint32_t c1 = ((lo >> (2 * t1)) & 0x3u) | (((hi >> (hi_shift + t1)) & 0x1u) << 2);
+        const sycl::half2 h2 = dec2(c0 | (c1 << 16));
+        bv[t0] = h2.x();
+        bv[t1] = h2.y();
+    }
+    int ei = 0;
+    sycl::ext::oneapi::experimental::matrix::joint_matrix_apply(sg, mb, [&](sycl::half& x) { x = bv[ei++]; });
+}
+
+} // namespace detail
+
+// -----------------------------------------------------------------------------
 // 5. High-BW Zero-Spill ESIMD MoE & Shared-Expert Decode Kernels (M=1..7, grf_size<128>!)
 //    All K-split choices depend ONLY on (N, K, top_k) — NEVER on M — guaranteeing
 //    0-ULP identical reduction trees across M=1..7 (100% bit-exact MTP parity!).
@@ -2924,6 +2986,7 @@ struct MoeGateUpSwigluXeBit4EsimdKernel {
     size_t u_off;
     size_t d_off;
     int M, top_k, FF_exp, K, n_urows, exp_lo, exp_hi;
+    int bits = 4;             // 4 = XeBit4 nibbles, 3 = native XeBit3 (q_pack rows = 3K/32)
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -2972,6 +3035,13 @@ struct MoeGateUpSwigluXeBit4EsimdKernel {
 
                 const es::simd<float, 16> xv = es::block_load<float, 16>(xm + ur * 64 + g * 16);
                 const float sx = es::reduce<float>(xv, std::plus<>{});
+
+                if (bits == 3) {
+                    const int j = ur * 2 + (g >> 1), sub3 = g & 1;
+                    acc_g += (detail::xebit3_dot16<NT>(qp + n0, N_gu, j, sub3, xv) - 4.0f * sx) * ug_g;
+                    acc_u += (detail::xebit3_dot16<NT>(qp + n0 + FF_exp, N_gu, j, sub3, xv) - 4.0f * sx) * ug_u;
+                    continue;
+                }
 
                 const int r_base = ur * 8 + g * 2;
                 const size_t qb0 = static_cast<size_t>(r_base + 0) * static_cast<size_t>(N_gu) + n0;
@@ -3053,6 +3123,7 @@ struct MoeDownReduceXeBit4EsimdKernel {
     size_t d_off;
     int M, top_k, E, FF_exp, n_urows, exp_lo, exp_hi;
     bool add_to_out;
+    int bits = 4;             // 4 = XeBit4 nibbles, 3 = native XeBit3 (q_pack rows = 3K/32)
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -3094,14 +3165,23 @@ struct MoeDownReduceXeBit4EsimdKernel {
                 const es::simd<uint16_t, NT> uw = es::block_load<uint16_t, NT>(
                     up + static_cast<size_t>(ur) * E_sz + n0);
                 const int r_ur = ur * 8;
-                es::simd<uint32_t, NT> qw0 = es::block_load<uint32_t, NT>(qp + static_cast<size_t>(r_ur + 0) * E_sz + n0);
-                es::simd<uint32_t, NT> qw1 = es::block_load<uint32_t, NT>(qp + static_cast<size_t>(r_ur + 1) * E_sz + n0);
+                es::simd<uint32_t, NT> qw0 = 0u, qw1 = 0u;
+                if (bits == 4) {
+                    qw0 = es::block_load<uint32_t, NT>(qp + static_cast<size_t>(r_ur + 0) * E_sz + n0);
+                    qw1 = es::block_load<uint32_t, NT>(qp + static_cast<size_t>(r_ur + 1) * E_sz + n0);
+                }
                 #pragma unroll
                 for (int g = 0; g < 4; ++g) {
                     const es::simd<float, NT> ug =
                         es::simd<float, NT>((uw >> static_cast<uint16_t>(4 * g)) & static_cast<uint16_t>(0xFu)) + 1.0f;
                     const es::simd<float, 16> xv = es::block_load<float, 16>(xp + ur * 64 + g * 16);
                     const float sx = es::reduce<float>(xv, std::plus<>{});
+
+                    if (bits == 3) {
+                        const int j = ur * 2 + (g >> 1), sub3 = g & 1;
+                        acc += (detail::xebit3_dot16<NT>(qp + n0, E_sz, j, sub3, xv) - 4.0f * sx) * ug;
+                        continue;
+                    }
 
                     es::simd<uint32_t, NT> qw0_n = 0u, qw1_n = 0u;
                     if (g < 3) {
@@ -3391,7 +3471,7 @@ inline void launch_xebit4_shexp_gate_up_swiglu(
 
 inline void launch_xebit4_moe_gate_up_act_esimd(
     sycl::queue& q, const uint8_t* W_gu, const float* X, const int32_t* exp_ids, float* act_out,
-    int M, int top_k, int FF_exp, int K, int exp_lo, int exp_hi, bool reuse_rot = false
+    int M, int top_k, int FF_exp, int K, int exp_lo, int exp_hi, bool reuse_rot = false, int bits = 4
 ) {
     const XeBit4PtrMeta meta = XeBit4MetaRegistry::instance().get(W_gu, K);
     float* X_rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(K));
@@ -3399,31 +3479,31 @@ inline void launch_xebit4_moe_gate_up_act_esimd(
         launch_xebit4_fwht_f32(q, X, X_rot, M, K, meta);
     }
     const int N_gu = 2 * FF_exp;
-    const size_t exp_b = xebit4_expert_bytes(N_gu, K);
-    const size_t u_off = xebit4_u_offset(N_gu, K);
-    const size_t d_off = xebit4_d_offset(N_gu, K);
+    const size_t exp_b = xebit_expert_bytes(N_gu, K, bits);
+    const size_t u_off = xebit_u_offset(N_gu, K, bits);
+    const size_t d_off = xebit_d_offset(N_gu, K, bits);
     const int n_urows = K / 64;
 
     if (!xebit4_is_multi_gpu() && (FF_exp % 32) == 0 && n_urows >= 16) {
         const int n_wgs = M * top_k * (FF_exp / 32);
         prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs) * 16u, 16u),
             MoeGateUpSwigluXeBit4EsimdKernel<32, 16>{W_gu, X_rot, exp_ids, act_out, exp_b, u_off, d_off,
-                                                     M, top_k, FF_exp, K, n_urows, exp_lo, exp_hi}));
+                                                     M, top_k, FF_exp, K, n_urows, exp_lo, exp_hi, bits}));
     } else if ((FF_exp % 32) == 0 && n_urows >= 8) {
         const int n_wgs = M * top_k * (FF_exp / 32);
         prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs) * 8u, 8u),
             MoeGateUpSwigluXeBit4EsimdKernel<32, 8>{W_gu, X_rot, exp_ids, act_out, exp_b, u_off, d_off,
-                                                    M, top_k, FF_exp, K, n_urows, exp_lo, exp_hi}));
+                                                    M, top_k, FF_exp, K, n_urows, exp_lo, exp_hi, bits}));
     } else if (n_urows >= 4) {
         const int n_wgs = M * top_k * (FF_exp / 16);
         prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs) * 4u, 4u),
             MoeGateUpSwigluXeBit4EsimdKernel<16, 4>{W_gu, X_rot, exp_ids, act_out, exp_b, u_off, d_off,
-                                                    M, top_k, FF_exp, K, n_urows, exp_lo, exp_hi}));
+                                                    M, top_k, FF_exp, K, n_urows, exp_lo, exp_hi, bits}));
     } else {
         const int n_wgs = M * top_k * (FF_exp / 16);
         prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs), 1u),
             MoeGateUpSwigluXeBit4EsimdKernel<16, 1>{W_gu, X_rot, exp_ids, act_out, exp_b, u_off, d_off,
-                                                    M, top_k, FF_exp, K, n_urows, exp_lo, exp_hi}));
+                                                    M, top_k, FF_exp, K, n_urows, exp_lo, exp_hi, bits}));
     }
 }
 
@@ -3431,7 +3511,7 @@ inline void launch_xebit4_moe_down_reduce_esimd(
     sycl::queue& q, const uint8_t* W_down, const float* act_in,
     const int32_t* exp_ids, const float* exp_wts, float* out,
     int M, int top_k, int E, int FF_exp, bool add_to_out, int exp_lo, int exp_hi,
-    bool act_already_rot = false
+    bool act_already_rot = false, int bits = 4
 ) {
     const float* act_rot = act_in;
     if (!act_already_rot) {
@@ -3442,9 +3522,9 @@ inline void launch_xebit4_moe_down_reduce_esimd(
         act_rot = rot_buf;
     }
 
-    const size_t exp_b = xebit4_expert_bytes(E, FF_exp);
-    const size_t u_off = xebit4_u_offset(E, FF_exp);
-    const size_t d_off = xebit4_d_offset(E, FF_exp);
+    const size_t exp_b = xebit_expert_bytes(E, FF_exp, bits);
+    const size_t u_off = xebit_u_offset(E, FF_exp, bits);
+    const size_t d_off = xebit_d_offset(E, FF_exp, bits);
     const int n_urows = FF_exp / 64;
 
     // TP=1: KS_DOWN=4 (534 GB/s peak BW, zero multi-GPU skew).
@@ -3454,19 +3534,19 @@ inline void launch_xebit4_moe_down_reduce_esimd(
         const size_t wg = static_cast<size_t>(top_k) * 4u;
         prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs) * wg, wg),
             MoeDownReduceXeBit4EsimdKernel<32, 4>{W_down, act_rot, exp_ids, exp_wts, out, exp_b, u_off, d_off,
-                                                  M, top_k, E, FF_exp, n_urows, exp_lo, exp_hi, add_to_out}));
+                                                  M, top_k, E, FF_exp, n_urows, exp_lo, exp_hi, add_to_out, bits}));
     } else if ((E % 32) == 0) {
         const int n_wgs = M * (E / 32);
         const size_t wg = static_cast<size_t>(top_k);
         prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs) * wg, wg),
             MoeDownReduceXeBit4EsimdKernel<32, 1>{W_down, act_rot, exp_ids, exp_wts, out, exp_b, u_off, d_off,
-                                                  M, top_k, E, FF_exp, n_urows, exp_lo, exp_hi, add_to_out}));
+                                                  M, top_k, E, FF_exp, n_urows, exp_lo, exp_hi, add_to_out, bits}));
     } else {
         const int n_wgs = M * (E / 16);
         const size_t wg = static_cast<size_t>(top_k);
         prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs) * wg, wg),
             MoeDownReduceXeBit4EsimdKernel<16, 1>{W_down, act_rot, exp_ids, exp_wts, out, exp_b, u_off, d_off,
-                                                  M, top_k, E, FF_exp, n_urows, exp_lo, exp_hi, add_to_out}));
+                                                  M, top_k, E, FF_exp, n_urows, exp_lo, exp_hi, add_to_out, bits}));
     }
 }
 
@@ -3494,6 +3574,7 @@ struct MoeGroupedXmxXeBit4Kernel {
     size_t u_off;
     size_t d_off;
     int N, K;
+    int bits = 4;             // 4 = XeBit4 nibbles, 3 = native XeBit3 (q_pack rows = 3K/32)
     sycl::local_accessor<float, 1> c_slm;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
@@ -3567,21 +3648,37 @@ struct MoeGroupedXmxXeBit4Kernel {
         for (int ur = 0; ur < n_urows; ++ur) {
             const uint16_t uw = u_pack[static_cast<size_t>(ur) * N_sz + col_sz];
             const int r_ur = ur * 8;
-            uint32_t w0 = q_pack[static_cast<size_t>(r_ur + 0) * N_sz + col_sz];
-            uint32_t w1 = q_pack[static_cast<size_t>(r_ur + 1) * N_sz + col_sz];
+            uint32_t w0 = 0u, w1 = 0u;
+            if (bits == 4) {
+                w0 = q_pack[static_cast<size_t>(r_ur + 0) * N_sz + col_sz];
+                w1 = q_pack[static_cast<size_t>(r_ur + 1) * N_sz + col_sz];
+            }
             for_const<0, 4>([&](auto g_c) {
                 constexpr int g = decltype(g_c)::value;
                 const int ug = static_cast<int>((uw >> (4 * g)) & 0xFu) + 1;
                 const int r0 = r_ur + g * 2;
-                uint32_t w0_next = 0u, w1_next = 0u;
-                if constexpr (g < 3) {
-                    w0_next = q_pack[static_cast<size_t>(r0 + 2) * N_sz + col_sz];
-                    w1_next = q_pack[static_cast<size_t>(r0 + 3) * N_sz + col_sz];
-                }
-                // 0x6400 packed half2 nibble unpack (0-ULP FP16 MatB in [-128, 112], zero int->half converts!)
-                detail::unpack_xebit4_matb_0x6400(sg, mb, w0, w1, ug);
-
                 const int k_off = r0 * 8;
+                if (bits == 3) {
+                    // Native XeBit3: block j = ur*2 + g/2, half sub = g&1 (16 K values per group).
+                    const int j = ur * 2 + (g >> 1), sub3 = g & 1;
+                    const uint32_t lo = q_pack[static_cast<size_t>(3 * j + sub3) * N_sz + col_sz];
+                    const uint32_t hi = q_pack[static_cast<size_t>(3 * j + 2) * N_sz + col_sz];
+                    detail::unpack_xebit3_matb(sg, mb, lo, hi, 16 * sub3, ug);
+                } else {
+                    uint32_t w0_next = 0u, w1_next = 0u;
+                    if constexpr (g < 3) {
+                        const int rn = r_ur + g * 2 + 2;
+                        w0_next = q_pack[static_cast<size_t>(rn + 0) * N_sz + col_sz];
+                        w1_next = q_pack[static_cast<size_t>(rn + 1) * N_sz + col_sz];
+                    }
+                    // 0x6400 packed half2 nibble unpack (0-ULP FP16 MatB in [-128, 112], zero int->half converts!)
+                    detail::unpack_xebit4_matb_0x6400(sg, mb, w0, w1, ug);
+                    if constexpr (g < 3) {
+                        w0 = w0_next;
+                        w1 = w1_next;
+                    }
+                }
+
                 if constexpr (MT <= 4) {
                     MatA a0, a1, a2, a3;
                     auto get_a = [&](auto idx) -> MatA& {
@@ -3596,8 +3693,7 @@ struct MoeGroupedXmxXeBit4Kernel {
                         if (mi < active_mt) {
                             jm::joint_matrix_load(sg, get_a(m_c), gp(Pm + static_cast<size_t>(mi * 8) * K + k_off), K);
                         }
-                    });
-                    for_const<0, MT>([&](auto m_c) {
+                    });                    for_const<0, MT>([&](auto m_c) {
                         constexpr int mi = decltype(m_c)::value;
                         if (mi < active_mt) {
                             MatC& cm = get_tot(m_c);
@@ -3624,10 +3720,6 @@ struct MoeGroupedXmxXeBit4Kernel {
                             jm::joint_matrix_mad(sg, c0, a0, mb, c0);
                         }
                     });
-                }
-                if constexpr (g < 3) {
-                    w0 = w0_next;
-                    w1 = w1_next;
                 }
             });
         }
@@ -3689,6 +3781,7 @@ struct MoeGroupedXmxXeBit4Nt2Kernel {
     size_t u_off;
     size_t d_off;
     int N, K;
+    int bits = 4;             // 4 = XeBit4 nibbles, 3 = native XeBit3 (q_pack rows = 3K/32)
     sycl::local_accessor<float, 1> c_slm;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
@@ -3751,24 +3844,37 @@ struct MoeGroupedXmxXeBit4Nt2Kernel {
                 const int k_off = r0 * 8;
                 const int ug0 = static_cast<int>((uw0 >> (4 * g)) & 0xFu) + 1;
                 const int ug1 = static_cast<int>((uw1 >> (4 * g)) & 0xFu) + 1;
+                const int j3 = ur * 2 + (g >> 1), sub3 = g & 1;
 
-                const uint32_t w00 = q_pack[static_cast<size_t>(r0 + 0) * N_sz + c0];
-                const uint32_t w01 = q_pack[static_cast<size_t>(r0 + 1) * N_sz + c0];
                 MatA a0, a1, a2, a3;
                 jm::joint_matrix_load(sg, a0, gp(Pm + static_cast<size_t>(0) * K + k_off), K);
                 if (active_mt > 1) jm::joint_matrix_load(sg, a1, gp(Pm + static_cast<size_t>( 8) * K + k_off), K);
                 if (active_mt > 2) jm::joint_matrix_load(sg, a2, gp(Pm + static_cast<size_t>(16) * K + k_off), K);
                 if (active_mt > 3) jm::joint_matrix_load(sg, a3, gp(Pm + static_cast<size_t>(24) * K + k_off), K);
 
-                const uint32_t w10 = q_pack[static_cast<size_t>(r0 + 0) * N_sz + c1];
-                const uint32_t w11 = q_pack[static_cast<size_t>(r0 + 1) * N_sz + c1];
-                detail::unpack_xebit4_matb_0x6400(sg, mb, w00, w01, ug0);
+                if (bits == 3) {
+                    const uint32_t lo0 = q_pack[static_cast<size_t>(3 * j3 + sub3) * N_sz + c0];
+                    const uint32_t hi0 = q_pack[static_cast<size_t>(3 * j3 + 2) * N_sz + c0];
+                    detail::unpack_xebit3_matb(sg, mb, lo0, hi0, 16 * sub3, ug0);
+                } else {
+                    const uint32_t w00 = q_pack[static_cast<size_t>(r0 + 0) * N_sz + c0];
+                    const uint32_t w01 = q_pack[static_cast<size_t>(r0 + 1) * N_sz + c0];
+                    detail::unpack_xebit4_matb_0x6400(sg, mb, w00, w01, ug0);
+                }
                 jm::joint_matrix_mad(sg, t00, a0, mb, t00);
                 if (active_mt > 1) jm::joint_matrix_mad(sg, t10, a1, mb, t10);
                 if (active_mt > 2) jm::joint_matrix_mad(sg, t20, a2, mb, t20);
                 if (active_mt > 3) jm::joint_matrix_mad(sg, t30, a3, mb, t30);
 
-                detail::unpack_xebit4_matb_0x6400(sg, mb, w10, w11, ug1);
+                if (bits == 3) {
+                    const uint32_t lo1 = q_pack[static_cast<size_t>(3 * j3 + sub3) * N_sz + c1];
+                    const uint32_t hi1 = q_pack[static_cast<size_t>(3 * j3 + 2) * N_sz + c1];
+                    detail::unpack_xebit3_matb(sg, mb, lo1, hi1, 16 * sub3, ug1);
+                } else {
+                    const uint32_t w10 = q_pack[static_cast<size_t>(r0 + 0) * N_sz + c1];
+                    const uint32_t w11 = q_pack[static_cast<size_t>(r0 + 1) * N_sz + c1];
+                    detail::unpack_xebit4_matb_0x6400(sg, mb, w10, w11, ug1);
+                }
                 jm::joint_matrix_mad(sg, t01, a0, mb, t01);
                 if (active_mt > 1) jm::joint_matrix_mad(sg, t11, a1, mb, t11);
                 if (active_mt > 2) jm::joint_matrix_mad(sg, t21, a2, mb, t21);
@@ -5006,6 +5112,7 @@ struct MoeGateUpSwigluFwhtXeBit4EsimdKernel {
     size_t u_off;
     size_t d_off;
     int M, top_k, FF_exp, K, n_urows, exp_lo, exp_hi, k_sign_off;
+    int bits = 4;             // 4 = XeBit4 nibbles, 3 = native XeBit3 (q_pack rows = 3K/32)
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -5057,10 +5164,13 @@ struct MoeGateUpSwigluFwhtXeBit4EsimdKernel {
             const es::simd<uint16_t, NT> uw_g = es::block_load<uint16_t, NT>(up + u_row_base);
             const es::simd<uint16_t, NT> uw_u = es::block_load<uint16_t, NT>(up + u_row_base + FF_exp);
             const int r_ur = ur * 8;
-            es::simd<uint32_t, NT> qwg0 = es::block_load<uint32_t, NT>(qp + static_cast<size_t>(r_ur + 0) * N_gu + n0);
-            es::simd<uint32_t, NT> qwg1 = es::block_load<uint32_t, NT>(qp + static_cast<size_t>(r_ur + 1) * N_gu + n0);
-            es::simd<uint32_t, NT> qwu0 = es::block_load<uint32_t, NT>(qp + static_cast<size_t>(r_ur + 0) * N_gu + n0 + FF_exp);
-            es::simd<uint32_t, NT> qwu1 = es::block_load<uint32_t, NT>(qp + static_cast<size_t>(r_ur + 1) * N_gu + n0 + FF_exp);
+            es::simd<uint32_t, NT> qwg0 = 0u, qwg1 = 0u, qwu0 = 0u, qwu1 = 0u;
+            if (bits == 4) {
+                qwg0 = es::block_load<uint32_t, NT>(qp + static_cast<size_t>(r_ur + 0) * N_gu + n0);
+                qwg1 = es::block_load<uint32_t, NT>(qp + static_cast<size_t>(r_ur + 1) * N_gu + n0);
+                qwu0 = es::block_load<uint32_t, NT>(qp + static_cast<size_t>(r_ur + 0) * N_gu + n0 + FF_exp);
+                qwu1 = es::block_load<uint32_t, NT>(qp + static_cast<size_t>(r_ur + 1) * N_gu + n0 + FF_exp);
+            }
 
             #pragma unroll
             for (int g = 0; g < 4; ++g) {
@@ -5068,6 +5178,13 @@ struct MoeGateUpSwigluFwhtXeBit4EsimdKernel {
                 const es::simd<float, NT> ug_u = es::simd<float, NT>((uw_u >> static_cast<uint16_t>(4 * g)) & static_cast<uint16_t>(0xFu)) + 1.0f;
                 const es::simd<float, 16> xv = es::block_load<float, 16>(xm + ur * 64 + g * 16);
                 const float sx = es::reduce<float>(xv, std::plus<>{});
+
+                if (bits == 3) {
+                    const int j = ur * 2 + (g >> 1), sub3 = g & 1;
+                    acc_g += (detail::xebit3_dot16<NT>(qp + n0, N_gu, j, sub3, xv) - 4.0f * sx) * ug_g;
+                    acc_u += (detail::xebit3_dot16<NT>(qp + n0 + FF_exp, N_gu, j, sub3, xv) - 4.0f * sx) * ug_u;
+                    continue;
+                }
 
                 es::simd<uint32_t, NT> qwg0_n = 0u, qwg1_n = 0u, qwu0_n = 0u, qwu1_n = 0u;
                 if (g < 3) {
@@ -5169,7 +5286,7 @@ struct MoeGateUpSwigluFwhtXeBit4EsimdKernel {
 inline bool launch_xebit4_moe_gate_up_act_fwht_esimd(
     sycl::queue& q, const uint8_t* W_gu, const uint8_t* W_down,
     const float* X, const int32_t* exp_ids, float* act_rot_out,
-    int M, int top_k, int FF_exp, int K, int exp_lo, int exp_hi, bool reuse_rot = false
+    int M, int top_k, int FF_exp, int K, int exp_lo, int exp_hi, bool reuse_rot = false, int bits = 4
 ) {
     const XeBit4PtrMeta meta_dn = XeBit4MetaRegistry::instance().get(W_down, FF_exp);
     // On TP>1, fused 128-col WG has WG=32 (or underfills 32 Xe-cores at FF_exp=128);
@@ -5186,16 +5303,16 @@ inline bool launch_xebit4_moe_gate_up_act_fwht_esimd(
     const int8_t* d_signs_dn = xebit4_scratch_pool().get_signs(
         q, meta_dn.had_seed, meta_dn.had_k_global > 0 ? meta_dn.had_k_global : FF_exp);
     const int N_gu = 2 * FF_exp;
-    const size_t exp_b = xebit4_expert_bytes(N_gu, K);
-    const size_t u_off = xebit4_u_offset(N_gu, K);
-    const size_t d_off = xebit4_d_offset(N_gu, K);
+    const size_t exp_b = xebit_expert_bytes(N_gu, K, bits);
+    const size_t u_off = xebit_u_offset(N_gu, K, bits);
+    const size_t d_off = xebit_d_offset(N_gu, K, bits);
     const int n_urows  = K / 64;
     const int n_wgs    = M * top_k * (FF_exp / 128);
     constexpr size_t wg = 4u * 8u; // 32 threads/WG (TP=1 peak BW)
     prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs) * wg, wg),
         MoeGateUpSwigluFwhtXeBit4EsimdKernel<32, 8>{
             W_gu, X_rot, exp_ids, d_signs_dn, act_rot_out, exp_b, u_off, d_off,
-            M, top_k, FF_exp, K, n_urows, exp_lo, exp_hi, meta_dn.had_k_off
+            M, top_k, FF_exp, K, n_urows, exp_lo, exp_hi, meta_dn.had_k_off, bits
         }));
     return true;
 }
