@@ -70,15 +70,31 @@ enum GGMLType : uint32_t {
     GGML_XEBIT4  = 1040, // XeBit4 G16 column-major: per expert [q_pack(I32 [K/8,N]) | u_pack(U16 [K/64,N]) | d_row(F32 [N])]
     GGML_PLE_INT8_BF16 = 1041, // Host PLE INT8 row128: 128 int8 + 2B BF16 direct scale (130 B/row)
     GGML_PLE_BF16_SHARDED = 1042, // Sharded BF16 PLE table (128x BF16 = 256B/row across safetensors shards)
+    GGML_PLE_LM4_BF16 = 1043, // Host PLE LM4 row128 (XE4NGR1 format 3): 64B = 128 4-bit codebook indices
+    GGML_XEBIT3  = 1044, // XeBit3 G16 column-major (xebit3_g16_v1): per expert [q_pack(I32 [3K/32,N]) | u_pack(U16 [K/64,N]) | d_row(F32 [N])]
 };
 
 inline size_t xebit4_align64(size_t n) { return (n + 63u) & ~size_t(63u); }
-inline size_t xebit4_q_bytes(int N, int K) { return static_cast<size_t>(K / 8) * static_cast<size_t>(N) * 4u; }
+// XeBit packed geometry by tier: q_pack rows = K * bits / 32, u_pack rows = K / 64, d_row = N floats.
+inline size_t xebit_q_bytes(int N, int K, int bits) {
+    return static_cast<size_t>(K) * static_cast<size_t>(bits) / 32u * static_cast<size_t>(N) * 4u;
+}
+inline size_t xebit4_q_bytes(int N, int K) { return xebit_q_bytes(N, K, 4); }
 inline size_t xebit4_u_bytes(int N, int K) { return static_cast<size_t>(K / 64) * static_cast<size_t>(N) * 2u; }
 inline size_t xebit4_d_bytes(int N)        { return static_cast<size_t>(N) * 4u; }
-inline size_t xebit4_u_offset(int N, int K) { return xebit4_align64(xebit4_q_bytes(N, K)); }
-inline size_t xebit4_d_offset(int N, int K) { return xebit4_u_offset(N, K) + xebit4_align64(xebit4_u_bytes(N, K)); }
-inline size_t xebit4_expert_bytes(int N, int K) { return xebit4_d_offset(N, K) + xebit4_align64(xebit4_d_bytes(N)); }
+inline size_t xebit_u_offset(int N, int K, int bits) { return xebit4_align64(xebit_q_bytes(N, K, bits)); }
+inline size_t xebit_d_offset(int N, int K, int bits) {
+    return xebit_u_offset(N, K, bits) + xebit4_align64(xebit4_u_bytes(N, K));
+}
+inline size_t xebit_expert_bytes(int N, int K, int bits) {
+    return xebit_d_offset(N, K, bits) + xebit4_align64(xebit4_d_bytes(N));
+}
+inline size_t xebit4_u_offset(int N, int K) { return xebit_u_offset(N, K, 4); }
+inline size_t xebit4_d_offset(int N, int K) { return xebit_d_offset(N, K, 4); }
+inline size_t xebit4_expert_bytes(int N, int K) { return xebit_expert_bytes(N, K, 4); }
+inline int xebit_bits_of(uint32_t type) {
+    return (type == GGML_XEBIT3) ? 3 : ((type == GGML_XEBIT4) ? 4 : 0);
+}
 
 inline size_t ggml_block_elems(uint32_t t) {
     switch (t) {
@@ -109,7 +125,9 @@ inline size_t ggml_block_elems(uint32_t t) {
         case GGML_IQ1_M:   return 256;
         case GGML_NVFP4:  return 64;
         case GGML_XEBIT4: return 64;
+        case GGML_XEBIT3: return 64;
         case GGML_PLE_INT8_BF16: return 128;
+        case GGML_PLE_LM4_BF16: return 128;
         default: throw std::runtime_error("Unsupported GGML tensor type: " + std::to_string(t));
     }
 }
@@ -143,7 +161,9 @@ inline size_t ggml_block_bytes(uint32_t t) {
         case GGML_IQ1_M:   return 56;
         case GGML_NVFP4:  return 36;
         case GGML_XEBIT4: return 34; // 32B q_pack + 2B u_pack per 64 elems (excluding 4B/row d_row)
+        case GGML_XEBIT3: return 26; // 24B q_pack + 2B u_pack per 64 elems (excluding 4B/row d_row)
         case GGML_PLE_INT8_BF16: return 130;
+        case GGML_PLE_LM4_BF16: return 64; // 128 x 4-bit codebook indices
         default: throw std::runtime_error("Unsupported GGML tensor type: " + std::to_string(t));
     }
 }
@@ -187,7 +207,9 @@ inline const char* ggml_type_name(uint32_t t) {
         case GGML_IQ1_M:   return "IQ1_M";
         case GGML_NVFP4:  return "NVFP4";
         case GGML_XEBIT4: return "XEBIT4";
+        case GGML_XEBIT3: return "XEBIT3";
         case GGML_PLE_INT8_BF16: return "PLE_INT8_BF16";
+        case GGML_PLE_LM4_BF16: return "PLE_LM4_BF16";
         case GGML_PLE_BF16_SHARDED: return "PLE_BF16_SHARDED";
         default:          return "UNKNOWN";
     }
@@ -738,7 +760,21 @@ inline void dequant_iq4_nl_row(const uint8_t* src, float* dst, int n) {
     }
 }
 
-inline void dequant_row(uint32_t wtype, const uint8_t* src, float* dst, int n) {
+inline void dequant_row(uint32_t wtype, const uint8_t* src, float* dst, int n, const float* lm4_lut = nullptr) {
+    if (wtype == GGML_PLE_LM4_BF16) {
+        if (!lm4_lut) throw std::runtime_error("dequant_row: GGML_PLE_LM4_BF16 needs a 16-entry codebook LUT");
+        const int nb = n / 128;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = src + static_cast<size_t>(b) * 64u;
+            float* out = dst + static_cast<size_t>(b) * 128;
+            for (int i = 0; i < 64; ++i) {
+                const uint8_t byte = blk[i];
+                out[2 * i]     = lm4_lut[byte & 0x0Fu];
+                out[2 * i + 1] = lm4_lut[byte >> 4];
+            }
+        }
+        return;
+    }
     if (wtype == GGML_PLE_INT8_BF16) {
         const int nb = n / 128;
         for (int b = 0; b < nb; ++b) {
@@ -986,6 +1022,8 @@ struct ModelConfig {
     std::vector<uint64_t> ple_layer_multipliers;
     std::vector<uint32_t> ple_head_offsets;
     std::vector<uint32_t> ple_head_vocab_sizes;
+    int ple_bin_format = 1;                  // 1 = INT8_ROW128 (130 B/row), 3 = LM4_GLOBAL_ROW128 (64 B/row)
+    std::vector<float> ple_lm4_centroids;    // format 3 only: 16 FP32 Lloyd-Max codebook entries
 
     // HuggingFace Safetensors checkpoint metadata (BF16 and XeBit4)
     bool is_bf16_hf = false;
