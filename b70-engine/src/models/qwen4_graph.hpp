@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1111,6 +1112,10 @@ public:
     bool ple_madvise = true;
     bool ple_use_pread = true;
     bool ple_fadvise = false;
+    // B70_PLE_PREWARM: pull the host-only PLE table into the page cache at startup (default off) and drop
+    // the page cache of the weight shards already resident in VRAM. B70_PLE_LOCK additionally mlock()s it.
+    const bool ple_prewarm = env_flag("B70_PLE_PREWARM", false);
+    const bool ple_lock    = env_flag("B70_PLE_LOCK", false);
 
     std::vector<DeviceContext> devs;
     std::vector<sycl::queue> q_copy; // secondary per-rank in-order copy queue (BCS overlap on TP>1 prefill; destroyed before devs!)
@@ -2164,6 +2169,7 @@ public:
 
         finish_init_runtime_buffers(total_layers_to_load);
         attach_dflash();
+        prewarm_ple_host_cache(&gguf.file, gguf.extra_files);
     }
 
     // Unified HuggingFace Safetensors Constructor:
@@ -5774,6 +5780,84 @@ private:
         for (uint64_t pg : pages) {
             ple_owned_file->advise_willneed(ple_table_ptr + pg, 4096u);
         }
+    }
+
+    // B70_PLE_PREWARM: the 10.7 GiB PLE table lives only in host memory and is read 16 rows per token, so a
+    // cold page cache turns every token into NVMe misses (~0.45 ms/token, 4..5 % of decode). One sequential
+    // pass at load time puts the whole table into Cached and evicts the weight shards, whose bytes are in VRAM
+    // already and only compete with PLE for RAM. Runs once, before serving; B70_PLE_LOCK mlock()s the rows and
+    // fails open (warn, no throw) when the process cannot lock.
+    void prewarm_ple_host_cache(const MappedFile* weights,
+                                const std::vector<std::unique_ptr<MappedFile>>& weight_splits) {
+        if (!ple_prewarm || !has_ple) return;
+#if defined(__linux__)
+        const double t0 = now_s();
+        auto is_ple_file = [&](const MappedFile* mf) {
+            if (mf && mf == ple_owned_file.get()) return true;
+            for (const auto& s : ple_sharded_files) if (s.get() == mf) return true;
+            return false;
+        };
+        uint64_t dropped = 0;
+        auto drop_weight_cache = [&](const MappedFile* mf) {
+            if (!mf || mf->fd < 0 || is_ple_file(mf)) return;
+            if (::posix_fadvise(mf->fd, 0, 0, POSIX_FADV_DONTNEED) == 0) dropped += mf->size;
+        };
+        drop_weight_cache(weights);
+        for (const auto& mf : weight_splits) drop_weight_cache(mf.get());
+
+        struct Span { const MappedFile* mf; uint64_t off; uint64_t len; };
+        std::vector<Span> spans;
+        if (ple_is_sharded) {
+            for (const PleShardSpan& sp : ple_sharded_tbl.shards) {
+                const MappedFile* mf = ple_file_for_idx(sp.file_idx);
+                if (!mf || mf->fd < 0 || sp.n_rows <= 0) continue;
+                spans.push_back({mf, sp.file_offset, static_cast<uint64_t>(sp.n_rows) * ple_row_bytes});
+            }
+        } else if (ple_owned_file && ple_owned_file->fd >= 0) {
+            spans.push_back({ple_owned_file.get(), ple_file_off,
+                             static_cast<uint64_t>(ple_n_rows) * ple_row_bytes});
+        }
+
+        // Real reads, not POSIX_FADV_WILLNEED: the PLE file is advised RANDOM, so readahead is off and a
+        // WILLNEED climb reads at most 2*ra_pages per call.
+        constexpr size_t kChunk = 8u << 20;
+        std::vector<uint8_t> scratch(kChunk);
+        uint64_t warmed = 0;
+        int short_reads = 0;
+        for (const Span& s : spans) {
+            for (uint64_t done = 0; done < s.len; ) {
+                const size_t want = static_cast<size_t>(std::min<uint64_t>(kChunk, s.len - done));
+                const ssize_t got = ::pread(s.mf->fd, scratch.data(), want, static_cast<off_t>(s.off + done));
+                if (got <= 0) { ++short_reads; break; }
+                done += static_cast<uint64_t>(got);
+                warmed += static_cast<uint64_t>(got);
+            }
+        }
+
+        uint64_t locked = 0;
+        if (ple_lock) {
+            int lock_errno = 0;
+            for (const Span& s : spans) {
+                if (::mlock(s.mf->data + s.off, s.len) == 0) locked += s.len;
+                else lock_errno = errno;
+            }
+            if (locked < warmed)
+                std::fprintf(stderr, "[b70_engine] WARN: PLE mlock %.1f of %.1f GiB (%s); continuing unlocked\n",
+                             static_cast<double>(locked) / 1073741824.0,
+                             static_cast<double>(warmed) / 1073741824.0,
+                             std::strerror(lock_errno ? lock_errno : EPERM));
+        }
+        std::fprintf(stderr,
+                     "[b70_engine] PLE prewarm: %.1f GiB resident (pread), %.1f GiB weight page cache dropped, "
+                     "%.1f GiB locked, %.2f s%s\n",
+                     static_cast<double>(warmed) / 1073741824.0,
+                     static_cast<double>(dropped) / 1073741824.0,
+                     static_cast<double>(locked) / 1073741824.0, now_s() - t0,
+                     short_reads ? " (short reads: PLE file truncated?)" : "");
+#else
+        (void)weights;
+        (void)weight_splits;
+#endif
     }
 
     // Thread-safe dequantize of disjoint PLE row range [i0, i1) into persistent pageable ple_host_buf.
