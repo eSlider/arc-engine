@@ -7,17 +7,31 @@
 [![CI](https://github.com/eSlider/arc-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/eSlider/arc-engine/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/tag/eSlider/arc-engine?sort=semver&label=release)](https://github.com/eSlider/arc-engine/releases)
 
-Native GGUF inference for Intel Arc B580. **Kernels are compiled ahead of time
+Native inference for Intel Arc B580. **Kernels are compiled ahead of time
 for Battlemage (`intel_gpu_bmg_g21`), not handed to OpenCL or Vulkan.**
 
 `arc-engine` is one C++20 / SYCL binary. It loads a normal GGUF, including the
-IQ1–IQ3 family, and runs it on Level Zero with ESIMD and XMX. It does not wrap
-llama.cpp. On a pair of B580s that is enough for Qwen4-35B: fast speculative
-decode on natural text, dense IQ weights when the context has to be long, and
-a native `--serve` that can resume a session without prefilling it again.
+IQ1–IQ3 family, **or a Hugging Face safetensors directory in the XeBit
+(`xebit_qwen4/1`) layout, including the native 3-bit tier**, and runs it on Level
+Zero with ESIMD and XMX. It does not wrap llama.cpp. On a pair of B580s that is
+enough for Qwen4-35B: fast speculative decode on natural text, dense IQ weights
+when the context has to be long, and a native `--serve` that can resume a session
+without prefilling it again.
 
 Latest release: **[v0.9.0](https://github.com/eSlider/arc-engine/releases/tag/v0.9.0)**
 (AOT G21, **55.3 MiB**).
+
+## Model formats
+
+| input | flag | notes |
+|---|---|---|
+| GGUF (IQ1–IQ3, Q4–Q6, Q8_0) | `--model file.gguf` | GSQ IQ3_S is the reference checkpoint |
+| safetensors, XeBit `xebit_qwen4/1` | `--model <dir>` | 4-bit tier works as-is; 3-bit tier via `B70_XEBIT3=1` (native DPAS kernels), `B70_XEBIT3_EXPAND=1` keeps the old 4-bit expansion |
+
+XeBit3 on 2× B580, lossless: **262144 fits at 21.99 GiB**, prefill **3476 tok/s**
+@4K (GSQ IQ3_S path: ~1200), decode 78/106 tok/s at MTP7, 167/215 at MTP2,
+127–130 at MTP0. Greedy output is byte-identical to the 4-bit expansion.
+Details: [docs/device-isa-audit.md](docs/device-isa-audit.md).
 
 ## What you get
 
