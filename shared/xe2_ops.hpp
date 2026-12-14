@@ -9136,7 +9136,11 @@ struct GqaSparseAttn256Gqa8Q8Kernel {
 //     row mask; a 16-key tile holds 4 union entries. The unfinished tail blocks are one extra dense tile.
 //   - K/V Q8_0 rows (int8 + block-32 half scale) are dequantised to FP16 in SLM; QK and PV use FP16 XMX DPAS,
 //     softmax / online state / O accumulators stay FP32. SLM 31 KiB/WG.
-template <int GRF>
+// SPLIT_OUT=true is the small-M decode/verify variant (B70_QSA_ATTN_DECODE_XMX; the dispatcher
+// enables verify rows M=2..8 so M=1 MTP0/draft stays bit-identical): one WG per (8-query tile,
+// kv head, split); each split writes unnormalised partial O + (max, sum) into the shared split
+// scratch, reduced by GqaFlashDecode256ReduceKernel.
+template <int GRF, bool SPLIT_OUT = false>
 struct QsaSparseAttn256XmxQ8Kernel {
     static_assert(GRF == 128 || GRF == 256, "QSA XMX kernel GRF must be 128 or 256");
     static constexpr int SG = 16;
@@ -9159,6 +9163,9 @@ struct QsaSparseAttn256XmxQ8Kernel {
     float* out;
     int M, pos0, n_heads, n_kv_heads, union_cap;
     float scale;
+    float* part_o;   // SPLIT_OUT: [M * n_heads * n_splits * HD]
+    float* part_ms;  // SPLIT_OUT: [M * n_heads * n_splits * 2] (max, sum)
+    int n_splits;
     sycl::local_accessor<sycl::half, 1> q_stage;   // NSG * BQ * 16 halfs (4 KiB)
     sycl::local_accessor<sycl::half, 1> k_slm;     // BK * KV_STRIDE halfs (8.25 KiB)
     sycl::local_accessor<sycl::half, 1> v_slm;     // BK * KV_STRIDE halfs (8.25 KiB)
@@ -9192,8 +9199,16 @@ struct QsaSparseAttn256XmxQ8Kernel {
         const int d_half = dh * D_SLICE;
 
         const int wg_id = static_cast<int>(it.get_group(0));
-        const int q_tile = wg_id / n_kv_heads;
-        const int kvh = wg_id % n_kv_heads;
+        int q_tile, kvh, split = 0;
+        if constexpr (SPLIT_OUT) {
+            const int wg_hi = wg_id / n_splits;
+            split = wg_id % n_splits;
+            q_tile = wg_hi / n_kv_heads;
+            kvh = wg_hi % n_kv_heads;
+        } else {
+            q_tile = wg_id / n_kv_heads;
+            kvh = wg_id % n_kv_heads;
+        }
         const int qh = kvh * GQA + gqa_h;
         const int m0 = q_tile * BQ;
         const int q_cnt = (m0 + BQ <= M) ? BQ : (M - m0);
@@ -9259,7 +9274,9 @@ struct QsaSparseAttn256XmxQ8Kernel {
         const int d8 = (tid & 31) * 8;      // 0..248, step 8
         const int blk = d8 >> 5;
 
-        for (int tile_idx = 0; tile_idx < n_tiles; ++tile_idx) {
+        const int tile_begin = SPLIT_OUT ? (split * n_tiles) / n_splits : 0;
+        const int tile_end = SPLIT_OUT ? ((split + 1) * n_tiles) / n_splits : n_tiles;
+        for (int tile_idx = tile_begin; tile_idx < tile_end; ++tile_idx) {
             #pragma unroll
             for (int pass = 0; pass < 2; ++pass) {
                 const int key = key0 + pass * 8;
@@ -9365,6 +9382,13 @@ struct QsaSparseAttn256XmxQ8Kernel {
                 float* a_h = &alpha_slm[0] + static_cast<size_t>(gqa_h) * BQ;
                 #define QSA_XMX_SM_ROW(LR, R, MS, SE) do { \
                     const int i = (R) * BK + lane; \
+                    if constexpr (SPLIT_OUT) { \
+                        if ((R) >= q_cnt) { \
+                            if (lane == 0) a_h[(R)] = 1.0f; \
+                            p_h[i] = static_cast<hf>(0.0f); \
+                            break; \
+                        } \
+                    } \
                     const bool v = ((kmask >> (R)) & 1u) != 0u; \
                     const float x = v ? ((sp0[i] + sp1[i]) * scale) : -1e38f; \
                     const float tmax = sycl::reduce_over_group(sg, x, sycl::maximum<float>()); \
@@ -9426,42 +9450,92 @@ struct QsaSparseAttn256XmxQ8Kernel {
             it.barrier(sycl::access::fence_space::local_space);
         }
 
-        if (lane == 0) {
-            float* inv = &inv_slm[0] + static_cast<size_t>(gqa_h) * BQ + row_base;
-            inv[0] = (se0 > 0.0f) ? (1.0f / se0) : 0.0f;
-            inv[1] = (se1 > 0.0f) ? (1.0f / se1) : 0.0f;
-            inv[2] = (se2 > 0.0f) ? (1.0f / se2) : 0.0f;
-            inv[3] = (se3 > 0.0f) ? (1.0f / se3) : 0.0f;
-        }
-        it.barrier(sycl::access::fence_space::local_space);
+        if constexpr (!SPLIT_OUT) {
+            if (lane == 0) {
+                float* inv = &inv_slm[0] + static_cast<size_t>(gqa_h) * BQ + row_base;
+                inv[0] = (se0 > 0.0f) ? (1.0f / se0) : 0.0f;
+                inv[1] = (se1 > 0.0f) ? (1.0f / se1) : 0.0f;
+                inv[2] = (se2 > 0.0f) ? (1.0f / se2) : 0.0f;
+                inv[3] = (se3 > 0.0f) ? (1.0f / se3) : 0.0f;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
 
-        const float* inv_h = &inv_slm[0] + static_cast<size_t>(gqa_h) * BQ;
-        #define QSA_XMX_STORE(J, O) do { \
-            int e = 0; \
-            jm::joint_matrix_apply(sg, O, [&](float& x) { x *= inv_h[e++]; }); \
-            const int dglob = d_half + (J) * 16; \
-            if (m0 + BQ <= M) { \
-                jm::joint_matrix_store( \
-                    sg, O, \
-                    sycl::address_space_cast<sycl::access::address_space::global_space, \
-                                             sycl::access::decorated::no>( \
-                        out + (static_cast<size_t>(m0) * n_heads + qh) * HD + dglob), \
-                    static_cast<size_t>(n_heads) * HD, jm::layout::row_major); \
-            } else { \
-                jm::joint_matrix_store(sg, O, s_sg_mp, BK, jm::layout::row_major); \
-                sycl::group_barrier(sg); \
-                for (int r = 0; r < BQ; ++r) { \
-                    if (m0 + r < M) { \
-                        out[(static_cast<size_t>(m0 + r) * n_heads + qh) * HD + dglob + lane] = \
-                            s_sg[r * BK + lane]; \
+            const float* inv_h = &inv_slm[0] + static_cast<size_t>(gqa_h) * BQ;
+            #define QSA_XMX_STORE(J, O) do { \
+                int e = 0; \
+                jm::joint_matrix_apply(sg, O, [&](float& x) { x *= inv_h[e++]; }); \
+                const int dglob = d_half + (J) * 16; \
+                if (m0 + BQ <= M) { \
+                    jm::joint_matrix_store( \
+                        sg, O, \
+                        sycl::address_space_cast<sycl::access::address_space::global_space, \
+                                                 sycl::access::decorated::no>( \
+                            out + (static_cast<size_t>(m0) * n_heads + qh) * HD + dglob), \
+                        static_cast<size_t>(n_heads) * HD, jm::layout::row_major); \
+                } else { \
+                    jm::joint_matrix_store(sg, O, s_sg_mp, BK, jm::layout::row_major); \
+                    sycl::group_barrier(sg); \
+                    for (int r = 0; r < BQ; ++r) { \
+                        if (m0 + r < M) { \
+                            out[(static_cast<size_t>(m0 + r) * n_heads + qh) * HD + dglob + lane] = \
+                                s_sg[r * BK + lane]; \
+                        } \
                     } \
+                    sycl::group_barrier(sg); \
                 } \
-                sycl::group_barrier(sg); \
-            } \
-        } while (0)
-        QSA_XMX_STORE(0, o0); QSA_XMX_STORE(1, o1); QSA_XMX_STORE(2, o2); QSA_XMX_STORE(3, o3);
-        QSA_XMX_STORE(4, o4); QSA_XMX_STORE(5, o5); QSA_XMX_STORE(6, o6); QSA_XMX_STORE(7, o7);
-        #undef QSA_XMX_STORE
+            } while (0)
+            QSA_XMX_STORE(0, o0); QSA_XMX_STORE(1, o1); QSA_XMX_STORE(2, o2); QSA_XMX_STORE(3, o3);
+            QSA_XMX_STORE(4, o4); QSA_XMX_STORE(5, o5); QSA_XMX_STORE(6, o6); QSA_XMX_STORE(7, o7);
+            #undef QSA_XMX_STORE
+        } else {
+            if (lane == 0) {
+                #define QSA_XMX_PART_MS(I, MS, SE) do { \
+                    const int mr = m0 + row_base + (I); \
+                    if (mr < M) { \
+                        const size_t idx = \
+                            ((static_cast<size_t>(mr) * n_heads + qh) * n_splits + split) * 2; \
+                        part_ms[idx + 0] = (MS); \
+                        part_ms[idx + 1] = (SE); \
+                    } \
+                } while (0)
+                QSA_XMX_PART_MS(0, ms0, se0);
+                QSA_XMX_PART_MS(1, ms1, se1);
+                QSA_XMX_PART_MS(2, ms2, se2);
+                QSA_XMX_PART_MS(3, ms3, se3);
+                #undef QSA_XMX_PART_MS
+            }
+            if (tile_begin < tile_end) {
+                #define QSA_XMX_STORE_PART(J, O) do { \
+                    const int dglob = d_half + (J) * 16; \
+                    const size_t head_base = static_cast<size_t>(m0) * n_heads + qh; \
+                    if (m0 + BQ <= M) { \
+                        float* dst = part_o + \
+                            ((head_base * n_splits + split) * HD + dglob); \
+                        jm::joint_matrix_store( \
+                            sg, O, \
+                            sycl::address_space_cast<sycl::access::address_space::global_space, \
+                                                     sycl::access::decorated::no>(dst), \
+                            static_cast<size_t>(n_heads) * n_splits * HD, jm::layout::row_major); \
+                    } else { \
+                        jm::joint_matrix_store(sg, O, s_sg_mp, BK, jm::layout::row_major); \
+                        sycl::group_barrier(sg); \
+                        for (int r = 0; r < BQ; ++r) { \
+                            if (m0 + r < M) { \
+                                const size_t hi = static_cast<size_t>(m0 + r) * n_heads + qh; \
+                                part_o[((hi * n_splits + split) * HD + dglob + lane)] = \
+                                    s_sg[r * BK + lane]; \
+                            } \
+                        } \
+                        sycl::group_barrier(sg); \
+                    } \
+                } while (0)
+                QSA_XMX_STORE_PART(0, o0); QSA_XMX_STORE_PART(1, o1);
+                QSA_XMX_STORE_PART(2, o2); QSA_XMX_STORE_PART(3, o3);
+                QSA_XMX_STORE_PART(4, o4); QSA_XMX_STORE_PART(5, o5);
+                QSA_XMX_STORE_PART(6, o6); QSA_XMX_STORE_PART(7, o7);
+                #undef QSA_XMX_STORE_PART
+            }
+        }
     }
 };
 
@@ -9593,6 +9667,7 @@ inline void launch_qsa_sparse_attn_256_xmx_q8_grf(
             sycl::nd_range<1>(total_wg * KType::NSG * KType::SG, KType::NSG * KType::SG),
             KType{Q, k_q8, k_sc, v_q8, v_sc, union_g, union_mask, union_cnt, out,
                   M, pos0, n_heads, n_kv_heads, union_cap, scale,
+                  nullptr, nullptr, 1,
                   q_stage, k_slm, v_slm, s_slm, p_slm, alpha_slm, inv_slm}
         );
     }));
@@ -9623,6 +9698,60 @@ inline void launch_qsa_sparse_attn_256_xmx_q8(
     }
 }
 
+// Small-M (M=1..8) decode/verify sparse attention: build the 8-row union once, run the
+// same XMX tile kernel as a split-K grid over union tiles (n_splits WGs per kv head),
+// then merge the partial (O, max, sum) with the existing flash-decode reducer.
+// GRF=256 only: the optional GRF=128 prefill variant already spills and decode must not
+// add another spilling image (B70_SPILL_GATE=report).
+inline void launch_qsa_sparse_attn_256_decode_xmx_q8(
+    sycl::queue& q,
+    const float* Q,
+    const int8_t* k_q8, const sycl::half* k_sc,
+    const int8_t* v_q8, const sycl::half* v_sc,
+    const int32_t* top_blocks,
+    int32_t* union_g, uint8_t* union_mask, int32_t* union_cnt, int union_cap,
+    float* part_o, float* part_ms,
+    float* out,
+    int M, int pos0, int kpool, int n_top_pool,
+    int n_heads, int n_kv_heads, float scale, int n_splits
+) {
+    if (n_splits < 1 || n_splits > 32) throw std::invalid_argument("qsa decode split count");
+    launch_qsa_tile8_union(q, top_blocks, union_g, union_mask, union_cnt,
+                           M, pos0, kpool, n_top_pool, union_cap);
+    using KType = QsaSparseAttn256XmxQ8Kernel<256, true>;
+    const int n_q_tiles = (M + KType::BQ - 1) / KType::BQ;
+    const size_t total_wg = static_cast<size_t>(n_q_tiles) * static_cast<size_t>(n_kv_heads)
+                          * static_cast<size_t>(n_splits);
+    prof_emit(q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<sycl::half, 1> q_stage(KType::NSG * KType::BQ * 16, h);
+        sycl::local_accessor<sycl::half, 1> k_slm(KType::BK * KType::KV_STRIDE, h);
+        sycl::local_accessor<sycl::half, 1> v_slm(KType::BK * KType::KV_STRIDE, h);
+        sycl::local_accessor<float, 1> s_slm(KType::NSG * KType::BQ * KType::BK, h);
+        sycl::local_accessor<sycl::half, 1> p_slm(KType::GQA * KType::BQ * KType::BK, h);
+        sycl::local_accessor<float, 1> alpha_slm(KType::GQA * KType::BQ, h);
+        sycl::local_accessor<float, 1> inv_slm(KType::GQA * KType::BQ, h);
+        h.parallel_for(
+            sycl::nd_range<1>(total_wg * KType::NSG * KType::SG, KType::NSG * KType::SG),
+            KType{Q, k_q8, k_sc, v_q8, v_sc, union_g, union_mask, union_cnt, out,
+                  M, pos0, n_heads, n_kv_heads, union_cap, scale,
+                  part_o, part_ms, n_splits,
+                  q_stage, k_slm, v_slm, s_slm, p_slm, alpha_slm, inv_slm}
+        );
+    }));
+    const size_t red_wgs = static_cast<size_t>(M) * static_cast<size_t>(n_heads);
+    if (n_splits <= 16) {
+        prof_emit(q.parallel_for(
+            sycl::nd_range<1>(red_wgs * 16u, 16u),
+            GqaFlashDecode256ReduceKernel<true>{part_o, part_ms, out, n_splits}
+        ));
+    } else {
+        prof_emit(q.parallel_for(
+            sycl::nd_range<1>(red_wgs * 16u, 16u),
+            GqaFlashDecode256ReduceKernel<false>{part_o, part_ms, out, n_splits}
+        ));
+    }
+}
+
 // Direct Sparse QSA GQA Attention (HD=256 compile-time unrolled, 0 B spill / 0 B private!)
 // Attends ONLY over the <= n_top_pool*kpool + n_tail selected positions (no O(n_kv) dense mask!).
 // Wave-8I TREE = true (DDTree verify, M <= 8 -> generic kernel only): row m sits at logical position pos0 + depth(m);
@@ -9642,7 +9771,9 @@ inline void launch_qsa_sparse_attn_256(
     [[maybe_unused]] int32_t* union_g = nullptr,
     [[maybe_unused]] uint8_t* union_mask = nullptr,
     [[maybe_unused]] int32_t* union_cnt = nullptr,
-    [[maybe_unused]] int union_cap = 0
+    [[maybe_unused]] int union_cap = 0,
+    [[maybe_unused]] float* split_scratch = nullptr,
+    [[maybe_unused]] size_t split_scratch_floats = 0
 ) {
     if constexpr (TREE) {
         if (M != tree.n || M < 2 || M > kDdTreeRows) throw std::invalid_argument("launch_qsa_sparse_attn_256: tree rows");
@@ -9654,15 +9785,42 @@ inline void launch_qsa_sparse_attn_256(
         // identical on q8_0 and f16. B70_QSA_TILED=0 restores the split-K path.
         static const bool tiled_q8 = env_flag("B70_QSA_TILED", true);
         static const bool attn_xmx_q8 = env_flag("B70_QSA_ATTN_XMX", false);
+        static const bool attn_decode_xmx_q8 = env_flag("B70_QSA_ATTN_DECODE_XMX", false);
         if constexpr (B70_HAS_XMX) {
-            if (attn_xmx_q8 && tiled_q8 && B70_HAS_XMX && M >= 32 && kpool == 4 &&
-                n_heads == n_kv_heads * 8 && union_g && union_mask && union_cnt &&
-                union_cap >= qsa_tile8_union_cap(n_top_pool)) {
+            const bool xmx_ok = tiled_q8 && kpool == 4 && n_heads == n_kv_heads * 8 &&
+                union_g && union_mask && union_cnt &&
+                union_cap >= qsa_tile8_union_cap(n_top_pool);
+            if (xmx_ok && attn_xmx_q8 && M >= 32) {
                 launch_qsa_sparse_attn_256_xmx_q8(
                     q, Q, k_q8, k_sc, v_q8, v_sc, top_blocks,
                     union_g, union_mask, union_cnt, union_cap, out,
                     M, pos0, kpool, n_top_pool, n_heads, n_kv_heads, scale);
                 return;
+            }
+            // M=1 draft/MTP0 stays on the old path: its XMX gain (~0.2 ms/step) is offset by a
+            // 4K accept drop (78.5->74.0 %), and keeping M=1 exact preserves PPL/MTP0 md5.
+            if (xmx_ok && attn_decode_xmx_q8 && M >= 2 && M <= 8 &&
+                split_scratch && split_scratch_floats > 0) {
+                static const int req_splits = env_int("B70_QSA_ATTN_DECODE_SPLIT", 32);
+                int n_splits = std::max(1, std::min(req_splits, 32));
+                const int max_by_pool = std::max(1, (n_top_pool + 7) / 8);
+                if (n_splits > max_by_pool) n_splits = max_by_pool;
+                const size_t need_per_split =
+                    static_cast<size_t>(M) * static_cast<size_t>(n_heads) * 258u;
+                const int max_by_scratch =
+                    static_cast<int>(split_scratch_floats / need_per_split);
+                if (n_splits > max_by_scratch) n_splits = max_by_scratch;
+                if (n_splits >= 1) {
+                    const size_t part_o_floats =
+                        static_cast<size_t>(M) * static_cast<size_t>(n_heads) *
+                        static_cast<size_t>(n_splits) * 256u;
+                    launch_qsa_sparse_attn_256_decode_xmx_q8(
+                        q, Q, k_q8, k_sc, v_q8, v_sc, top_blocks,
+                        union_g, union_mask, union_cnt, union_cap,
+                        split_scratch, split_scratch + part_o_floats, out,
+                        M, pos0, kpool, n_top_pool, n_heads, n_kv_heads, scale, n_splits);
+                    return;
+                }
             }
         }
         if (tiled_q8 && M >= 16 && n_kv_heads > 0 && n_heads == n_kv_heads * 8) {
