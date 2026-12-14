@@ -3413,8 +3413,9 @@ struct XmxExactGemmKernel {
 // Native Xe2 ESIMD xmx::dpas + hardware 2D LSC transpose Q8_0_P FP16 GEMM (grf_size<128>, 0 B spill!)
 // 0-ULP bit-exact to XmxExactGemmKernel<GGML_Q8_0_P, MT, NSG, USE_KSPLIT, true> and 1.26x-1.64x faster
 // across gdn_qkv_gate (76.9 TFLOP/s), gdn_out (78.5 TFLOP/s), qsa_qkv, hc_down_inject, hc_up, shexp_gu!
-template <int MT, int WG_N, bool USE_KSPLIT>
+template <int MT, int WG_N, bool USE_KSPLIT, int GRF = 128>
 struct EsimdXmxQ8PFp16Kernel {
+    static_assert(GRF == 128 || GRF == 256, "EsimdXmxQ8PFp16Kernel: GRF is 128 or 256");
     static constexpr int M_TILE = MT * 8;
     const uint8_t* W;
     const sycl::half* P;
@@ -3425,7 +3426,7 @@ struct EsimdXmxQ8PFp16Kernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>
+            sycl::ext::intel::experimental::grf_size<GRF>
         };
     }
 
@@ -3569,13 +3570,18 @@ inline bool try_launch_esimd_xmx_q8p_fp16(
         const int gn = (N + NSG * 16 - 1) / (NSG * 16);
         const size_t g0_groups = USE_KSPLIT ? (static_cast<size_t>(gn) * static_cast<size_t>(k_splits))
                                             : static_cast<size_t>(gn);
-        prof_emit(q.parallel_for(
-            sycl::nd_range<2>(sycl::range<2>(g0_groups * static_cast<size_t>(NSG), static_cast<size_t>(gm)),
-                              sycl::range<2>(static_cast<size_t>(NSG), 1u)),
-            EsimdXmxQ8PFp16Kernel<MT, NSG, USE_KSPLIT>{
-                W, reinterpret_cast<const sycl::half*>(dP), Y, bias, N, K, M, k_splits, add_to_y
-            }
-        ));
+        auto launch_one = [&](auto grf_tag) {
+            constexpr int GRF_C = decltype(grf_tag)::value;
+            prof_emit(q.parallel_for(
+                sycl::nd_range<2>(sycl::range<2>(g0_groups * static_cast<size_t>(NSG), static_cast<size_t>(gm)),
+                                  sycl::range<2>(static_cast<size_t>(NSG), 1u)),
+                EsimdXmxQ8PFp16Kernel<MT, NSG, USE_KSPLIT, GRF_C>{
+                    W, reinterpret_cast<const sycl::half*>(dP), Y, bias, N, K, M, k_splits, add_to_y
+                }
+            ));
+        };
+        if (::b70::prefill_grf256_enabled()) launch_one(std::integral_constant<int, 256>{});
+        else                                 launch_one(std::integral_constant<int, 128>{});
         return true;
     } else {
         (void)q; (void)W; (void)dP; (void)Y; (void)bias;
@@ -3588,8 +3594,9 @@ inline bool try_launch_esimd_xmx_q8p_fp16(
 // 0-ULP bit-exact to XmxExactGemmKernel<GGML_BF16, MT, NSG, USE_KSPLIT, false>!
 // Native BF16 weights [N, K] viewed as uint32_t [N, K/2] are ALREADY in VNNI-pair order, so ONE hardware
 // lsc_load_2d<uint32_t, 8, 16, 1, /*transpose=*/true, false> loads+packs the full 16x16 B-tile with ZERO ALU!
-template <int MT, int WG_N, bool USE_KSPLIT>
+template <int MT, int WG_N, bool USE_KSPLIT, int GRF = 128>
 struct EsimdXmxBf16Kernel {
+    static_assert(GRF == 128 || GRF == 256, "EsimdXmxBf16Kernel: GRF is 128 or 256");
     static constexpr int M_TILE = MT * 8;
     const uint16_t* W;
     const sycl::ext::oneapi::bfloat16* P;
@@ -3601,7 +3608,7 @@ struct EsimdXmxBf16Kernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>
+            sycl::ext::intel::experimental::grf_size<GRF>
         };
     }
 
@@ -3716,8 +3723,9 @@ struct EsimdXmxBf16Kernel {
 // 2x-N (32 N-cols/thread) + 2D Workgroup (WG_N x WG_M) + ks-outer L2-resident Xe2 ESIMD XMX Lossless 2-Part BF16 GEMM
 // Hits 71.3 TFLOP/s (142.6 TF/s effective DPAS) on gdn_qkv_gate & 37.3 TF/s on hc_down_inject, grf_size<128>, 0 B spill!
 // 0-BIT IDENTICAL K-accumulation order to EsimdXmxBf16Kernel and XmxExactGemmKernel<GGML_BF16>!
-template <int MT, int WG_N, int WG_M, bool USE_KSPLIT>
+template <int MT, int WG_N, int WG_M, bool USE_KSPLIT, int GRF = 128>
 struct EsimdXmxBf16N2Kernel {
+    static_assert(GRF == 128 || GRF == 256, "EsimdXmxBf16N2Kernel: GRF is 128 or 256");
     static constexpr int M_TILE = MT * 8;
     const uint16_t* W;
     const sycl::ext::oneapi::bfloat16* P;
@@ -3729,7 +3737,7 @@ struct EsimdXmxBf16N2Kernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>
+            sycl::ext::intel::experimental::grf_size<GRF>
         };
     }
 
@@ -3883,25 +3891,35 @@ inline bool try_launch_esimd_xmx_bf16(
             const size_t g1_groups = USE_KSPLIT
                 ? (static_cast<size_t>(k_splits) * static_cast<size_t>(gm_tiles))
                 : static_cast<size_t>(gm_tiles);
-            prof_emit(q.parallel_for(
-                sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(gn2) * WG_N2, g1_groups * WG_M2),
-                                  sycl::range<2>(WG_N2, WG_M2)),
-                EsimdXmxBf16N2Kernel<MT, WG_N2, WG_M2, USE_KSPLIT>{
-                    reinterpret_cast<const uint16_t*>(W), dP, Y, bias, plane, N, K, M, k_splits, gm_tiles, add_to_y
-                }
-            ));
+            auto launch_n2 = [&](auto grf_tag) {
+                constexpr int GRF_C = decltype(grf_tag)::value;
+                prof_emit(q.parallel_for(
+                    sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(gn2) * WG_N2, g1_groups * WG_M2),
+                                      sycl::range<2>(WG_N2, WG_M2)),
+                    EsimdXmxBf16N2Kernel<MT, WG_N2, WG_M2, USE_KSPLIT, GRF_C>{
+                        reinterpret_cast<const uint16_t*>(W), dP, Y, bias, plane, N, K, M, k_splits, gm_tiles, add_to_y
+                    }
+                ));
+            };
+            if (::b70::prefill_grf256_enabled()) launch_n2(std::integral_constant<int, 256>{});
+            else                                 launch_n2(std::integral_constant<int, 128>{});
             return true;
         }
         const int gn = (N + NSG * 16 - 1) / (NSG * 16);
         const size_t g0_groups = USE_KSPLIT ? (static_cast<size_t>(gn) * static_cast<size_t>(k_splits))
                                             : static_cast<size_t>(gn);
-        prof_emit(q.parallel_for(
-            sycl::nd_range<2>(sycl::range<2>(g0_groups * static_cast<size_t>(NSG), static_cast<size_t>(gm)),
-                              sycl::range<2>(static_cast<size_t>(NSG), 1u)),
-            EsimdXmxBf16Kernel<MT, NSG, USE_KSPLIT>{
-                reinterpret_cast<const uint16_t*>(W), dP, Y, bias, plane, N, K, M, k_splits, add_to_y
-            }
-        ));
+        auto launch_b16 = [&](auto grf_tag) {
+            constexpr int GRF_C = decltype(grf_tag)::value;
+            prof_emit(q.parallel_for(
+                sycl::nd_range<2>(sycl::range<2>(g0_groups * static_cast<size_t>(NSG), static_cast<size_t>(gm)),
+                                  sycl::range<2>(static_cast<size_t>(NSG), 1u)),
+                EsimdXmxBf16Kernel<MT, NSG, USE_KSPLIT, GRF_C>{
+                    reinterpret_cast<const uint16_t*>(W), dP, Y, bias, plane, N, K, M, k_splits, add_to_y
+                }
+            ));
+        };
+        if (::b70::prefill_grf256_enabled()) launch_b16(std::integral_constant<int, 256>{});
+        else                                 launch_b16(std::integral_constant<int, 128>{});
         return true;
     } else {
         (void)q; (void)W; (void)dP; (void)Y; (void)bias; (void)plane;
@@ -3912,8 +3930,9 @@ inline bool try_launch_esimd_xmx_bf16(
 
 // Fused Xe2 ESIMD XMX HC-Up (Q8_0_P, K=256) + Sigmoid + Xn*Gate + Mean/4 + optional cur_p16 (grf_size<128>, 0 B spill!)
 // Eliminates 100% of d_hc_gate [M, 4*E] write+read DRAM traffic (1.34 GB on P256!) and 80 kernel launches!
-template <int MT, int WG_N>
+template <int MT, int WG_N, int GRF = 128>
 struct EsimdXmxHcUpPreMeanKernel {
+    static_assert(GRF == 128 || GRF == 256, "EsimdXmxHcUpPreMeanKernel: GRF is 128 or 256");
     static constexpr int M_TILE = MT * 8;
     const uint8_t* W;
     const sycl::half* P_lo;
@@ -3924,7 +3943,7 @@ struct EsimdXmxHcUpPreMeanKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>
+            sycl::ext::intel::experimental::grf_size<GRF>
         };
     }
 
@@ -4118,11 +4137,16 @@ inline bool try_launch_esimd_xmx_hc_up_pre_mean(
     constexpr int WG_N = 8;
     const int gm = mpad32 / (MT * 8);
     const int gn = (E + WG_N * 16 - 1) / (WG_N * 16);
-    prof_emit(q.parallel_for(
-        sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(gn) * WG_N, static_cast<size_t>(gm)),
-                          sycl::range<2>(WG_N, 1u)),
-        EsimdXmxHcUpPreMeanKernel<MT, WG_N>{W, P_lo_ptr, Xn, CurOut, CurP16_ptr, E, hc_lr, M}
-    ));
+    auto launch_one = [&](auto grf_tag) {
+        constexpr int GRF_C = decltype(grf_tag)::value;
+        prof_emit(q.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(gn) * WG_N, static_cast<size_t>(gm)),
+                              sycl::range<2>(WG_N, 1u)),
+            EsimdXmxHcUpPreMeanKernel<MT, WG_N, GRF_C>{W, P_lo_ptr, Xn, CurOut, CurP16_ptr, E, hc_lr, M}
+        ));
+    };
+    if (::b70::prefill_grf256_enabled()) launch_one(std::integral_constant<int, 256>{});
+    else                                 launch_one(std::integral_constant<int, 128>{});
     return true;
 }
 
@@ -4372,8 +4396,9 @@ inline bool try_launch_esimd_xmx_hc_up_pre_mean_bf16(
 }
 
 // 0-BIT EXACT 2-part BF16 ESIMD XMX GEMM for narrow-N GDN beta_alpha (MT=1 -> 32 M-tiles, ZERO K-split, 0 B spill!)
-template <int MT, int WG_N>
+template <int MT, int WG_N, int GRF = 128>
 struct EsimdXmxQ8PBf162PartKernel {
+    static_assert(GRF == 128 || GRF == 256, "EsimdXmxQ8PBf162PartKernel: GRF is 128 or 256");
     static constexpr int M_TILE = MT * 8;
     const uint8_t* W;
     const sycl::ext::oneapi::bfloat16* P;
@@ -4383,7 +4408,7 @@ struct EsimdXmxQ8PBf162PartKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>
+            sycl::ext::intel::experimental::grf_size<GRF>
         };
     }
 
@@ -4501,11 +4526,16 @@ inline bool try_launch_gdn_beta_alpha_xmx_esimd(
     launch_xmx_split_x<2>(q, X, dP, nullptr, M, Mpad, K);
     const int gm = Mpad / 8;
     const int gn = (N + WG_N * 16 - 1) / (WG_N * 16);
-    prof_emit(q.parallel_for(
-        sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(gn) * WG_N, static_cast<size_t>(gm)),
-                          sycl::range<2>(WG_N, 1u)),
-        EsimdXmxQ8PBf162PartKernel<MT, WG_N>{W_ba, dP, ba_raw, plane, N, K, M}
-    ));
+    auto launch_one = [&](auto grf_tag) {
+        constexpr int GRF_C = decltype(grf_tag)::value;
+        prof_emit(q.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(gn) * WG_N, static_cast<size_t>(gm)),
+                              sycl::range<2>(WG_N, 1u)),
+            EsimdXmxQ8PBf162PartKernel<MT, WG_N, GRF_C>{W_ba, dP, ba_raw, plane, N, K, M}
+        ));
+    };
+    if (::b70::prefill_grf256_enabled()) launch_one(std::integral_constant<int, 256>{});
+    else                                 launch_one(std::integral_constant<int, 128>{});
     return true;
 }
 
@@ -12035,7 +12065,8 @@ inline void launch_moe_ffn_xmx(
     launch_moe_weighted_reduce(q, d_work, plan.d_slot_to_pos, exp_wts, out, M, top_k, E, add_to_out);
 }
 
-// Grouped MoE XeBit4 XMX DPAS Prefill (M >= 8, 0 B spill at grf_size<128>!)
+// Grouped MoE XeBit4 XMX DPAS Prefill (M >= 8, 0 B spill at grf_size<128> by default;
+// B70_PREFILL_GRF256=1 selects the grf_size<256> prefill instances for A/B.)
 // 1 Grouping Plan + FWHT(X) -> Gather FP16 -> XMX GateUp -> Fused SwiGLU+FWHT+FP16 -> XMX Down -> Deterministic Reduce!
 inline void launch_moe_ffn_xebit4_xmx(
     sycl::queue& q,
@@ -12105,28 +12136,39 @@ inline void launch_moe_ffn_xebit4_xmx(
         const size_t uo = xebit_u_offset(N_w, K_w, bits);
         const size_t doff = xebit_d_offset(N_w, K_w, bits);
         if (nt2_mode >= 1 && mt == 4 && (N_w % 128) == 0) {
-            constexpr int NSG = MoeGroupedXmxXeBit4Nt2Kernel::NSG;
-            const int gn = N_w / (NSG * MoeGroupedXmxXeBit4Nt2Kernel::BN_SG);
-            prof_emit(q.submit([&](sycl::handler& h) {
-                sycl::local_accessor<float, 1> c_slm(NSG * 128, h);
-                h.parallel_for(
-                    sycl::nd_range<2>({static_cast<size_t>(plan.max_tiles) * NSG, static_cast<size_t>(gn) * 16u}, {NSG, 16}),
-                    MoeGroupedXmxXeBit4Nt2Kernel{W, dPh, d_work, plan.d_num_tiles, plan.d_tile_exp,
-                                                 plan.d_tile_start, plan.d_tile_len, eb, uo, doff, N_w, K_w, bits, c_slm});
-            }));
+            auto launch_nt2 = [&](auto grf_tag) {
+                constexpr int GRF_C = decltype(grf_tag)::value;
+                using KType = MoeGroupedXmxXeBit4Nt2Kernel<GRF_C>;
+                constexpr int NSG = KType::NSG;
+                const int gn = N_w / (NSG * KType::BN_SG);
+                prof_emit(q.submit([&](sycl::handler& h) {
+                    sycl::local_accessor<float, 1> c_slm(NSG * 128, h);
+                    h.parallel_for(
+                        sycl::nd_range<2>({static_cast<size_t>(plan.max_tiles) * NSG, static_cast<size_t>(gn) * 16u}, {NSG, 16}),
+                        KType{W, dPh, d_work, plan.d_num_tiles, plan.d_tile_exp,
+                              plan.d_tile_start, plan.d_tile_len, eb, uo, doff, N_w, K_w, bits, c_slm});
+                }));
+            };
+            if (::b70::prefill_grf256_enabled()) launch_nt2(std::integral_constant<int, 256>{});
+            else                                 launch_nt2(std::integral_constant<int, 128>{});
             return;
         }
         constexpr int NSG = 8;
         const int gn = (N_w + NSG * 16 - 1) / (NSG * 16);
         auto launch_mt = [&](auto mt_tag) {
             constexpr int MT_C = decltype(mt_tag)::value;
-            prof_emit(q.submit([&](sycl::handler& h) {
-                sycl::local_accessor<float, 1> c_slm(NSG * 128, h);
-                h.parallel_for(
-                    sycl::nd_range<2>({static_cast<size_t>(plan.max_tiles) * NSG, static_cast<size_t>(gn) * 16u}, {NSG, 16}),
-                    MoeGroupedXmxXeBit4Kernel<MT_C>{W, dPh, d_work, plan.d_num_tiles, plan.d_tile_exp,
-                                                    plan.d_tile_start, plan.d_tile_len, eb, uo, doff, N_w, K_w, bits, c_slm});
-            }));
+            auto launch_grf = [&](auto grf_tag) {
+                constexpr int GRF_C = decltype(grf_tag)::value;
+                prof_emit(q.submit([&](sycl::handler& h) {
+                    sycl::local_accessor<float, 1> c_slm(NSG * 128, h);
+                    h.parallel_for(
+                        sycl::nd_range<2>({static_cast<size_t>(plan.max_tiles) * NSG, static_cast<size_t>(gn) * 16u}, {NSG, 16}),
+                        MoeGroupedXmxXeBit4Kernel<MT_C, GRF_C>{W, dPh, d_work, plan.d_num_tiles, plan.d_tile_exp,
+                                                               plan.d_tile_start, plan.d_tile_len, eb, uo, doff, N_w, K_w, bits, c_slm});
+                }));
+            };
+            if (::b70::prefill_grf256_enabled()) launch_grf(std::integral_constant<int, 256>{});
+            else                                 launch_grf(std::integral_constant<int, 128>{});
         };
         if (mt == 8)      launch_mt(std::integral_constant<int, 8>{});
         else if (mt == 4) launch_mt(std::integral_constant<int, 4>{});
@@ -12145,13 +12187,18 @@ inline void launch_moe_ffn_xebit4_xmx(
         const int glob = ((total + wg - 1) / wg) * wg;
         const int8_t* d_signs_dn = xebit4_scratch_pool().get_signs(
             q, meta_dn.had_seed, meta_dn.had_k_global > 0 ? meta_dn.had_k_global : FF_exp);
-        if (blk == 128) {
-            prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg),
-                MoeSwigluFwhtF16EsimdKernel<128>{d_work, d_signs_dn, plan.d_num_tiles, dPh, Mpad, FF_exp, n_blks_k, meta_dn.had_k_off}));
-        } else {
-            prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg),
-                MoeSwigluFwhtF16EsimdKernel<64>{d_work, d_signs_dn, plan.d_num_tiles, dPh, Mpad, FF_exp, n_blks_k, meta_dn.had_k_off}));
-        }
+        auto launch_swiglu = [&](auto grf_tag) {
+            constexpr int GRF_C = decltype(grf_tag)::value;
+            if (blk == 128) {
+                prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg),
+                    MoeSwigluFwhtF16EsimdKernel<128, GRF_C>{d_work, d_signs_dn, plan.d_num_tiles, dPh, Mpad, FF_exp, n_blks_k, meta_dn.had_k_off}));
+            } else {
+                prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg),
+                    MoeSwigluFwhtF16EsimdKernel<64, GRF_C>{d_work, d_signs_dn, plan.d_num_tiles, dPh, Mpad, FF_exp, n_blks_k, meta_dn.had_k_off}));
+            }
+        };
+        if (::b70::prefill_grf256_enabled()) launch_swiglu(std::integral_constant<int, 256>{});
+        else                                 launch_swiglu(std::integral_constant<int, 128>{});
     }
 
     prof_set_sub_phase("moe_down", dn_b);
