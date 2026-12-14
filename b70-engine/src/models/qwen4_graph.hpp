@@ -264,6 +264,10 @@ public:
         // ascending by block index so the merge walks a row in order.
         float* d_idx_cand_s = nullptr;    // [MAX_PREFILL_CHUNK, qsa_chunk.cand_w]
         int32_t* d_idx_cand_b = nullptr;  // [MAX_PREFILL_CHUNK, qsa_chunk.cand_w]
+        // QSA tile8-union scratch for the XMX sparse prefill kernel (B70_QSA_ATTN_XMX).
+        int32_t* d_qsa_union_g = nullptr;    // [ceil(prefill_mb_cap/8), qsa_tile8_union_cap(n_top_pool)]
+        uint8_t* d_qsa_union_mask = nullptr;
+        int32_t* d_qsa_union_cnt = nullptr;
 
         // GDN scratch
         float* d_qkvz = nullptr;          // [MAX_PREFILL_CHUNK, conv_dim_loc + v_dim_loc]
@@ -3600,6 +3604,13 @@ private:
                     rk.d_idx_cand_s = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * qsa_chunk.cand_w);
                     rk.d_idx_cand_b = devs[r].alloc_dev<int32_t>(static_cast<size_t>(prefill_mb_cap) * qsa_chunk.cand_w);
                 }
+                {
+                    const int union_cap = qsa_tile8_union_cap(n_top_pool);
+                    const size_t union_tiles = static_cast<size_t>((prefill_mb_cap + 7) / 8);
+                    rk.d_qsa_union_g = devs[r].alloc_dev<int32_t>(union_tiles * static_cast<size_t>(union_cap));
+                    rk.d_qsa_union_mask = devs[r].alloc_dev<uint8_t>(union_tiles * static_cast<size_t>(union_cap));
+                    rk.d_qsa_union_cnt = devs[r].alloc_dev<int32_t>(union_tiles);
+                }
             }
 
             rk.d_qkvz     = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * (conv_dim_loc + v_dim_loc));
@@ -5058,7 +5069,9 @@ private:
                 } else if (do_sparse) {
                     launch_qsa_sparse_attn_256<true>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
                                                      rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
-                                                     h_loc, kv_loc, attn_scale);
+                                                     h_loc, kv_loc, attn_scale, DdTreePlan{},
+                                                     rk.d_qsa_union_g, rk.d_qsa_union_mask, rk.d_qsa_union_cnt,
+                                                     qsa_tile8_union_cap(n_top_pool));
                 } else {
                     launch_gqa_attn_impl<true>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
                                                rk.d_attn, M, pos0, h_loc, kv_loc, cfg.head_dim, attn_scale, 0,
