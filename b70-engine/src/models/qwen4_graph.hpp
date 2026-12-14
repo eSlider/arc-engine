@@ -25,6 +25,7 @@
 #include "../../../shared/xe2_q8p_dpas_m8.hpp"
 #include "../../../shared/xe2_ops.hpp"
 #include "../../../shared/checkpoint.hpp"
+#include "../../../shared/vmm_kv.hpp"
 
 #include <algorithm>
 #include <array>
@@ -203,6 +204,13 @@ public:
         int mtp_v_count = 0;
         HCWeights hc_head;                // output_hc_{norm,down,up}
         std::vector<LayerShard> layers;   // size = n_layers (trunk + optional MTP blk.40)
+
+        // Paged KV (#VMM): one VA reservation per rank; physical pages are committed
+        // as the position grows. vmm_rows holds (K slot, row bytes) per full-attn layer.
+        std::unique_ptr<b70::VmmKvPool> vmm_kv;
+        std::vector<std::pair<int, size_t>> vmm_rows;
+        int vmm_layer_ord = 0;
+        int vmm_committed_pos = 0;
 
         int32_t* d_tokens = nullptr;
         int32_t* d_slots = nullptr;          // [MAX_WIDE_SLOTS]
@@ -1578,6 +1586,7 @@ public:
         const int q_dim_loc = h_local * cfg.head_dim;
         const int kv_dim_loc = kv_local * cfg.head_dim;
         const int ranks_per_kv = (cfg.n_kv_heads < tp) ? (tp / cfg.n_kv_heads) : 1;
+        init_vmm_kv(total_layers_to_load);
 
         for (int l = 0; l < total_layers_to_load; ++l) {
             std::string pre = "blk." + std::to_string(l) + ".";
@@ -1671,15 +1680,36 @@ public:
                         ? (static_cast<size_t>(wide_slots) * static_cast<size_t>(slot_ctx))
                         : static_cast<size_t>(max_ctx);
                     size_t kv_elems = layer_kv_pos * static_cast<size_t>(l_kv_dim);
+                    auto& rk_vmm = ranks[r];
+                    const bool paged = static_cast<bool>(rk_vmm.vmm_kv);
+                    const size_t row_bytes = static_cast<size_t>(l_kv_dim) *
+                                             (q8_kv ? sizeof(int8_t) : sizeof(sycl::half));
                     if (!q8_kv) {
-                        lw.k_f16 = devs[r].alloc_dev<sycl::half>(kv_elems);
-                        lw.v_f16 = devs[r].alloc_dev<sycl::half>(kv_elems);
+                        if (paged) {
+                            lw.k_f16 = static_cast<sycl::half*>(rk_vmm.vmm_kv->slot_ptr(2 * rk_vmm.vmm_layer_ord));
+                            lw.v_f16 = static_cast<sycl::half*>(rk_vmm.vmm_kv->slot_ptr(2 * rk_vmm.vmm_layer_ord + 1));
+                        } else {
+                            lw.k_f16 = devs[r].alloc_dev<sycl::half>(kv_elems);
+                            lw.v_f16 = devs[r].alloc_dev<sycl::half>(kv_elems);
+                        }
                     } else {
                         size_t sc_elems = layer_kv_pos * static_cast<size_t>(l_kv_blks);
-                        lw.k_q8 = devs[r].alloc_dev<int8_t>(kv_elems);
-                        lw.k_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
-                        lw.v_q8 = devs[r].alloc_dev<int8_t>(kv_elems);
-                        lw.v_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
+                        if (paged) {
+                            lw.k_q8 = static_cast<int8_t*>(rk_vmm.vmm_kv->slot_ptr(2 * rk_vmm.vmm_layer_ord));
+                            lw.v_q8 = static_cast<int8_t*>(rk_vmm.vmm_kv->slot_ptr(2 * rk_vmm.vmm_layer_ord + 1));
+                            // Scale rows stay static: 1/32 of the data bytes, positional like K/V.
+                            lw.k_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
+                            lw.v_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
+                        } else {
+                            lw.k_q8 = devs[r].alloc_dev<int8_t>(kv_elems);
+                            lw.k_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
+                            lw.v_q8 = devs[r].alloc_dev<int8_t>(kv_elems);
+                            lw.v_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
+                        }
+                    }
+                    if (paged) {
+                        rk_vmm.vmm_rows.emplace_back(2 * rk_vmm.vmm_layer_ord, row_bytes);
+                        ++rk_vmm.vmm_layer_ord;
                     }
 
                     if (layer_qsa) {
@@ -2644,6 +2674,7 @@ public:
         const int q_dim_loc  = h_local * cfg.head_dim;
         const int kv_dim_loc = kv_local * cfg.head_dim;
         const int ranks_per_kv = (cfg.n_kv_heads < tp) ? (tp / cfg.n_kv_heads) : 1;
+        init_vmm_kv(total_layers_to_load);
 
         for (int l = 0; l < total_layers_to_load; ++l) {
             const bool is_mtp_l = (l >= n_trunk);
@@ -2732,15 +2763,36 @@ public:
                         ? (static_cast<size_t>(wide_slots) * static_cast<size_t>(slot_ctx))
                         : static_cast<size_t>(max_ctx);
                     const size_t kv_elems = layer_kv_pos * static_cast<size_t>(l_kv_dim);
+                    auto& rk_vmm = ranks[r];
+                    const bool paged = static_cast<bool>(rk_vmm.vmm_kv);
+                    const size_t row_bytes = static_cast<size_t>(l_kv_dim) *
+                                             (q8_kv ? sizeof(int8_t) : sizeof(sycl::half));
                     if (!q8_kv) {
-                        lw.k_f16 = devs[r].alloc_dev<sycl::half>(kv_elems);
-                        lw.v_f16 = devs[r].alloc_dev<sycl::half>(kv_elems);
+                        if (paged) {
+                            lw.k_f16 = static_cast<sycl::half*>(rk_vmm.vmm_kv->slot_ptr(2 * rk_vmm.vmm_layer_ord));
+                            lw.v_f16 = static_cast<sycl::half*>(rk_vmm.vmm_kv->slot_ptr(2 * rk_vmm.vmm_layer_ord + 1));
+                        } else {
+                            lw.k_f16 = devs[r].alloc_dev<sycl::half>(kv_elems);
+                            lw.v_f16 = devs[r].alloc_dev<sycl::half>(kv_elems);
+                        }
                     } else {
                         const size_t sc_elems = layer_kv_pos * static_cast<size_t>(l_kv_blks);
-                        lw.k_q8 = devs[r].alloc_dev<int8_t>(kv_elems);
-                        lw.k_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
-                        lw.v_q8 = devs[r].alloc_dev<int8_t>(kv_elems);
-                        lw.v_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
+                        if (paged) {
+                            lw.k_q8 = static_cast<int8_t*>(rk_vmm.vmm_kv->slot_ptr(2 * rk_vmm.vmm_layer_ord));
+                            lw.v_q8 = static_cast<int8_t*>(rk_vmm.vmm_kv->slot_ptr(2 * rk_vmm.vmm_layer_ord + 1));
+                            // Scale rows stay static: 1/32 of the data bytes, positional like K/V.
+                            lw.k_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
+                            lw.v_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
+                        } else {
+                            lw.k_q8 = devs[r].alloc_dev<int8_t>(kv_elems);
+                            lw.k_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
+                            lw.v_q8 = devs[r].alloc_dev<int8_t>(kv_elems);
+                            lw.v_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
+                        }
+                    }
+                    if (paged) {
+                        rk_vmm.vmm_rows.emplace_back(2 * rk_vmm.vmm_layer_ord, row_bytes);
+                        ++rk_vmm.vmm_layer_ord;
                     }
                     if (layer_qsa) {
                         lw.has_qsa = true;
@@ -4424,6 +4476,101 @@ private:
         }
     }
 
+    // ---- Paged KV (#VMM) --------------------------------------------------------------
+    // A full-attention KV layer costs row_bytes * layer_kv_pos for K and again for V, paid
+    // in full at startup: --serve-ctx 262144 --serve-slots 2 is ~1.6 GiB per rank for a 4K
+    // prompt. The VMM pool reserves that address range without VRAM and commits 2 MiB pages
+    // on the first write to each position band. Row layout is untouched — kernels keep
+    // indexing (pos * kv_dim) flat, so no attention or KV-write kernel changes.
+    // B70_VMM_KV=auto (default: on when one rank's static KV exceeds 256 MiB) | 1 | 0.
+    void init_vmm_kv(int total_layers_to_load) {
+        const char* env = std::getenv("B70_VMM_KV");
+        std::string mode = env && *env ? env : "auto";
+        for (char& c : mode) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (mode == "0" || mode == "false" || mode == "off") return;
+        const bool forced = mode == "1" || mode == "true" || mode == "on";
+        if (!forced && mode != "auto") {
+            std::fprintf(stderr, "[Qwen4] unknown B70_VMM_KV=%s; using static KV\n", env);
+            return;
+        }
+        const size_t row_pos = static_cast<size_t>(std::max(wide_slots * slot_ctx, max_ctx));
+        std::vector<size_t> rows;
+        size_t static_bytes = 0, max_row = 0;
+        for (int l = 0; l < total_layers_to_load; ++l) {
+            const bool rec = (l < static_cast<int>(cfg.layer_is_recurrent.size()))
+                                 ? cfg.layer_is_recurrent[static_cast<size_t>(l)]
+                                 : ((l < n_trunk) && ((l + 1) % cfg.full_attn_interval != 0));
+            if (rec) continue;
+            const bool unsharded = (tp == 1) || (l >= n_trunk);
+            const size_t dim = static_cast<size_t>(unsharded ? cfg.n_kv_heads : kv_local) * cfg.head_dim;
+            const size_t row = dim * (q8_kv ? sizeof(int8_t) : sizeof(sycl::half));
+            rows.push_back(row);
+            max_row = std::max(max_row, row);
+            const size_t scale_row = q8_kv ? dim / 32 * sizeof(sycl::half) : 0;
+            static_bytes += 2 * (row + scale_row) * row_pos;
+        }
+        if (rows.empty() || (!forced && static_bytes < (256ULL << 20))) return;
+        for (int r = 0; r < tp; ++r) {
+            auto& d = devs[r];
+            if (!d.q.is_in_order() || !b70::vmm_supported(d.q) ||
+                !d.dev.has(sycl::aspect::ext_intel_free_memory)) {
+                std::fprintf(stderr, "[Qwen4] VMM KV unavailable on card %d; static KV on all ranks\n",
+                             d.card_idx);
+                for (auto& rk : ranks) { rk.vmm_kv.reset(); rk.vmm_rows.clear(); rk.vmm_layer_ord = 0; }
+                return;
+            }
+        }
+        try {
+            for (int r = 0; r < tp; ++r) {
+                auto& d = devs[r];
+                const size_t limit = d.vram_limit();
+                // Diagnostic/ops cap: fail-closed at map time instead of growing into
+                // the driver's lazy backing (which faults on first touch).
+                size_t cap = limit;
+                if (const char* cap_env = std::getenv("B70_VMM_KV_MAX_MB")) {
+                    const size_t cap_mb = static_cast<size_t>(std::strtoull(cap_env, nullptr, 10));
+                    if (cap_mb) cap = std::min(cap, cap_mb << 20);
+                }
+                ranks[r].vmm_kv = std::make_unique<b70::VmmKvPool>(
+                    d.q, static_cast<int>(2 * rows.size()), max_row * row_pos, cap,
+                    d.total_mem() - limit);
+            }
+        } catch (const std::exception& e) {
+            for (auto& rk : ranks) { rk.vmm_kv.reset(); rk.vmm_rows.clear(); rk.vmm_layer_ord = 0; }
+            std::fprintf(stderr, "[Qwen4] VMM KV reservation failed (%s); static KV on all ranks\n", e.what());
+            return;
+        }
+        constexpr double mib = 1048576.0;
+        for (int r = 0; r < tp; ++r)
+            std::fprintf(stderr, "[Qwen4] paged KV on card %d: VA=%.0f MiB physical=0 MiB page=%g MiB\n",
+                         devs[r].card_idx,
+                         ranks[r].vmm_kv->slot_va_size() * 2.0 * static_cast<double>(rows.size()) / mib,
+                         ranks[r].vmm_kv->page_size() / mib);
+    }
+
+    // Commit every page below `end_pos` of one rank. `end_pos` is absolute in the flat
+    // [wide_slots * slot_ctx] layout the KV-write kernels already use.
+    void ensure_vmm_kv_rank(int r, int end_pos) {
+        auto& rk = ranks[r];
+        if (!rk.vmm_kv || end_pos <= rk.vmm_committed_pos) return;
+        if (end_pos > wide_slots * slot_ctx)
+            throw std::out_of_range("Qwen4 VMM KV position beyond slot context");
+        for (const auto& slot_row : rk.vmm_rows) {
+            const size_t needed = static_cast<size_t>(end_pos) * slot_row.second;
+            rk.vmm_kv->ensure_committed(slot_row.first, needed, /*zero_new=*/true);
+            rk.vmm_kv->ensure_committed(slot_row.first + 1, needed, /*zero_new=*/true);
+        }
+        if (std::getenv("B70_VMM_KV_TRACE")) {
+            constexpr double mib = 1048576.0;
+            std::fprintf(stderr,
+                         "[Qwen4] VMM r=%d pos=%d committed=%.1f MiB physical=%.1f MiB free=%.1f MiB\n",
+                         r, end_pos, static_cast<double>(rk.vmm_kv->total_committed_bytes()) / mib,
+                         static_cast<double>(rk.vmm_kv->total_physical_allocated_bytes()) / mib,
+                         static_cast<double>(devs[r].dev.get_info<sycl::ext::intel::info::device::free_memory>()) / mib);
+        }
+        rk.vmm_committed_pos = end_pos;
+    }
+
     void run_qsa_block_rank(int r, const LayerShard& lw, int M, int pos0,
                             const char* prof_override = nullptr, bool wide = false,
                             bool kv_only = false, CurPack cur_pack = CurPack::none,
@@ -4435,6 +4582,8 @@ private:
         const int kv_loc = (lw.kv_heads > 0) ? lw.kv_heads : kv_local;
         const int q_dim_loc = h_loc * cfg.head_dim;
         const int kv_dim_loc = kv_loc * cfg.head_dim;
+        // Commit KV pages for the rows this launch writes before any KV kernel runs.
+        ensure_vmm_kv_rank(r, pos0 + M);
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
         const char* l_idx  = prof_override ? prof_override : "qsa_indexer";
         const char* l_qkv  = prof_override ? prof_override : "qsa_qkv";
