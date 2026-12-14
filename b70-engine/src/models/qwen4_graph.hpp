@@ -113,7 +113,9 @@ public:
         float* idx_q_norm = nullptr;      // [idx_dim]
         float* idx_k_norm = nullptr;      // [idx_dim]
         float* idx_k_raw_ring = nullptr;  // [RAW_RING, idx_dim]
-        sycl::half* idx_k_pooled = nullptr; // [max_blocks, idx_dim]
+        sycl::half* idx_k_pooled = nullptr; // [max_blocks, idx_dim] F16 pool (E28 step 3: null when fp8)
+        uint8_t* idx_k_pooled_q = nullptr;  // [max_blocks, idx_dim] E4M3 codes when B70_IDX_POOL_FP8=1
+        sycl::half* idx_k_pooled_sc = nullptr; // [max_blocks] E4M3 per-row scale
 
         // Gated DeltaNet weights & persistent states (is_recurrent)
         bool fused_qkv_z = false;
@@ -252,9 +254,13 @@ public:
         float* d_attn = nullptr;
         float* d_idx_q = nullptr;         // [MAX_PREFILL_CHUNK, idx_n_head * idx_dim]
         float* d_idx_k_raw = nullptr;     // [MAX_PREFILL_CHUNK, idx_dim]
-        float* d_idx_scores = nullptr;    // [MAX_PREFILL_CHUNK, max_blocks] (only when max_ctx > top_k)
+        float* d_idx_scores = nullptr;    // [MAX_PREFILL_CHUNK, min(max_blocks, chunk cap)] (only when max_ctx > top_k)
         int32_t* d_top_blocks = nullptr;  // [MAX_PREFILL_CHUNK, n_top_pool]
         int qsa_sel_reuse_nv = -1;  // Wave-16L: visible blocks of the MTP draft selection in d_top_blocks row 0 (-1 = none)
+        // E28 chunked selection scratch (only when qsa_chunk.cap > 0): surviving blocks of every chunk,
+        // ascending by block index so the merge walks a row in order.
+        float* d_idx_cand_s = nullptr;    // [MAX_PREFILL_CHUNK, qsa_chunk.cand_w]
+        int32_t* d_idx_cand_b = nullptr;  // [MAX_PREFILL_CHUNK, qsa_chunk.cand_w]
 
         // GDN scratch
         float* d_qkvz = nullptr;          // [MAX_PREFILL_CHUNK, conv_dim_loc + v_dim_loc]
@@ -686,6 +692,11 @@ public:
     int n_top_pool = 512;
     int max_blocks = 2049;
     bool qsa_can_trigger = false;
+    // E28: block-axis chunking of the indexer score matrix (B70_QSA_SCORE_CHUNK, 0 = single-shot).
+    // cap == 0 keeps the pre-E28 layout [rows, max_blocks]; otherwise only `cap` block columns are live
+    // and the top-k walks the block axis in chunks through the candidate buffer.
+    QsaScoreChunkPlan qsa_chunk;
+    bool idx_pool_fp8 = false;   // B70_IDX_POOL_FP8: store the pool as E4M3 + per-row scale (step 3)
 
     // Lazy mmap / pread / io_uring PLE host table (GGUF single-blob OR HF sharded BF16 safetensors!)
     std::unique_ptr<MappedFile> ple_owned_file;
@@ -1347,6 +1358,8 @@ public:
         // Sparse attention can only trigger once seq_len >= top_k + kpool (nv_blocks > top_k / kpool).
         // When max_ctx <= top_k + kpool - 1 (<= 2051), skip indexer projection/pooling completely!
         qsa_can_trigger = (max_ctx > top_k + kpool - 1);
+        qsa_chunk = qsa_score_chunk_plan(max_blocks, n_top_pool, env_int("B70_QSA_SCORE_CHUNK", 0));
+        idx_pool_fp8 = qsa_can_trigger && env_flag("B70_IDX_POOL_FP8", false);
         raw_ring_cap = std::max(RAW_RING, prefill_mb_cap + kpool + MAX_MTP_DRAFT + 64);
 
         // Setup lazy-mmap PLE table (re-open its own MappedFile so it outlives the temporary GGUFFile!)
@@ -1719,7 +1732,7 @@ public:
                         lw.idx_q_norm = devs[r].upload_f32(*iqn_ti);
                         lw.idx_k_norm = devs[r].upload_f32(*ikn_ti);
                         lw.idx_k_raw_ring = devs[r].alloc_dev<float>(static_cast<size_t>(raw_ring_cap) * idx_dim);
-                        lw.idx_k_pooled   = devs[r].alloc_dev<sycl::half>(static_cast<size_t>(max_blocks) * idx_dim);
+                        alloc_idx_k_pooled(r, lw);
                     }
                 }
             } else {
@@ -2345,6 +2358,8 @@ public:
         n_top_pool = std::max(1, top_k / kpool);
         max_blocks = (max_ctx + kpool - 1) / kpool + 1;
         qsa_can_trigger = (wide_slots == 1) && (max_ctx > top_k + (kpool - 1));
+        qsa_chunk = qsa_score_chunk_plan(max_blocks, n_top_pool, env_int("B70_QSA_SCORE_CHUNK", 0));
+        idx_pool_fp8 = qsa_can_trigger && env_flag("B70_IDX_POOL_FP8", false);
         raw_ring_cap = std::max(RAW_RING, prefill_mb_cap + kpool + MAX_MTP_DRAFT + 64);
 
         // PLE table initialization: external INT8+BF16 binary (XeBit4) OR direct 128-shard BF16 PLE (io_uring + pread + PLERowCache!)
@@ -2806,7 +2821,7 @@ public:
                         lw.idx_q_norm = devs[r].upload_sf_f32(*iqn, 1.0f);
                         lw.idx_k_norm = devs[r].upload_sf_f32(*ikn, 1.0f);
                         lw.idx_k_raw_ring = devs[r].alloc_dev<float>(static_cast<size_t>(raw_ring_cap) * idx_dim);
-                        lw.idx_k_pooled   = devs[r].alloc_dev<sycl::half>(static_cast<size_t>(max_blocks) * idx_dim);
+                        alloc_idx_k_pooled(r, lw);
                     }
                 }
             } else {
@@ -3565,10 +3580,17 @@ private:
             rk.d_v         = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * r_kv_dim);
             rk.d_attn      = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * r_q_dim);
             if (qsa_can_trigger) {
+                // E28: with block-axis chunking only `cap` score columns are live at a time, and each chunk
+                // publishes at most n_top_pool candidates per row (qsa_chunk.cand_w slots in total).
+                const int score_w = qsa_chunk.cap > 0 ? qsa_chunk.cap : max_blocks;
                 rk.d_idx_q      = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * idx_n_head * idx_dim);
                 rk.d_idx_k_raw  = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * idx_dim);
-                rk.d_idx_scores = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * max_blocks);
+                rk.d_idx_scores = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * score_w);
                 rk.d_top_blocks = devs[r].alloc_dev<int32_t>(static_cast<size_t>(prefill_mb_cap) * n_top_pool);
+                if (qsa_chunk.cap > 0) {
+                    rk.d_idx_cand_s = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * qsa_chunk.cand_w);
+                    rk.d_idx_cand_b = devs[r].alloc_dev<int32_t>(static_cast<size_t>(prefill_mb_cap) * qsa_chunk.cand_w);
+                }
             }
 
             rk.d_qkvz     = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * (conv_dim_loc + v_dim_loc));
@@ -4571,6 +4593,112 @@ private:
         rk.vmm_committed_pos = end_pos;
     }
 
+    // E28 step 3: the committed indexer pool is F16, or E4M3 codes plus one scale per block row when
+    // B70_IDX_POOL_FP8=1 (0.69 -> 0.35 GiB/rank at 1M; the score kernel dequantizes on read).
+    void alloc_idx_k_pooled(int r, LayerShard& lw) {
+        if (idx_pool_fp8) {
+            lw.idx_k_pooled_q  = devs[r].alloc_dev<uint8_t>(static_cast<size_t>(max_blocks) * static_cast<size_t>(idx_dim));
+            lw.idx_k_pooled_sc = devs[r].alloc_dev<sycl::half>(static_cast<size_t>(max_blocks));
+        } else {
+            lw.idx_k_pooled    = devs[r].alloc_dev<sycl::half>(static_cast<size_t>(max_blocks) * static_cast<size_t>(idx_dim));
+        }
+    }
+
+    // E28 step 3: pool the blocks a token chunk completed into the committed indexer pool (F16 or E4M3 + scale).
+    void qsa_pool_blocks_rank(int r, const LayerShard& lw, int b_first, int n_new) {
+        auto& q = devs[r].q;
+        if (idx_pool_fp8) {
+            launch_qsa_pool_blocks_128_fp8(q, lw.idx_k_raw_ring, raw_ring_cap, lw.idx_k_norm,
+                                           lw.idx_k_pooled_q, lw.idx_k_pooled_sc,
+                                           b_first, n_new, kpool, cfg.rms_eps, cfg.rope_theta);
+        } else {
+            launch_qsa_pool_blocks_128(q, lw.idx_k_raw_ring, raw_ring_cap, lw.idx_k_norm, lw.idx_k_pooled,
+                                       b_first, n_new, kpool, cfg.rms_eps, cfg.rope_theta);
+        }
+    }
+
+    // E28: indexer score matrix + top-k block selection. With qsa_chunk.cap > 0 the block axis is walked in
+    // chunks of `cap` live score columns; every chunk publishes its survivors into the candidate buffer and
+    // the merge selects the global top-k out of them. Same blocks, same ascending order, a fraction of VRAM
+    // (see qsa_topk_chunked_ref for the exactness argument). Single-chunk launches keep the pre-E28 kernels.
+    void qsa_score_topk_rank(int r, const LayerShard& lw, int M, int pos0, bool tree,
+                             const QsaKpoolPlan& pl, const char* prof_label) {
+        auto& q = devs[r].q;
+        auto& rk = ranks[r];
+        ProfAccum* pr = prof_for_rank(r);
+        const int rows = tree ? rk.tree.n : M;
+        const int nv_max = (pos0 + rows) / kpool;   // last row's visible complete blocks
+        const int n_chunks = qsa_chunk.cap > 0
+            ? std::min(qsa_chunk.n_chunks, (nv_max + qsa_chunk.cap - 1) / qsa_chunk.cap)
+            : 1;
+        if (n_chunks <= 1) {
+            const int stride = pl.nv_blocks;
+            {
+                ScopedProfSink _(pr, prof_label, static_cast<double>(M) * stride * idx_dim * 2.0);
+                if (tree) {
+                    launch_qsa_score_128_tree(q, rk.d_idx_q, lw.idx_k_pooled, rk.d_idx_tree_pooled, rk.d_idx_scores,
+                                              pos0, kpool, n_top_pool, stride, idx_n_head, rk.tree,
+                                              lw.idx_k_pooled_q, lw.idx_k_pooled_sc);
+                } else {
+                    launch_qsa_score_128(q, rk.d_idx_q, lw.idx_k_pooled, rk.d_idx_scores,
+                                         M, pos0, kpool, n_top_pool, stride, idx_n_head,
+                                         lw.idx_k_pooled_q, lw.idx_k_pooled_sc);
+                }
+            }
+            {
+                ScopedProfSink _(pr, prof_label, static_cast<double>(M) * stride * 4.0);
+                if (tree) {
+                    launch_qsa_topk_blocks_tree(q, rk.d_idx_scores, rk.d_top_blocks,
+                                                pos0, kpool, n_top_pool, stride, rk.tree);
+                } else {
+                    launch_qsa_topk_blocks(q, rk.d_idx_scores, rk.d_top_blocks,
+                                           M, pos0, kpool, n_top_pool, stride);
+                }
+            }
+            return;
+        }
+        const int cap = qsa_chunk.cap;
+        const int cand_w = qsa_chunk.cand_w;
+        for (int c = 0; c < n_chunks; ++c) {
+            const int b_lo = c * cap;
+            const int scan_w = std::min(cap, std::max(0, nv_max - b_lo));
+            if (scan_w <= 0) break;
+            {
+                ScopedProfSink _(pr, prof_label, static_cast<double>(M) * scan_w * idx_dim * 2.0);
+                if (tree) {
+                    launch_qsa_score_128_chunk_tree(q, rk.d_idx_q, lw.idx_k_pooled, rk.d_idx_tree_pooled,
+                                                    rk.d_idx_scores, pos0, kpool, n_top_pool, scan_w, cap, b_lo,
+                                                    idx_n_head, rk.tree,
+                                                    lw.idx_k_pooled_q, lw.idx_k_pooled_sc);
+                } else {
+                    launch_qsa_score_128_chunk(q, rk.d_idx_q, lw.idx_k_pooled, rk.d_idx_scores,
+                                               M, pos0, kpool, n_top_pool, scan_w, cap, b_lo, idx_n_head,
+                                               lw.idx_k_pooled_q, lw.idx_k_pooled_sc);
+                }
+            }
+            {
+                ScopedProfSink _(pr, prof_label, static_cast<double>(M) * scan_w * 4.0);
+                if (tree) {
+                    launch_qsa_topk_chunk_tree(q, rk.d_idx_scores, rk.d_idx_cand_s, rk.d_idx_cand_b,
+                                               pos0, kpool, n_top_pool, cap, cand_w, b_lo, rk.tree);
+                } else {
+                    launch_qsa_topk_chunk(q, rk.d_idx_scores, rk.d_idx_cand_s, rk.d_idx_cand_b,
+                                          M, pos0, kpool, n_top_pool, cap, cand_w, b_lo);
+                }
+            }
+        }
+        {
+            ScopedProfSink _(pr, prof_label, static_cast<double>(M) * cand_w * 4.0);
+            if (tree) {
+                launch_qsa_merge_tree(q, rk.d_idx_cand_s, rk.d_idx_cand_b, rk.d_top_blocks,
+                                      pos0, kpool, n_top_pool, cap, cand_w, n_chunks, rk.tree);
+            } else {
+                launch_qsa_merge(q, rk.d_idx_cand_s, rk.d_idx_cand_b, rk.d_top_blocks,
+                                 M, pos0, kpool, n_top_pool, cap, cand_w, n_chunks);
+            }
+        }
+    }
+
     void run_qsa_block_rank(int r, const LayerShard& lw, int M, int pos0,
                             const char* prof_override = nullptr, bool wide = false,
                             bool kv_only = false, CurPack cur_pack = CurPack::none,
@@ -4619,15 +4747,16 @@ private:
             int n_new = pl.b_last_excl - pl.b_first;
             if (n_new > 0 && !tree) {
                 ScopedProfSink _(pr, l_idx, static_cast<double>(n_new) * (kpool * idx_dim * 4.0 + idx_dim * 2.0));
-                launch_qsa_pool_blocks_128(q, lw.idx_k_raw_ring, raw_ring_cap, lw.idx_k_norm, lw.idx_k_pooled,
-                                           pl.b_first, n_new, kpool, cfg.rms_eps, cfg.rope_theta);
+                qsa_pool_blocks_rank(r, lw, pl.b_first, n_new);
             }
             const bool sel_track = mtp_share_qsa_idx && mtp_draft_j >= 0 && M == 1 && !tree;
-            if (!kv_only && pl.needs_sparse && rk.d_idx_scores && rk.d_top_blocks && sel_track &&
+            // E28: the chunked select needs its candidate scratch; a consistent plan always provides it.
+            const bool sel_ok = qsa_chunk.cap == 0 || (rk.d_idx_cand_s && rk.d_idx_cand_b);
+            if (!kv_only && pl.needs_sparse && rk.d_idx_scores && rk.d_top_blocks && sel_ok && sel_track &&
                 mtp_draft_j > 0 && sel_nv_prev == pl.nv_blocks) {
                 do_sparse = true;
                 rk.qsa_sel_reuse_nv = pl.nv_blocks;
-            } else if (!kv_only && pl.needs_sparse && rk.d_idx_scores && rk.d_top_blocks) {
+            } else if (!kv_only && pl.needs_sparse && rk.d_idx_scores && rk.d_top_blocks && sel_ok) {
                 do_sparse = true;
                 if (sel_track) rk.qsa_sel_reuse_nv = pl.nv_blocks;
                 if (tree) {
@@ -4648,27 +4777,7 @@ private:
                     ScopedProfSink _(pr, l_idx, static_cast<double>(M) * idx_n_head * idx_dim * 8.0);
                     launch_rope(q, rk.d_idx_q, M, idx_n_head, idx_dim, cfg.rope_dim, pos0, cfg.rope_theta, true, nullptr, rope_map);
                 }
-                int n_pool_stride = pl.nv_blocks;
-                {
-                    ScopedProfSink _(pr, l_idx, static_cast<double>(M) * pl.nv_blocks * idx_dim * 2.0);
-                    if (tree) {
-                        launch_qsa_score_128_tree(q, rk.d_idx_q, lw.idx_k_pooled, rk.d_idx_tree_pooled, rk.d_idx_scores,
-                                                  pos0, kpool, n_top_pool, n_pool_stride, idx_n_head, rk.tree);
-                    } else {
-                        launch_qsa_score_128(q, rk.d_idx_q, lw.idx_k_pooled, rk.d_idx_scores,
-                                             M, pos0, kpool, n_top_pool, n_pool_stride, idx_n_head);
-                    }
-                }
-                {
-                    ScopedProfSink _(pr, l_idx, static_cast<double>(M) * pl.nv_blocks * 4.0);
-                    if (tree) {
-                        launch_qsa_topk_blocks_tree(q, rk.d_idx_scores, rk.d_top_blocks,
-                                                    pos0, kpool, n_top_pool, n_pool_stride, rk.tree);
-                    } else {
-                        launch_qsa_topk_blocks(q, rk.d_idx_scores, rk.d_top_blocks,
-                                               M, pos0, kpool, n_top_pool, n_pool_stride);
-                    }
-                }
+                qsa_score_topk_rank(r, lw, M, pos0, tree, pl, l_idx);
             }
         }
 
@@ -5325,8 +5434,7 @@ private:
                 const QsaKpoolPlan pl = qsa_kpool_plan_chunk(pos0, k, kpool, top_k);
                 const int n_new = pl.b_last_excl - pl.b_first;
                 if (n_new > 0) {
-                    launch_qsa_pool_blocks_128(q, lw.idx_k_raw_ring, raw_ring_cap, lw.idx_k_norm, lw.idx_k_pooled,
-                                               pl.b_first, n_new, kpool, cfg.rms_eps, cfg.rope_theta);
+                    qsa_pool_blocks_rank(r, lw, pl.b_first, n_new);
                 }
             }
         }
