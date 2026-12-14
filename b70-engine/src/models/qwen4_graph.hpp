@@ -7567,7 +7567,11 @@ public:
             out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
             return;
         }
-        const int nd = std::min(mtp_draft, std::min(max_new - 1, max_ctx - cur_pos - 1));
+        // Keep dense verify rows off the sparse QSA path: the span uses the attention path of its
+        // last row. Capping to zero at the last dense position runs the target-only forward_chunk
+        // step below (syncs Layer-40 KV/hidden), then full drafts resume past the boundary.
+        const int nd = qsa_cap_verify_draft(
+            cur_pos, std::min(mtp_draft, std::min(max_new - 1, max_ctx - cur_pos - 1)), kpool, top_k);
         if (nd <= 0) {
             if (out_drafted) *out_drafted = 0;
             if (out_accepted) *out_accepted = 0;
@@ -8146,11 +8150,7 @@ private:
                             int* out_drafted, int* out_accepted, const std::vector<int32_t>* stop_ids) {
         int n_req = std::min(spec_max, std::min(max_new - 1, max_ctx - cur_pos - 1));
         if (kpool > 0 && top_k > 0) {
-            const int n_top_pool = (top_k + kpool - 1) / kpool;
-            const int first_sparse_pos = (n_top_pool + 1) * kpool - 1;
-            if (cur_pos < first_sparse_pos && cur_pos + n_req >= first_sparse_pos) {
-                n_req = std::min(n_req, first_sparse_pos - 1 - cur_pos);
-            }
+            n_req = qsa_cap_verify_draft(cur_pos, n_req, kpool, top_k);
         }
         // Wave-8G: lookup drafts cost no drafter pass, so they keep the full (bounded) depth.
         const int n_req_full = std::min(n_req, qdf2::MAX_DRAFT);
