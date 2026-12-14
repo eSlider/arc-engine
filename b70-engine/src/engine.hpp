@@ -267,6 +267,9 @@ public:
         return tok;
     }
 
+    // Full-vocabulary logits row of the last forward_chunk(compute_logits=true) — used by the --ppl gate.
+    bool copy_last_logits(std::vector<float>& out) { return graph->copy_last_logits(out); }
+
     int32_t prefill(const std::vector<int32_t>& toks) {
         if (toks.empty()) return -1;
         if (graph) graph->notify_prefill_total(prefill_total_hint > 0
