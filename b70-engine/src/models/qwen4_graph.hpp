@@ -5071,7 +5071,8 @@ private:
                                                      rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
                                                      h_loc, kv_loc, attn_scale, DdTreePlan{},
                                                      rk.d_qsa_union_g, rk.d_qsa_union_mask, rk.d_qsa_union_cnt,
-                                                     qsa_tile8_union_cap(n_top_pool));
+                                                     qsa_tile8_union_cap(n_top_pool),
+                                                     rk.d_qfull, rk.qfull_scratch_floats);
                 } else {
                     launch_gqa_attn_impl<true>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
                                                rk.d_attn, M, pos0, h_loc, kv_loc, cfg.head_dim, attn_scale, 0,
