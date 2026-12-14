@@ -4,6 +4,7 @@
 //
 // Host-safe subset under -DB70_SHARED_HOST_ONLY exposes moe_route_cpu_ref() for CPU CI verification.
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -348,6 +349,26 @@ inline QsaKpoolPlan qsa_kpool_plan_chunk(int pos0, int M, int kpool, int top_k) 
     pl.tail_start  = pl.nv_blocks * kpool;
     pl.needs_sparse = (pl.nv_blocks > (top_k / kpool));
     return pl;
+}
+
+// First position whose attention takes the sparse QSA path: the number of visible complete kpool
+// blocks exceeds top_k / kpool. With top_k=2048, kpool=4 this is 2051 (positions <= 2050 are dense).
+inline int qsa_first_sparse_pos(int kpool, int top_k) {
+    return (top_k / kpool + 1) * kpool - 1;
+}
+
+// Speculative verify [pos, pos + k] selects one attention path for the whole span from its last
+// row, so a dense span must not cross into sparse QSA (upstream xe-serve PR #152). At the last
+// dense position (first_sparse_pos - 1) this returns k=0: a target-only step, then full drafts
+// resume at first_sparse_pos. Mirrors Q4QsaIndexGeometry::cap_verify_draft.
+inline int qsa_cap_verify_draft(int pos, int k, int kpool, int top_k) {
+    const int first = qsa_first_sparse_pos(kpool, top_k);
+    return pos < first ? std::min(k, first - 1 - pos) : k;
+}
+
+// Forced/structured runs budget the anchor row inside rows (> 0). Mirrors cap_verify_rows.
+inline int qsa_cap_verify_rows(int pos, int rows, int kpool, int top_k) {
+    return rows > 0 ? 1 + qsa_cap_verify_draft(pos, rows - 1, kpool, top_k) : 0;
 }
 
 // ---------------------------------------------------------------------------------------------

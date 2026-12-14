@@ -1012,6 +1012,49 @@ static void test_qwen4_qsa_kpool_and_tail() {
     std::printf("[PASS] Qwen4 QSA kpool=4 block completion, tail selection & sparse threshold\n");
 }
 
+static void test_qwen4_qsa_verify_boundary_cap() {
+    // Upstream xe-serve PR #152: verify spans take the attention path of their last row, so a
+    // dense span must stop before the first sparse QSA position (Qwen4 default: 2051).
+    struct Geom { int kpool, top_k, first; };
+    const Geom geoms[] = {
+        {4, 2048, 2051},
+        {2, 2048, 2049},
+        {8, 2048, 2055},
+        {4, 1024, 1027},
+        {1, 2048, 2048},
+    };
+    for (const auto& g : geoms) {
+        assert(b70::qsa_first_sparse_pos(g.kpool, g.top_k) == g.first);
+        for (int pos = g.first - 16; pos <= g.first + 1; ++pos) {
+            for (int k = 0; k <= 15; ++k) {
+                const int n = b70::qsa_cap_verify_draft(pos, k, g.kpool, g.top_k);
+                const int rows = b70::qsa_cap_verify_rows(pos, k + 1, g.kpool, g.top_k);
+                assert(rows == n + 1);
+                assert(n >= 0 && n <= k);
+                if (pos < g.first) {
+                    assert(pos + n < g.first);
+                    if (n < k) assert(pos + n == g.first - 1);
+                } else {
+                    assert(n == k);
+                    assert(pos + n >= g.first);
+                }
+            }
+        }
+        assert(b70::qsa_cap_verify_rows(g.first, 0, g.kpool, g.top_k) == 0);
+    }
+
+    // Default geometry around the 2048..2051 boundary: cap only shortens a crossing span.
+    assert(b70::qsa_cap_verify_draft(2045, 7, 4, 2048) == 5);  // verify 2045..2050 (M=6)
+    assert(b70::qsa_cap_verify_draft(2047, 4, 4, 2048) == 3);  // verify 2047..2050 (M=4)
+    assert(b70::qsa_cap_verify_draft(2049, 4, 4, 2048) == 1);  // verify 2049..2050 (M=2)
+    assert(b70::qsa_cap_verify_draft(2050, 4, 4, 2048) == 0);  // target-only at last dense pos
+    assert(b70::qsa_cap_verify_draft(2051, 4, 4, 2048) == 4);  // full drafts resume at sparse pos
+    assert(b70::qsa_cap_verify_draft(2050, 0, 4, 2048) == 0 && b70::qsa_cap_verify_draft(2054, 7, 4, 2048) == 7);
+    assert(b70::qsa_cap_verify_rows(2047, 5, 4, 2048) == 4 && b70::qsa_cap_verify_rows(2050, 5, 4, 2048) == 1);
+
+    std::printf("[PASS] Qwen4 QSA verify boundary cap (pos 2045..2055, kpool/top_k geometries)\n");
+}
+
 static void test_qwen4_qsa_score_chunk_select() {
     // E28 step 2: chunking the indexer score matrix must not change which blocks the top-k picks.
     const int k = 512;                       // n_top_pool at top_k=2048 / kpool=4
@@ -5050,6 +5093,7 @@ int main() {
     test_qwen4_hc_mix_and_combine();
     test_qwen4_hc_chain_plan();
     test_qwen4_qsa_kpool_and_tail();
+    test_qwen4_qsa_verify_boundary_cap();
     test_qwen4_qsa_score_chunk_select();
     test_qsa_score_128_xmx_mask_and_index();
     test_e28_e4m3_pool_codec();
