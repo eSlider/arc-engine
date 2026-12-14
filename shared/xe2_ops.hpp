@@ -341,6 +341,9 @@ struct QsaKpoolPlan {
     bool needs_sparse = false;
 };
 
+// QSA tile8-union buffer capacity: at most 8 rows x n_top_pool unique blocks per 8-query tile.
+inline constexpr int qsa_tile8_union_cap(int n_top_pool) { return 8 * n_top_pool; }
+
 inline QsaKpoolPlan qsa_kpool_plan_chunk(int pos0, int M, int kpool, int top_k) {
     QsaKpoolPlan pl;
     pl.b_first     = pos0 / kpool;
@@ -9125,6 +9128,501 @@ struct GqaSparseAttn256Gqa8Q8Kernel {
     }
 };
 
+// QSA tile8-union XMX sparse prefill attention for Q8_0 KV (port of xe-serve
+// qwen4_qsa_xmx_prefill_v2_i8 + qwen4_qsa_tile8_union).
+// One WG (16 SGs = 256 threads, 256 GRF) per (8-query tile, kv head):
+//   - SGs (2 per GQA head) own the two 128-dim halves; Q is preloaded into 8 MatA operands.
+//   - The union kernel deduplicates selected blocks of the 8 rows: each block is kpool=4 tokens with an 8-bit
+//     row mask; a 16-key tile holds 4 union entries. The unfinished tail blocks are one extra dense tile.
+//   - K/V Q8_0 rows (int8 + block-32 half scale) are dequantised to FP16 in SLM; QK and PV use FP16 XMX DPAS,
+//     softmax / online state / O accumulators stay FP32. SLM 31 KiB/WG.
+template <int GRF>
+struct QsaSparseAttn256XmxQ8Kernel {
+    static_assert(GRF == 128 || GRF == 256, "QSA XMX kernel GRF must be 128 or 256");
+    static constexpr int SG = 16;
+    static constexpr int NSG = 16;
+    static constexpr int GQA = 8;
+    static constexpr int BQ = 8;
+    static constexpr int BK = 16;
+    static constexpr int HD = 256;
+    static constexpr int D_SLICE = 128;
+    static constexpr int KV_STRIDE = 264;
+
+    const float* Q;
+    const int8_t* k_q8;
+    const sycl::half* k_sc;
+    const int8_t* v_q8;
+    const sycl::half* v_sc;
+    const int32_t* union_g;
+    const uint8_t* union_mask;
+    const int32_t* union_cnt;
+    float* out;
+    int M, pos0, n_heads, n_kv_heads, union_cap;
+    float scale;
+    sycl::local_accessor<sycl::half, 1> q_stage;   // NSG * BQ * 16 halfs (4 KiB)
+    sycl::local_accessor<sycl::half, 1> k_slm;     // BK * KV_STRIDE halfs (8.25 KiB)
+    sycl::local_accessor<sycl::half, 1> v_slm;     // BK * KV_STRIDE halfs (8.25 KiB)
+    sycl::local_accessor<float, 1> s_slm;          // NSG * BQ * BK floats (8 KiB)
+    sycl::local_accessor<sycl::half, 1> p_slm;     // GQA * BQ * BK halfs (2 KiB)
+    sycl::local_accessor<float, 1> alpha_slm;      // GQA * BQ floats
+    sycl::local_accessor<float, 1> inv_slm;        // GQA * BQ floats
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<GRF>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        namespace jm = sycl::ext::oneapi::experimental::matrix;
+        using hf = sycl::half;
+        using i8x8 = sycl::vec<int8_t, 8>;
+        using MatA = jm::joint_matrix<sycl::sub_group, hf, jm::use::a, BQ, 16, jm::layout::row_major>;
+        using MatBCol = jm::joint_matrix<sycl::sub_group, hf, jm::use::b, 16, 16, jm::layout::col_major>;
+        using MatBRow = jm::joint_matrix<sycl::sub_group, hf, jm::use::b, 16, 16, jm::layout::row_major>;
+        using MatC = jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, BQ, 16>;
+
+        auto sg = it.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int tid = sg_id * SG + lane;
+        const int gqa_h = sg_id >> 1;
+        const int dh = sg_id & 1;
+        const int d_half = dh * D_SLICE;
+
+        const int wg_id = static_cast<int>(it.get_group(0));
+        const int q_tile = wg_id / n_kv_heads;
+        const int kvh = wg_id % n_kv_heads;
+        const int qh = kvh * GQA + gqa_h;
+        const int m0 = q_tile * BQ;
+        const int q_cnt = (m0 + BQ <= M) ? BQ : (M - m0);
+        if (q_cnt <= 0) return;
+
+        const int kv_dim = n_kv_heads * HD;
+        const int kv_blks = kv_dim >> 5;
+        const int n_union = union_cnt[q_tile];
+        const int n_main = (n_union + 3) >> 2;
+        const int pos_last = pos0 + m0 + q_cnt - 1;
+        const int tail_min = ((pos0 + m0 + 1) >> 2) << 2;
+        const int tail_span_raw = pos_last - tail_min + 1;
+        const int tail_span = tail_span_raw > 16 ? 16 : (tail_span_raw > 0 ? tail_span_raw : 0);
+        const int n_tiles = n_main + (tail_span > 0 ? 1 : 0);
+        const size_t union_base = static_cast<size_t>(q_tile) * static_cast<size_t>(union_cap);
+
+        auto q_stage_mp = q_stage.template get_multi_ptr<sycl::access::decorated::no>();
+        auto k_mp = k_slm.template get_multi_ptr<sycl::access::decorated::no>();
+        auto v_mp = v_slm.template get_multi_ptr<sycl::access::decorated::no>();
+        auto s_sg_mp = s_slm.template get_multi_ptr<sycl::access::decorated::no>()
+                     + static_cast<size_t>(sg_id) * (BQ * BK);
+        auto p_h_mp = p_slm.template get_multi_ptr<sycl::access::decorated::no>()
+                    + static_cast<size_t>(gqa_h) * (BQ * BK);
+        float* s_sg = &s_slm[0] + static_cast<size_t>(sg_id) * (BQ * BK);
+
+        // 1. Stage this SG's Q[8 rows, 128 dims] as 8 MatA operands.
+        MatA qa0, qa1, qa2, qa3, qa4, qa5, qa6, qa7;
+        #define QSA_XMX_LOAD_QA(J, QA) do { \
+            hf* qbuf = &q_stage[0] + static_cast<size_t>(sg_id) * (BQ * 16); \
+            _Pragma("unroll") \
+            for (int r = 0; r < BQ; ++r) { \
+                const int mr = m0 + r; \
+                const float val = (mr < M) \
+                    ? Q[(static_cast<size_t>(mr) * n_heads + qh) * HD + d_half + (J) * 16 + lane] \
+                    : 0.0f; \
+                qbuf[r * 16 + lane] = static_cast<hf>(sycl::clamp(val, -65504.0f, 65504.0f)); \
+            } \
+            sycl::group_barrier(sg); \
+            jm::joint_matrix_load(sg, QA, \
+                q_stage_mp + static_cast<size_t>(sg_id) * (BQ * 16), 16); \
+            sycl::group_barrier(sg); \
+        } while (0)
+        QSA_XMX_LOAD_QA(0, qa0); QSA_XMX_LOAD_QA(1, qa1);
+        QSA_XMX_LOAD_QA(2, qa2); QSA_XMX_LOAD_QA(3, qa3);
+        QSA_XMX_LOAD_QA(4, qa4); QSA_XMX_LOAD_QA(5, qa5);
+        QSA_XMX_LOAD_QA(6, qa6); QSA_XMX_LOAD_QA(7, qa7);
+        #undef QSA_XMX_LOAD_QA
+
+        // 2. O accumulators: 8 MatC = 8 query rows x 128 dims of this SG's head half.
+        MatC o0, o1, o2, o3, o4, o5, o6, o7;
+        jm::joint_matrix_fill(sg, o0, 0.0f); jm::joint_matrix_fill(sg, o1, 0.0f);
+        jm::joint_matrix_fill(sg, o2, 0.0f); jm::joint_matrix_fill(sg, o3, 0.0f);
+        jm::joint_matrix_fill(sg, o4, 0.0f); jm::joint_matrix_fill(sg, o5, 0.0f);
+        jm::joint_matrix_fill(sg, o6, 0.0f); jm::joint_matrix_fill(sg, o7, 0.0f);
+
+        // Each D-half SG owns 4 of the 8 query rows for the online-softmax state (dh=0: rows 0..3,
+        // dh=1: rows 4..7); both halves cooperate so all 16 SGs stay active during softmax.
+        const int row_base = dh * (BQ / 2);
+        float ms0 = -1e38f, ms1 = -1e38f, ms2 = -1e38f, ms3 = -1e38f;
+        float se0 = 0.0f, se1 = 0.0f, se2 = 0.0f, se3 = 0.0f;
+
+        const int key0 = tid >> 5;          // 0..7
+        const int d8 = (tid & 31) * 8;      // 0..248, step 8
+        const int blk = d8 >> 5;
+
+        for (int tile_idx = 0; tile_idx < n_tiles; ++tile_idx) {
+            #pragma unroll
+            for (int pass = 0; pass < 2; ++pass) {
+                const int key = key0 + pass * 8;
+                int tok;
+                if (tile_idx < n_main) {
+                    const int entry = tile_idx * 4 + (key >> 2);
+                    tok = (entry < n_union)
+                        ? (union_g[union_base + entry] * 4 + (key & 3)) : -1;
+                } else {
+                    tok = (key < tail_span) ? (tail_min + key) : -1;
+                }
+                hf hk0 = static_cast<hf>(0.0f), hk1 = hk0, hk2 = hk0, hk3 = hk0;
+                hf hk4 = hk0, hk5 = hk0, hk6 = hk0, hk7 = hk0;
+                hf hv0 = hk0, hv1 = hk0, hv2 = hk0, hv3 = hk0;
+                hf hv4 = hk0, hv5 = hk0, hv6 = hk0, hv7 = hk0;
+                if (tok >= 0) {
+                    const size_t row = static_cast<size_t>(tok) * static_cast<size_t>(kv_dim)
+                                     + static_cast<size_t>(kvh) * HD + d8;
+                    i8x8 qk, qv;
+                    qk.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
+                                                        sycl::access::decorated::no>(k_q8 + row));
+                    qv.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
+                                                        sycl::access::decorated::no>(v_q8 + row));
+                    const size_t sc_off = static_cast<size_t>(tok) * static_cast<size_t>(kv_blks)
+                                        + static_cast<size_t>(kvh) * (HD >> 5) + blk;
+                    const float ks = static_cast<float>(k_sc[sc_off]);
+                    const float vs = static_cast<float>(v_sc[sc_off]);
+                    hk0 = static_cast<hf>(static_cast<float>(qk.s0()) * ks);
+                    hk1 = static_cast<hf>(static_cast<float>(qk.s1()) * ks);
+                    hk2 = static_cast<hf>(static_cast<float>(qk.s2()) * ks);
+                    hk3 = static_cast<hf>(static_cast<float>(qk.s3()) * ks);
+                    hk4 = static_cast<hf>(static_cast<float>(qk.s4()) * ks);
+                    hk5 = static_cast<hf>(static_cast<float>(qk.s5()) * ks);
+                    hk6 = static_cast<hf>(static_cast<float>(qk.s6()) * ks);
+                    hk7 = static_cast<hf>(static_cast<float>(qk.s7()) * ks);
+                    hv0 = static_cast<hf>(static_cast<float>(qv.s0()) * vs);
+                    hv1 = static_cast<hf>(static_cast<float>(qv.s1()) * vs);
+                    hv2 = static_cast<hf>(static_cast<float>(qv.s2()) * vs);
+                    hv3 = static_cast<hf>(static_cast<float>(qv.s3()) * vs);
+                    hv4 = static_cast<hf>(static_cast<float>(qv.s4()) * vs);
+                    hv5 = static_cast<hf>(static_cast<float>(qv.s5()) * vs);
+                    hv6 = static_cast<hf>(static_cast<float>(qv.s6()) * vs);
+                    hv7 = static_cast<hf>(static_cast<float>(qv.s7()) * vs);
+                }
+                hf* kd = &k_slm[0] + static_cast<size_t>(key) * KV_STRIDE + d8;
+                hf* vd = &v_slm[0] + static_cast<size_t>(key) * KV_STRIDE + d8;
+                const auto kd_lp = sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                            sycl::access::decorated::no>(kd);
+                const auto vd_lp = sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                            sycl::access::decorated::no>(vd);
+                sycl::half4(hk0, hk1, hk2, hk3).store(0, kd_lp);
+                sycl::half4(hk4, hk5, hk6, hk7).store(1, kd_lp);
+                sycl::half4(hv0, hv1, hv2, hv3).store(0, vd_lp);
+                sycl::half4(hv4, hv5, hv6, hv7).store(1, vd_lp);
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+
+            MatC sc;
+            jm::joint_matrix_fill(sg, sc, 0.0f);
+            {
+                MatBCol kb;
+                #pragma unroll 1
+                for (int j = 0; j < D_SLICE / 16; ++j) {
+                    jm::joint_matrix_load(sg, kb, k_mp + d_half + j * 16, KV_STRIDE);
+                    switch (j) {
+                        case 0: jm::joint_matrix_mad(sg, sc, qa0, kb, sc); break;
+                        case 1: jm::joint_matrix_mad(sg, sc, qa1, kb, sc); break;
+                        case 2: jm::joint_matrix_mad(sg, sc, qa2, kb, sc); break;
+                        case 3: jm::joint_matrix_mad(sg, sc, qa3, kb, sc); break;
+                        case 4: jm::joint_matrix_mad(sg, sc, qa4, kb, sc); break;
+                        case 5: jm::joint_matrix_mad(sg, sc, qa5, kb, sc); break;
+                        case 6: jm::joint_matrix_mad(sg, sc, qa6, kb, sc); break;
+                        default: jm::joint_matrix_mad(sg, sc, qa7, kb, sc); break;
+                    }
+                }
+            }
+            jm::joint_matrix_store(sg, sc, s_sg_mp, BK, jm::layout::row_major);
+            it.barrier(sycl::access::fence_space::local_space);
+
+            {
+                uint32_t kmask;
+                if (tile_idx < n_main) {
+                    const int entry = tile_idx * 4 + (lane >> 2);
+                    kmask = (entry < n_union)
+                        ? static_cast<uint32_t>(union_mask[union_base + entry]) : 0u;
+                } else {
+                    const int tok = (lane < tail_span) ? (tail_min + lane) : -1;
+                    kmask = 0u;
+                    if (tok >= 0) {
+                        #pragma unroll
+                        for (int r = 0; r < BQ; ++r) {
+                            if (r < q_cnt) {
+                                const int p = pos0 + m0 + r;
+                                const int ts = ((p + 1) >> 2) << 2;
+                                if (tok >= ts && tok <= p) kmask |= 1u << r;
+                            }
+                        }
+                    }
+                }
+                const float* sp0 = s_sg;
+                const float* sp1 = &s_slm[0] + static_cast<size_t>(sg_id ^ 1) * (BQ * BK);
+                hf* p_h = &p_slm[0] + static_cast<size_t>(gqa_h) * (BQ * BK);
+                float* a_h = &alpha_slm[0] + static_cast<size_t>(gqa_h) * BQ;
+                #define QSA_XMX_SM_ROW(LR, R, MS, SE) do { \
+                    const int i = (R) * BK + lane; \
+                    const bool v = ((kmask >> (R)) & 1u) != 0u; \
+                    const float x = v ? ((sp0[i] + sp1[i]) * scale) : -1e38f; \
+                    const float tmax = sycl::reduce_over_group(sg, x, sycl::maximum<float>()); \
+                    if (tmax > -1e30f) { \
+                        float a = 1.0f; \
+                        if (tmax > (MS)) { \
+                            a = sycl::exp2(((MS) - tmax) * 1.4426950408889634f); \
+                            (MS) = tmax; \
+                        } \
+                        const float e = v ? sycl::exp2((x - (MS)) * 1.4426950408889634f) : 0.0f; \
+                        const float tsum = sycl::reduce_over_group(sg, e, sycl::plus<float>()); \
+                        (SE) = (SE) * a + tsum; \
+                        if (lane == 0) a_h[(R)] = a; \
+                        p_h[i] = static_cast<hf>(e); \
+                    } else { \
+                        if (lane == 0) a_h[(R)] = 1.0f; \
+                        p_h[i] = static_cast<hf>(0.0f); \
+                    } \
+                } while (0)
+                QSA_XMX_SM_ROW(0, row_base + 0, ms0, se0);
+                QSA_XMX_SM_ROW(1, row_base + 1, ms1, se1);
+                QSA_XMX_SM_ROW(2, row_base + 2, ms2, se2);
+                QSA_XMX_SM_ROW(3, row_base + 3, ms3, se3);
+                #undef QSA_XMX_SM_ROW
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+
+            const float* a_h = &alpha_slm[0] + static_cast<size_t>(gqa_h) * BQ;
+            bool need_scale = false;
+            #pragma unroll
+            for (int r = 0; r < BQ; ++r) need_scale = need_scale || (a_h[r] != 1.0f);
+            if (need_scale) {
+                #define QSA_XMX_SCALE(O) do { \
+                    int e = 0; \
+                    jm::joint_matrix_apply(sg, O, [&](float& x) { x *= a_h[e++]; }); \
+                } while (0)
+                QSA_XMX_SCALE(o0); QSA_XMX_SCALE(o1); QSA_XMX_SCALE(o2); QSA_XMX_SCALE(o3);
+                QSA_XMX_SCALE(o4); QSA_XMX_SCALE(o5); QSA_XMX_SCALE(o6); QSA_XMX_SCALE(o7);
+                #undef QSA_XMX_SCALE
+            }
+
+            MatA pa;
+            jm::joint_matrix_load(sg, pa, p_h_mp, BK);
+            #pragma unroll 1
+            for (int j = 0; j < D_SLICE / 16; ++j) {
+                MatBRow vb;
+                jm::joint_matrix_load(sg, vb, v_mp + d_half + j * 16, KV_STRIDE);
+                switch (j) {
+                    case 0: jm::joint_matrix_mad(sg, o0, pa, vb, o0); break;
+                    case 1: jm::joint_matrix_mad(sg, o1, pa, vb, o1); break;
+                    case 2: jm::joint_matrix_mad(sg, o2, pa, vb, o2); break;
+                    case 3: jm::joint_matrix_mad(sg, o3, pa, vb, o3); break;
+                    case 4: jm::joint_matrix_mad(sg, o4, pa, vb, o4); break;
+                    case 5: jm::joint_matrix_mad(sg, o5, pa, vb, o5); break;
+                    case 6: jm::joint_matrix_mad(sg, o6, pa, vb, o6); break;
+                    default: jm::joint_matrix_mad(sg, o7, pa, vb, o7); break;
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+        }
+
+        if (lane == 0) {
+            float* inv = &inv_slm[0] + static_cast<size_t>(gqa_h) * BQ + row_base;
+            inv[0] = (se0 > 0.0f) ? (1.0f / se0) : 0.0f;
+            inv[1] = (se1 > 0.0f) ? (1.0f / se1) : 0.0f;
+            inv[2] = (se2 > 0.0f) ? (1.0f / se2) : 0.0f;
+            inv[3] = (se3 > 0.0f) ? (1.0f / se3) : 0.0f;
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+
+        const float* inv_h = &inv_slm[0] + static_cast<size_t>(gqa_h) * BQ;
+        #define QSA_XMX_STORE(J, O) do { \
+            int e = 0; \
+            jm::joint_matrix_apply(sg, O, [&](float& x) { x *= inv_h[e++]; }); \
+            const int dglob = d_half + (J) * 16; \
+            if (m0 + BQ <= M) { \
+                jm::joint_matrix_store( \
+                    sg, O, \
+                    sycl::address_space_cast<sycl::access::address_space::global_space, \
+                                             sycl::access::decorated::no>( \
+                        out + (static_cast<size_t>(m0) * n_heads + qh) * HD + dglob), \
+                    static_cast<size_t>(n_heads) * HD, jm::layout::row_major); \
+            } else { \
+                jm::joint_matrix_store(sg, O, s_sg_mp, BK, jm::layout::row_major); \
+                sycl::group_barrier(sg); \
+                for (int r = 0; r < BQ; ++r) { \
+                    if (m0 + r < M) { \
+                        out[(static_cast<size_t>(m0 + r) * n_heads + qh) * HD + dglob + lane] = \
+                            s_sg[r * BK + lane]; \
+                    } \
+                } \
+                sycl::group_barrier(sg); \
+            } \
+        } while (0)
+        QSA_XMX_STORE(0, o0); QSA_XMX_STORE(1, o1); QSA_XMX_STORE(2, o2); QSA_XMX_STORE(3, o3);
+        QSA_XMX_STORE(4, o4); QSA_XMX_STORE(5, o5); QSA_XMX_STORE(6, o6); QSA_XMX_STORE(7, o7);
+        #undef QSA_XMX_STORE
+    }
+};
+
+// QSA 8-query tile union builder (port of xe-serve qwen4_qsa_tile8_union) for our top_blocks layout:
+// rows in a tile with nv > n_top_pool contribute their selected top_blocks; dense rows (nv <= n_top_pool)
+// contribute all complete blocks [0, nv). Output is ascending by block id with an 8-bit row mask per block.
+inline void launch_qsa_tile8_union(
+    sycl::queue& q,
+    const int32_t* top_blocks, // [M, n_top_pool]
+    int32_t* union_g,          // [ceil(M/8), union_cap]
+    uint8_t* union_mask,       // [ceil(M/8), union_cap]
+    int32_t* union_cnt,        // [ceil(M/8)]
+    int M, int pos0, int kpool, int n_top_pool, int union_cap
+) {
+    const int n_tiles = (M + 7) >> 3;
+    if (n_tiles <= 0) return;
+    prof_emit(q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> mask_words(4096, h);
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_tiles) * 256u, 256u),
+                       [=](sycl::nd_item<1> it) {
+            const int tile = static_cast<int>(it.get_group(0));
+            const int lid = static_cast<int>(it.get_local_id(0));
+            const int m0 = tile * 8;
+            const int m_end = (m0 + 8 < M) ? (m0 + 8) : M;
+            const int q_cnt = m_end - m0;
+            if (q_cnt <= 0) return;
+            const int pos_last = pos0 + m_end - 1;
+            const int max_comp_g = (pos_last + 1) / kpool;
+            const size_t out_base = static_cast<size_t>(tile) * static_cast<size_t>(union_cap);
+            uint32_t running = 0u;
+
+            for (int s_base = 0; s_base < max_comp_g; s_base += 16384) {
+                int s_len = max_comp_g - s_base;
+                if (s_len > 16384) s_len = 16384;
+                const int n_words = (s_len + 3) >> 2;
+                for (int w = lid; w < n_words; w += 256) mask_words[w] = 0u;
+                it.barrier(sycl::access::fence_space::local_space);
+
+                for (int r = 0; r < q_cnt; ++r) {
+                    const int p = pos0 + m0 + r;
+                    const int nv = (p + 1) / kpool;
+                    const uint32_t bit = 1u << r;
+                    if (nv > n_top_pool) {
+                        const int32_t* tb = top_blocks + static_cast<size_t>(m0 + r) * n_top_pool;
+                        for (int j = lid; j < n_top_pool; j += 256) {
+                            const int g = tb[j];
+                            if (g >= s_base && g < s_base + s_len) {
+                                const int lg = g - s_base;
+                                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                                    sycl::memory_scope::work_group,
+                                    sycl::access::address_space::local_space>
+                                    aref(mask_words[lg >> 2]);
+                                aref.fetch_or(bit << ((lg & 3) * 8));
+                            }
+                        }
+                    } else {
+                        const int hi = (nv < s_base + s_len) ? nv : (s_base + s_len);
+                        for (int g = s_base + lid; g < hi; g += 256) {
+                            const int lg = g - s_base;
+                            sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                                sycl::memory_scope::work_group,
+                                sycl::access::address_space::local_space>
+                                aref(mask_words[lg >> 2]);
+                            aref.fetch_or(bit << ((lg & 3) * 8));
+                        }
+                    }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+
+                for (int w0 = 0; w0 < n_words; w0 += 256) {
+                    const int w = w0 + lid;
+                    const uint32_t mw = (w < n_words) ? mask_words[w] : 0u;
+                    const uint32_t c = ((mw & 0xFFu) != 0u ? 1u : 0u)
+                                     + (((mw >> 8) & 0xFFu) != 0u ? 1u : 0u)
+                                     + (((mw >> 16) & 0xFFu) != 0u ? 1u : 0u)
+                                     + (((mw >> 24) & 0xFFu) != 0u ? 1u : 0u);
+                    const uint32_t scan = sycl::exclusive_scan_over_group(
+                        it.get_group(), c, sycl::plus<uint32_t>());
+                    const uint32_t total = sycl::reduce_over_group(
+                        it.get_group(), c, sycl::plus<uint32_t>());
+                    if (mw != 0u) {
+                        uint32_t slot = running + scan;
+                        const int g_base = s_base + (w << 2);
+                        #pragma unroll
+                        for (int b = 0; b < 4; ++b) {
+                            const uint32_t m8 = (mw >> (b * 8)) & 0xFFu;
+                            if (m8 != 0u) {
+                                if (slot < static_cast<uint32_t>(union_cap)) {
+                                    union_g[out_base + slot] = g_base + b;
+                                    union_mask[out_base + slot] = static_cast<uint8_t>(m8);
+                                }
+                                ++slot;
+                            }
+                        }
+                    }
+                    running += total;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+            }
+            if (lid == 0) union_cnt[tile] = static_cast<int32_t>(running);
+        });
+    }));
+}
+
+template <int GRF>
+inline void launch_qsa_sparse_attn_256_xmx_q8_grf(
+    sycl::queue& q,
+    const float* Q,
+    const int8_t* k_q8, const sycl::half* k_sc,
+    const int8_t* v_q8, const sycl::half* v_sc,
+    [[maybe_unused]] const int32_t* top_blocks,
+    int32_t* union_g, uint8_t* union_mask, int32_t* union_cnt, int union_cap,
+    float* out,
+    int M, int pos0, [[maybe_unused]] int kpool, [[maybe_unused]] int n_top_pool,
+    int n_heads, int n_kv_heads, float scale
+) {
+    using KType = QsaSparseAttn256XmxQ8Kernel<GRF>;
+    const int n_q_tiles = (M + KType::BQ - 1) / KType::BQ;
+    const size_t total_wg = static_cast<size_t>(n_q_tiles) * static_cast<size_t>(n_kv_heads);
+    prof_emit(q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<sycl::half, 1> q_stage(KType::NSG * KType::BQ * 16, h);
+        sycl::local_accessor<sycl::half, 1> k_slm(KType::BK * KType::KV_STRIDE, h);
+        sycl::local_accessor<sycl::half, 1> v_slm(KType::BK * KType::KV_STRIDE, h);
+        sycl::local_accessor<float, 1> s_slm(KType::NSG * KType::BQ * KType::BK, h);
+        sycl::local_accessor<sycl::half, 1> p_slm(KType::GQA * KType::BQ * KType::BK, h);
+        sycl::local_accessor<float, 1> alpha_slm(KType::GQA * KType::BQ, h);
+        sycl::local_accessor<float, 1> inv_slm(KType::GQA * KType::BQ, h);
+        h.parallel_for(
+            sycl::nd_range<1>(total_wg * KType::NSG * KType::SG, KType::NSG * KType::SG),
+            KType{Q, k_q8, k_sc, v_q8, v_sc, union_g, union_mask, union_cnt, out,
+                  M, pos0, n_heads, n_kv_heads, union_cap, scale,
+                  q_stage, k_slm, v_slm, s_slm, p_slm, alpha_slm, inv_slm}
+        );
+    }));
+}
+
+inline void launch_qsa_sparse_attn_256_xmx_q8(
+    sycl::queue& q,
+    const float* Q,
+    const int8_t* k_q8, const sycl::half* k_sc,
+    const int8_t* v_q8, const sycl::half* v_sc,
+    const int32_t* top_blocks,
+    int32_t* union_g, uint8_t* union_mask, int32_t* union_cnt, int union_cap,
+    float* out,
+    int M, int pos0, int kpool, int n_top_pool,
+    int n_heads, int n_kv_heads, float scale
+) {
+    launch_qsa_tile8_union(q, top_blocks, union_g, union_mask, union_cnt,
+                           M, pos0, kpool, n_top_pool, union_cap);
+    static const int grf = env_int("B70_QSA_ATTN_XMX_GRF", 256);
+    if (grf == 128) {
+        launch_qsa_sparse_attn_256_xmx_q8_grf<128>(
+            q, Q, k_q8, k_sc, v_q8, v_sc, top_blocks, union_g, union_mask, union_cnt,
+            union_cap, out, M, pos0, kpool, n_top_pool, n_heads, n_kv_heads, scale);
+    } else {
+        launch_qsa_sparse_attn_256_xmx_q8_grf<256>(
+            q, Q, k_q8, k_sc, v_q8, v_sc, top_blocks, union_g, union_mask, union_cnt,
+            union_cap, out, M, pos0, kpool, n_top_pool, n_heads, n_kv_heads, scale);
+    }
+}
+
 // Direct Sparse QSA GQA Attention (HD=256 compile-time unrolled, 0 B spill / 0 B private!)
 // Attends ONLY over the <= n_top_pool*kpool + n_tail selected positions (no O(n_kv) dense mask!).
 // Wave-8I TREE = true (DDTree verify, M <= 8 -> generic kernel only): row m sits at logical position pos0 + depth(m);
@@ -9140,7 +9638,11 @@ inline void launch_qsa_sparse_attn_256(
     float* out,
     int M, int pos0, int kpool, int n_top_pool,
     int n_heads, int n_kv_heads, float scale,
-    [[maybe_unused]] DdTreePlan tree = DdTreePlan{}
+    [[maybe_unused]] DdTreePlan tree = DdTreePlan{},
+    [[maybe_unused]] int32_t* union_g = nullptr,
+    [[maybe_unused]] uint8_t* union_mask = nullptr,
+    [[maybe_unused]] int32_t* union_cnt = nullptr,
+    [[maybe_unused]] int union_cap = 0
 ) {
     if constexpr (TREE) {
         if (M != tree.n || M < 2 || M > kDdTreeRows) throw std::invalid_argument("launch_qsa_sparse_attn_256: tree rows");
@@ -9151,6 +9653,18 @@ inline void launch_qsa_sparse_attn_256(
         // Default on: +5.9 % prefill at 14 256 tok (qsa_attn 267.3 -> 164.3 ms/step), TOKENS md5
         // identical on q8_0 and f16. B70_QSA_TILED=0 restores the split-K path.
         static const bool tiled_q8 = env_flag("B70_QSA_TILED", true);
+        static const bool attn_xmx_q8 = env_flag("B70_QSA_ATTN_XMX", false);
+        if constexpr (B70_HAS_XMX) {
+            if (attn_xmx_q8 && tiled_q8 && B70_HAS_XMX && M >= 32 && kpool == 4 &&
+                n_heads == n_kv_heads * 8 && union_g && union_mask && union_cnt &&
+                union_cap >= qsa_tile8_union_cap(n_top_pool)) {
+                launch_qsa_sparse_attn_256_xmx_q8(
+                    q, Q, k_q8, k_sc, v_q8, v_sc, top_blocks,
+                    union_g, union_mask, union_cnt, union_cap, out,
+                    M, pos0, kpool, n_top_pool, n_heads, n_kv_heads, scale);
+                return;
+            }
+        }
         if (tiled_q8 && M >= 16 && n_kv_heads > 0 && n_heads == n_kv_heads * 8) {
             using KType = GqaSparseAttn256Gqa8Q8Kernel<16>;
             const size_t total_wg = static_cast<size_t>(M) * static_cast<size_t>(n_kv_heads);
