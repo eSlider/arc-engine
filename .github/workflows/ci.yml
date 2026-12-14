@@ -117,11 +117,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Intel oneAPI DPC++ (x64)
+      - name: Install Intel oneAPI DPC++ (x64) + Level Zero headers
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y curl gnupg ca-certificates
+          sudo apt-get install -y curl gnupg ca-certificates libze-dev
+          test -f /usr/include/level_zero/ze_api.h
           curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
             | gpg --dearmor | sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg >/dev/null
           echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
