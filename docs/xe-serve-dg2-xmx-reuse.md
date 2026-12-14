@@ -79,15 +79,74 @@ Apache/MIT infrastructure, no reusable DG2 OpenCL C XMX kernels found. IGC
 | T7 DG2 prepack/load | inferzero `clrt.h`, `XW_PACKA/PACKW`, `kind_defaults.h`; 256-GRF load flag check; prepack at model load |
 | T9 long prompts | inferzero/arcint pitfalls on A770; verify workspace/VRAM |
 
-## Open questions (must be verified on A770M, not assumed)
+## A770M validation (T2b, GPU phase 2026-12-14)
 
-- Do inferzero/arcint SG8 kernels emit `dpas` on our IGC 2.28.4/2.43.9 and
-  pass numeric parity on A770M?
-- Which of `gemm_xw8` (`dpasw`) vs `gemm_x8` (dpas) is fastest/safest on
-  A770M for XeBit3 M=29 prefill?
-- Does 256-GRF survive `xe-serve`'s AOT load path, or need
-  `-ze-opt-large-register-file`/runtime property checks?
-- Attention: is openvino/arcint SG8 prefill attention worth porting before
-  shipping T3/T4/T5, or is our own SG8 rewrite simpler?
-- `ucor-xe` has no license; if its W4A8/MoE design is valuable, ask the
-  author for a license rather than copying.
+Harness on A770M (`renderD129`, `8086:5690`, iGPU not exposed), 30 iters /
+5 warmup, device-timestamp ms, numeric PASS vs CPU oracle for every candidate
+(max rel 1e-7..1.6e-5). All bins built with
+`-cl-intel-256-GRF-per-thread` (static `.ze_info grf_count=256`) and loaded
+with `pBuildFlags="-ze-opt-large-register-file"`; without the flag
+`inf_big_m256` went 0.0503 -> 0.0893 ms and `moe_id_nr2` 0.6977 -> 0.8415 ms.
+
+### MoE gate/up (N=512 K=2048 topk=8 NE=256; M=29 = 232 pairs, M=512 = 4096)
+
+| candidate | M=29 ms / eff TOPS | M=128 ms | M=512 ms / eff TOPS | GRF/SIMD/SLM/priv/spill |
+|---|---|---|---|---|
+| inferzero `moe_xw8` (W8 101 NC2 WGX2 PF1) | 0.7489 / 0.65 | 1.0584 | 1.4251 / 6.03 | 256/8/0/2112/0 |
+| inferzero `moe_x8` (`gemm_x8 -DMOE_TILES` dpas) | 0.6937 / 0.70 | 1.0173 | 1.4716 / 5.84 | 256/8/0/0/0 |
+| inferzero `moe_x8_dpasw` | 0.7069 / 0.69 | 0.9721 | 1.3512 / 6.36 | 256/8/0/0/0 |
+| inferzero `moe_rg_iq4xs` (raw SG8) | 0.8808 / 0.55 | 1.3805 | 2.0328 / 4.23 | 256/8/32/0/0 |
+| inferzero `moe_rg_iq4xs_dpasw` | 0.8284 / 0.59 | 1.3038 | 1.9221 / 4.47 | 256/8/32/0/0 |
+| arcint `mul_mm_id_i8_sg8` NR=1 IQ4_XS | 0.7941 / 0.61 | 1.2450 | 1.3553 / 6.34 | 256/8/0/0/0 |
+| arcint `mul_mm_id_i8_sg8` NR=2 IQ4_XS | 0.6977 / 0.70 | 1.0862 | 1.1856 / 7.25 | 256/8/0/0/0 |
+
+Down N=2048 K=512: M=29 best `moe_x8_dpasw` 0.5718 ms, `moe_xw8` 0.5876,
+`moe_id_nr2` 0.7014; M=512 best `moe_id_nr2` 1.2246 ms (7.01 eff TOPS),
+`moe_x8_dpasw` 1.3156. At M=29 the 16/32-slot tiles have 11-22x padding
+(160 tiles for 232 pairs): padding TOPS 7-15 while effective 0.55-0.70.
+Per-slot/small tiles are needed for M=29; prompt-tile GEMMs win for M>=512.
+
+### `dpasw` on A770M/IGC 2.28.4 (all numeric PASS)
+
+- `gemm_xw8` big tile: Mpad256 N2048 K2048 0.0503 ms (42.69 pad TOPS) vs
+  plain DPAS 0.0799 ms (26.89); M=512 0.0914 (47.01) vs 0.1050 (40.89).
+  On N=1536 K=5120 M=29 plain DPAS 0.2562 is faster than DPASW 0.2789.
+- `gemm_x8 -DMOE_TILES` DPASW: PASS, 0 spill (max rel 7.12e-6); M=512
+  1.3512 vs 1.4716 ms (+8%), M=29 0.7069 vs 0.6937. The earlier note that
+  MoE-tile `dpasw` failed on A770 was not reproduced on this A770M/IGC.
+- `moe_rg` SG8 IQ4_XS DPASW: PASS, 0 spill (max rel 4.98e-6); M=29 0.8284
+  vs 0.8808 (-6%), M=512 1.9221 vs 2.0328 (-5.5%).
+
+### Dense M=29 (pad32) vs T1 SG8
+
+| candidate | N=8192 K=2048 ms/eff TOPS | N=1536 K=5120 ms/eff TOPS |
+|---|---|---|
+| T1 baseline `m32_sk4` | 0.163 / 5.97 | 0.134 / 3.41 |
+| inferzero `inf_32x16` packed+DB | **0.0898 / 10.83** | **0.1026 / 4.45** |
+| inferzero `inf_32x32` | 0.1022 / 9.52 | 0.1430 / 3.19 |
+| arcint `q4_0` | 0.1045 / 9.32 | 0.1570 / 2.91 |
+| arcint `q8_0` | 0.1679 / 5.80 | 0.1462 / 3.12 |
+| inferzero `inf_big_m256` (Mpad256 DPASW) | 0.0768 / 12.68 | 0.2789 / 1.64 |
+| e2 `k_gemm_dpas_small` | 0.1819 / 5.35 | 0.0894 / 5.10 |
+
+### Recommendation for T3
+
+- Primary short-M skeleton: inferzero `moe_rg` SG8 with our 3b/4b group-16
+  XeBit3 decoder (raw row decode, no W8 materialisation, 0 spill, DPASW
+  verified) plus a small/per-slot tile (avoid 16/32-slot padding at M=29).
+- Long-M (>=512): arcint `mul_mm_id_i8_sg8` NR=2 (1.186 ms / 7.25 eff TOPS
+  gate-up; NR=4 spills).
+- W8 fallback/reference: inferzero `gemm_x8 -DMOE_TILES` DPASW / `moe_xw8`.
+- Dense XeBit3 candidates are faster than T1 `m32_sk4` but dense XeBit3 is 0%
+  of this checkpoint (only routed experts are XeBit3); keep for other tiers.
+
+## Remaining open questions
+
+- XeBit3 3b/4b group-16 decoder is not in any reference; implement in T3
+  (`moe_rg` / arcint NR=2) and validate on A770M.
+- Attention: OpenVINO SG8 prefill is macro-coupled; decide own rewrite vs
+  extraction in T5.
+- GDN: inferzero SG8 GDN compiles with SLM 61,696 B and spill 5664 B; needs
+  spill/tile work in T5.
+- `ucor-xe` has no license; ask the author for a license before considering
+  its W4A8/MoE code.
