@@ -495,6 +495,67 @@ inline void qsa_topk_chunked_ref(const float* s, int n, int k, int cap, int n_ch
     }
 }
 
+// XMX QSA score kernel reads whole 8-block DPAS tiles at the end of the score range; the F16 indexer pool
+// allocation therefore carries this many spare rows past max_blocks. The score mask drops those rows, so
+// the load is only about staying inside the allocation.
+inline constexpr int qsa_score_xmx_pad_rows = 32;
+
+// Host mirror of the XMX QSA score kernel's grid/mask/indexing: 16 queries per WG (one per subgroup lane),
+// 8 SGs x 4 tiles x 8 K-rows = 256 block columns per WG. `k_pooled` is the full [max_blocks, 128] pool
+// (F16 values widened to float); `scores` entries outside the kernel mask are left untouched.
+inline void qsa_score_128_xmx_ref(
+    const float* q_idx,      // [M, 4, 128]
+    const float* k_pooled,   // [max_blocks, 128]
+    float* scores,           // [M, stride]
+    int M, int pos0, int kpool, int n_top_pool, int scan_w, int stride, int b_lo, int idx_n_head
+) {
+    constexpr int D = 128;
+    constexpr int BLOCKS_PER_SG = 32;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    const int n_qb = (M + 15) / 16;
+    const int n_gx = (scan_w + 255) / 256;
+    for (int qb = 0; qb < n_qb; ++qb) {
+        for (int gx = 0; gx < n_gx; ++gx) {
+            const int g_wg = gx * 256;
+            int max_cg = 0;
+            for (int lane = 0; lane < 16; ++lane) {
+                const int m = qb * 16 + lane;
+                if (m >= M) continue;
+                const int comp_abs = (pos0 + m + 1) / kpool;
+                const int comp_rel = (comp_abs > n_top_pool) ? (comp_abs - b_lo) : 0;
+                if (comp_rel > max_cg) max_cg = comp_rel;
+            }
+            if (max_cg <= 0 || g_wg >= max_cg || g_wg >= scan_w) continue;
+            for (int sg = 0; sg < 8; ++sg) {
+                const int g0 = g_wg + sg * BLOCKS_PER_SG;
+                if (g0 >= max_cg || g0 >= scan_w) continue;
+                for (int lane = 0; lane < 16; ++lane) {
+                    const int m = qb * 16 + lane;
+                    if (m >= M) continue;
+                    const int comp_abs = (pos0 + m + 1) / kpool;
+                    if (comp_abs <= n_top_pool) continue;
+                    const int comp_rel = comp_abs - b_lo;
+                    for (int tile = 0; tile < 4; ++tile) {
+                        for (int r = 0; r < 8; ++r) {
+                            const int g = g0 + tile * 8 + r;
+                            if (g < 0 || g >= comp_rel || g >= scan_w || g >= stride) continue;
+                            const float* kp = k_pooled + static_cast<size_t>(b_lo + g) * D;
+                            float total_s = 0.0f;
+                            for (int h = 0; h < idx_n_head; ++h) {
+                                const float* qp = q_idx + (static_cast<size_t>(m) * idx_n_head + h) * D;
+                                float dot = 0.0f;
+                                for (int d = 0; d < D; ++d) dot += qp[d] * kp[d];
+                                if (dot > 0.0f) total_s += dot;
+                            }
+                            scores[static_cast<size_t>(m) * stride + g] = total_s * scale;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Exact Milakov-Gimelshein global (argmax, max_logit, sum_exp, p_max) reduction across TP >= 1 shards.
 // Breaks logit ties deterministically by lower global token ID (bit-exact match to argmax!).
 struct ArgmaxProbResult {
@@ -6426,6 +6487,234 @@ inline void launch_qsa_pool_blocks_128_tree(
     ));
 }
 
+// XMX FP16 QSA indexer score: port of xe-serve qwen4_qsa_indexer_score_xmx_bf16_nb4.
+// One WG = 8 SGs; every SG owns the same 16 queries (one per lane) and 4 DPAS tiles of 8 K-blocks.
+// MatA = K[8 blocks, 16 dims] (loaded directly from the F16 pool), MatB = Q[16 dims, 16 queries]
+// (loaded directly from the converted F16 Q scratch via hardware 2D block loads; SLM staging cost more
+// instructions than the matrix loads themselves), MatC = 4 heads x 4 tiles (8 blocks x 16 queries).
+// Each lane's 8 accumulator elements are the 8 block rows for its query; relu per head, sum, * 1/sqrt(128).
+struct QsaScore128XmxKernel {
+    static constexpr int SG = 16;
+    static constexpr int NSG = 8;
+    static constexpr int D = 128;
+    static constexpr int HEADS = 4;
+    static constexpr int BLOCKS_PER_SG = 32;   // 4 tiles x 8 blocks
+    static constexpr int BLOCKS_PER_WG = NSG * BLOCKS_PER_SG; // 256
+
+    const sycl::half* q_f16;   // [Mpad, 4, 128] F16 (Mpad rounded up to 16)
+    const sycl::half* k_pool;  // [rows, 128] F16, already offset by b_lo
+    float* scores;             // [M, stride] FP32
+    int M, pos0, kpool, n_top_pool, b_lo, scan_w, stride;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    void operator()(sycl::nd_item<2> it) const {
+        namespace jm = sycl::ext::oneapi::experimental::matrix;
+        using hf = sycl::half;
+        using MatA = jm::joint_matrix<sycl::sub_group, hf, jm::use::a, 8, 16, jm::layout::row_major>;
+        using MatB = jm::joint_matrix<sycl::sub_group, hf, jm::use::b, 16, 16, jm::layout::col_major>;
+        using MatC = jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 8, 16>;
+
+        auto sg = it.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane  = static_cast<int>(sg.get_local_linear_id());
+        const int g_wg  = static_cast<int>(it.get_group(0)) * BLOCKS_PER_WG;
+        const int m_wg  = static_cast<int>(it.get_group(1)) * 16;
+        const int m     = m_wg + lane;
+        const int g0    = g_wg + sg_id * BLOCKS_PER_SG;
+
+        const int comp_abs = (m < M) ? (pos0 + m + 1) / kpool : 0;
+        const int comp_rel = (m < M && comp_abs > n_top_pool) ? (comp_abs - b_lo) : 0;
+        const int max_cg = sycl::reduce_over_group(sg, comp_rel, sycl::maximum<int>());
+        if (max_cg <= 0 || g_wg >= max_cg || g_wg >= scan_w) return;
+        if (g0 >= max_cg || g0 >= scan_w) return;
+
+        MatC a00, a01, a02, a03;
+        MatC a10, a11, a12, a13;
+        MatC a20, a21, a22, a23;
+        MatC a30, a31, a32, a33;
+        jm::joint_matrix_fill(sg, a00, 0.0f); jm::joint_matrix_fill(sg, a01, 0.0f);
+        jm::joint_matrix_fill(sg, a02, 0.0f); jm::joint_matrix_fill(sg, a03, 0.0f);
+        jm::joint_matrix_fill(sg, a10, 0.0f); jm::joint_matrix_fill(sg, a11, 0.0f);
+        jm::joint_matrix_fill(sg, a12, 0.0f); jm::joint_matrix_fill(sg, a13, 0.0f);
+        jm::joint_matrix_fill(sg, a20, 0.0f); jm::joint_matrix_fill(sg, a21, 0.0f);
+        jm::joint_matrix_fill(sg, a22, 0.0f); jm::joint_matrix_fill(sg, a23, 0.0f);
+        jm::joint_matrix_fill(sg, a30, 0.0f); jm::joint_matrix_fill(sg, a31, 0.0f);
+        jm::joint_matrix_fill(sg, a32, 0.0f); jm::joint_matrix_fill(sg, a33, 0.0f);
+
+        auto gp = [](const hf* p) {
+            return sycl::address_space_cast<sycl::access::address_space::global_space,
+                                            sycl::access::decorated::no>(p);
+        };
+        const hf* kp = k_pool + static_cast<size_t>(g0) * D;
+        const int mpad = ((M + 15) / 16) * 16;
+        const size_t q_plane = static_cast<size_t>(mpad) * HEADS * D;
+        const hf* qp = q_f16 + static_cast<size_t>(m_wg) * HEADS * D;
+        const hf* qlp = q_f16 + q_plane + static_cast<size_t>(m_wg) * HEADS * D;
+        for (int d = 0; d < D; d += 16) {
+            MatB qb0, qb1, qb2, qb3, ql0, ql1, ql2, ql3;
+            jm::joint_matrix_load(sg, qb0, gp(qp + 0 * D + d), HEADS * D);
+            jm::joint_matrix_load(sg, qb1, gp(qp + 1 * D + d), HEADS * D);
+            jm::joint_matrix_load(sg, qb2, gp(qp + 2 * D + d), HEADS * D);
+            jm::joint_matrix_load(sg, qb3, gp(qp + 3 * D + d), HEADS * D);
+            jm::joint_matrix_load(sg, ql0, gp(qlp + 0 * D + d), HEADS * D);
+            jm::joint_matrix_load(sg, ql1, gp(qlp + 1 * D + d), HEADS * D);
+            jm::joint_matrix_load(sg, ql2, gp(qlp + 2 * D + d), HEADS * D);
+            jm::joint_matrix_load(sg, ql3, gp(qlp + 3 * D + d), HEADS * D);
+            {
+                MatA ka;
+                jm::joint_matrix_load(sg, ka, gp(kp + 0 * 8 * D + d), D);
+                jm::joint_matrix_mad(sg, a00, ka, qb0, a00);
+                jm::joint_matrix_mad(sg, a01, ka, qb1, a01);
+                jm::joint_matrix_mad(sg, a02, ka, qb2, a02);
+                jm::joint_matrix_mad(sg, a03, ka, qb3, a03);
+                jm::joint_matrix_mad(sg, a00, ka, ql0, a00);
+                jm::joint_matrix_mad(sg, a01, ka, ql1, a01);
+                jm::joint_matrix_mad(sg, a02, ka, ql2, a02);
+                jm::joint_matrix_mad(sg, a03, ka, ql3, a03);
+            }
+            {
+                MatA ka;
+                jm::joint_matrix_load(sg, ka, gp(kp + 1 * 8 * D + d), D);
+                jm::joint_matrix_mad(sg, a10, ka, qb0, a10);
+                jm::joint_matrix_mad(sg, a11, ka, qb1, a11);
+                jm::joint_matrix_mad(sg, a12, ka, qb2, a12);
+                jm::joint_matrix_mad(sg, a13, ka, qb3, a13);
+                jm::joint_matrix_mad(sg, a10, ka, ql0, a10);
+                jm::joint_matrix_mad(sg, a11, ka, ql1, a11);
+                jm::joint_matrix_mad(sg, a12, ka, ql2, a12);
+                jm::joint_matrix_mad(sg, a13, ka, ql3, a13);
+            }
+            {
+                MatA ka;
+                jm::joint_matrix_load(sg, ka, gp(kp + 2 * 8 * D + d), D);
+                jm::joint_matrix_mad(sg, a20, ka, qb0, a20);
+                jm::joint_matrix_mad(sg, a21, ka, qb1, a21);
+                jm::joint_matrix_mad(sg, a22, ka, qb2, a22);
+                jm::joint_matrix_mad(sg, a23, ka, qb3, a23);
+                jm::joint_matrix_mad(sg, a20, ka, ql0, a20);
+                jm::joint_matrix_mad(sg, a21, ka, ql1, a21);
+                jm::joint_matrix_mad(sg, a22, ka, ql2, a22);
+                jm::joint_matrix_mad(sg, a23, ka, ql3, a23);
+            }
+            {
+                MatA ka;
+                jm::joint_matrix_load(sg, ka, gp(kp + 3 * 8 * D + d), D);
+                jm::joint_matrix_mad(sg, a30, ka, qb0, a30);
+                jm::joint_matrix_mad(sg, a31, ka, qb1, a31);
+                jm::joint_matrix_mad(sg, a32, ka, qb2, a32);
+                jm::joint_matrix_mad(sg, a33, ka, qb3, a33);
+                jm::joint_matrix_mad(sg, a30, ka, ql0, a30);
+                jm::joint_matrix_mad(sg, a31, ka, ql1, a31);
+                jm::joint_matrix_mad(sg, a32, ka, ql2, a32);
+                jm::joint_matrix_mad(sg, a33, ka, ql3, a33);
+            }
+        }
+
+        constexpr float inv_s = 0.08838834764831845f;
+        auto relu = [&](MatC& mat) {
+            jm::joint_matrix_apply(sg, mat, [](float& x) { x = (x > 0.0f) ? x : 0.0f; });
+        };
+        auto add = [&](MatC& dst, MatC& src) {
+            jm::joint_matrix_apply(sg, dst, src, [](float& x, float& y) { x += y; });
+        };
+        auto store_tile = [&](MatC& mat, int tile_base) {
+            int r = 0;
+            jm::joint_matrix_apply(sg, mat, [&](float& x) {
+                const int g = tile_base + r;
+                if (m < M && g >= 0 && g < comp_rel && g < scan_w && g < stride) {
+                    scores[static_cast<size_t>(m) * stride + g] = x * inv_s;
+                }
+                ++r;
+            });
+        };
+        auto finish_tile = [&](MatC& h0, MatC& h1, MatC& h2, MatC& h3, int tile_base) {
+            relu(h0); relu(h1); relu(h2); relu(h3);
+            add(h0, h1); add(h0, h2); add(h0, h3);
+            store_tile(h0, tile_base);
+        };
+        finish_tile(a00, a01, a02, a03, g0 + 0 * 8);
+        finish_tile(a10, a11, a12, a13, g0 + 1 * 8);
+        finish_tile(a20, a21, a22, a23, g0 + 2 * 8);
+        finish_tile(a30, a31, a32, a33, g0 + 3 * 8);
+    }
+};
+
+// Convert the FP32 indexer Q [M, 4, 128] to a two-plane F16 scratch [2*Mpad, 4, 128] (Mpad rounded
+// up to 16): plane 0 = F16 high part, plane 1 = F16 residual (q - hi). Two DPAS passes recover ~20
+// mantissa bits and keep top-k selection/quality on the FP32 reference; the score kernel loads MatB
+// with hardware 2D block loads instead of scalar SLM reads.
+inline void launch_qsa_q_f16_convert(
+    sycl::queue& q,
+    const float* q_idx,      // [M, 4, 128] FP32
+    sycl::half* q_f16,       // [Mpad, 4, 128] F16
+    int M, int Mpad
+) {
+    if (M <= 0) return;
+    constexpr int WG = 256;
+    const size_t total = static_cast<size_t>(M) * 4 * 128;
+    const size_t padded = static_cast<size_t>(Mpad) * 4 * 128;
+    const size_t num_wgs = (padded + WG - 1) / WG;
+    prof_emit(q.parallel_for(
+        sycl::nd_range<1>(num_wgs * WG, WG),
+        [=](sycl::nd_item<1> it) {
+            const size_t idx = static_cast<size_t>(it.get_group(0)) * WG + it.get_local_linear_id();
+            if (idx < padded) {
+                const float v = (idx < total) ? q_idx[idx] : 0.0f;
+                const sycl::half hi = static_cast<sycl::half>(v);
+                q_f16[idx] = hi;
+                const uint16_t hb = sycl::bit_cast<uint16_t>(hi);
+                const uint32_t sign = static_cast<uint32_t>(hb & 0x8000u) << 16;
+                uint32_t exp = (hb >> 10) & 0x1Fu;
+                uint32_t mant = hb & 0x03FFu;
+                uint32_t bits = 0u;
+                if (exp == 0u) {
+                    if (mant != 0u) {
+                        exp = 1u;
+                        while ((mant & 0x0400u) == 0u) { mant <<= 1; --exp; }
+                        mant &= 0x03FFu;
+                        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+                    } else {
+                        bits = sign;
+                    }
+                } else if (exp == 31u) {
+                    bits = sign | 0x7F800000u | (mant << 13);
+                } else {
+                    bits = sign | ((exp + 112u) << 23) | (mant << 13);
+                }
+                const float hi_f = sycl::bit_cast<float>(bits);
+                q_f16[padded + idx] = static_cast<sycl::half>(v - hi_f);
+            }
+        }
+    ));
+}
+
+inline void launch_qsa_score_128_xmx(
+    sycl::queue& q,
+    const sycl::half* q_f16,   // [Mpad, 4, 128] F16
+    const sycl::half* k_pooled,// [rows, 128] F16 (already offset to b_lo)
+    float* scores,             // [M, stride] FP32
+    int M, int pos0, int kpool, int n_top_pool, int scan_w, int stride, int b_lo
+) {
+    if (M <= 0 || scan_w <= 0) return;
+    const int n_gx = (scan_w + QsaScore128XmxKernel::BLOCKS_PER_WG - 1) /
+                     QsaScore128XmxKernel::BLOCKS_PER_WG;
+    const int n_qb = (M + 15) / 16;
+    prof_emit(q.submit([&](sycl::handler& h) {
+        const sycl::nd_range<2> nr(
+            sycl::range<2>(static_cast<size_t>(n_gx),
+                           static_cast<size_t>(n_qb) * QsaScore128XmxKernel::NSG * QsaScore128XmxKernel::SG),
+            sycl::range<2>(1, QsaScore128XmxKernel::NSG * QsaScore128XmxKernel::SG));
+        h.parallel_for(nr, QsaScore128XmxKernel{q_f16, k_pooled, scores, M, pos0, kpool, n_top_pool,
+                                                b_lo, scan_w, stride});
+    }));
+}
+
 // QSA Indexer Scoring: score[m, b] = (1/sqrt(128)) * sum_{h=0..idx_n_head-1} max(dot(q_idx[m,h], idx_k_pooled[b]), 0)
 // Wave-8I TREE: row m sits at logical position pos0 + depth(m); a visible block that contains positions >= pos0 is
 // read from tree_pooled[ancestor of m that completed it] instead of the committed idx_k_pooled.
@@ -6441,10 +6730,24 @@ inline void launch_qsa_score_128_impl(
     const sycl::half* k_pooled_sc, // [max_blocks] per-row E4M3 scale
     float* scores,               // [M, stride]
     int M, int pos0, int kpool, int n_top_pool, int scan_w, int stride, int b_lo, int idx_n_head,
-    [[maybe_unused]] DdTreePlan tree, [[maybe_unused]] const sycl::half* tree_pooled
+    [[maybe_unused]] DdTreePlan tree, [[maybe_unused]] const sycl::half* tree_pooled,
+    [[maybe_unused]] sycl::half* q_f16_scratch
 ) {
     constexpr int SG = 16;
     constexpr int D = 128;
+    static const bool use_xmx = env_flag("B70_QSA_IDX_XMX", false);
+    if constexpr (!TREE) {
+        // The XMX path owns prefill-sized batches on the F16 pool (4 heads); decode/verify (M <= 8),
+        // E4M3 pools and the DDTree verify scratch all stay on the scalar kernel.
+        if (use_xmx && M >= 32 && idx_n_head == 4 && scan_w > 0 &&
+            k_pooled != nullptr && k_pooled_q == nullptr && q_f16_scratch != nullptr) {
+            const int mpad = ((M + 15) / 16) * 16;
+            launch_qsa_q_f16_convert(q, q_idx, q_f16_scratch, M, mpad);
+            launch_qsa_score_128_xmx(q, q_f16_scratch, k_pooled + static_cast<size_t>(b_lo) * D, scores,
+                                     M, pos0, kpool, n_top_pool, scan_w, stride, b_lo);
+            return;
+        }
+    }
     constexpr int N_P = D / SG; // 8
     constexpr int WG_SG = 16;
     const int total = M * scan_w;
@@ -6505,10 +6808,12 @@ inline void launch_qsa_score_128(
     const sycl::half* k_pooled, // [max_blocks, 128]
     float* scores,              // [M, n_pool_stride]
     int M, int pos0, int kpool, int n_top_pool, int n_pool_stride, int idx_n_head,
-    const uint8_t* k_pooled_q = nullptr, const sycl::half* k_pooled_sc = nullptr
+    const uint8_t* k_pooled_q = nullptr, const sycl::half* k_pooled_sc = nullptr,
+    sycl::half* q_f16_scratch = nullptr
 ) {
     launch_qsa_score_128_impl<false>(q, q_idx, k_pooled, k_pooled_q, k_pooled_sc, scores, M, pos0, kpool, n_top_pool,
-                                     n_pool_stride, n_pool_stride, 0, idx_n_head, DdTreePlan{}, nullptr);
+                                     n_pool_stride, n_pool_stride, 0, idx_n_head, DdTreePlan{}, nullptr,
+                                     q_f16_scratch);
 }
 
 inline void launch_qsa_score_128_tree(
@@ -6519,18 +6824,20 @@ inline void launch_qsa_score_128_tree(
     if (tree.n < 2 || tree.n > kDdTreeRows || tree_pooled == nullptr)
         throw std::invalid_argument("launch_qsa_score_128_tree: invalid tree launch");
     launch_qsa_score_128_impl<true>(q, q_idx, k_pooled, k_pooled_q, k_pooled_sc, scores, tree.n, pos0, kpool,
-                                    n_top_pool, n_pool_stride, n_pool_stride, 0, idx_n_head, tree, tree_pooled);
+                                    n_top_pool, n_pool_stride, n_pool_stride, 0, idx_n_head, tree, tree_pooled,
+                                    nullptr);
 }
 
 // E28 chunked scoring: blocks [b_lo, b_lo + scan_w) into a row of `stride` columns (>= cap block columns).
 inline void launch_qsa_score_128_chunk(
     sycl::queue& q, const float* q_idx, const sycl::half* k_pooled, float* scores,
     int M, int pos0, int kpool, int n_top_pool, int scan_w, int stride, int b_lo, int idx_n_head,
-    const uint8_t* k_pooled_q = nullptr, const sycl::half* k_pooled_sc = nullptr
+    const uint8_t* k_pooled_q = nullptr, const sycl::half* k_pooled_sc = nullptr,
+    sycl::half* q_f16_scratch = nullptr
 ) {
     if (scan_w <= 0) return;
     launch_qsa_score_128_impl<false>(q, q_idx, k_pooled, k_pooled_q, k_pooled_sc, scores, M, pos0, kpool, n_top_pool,
-                                     scan_w, stride, b_lo, idx_n_head, DdTreePlan{}, nullptr);
+                                     scan_w, stride, b_lo, idx_n_head, DdTreePlan{}, nullptr, q_f16_scratch);
 }
 
 inline void launch_qsa_score_128_chunk_tree(
@@ -6542,24 +6849,28 @@ inline void launch_qsa_score_128_chunk_tree(
         throw std::invalid_argument("launch_qsa_score_128_chunk_tree: invalid tree launch");
     if (scan_w <= 0) return;
     launch_qsa_score_128_impl<true>(q, q_idx, k_pooled, k_pooled_q, k_pooled_sc, scores, tree.n, pos0, kpool,
-                                    n_top_pool, scan_w, stride, b_lo, idx_n_head, tree, tree_pooled);
+                                    n_top_pool, scan_w, stride, b_lo, idx_n_head, tree, tree_pooled, nullptr);
 }
 
-// Selected threshold of an 8-pass radix select: the k-th largest score (as raw bits) and how many exact
+// Selected threshold of a radix select: the k-th largest score (as raw bits) and how many exact
 // ties with it still fit.
 struct QsaRadixSelWg {
     uint32_t thresh = 0u;
     uint32_t tie_budget = 0u;
 };
 
-// Deterministic 8-pass 4-bit MSB radix select of the k-th largest score among `n` contiguous floats.
+// Deterministic MSB radix select of the k-th largest score among `n` contiguous floats.
 // Non-positive scores rank as 0u and exact ties are settled by the lowest position, matching the
-// pre-E28 inline kernel exactly. `hist_acc` needs 16 u32 and `state_acc` 2 u32 of work-group local
-// memory; both are passed as accessors because local_accessor::get_multi_ptr() is device-only and must
-// be reached from inside the kernel lambda, never from the host scope. Every work-item must call it.
-template <typename HistAcc, typename StateAcc>
+// pre-E28 inline kernel exactly. BITS=4 gives the original 8-pass 4-bit selection used by the
+// chunked/merge kernels; BITS=8 gives the same threshold bits and tie budget in 4 passes.
+// `hist_acc` needs 1<<BITS u32 and `state_acc` 2 u32 of work-group local memory; both are passed as
+// accessors because local_accessor::get_multi_ptr() is device-only and must be reached from inside
+// the kernel lambda, never from the host scope. Every work-item must call it.
+template <int BITS = 4, typename HistAcc, typename StateAcc>
 inline QsaRadixSelWg qsa_radix_select_wg(sycl::nd_item<1> it, const HistAcc& hist_acc,
                                          const StateAcc& state_acc, const float* s, int n, int k) {
+    constexpr int NBINS = 1 << BITS;
+    constexpr uint32_t DIGIT_MASK = static_cast<uint32_t>(NBINS - 1);
     auto hist  = hist_acc.template get_multi_ptr<sycl::access::decorated::no>();
     auto state = state_acc.template get_multi_ptr<sycl::access::decorated::no>();
     const int tid = static_cast<int>(it.get_local_id(0));
@@ -6570,8 +6881,8 @@ inline QsaRadixSelWg qsa_radix_select_wg(sycl::nd_item<1> it, const HistAcc& his
     }
     it.barrier(sycl::access::fence_space::local_space);
     uint32_t prefix_mask = 0u;
-    for (int shift = 28; shift >= 0; shift -= 4) {
-        if (tid < 16) hist[tid] = 0u;
+    for (int shift = 32 - BITS; shift >= 0; shift -= BITS) {
+        if (tid < NBINS) hist[tid] = 0u;
         it.barrier(sycl::access::fence_space::local_space);
         const uint32_t cur_prefix = state[0];
         for (int b = tid; b < n; b += wg) {
@@ -6580,14 +6891,14 @@ inline QsaRadixSelWg qsa_radix_select_wg(sycl::nd_item<1> it, const HistAcc& his
             if ((u & prefix_mask) == cur_prefix) {
                 sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
                     sycl::memory_scope::work_group, sycl::access::address_space::local_space>
-                    aref(hist[(u >> shift) & 0xFu]);
+                    aref(hist[(u >> shift) & DIGIT_MASK]);
                 aref.fetch_add(1u);
             }
         }
         it.barrier(sycl::access::fence_space::local_space);
         if (tid == 0) {
             uint32_t rem = state[1];
-            for (int bin = 15; bin >= 0; --bin) {
+            for (int bin = NBINS - 1; bin >= 0; --bin) {
                 const uint32_t cnt = hist[bin];
                 if (cnt < rem) {
                     rem -= cnt;
@@ -6598,7 +6909,7 @@ inline QsaRadixSelWg qsa_radix_select_wg(sycl::nd_item<1> it, const HistAcc& his
                 }
             }
         }
-        prefix_mask |= (0xFu << shift);
+        prefix_mask |= (DIGIT_MASK << shift);
         it.barrier(sycl::access::fence_space::local_space);
     }
     QsaRadixSelWg sel;
@@ -6607,8 +6918,9 @@ inline QsaRadixSelWg qsa_radix_select_wg(sycl::nd_item<1> it, const HistAcc& his
     return sel;
 }
 
-// QSA Top-K Block Selection via 8-pass 4-bit MSB Radix Select in SLM
-// Break ties by lowest block index and emit selected indices in ascending order.
+// QSA Top-K Block Selection via MSB Radix Select in SLM (single-shot: 4 passes of 8 bits; the
+// E28 chunk/merge kernels below keep 8 passes of 4 bits). Break ties by lowest block index and
+// emit selected indices in ascending order.
 // Wave-8I TREE: row m's visible block count follows its logical position pos0 + depth(m).
 template <bool TREE>
 inline void launch_qsa_topk_blocks_impl(
@@ -6619,7 +6931,10 @@ inline void launch_qsa_topk_blocks_impl(
 ) {
     constexpr int WG = 256;
     prof_emit(q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<uint32_t, 1> hist(16, h);
+        // Single-shot top-k (and the E28 single-chunk fallback): 4 passes of 8 bits scan the score row
+        // half as many times as the 4-bit radix. The selected threshold bits and tie budget are identical;
+        // the chunk/merge kernels keep their 4-bit histograms untouched.
+        sycl::local_accessor<uint32_t, 1> hist(256, h);
         sycl::local_accessor<uint32_t, 1> state(2, h); // [0]=prefix, [1]=remaining rank within prefix
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * WG, WG), [=](sycl::nd_item<1> it) {
             int m   = static_cast<int>(it.get_group(0));
@@ -6632,7 +6947,7 @@ inline void launch_qsa_topk_blocks_impl(
             const float* srow = scores + static_cast<size_t>(m) * n_pool_stride;
             int32_t* out_row  = top_blocks + static_cast<size_t>(m) * n_top_pool;
 
-            const QsaRadixSelWg sel = qsa_radix_select_wg(it, hist, state, srow, nv, n_top_pool);
+            const QsaRadixSelWg sel = qsa_radix_select_wg<8>(it, hist, state, srow, nv, n_top_pool);
             const uint32_t thresh = sel.thresh;
             const uint32_t tie_budget = sel.tie_budget;
             // Each lane owns a contiguous interval. The two prefixes give its
