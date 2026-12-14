@@ -4080,6 +4080,8 @@ struct EsimdXmxHcUpPreMeanKernel {
     }
 };
 
+// HC XMX int8 (HcUpI8XmxMixFwhtKernel) was tried 2026-12-14: memory-bound,
+// -0.75 ms/step @60K (-0.08 % wall), 0 spill; not enabled. Don't re-port without cutting bytes.
 inline bool try_launch_esimd_xmx_hc_up_pre_mean(
     sycl::queue& q,
     uint32_t wtype, const uint8_t* W, const float* Xn,
