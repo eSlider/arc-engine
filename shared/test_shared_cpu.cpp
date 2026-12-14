@@ -3038,6 +3038,15 @@ static void test_dflash2_and_verify_scope() {
         }
     }
 
+    // 1b. #decode-verify-xmx: Q8_0_P ESIMD row ceiling outside VerifyScope
+    // is 4 by default and 8 with B70_Q8P_ESIMD_M8 (rows match M=1 bits).
+    {
+        assert(b70::q8p_esimd_max_rows(false, false) == 4);
+        assert(b70::q8p_esimd_max_rows(true, false) == b70::kVerifyChunkMax);
+        assert(b70::q8p_esimd_max_rows(false, true) == b70::kVerifyChunkMax);
+        assert(b70::q8p_esimd_max_rows(true, true) == b70::kVerifyChunkMax);
+    }
+
     // 2. Exact fp16 conversion: every finite/inf half round-trips; RNE ties and overflow/underflow edges.
     {
         for (uint32_t h = 0; h < 65536u; ++h) {

@@ -1,0 +1,36 @@
+# Decode/verify M=5: Q8_0_P ESIMD rows 5..8 (`B70_Q8P_ESIMD_M8`)
+
+Opt-in `B70_Q8P_ESIMD_M8=1` (default `0`) lets the Q8_0_P ESIMD decode GEMVs
+serve rows 5..8 outside `VerifyScope`, instead of falling back to the wide /
+SIMT kernels on MTP verify steps that reach `M_ver = 5` (1 anchor + 4 drafts):
+
+- `dispatch_gemv_mr` (`lm_head`, `hc_head`) — `GemvQ8PR2EsimdKernel<5..8>`;
+- `launch_hc_up_pre_mean` (`hc_up`, both HC mixes and head) — the paired-row
+  ESIMD kernel for `M = 6..8` and the 4-stream kernel for `M = 5`;
+- `launch_gemv_kpar` and `launch_shexp_gate_up_swiglu` Q8_0_P branches.
+
+The rows are per-row bit-identical to M = 1 (the same reduction order the
+Q8_0_P ESIMD family already uses under VerifyScope and in `hc_down` after
+#626), so MTP0 decode md5, greedy output, acceptance counts and PPL are
+unchanged. M = 1..4 and VerifyScope paths are untouched.
+
+Measured on 2x Arc B580 (Qwen4-35B-A3B-XeBit3, balanced, TP=2, ctx 262144,
+q8_0, fixed MTP4 → M=5 every step, unprofiled, same binary env 0/1):
+
+| metric | base | `=1` | delta |
+|---|---:|---:|---:|
+| 4K MTP4 fixed, ms/step | 17.61 | **15.84** | **−10.0 %** |
+| 4K MTP4 fixed `hc_up` (B70_PROF) | 1.618 | **0.719** | −55.6 % |
+| 4K MTP4 fixed `lm_head` (B70_PROF) | 0.890 | **0.638** | −28.3 % |
+| 4K MTP7 fixed, ms/step | 26.64 | 25.09 | −5.8 % |
+| 4K MTP4 adaptive, ms/step (median) | 13.95 | 13.44 | −3.7 % |
+| 60K MTP4 adaptive, ms/step | 16.41 | 16.40 | noise |
+| 4K MTP0, ms/step / token md5 | 9.80 / `6f30a1eb` | 9.68 / `6f30a1eb` | unchanged |
+
+Quality: PPL 1.6698 → 1.6698 (identical), greedy MTP4 adaptive 195/195 tokens
+over 3 prompts (100 %), MTP0 short md5 match, needle 60K 3/3.
+
+The XeBit3 grouped-XMX verify candidate (`MoeGroupedXmxXeBit4Kernel<MT>`,
+bits=3, M=2..5) was also measured behind a temporary flag and rejected: it
+made the MoE bucket 1.90 → 4.63 ms/step (route plan + FWHT + gather + extra
+launches) and lost 25 % greedy agreement, so it is not in this change.
