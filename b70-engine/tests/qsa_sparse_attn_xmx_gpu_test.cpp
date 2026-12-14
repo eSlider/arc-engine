@@ -1,10 +1,11 @@
-// qsa_sparse_attn_xmx_gpu_test.cpp — GPU correctness gate for the tile8-union XMX sparse
-// QSA attention prefill kernel (B70_QSA_ATTN_XMX) on Q8_0 KV.
+// qsa_sparse_attn_xmx_gpu_test.cpp — GPU correctness gate for the QSA sparse attention XMX
+// kernels (prefill tile8-union B70_QSA_ATTN_XMX and small-M split-K B70_QSA_ATTN_DECODE_XMX).
 //
-// Compares the new FP16 XMX kernel (dequantised Q8_0 K/V, tile8 union + tail) with the current
+// Compares the new FP16 XMX kernels (dequantised Q8_0 K/V, tile8 union + tail) with the current
 // FP32 scalar shared-KV kernel (launch_qsa_sparse_attn_256<true>) on the same random Q/K/V/top_blocks:
 //   - mixed dense/sparse rows (position crossing the top_k threshold),
 //   - sparse rows with partial 8-row query tiles,
+//   - small M=1..8 decode/verify shapes with independent top_blocks / high union / mixed tails,
 //   - repeated launches are bit-identical (deterministic).
 // The XMX path rounds dequantised K/V to FP16, so it is not bit-identical to the FP32 path; the gate
 // bounds max_abs drift and checks no OOB / NaN / zero rows.
@@ -20,6 +21,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <set>
@@ -32,6 +34,34 @@ int failures = 0;
 void check(bool ok, const char* what) {
     std::printf("  [%s] %s\n", ok ? " ok " : "FAIL", what);
     if (!ok) ++failures;
+}
+
+bool env_on(const char* name) {
+    const char* v = std::getenv(name);
+    return v && *v && std::atoi(v) != 0;
+}
+
+struct CompareStats {
+    double max_abs, mean_abs, max_ref, rel_l2;
+    int bad, nan_n;
+};
+
+CompareStats compare_out(const std::vector<float>& ref, const std::vector<float>& got) {
+    CompareStats st{0.0, 0.0, 0.0, 0.0, 0, 0};
+    double sum_d2 = 0.0, sum_r2 = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        if (!std::isfinite(ref[i]) || !std::isfinite(got[i])) { ++st.nan_n; continue; }
+        const double diff = std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref[i]));
+        st.max_abs = std::max(st.max_abs, diff);
+        st.mean_abs += diff;
+        st.max_ref = std::max(st.max_ref, std::fabs(static_cast<double>(ref[i])));
+        if (diff > 2e-2) ++st.bad;
+        sum_d2 += diff * diff;
+        sum_r2 += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+    }
+    st.mean_abs /= static_cast<double>(ref.size());
+    st.rel_l2 = std::sqrt(sum_d2 / (sum_r2 + 1e-12));
+    return st;
 }
 
 struct Shape {
@@ -122,26 +152,75 @@ void run_shape(b70::DeviceContext& d, const Shape& s, std::mt19937& rng) {
     d.q.memcpy(got2.data(), dOutXmx2, got2.size() * sizeof(float));
     d.q.wait();
 
-    double max_abs = 0.0, max_ref = 0.0, sum_abs = 0.0;
-    int bad = 0, nan_n = 0;
-    for (size_t i = 0; i < ref.size(); ++i) {
-        if (!std::isfinite(ref[i]) || !std::isfinite(got[i])) { ++nan_n; continue; }
-        const double diff = std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref[i]));
-        max_abs = std::max(max_abs, diff);
-        sum_abs += diff;
-        max_ref = std::max(max_ref, std::fabs(static_cast<double>(ref[i])));
-        if (diff > 2e-2) ++bad;
-    }
-    bool deterministic = (std::memcmp(got.data(), got2.data(), got.size() * sizeof(float)) == 0);
-    const double mean_abs = sum_abs / static_cast<double>(ref.size());
-
-    char buf[256];
+    const CompareStats st = compare_out(ref, got);
+    const bool deterministic = (std::memcmp(got.data(), got2.data(), got.size() * sizeof(float)) == 0);
+    char buf[320];
     std::snprintf(buf, sizeof buf,
-                  "shape M=%d pos0=%d n_top_pool=%d: max_abs=%.3e mean_abs=%.3e max_ref=%.3f bad(>2e-2)=%d nan=%d",
-                  s.M, s.pos0, s.n_top_pool, max_abs, mean_abs, max_ref, bad, nan_n);
-    check(nan_n == 0, buf);
-    check(bad == 0, "all outputs within 2e-2 of the FP32 scalar reference");
+                  "shape M=%d pos0=%d n_top_pool=%d: max_abs=%.3e mean_abs=%.3e rel_l2=%.3e max_ref=%.3f bad(>2e-2)=%d nan=%d",
+                  s.M, s.pos0, s.n_top_pool, st.max_abs, st.mean_abs, st.rel_l2, st.max_ref, st.bad, st.nan_n);
+    check(st.nan_n == 0, buf);
+    check(st.bad == 0, "all outputs within 2e-2 of the FP32 scalar reference");
+    check(st.rel_l2 < 2e-2, "relative L2 drift below 2e-2");
     check(deterministic, "two XMX launches are bit-identical");
+
+    if (s.M <= 8) {
+        const int max_splits = 32;
+        const size_t scratch_floats = static_cast<size_t>(s.M) * n_heads * max_splits * (256u + 2u);
+        float* dPart = sycl::malloc_device<float>(scratch_floats, d.q);
+        float* dOutSplit = sycl::malloc_device<float>(Q.size(), d.q);
+        float* dOutSplit2 = sycl::malloc_device<float>(Q.size(), d.q);
+        float* dOutDisp = sycl::malloc_device<float>(Q.size(), d.q);
+        for (int n_splits : {32, 7}) {
+            const size_t o_floats = static_cast<size_t>(s.M) * n_heads * n_splits * 256u;
+            float* part_o = dPart;
+            float* part_ms = dPart + o_floats;
+            b70::launch_qsa_sparse_attn_256_decode_xmx_q8(
+                d.q, dQ, dK, dKs, dV, dVs, dTb, dUg, dUm, dUc, union_cap,
+                part_o, part_ms, dOutSplit,
+                s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale, n_splits);
+            b70::launch_qsa_sparse_attn_256_decode_xmx_q8(
+                d.q, dQ, dK, dKs, dV, dVs, dTb, dUg, dUm, dUc, union_cap,
+                part_o, part_ms, dOutSplit2,
+                s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale, n_splits);
+            d.q.wait();
+            std::vector<float> split_got(Q.size()), split_got2(Q.size());
+            d.q.memcpy(split_got.data(), dOutSplit, split_got.size() * sizeof(float));
+            d.q.memcpy(split_got2.data(), dOutSplit2, split_got2.size() * sizeof(float));
+            d.q.wait();
+            const CompareStats sst = compare_out(ref, split_got);
+            const bool sdet = (std::memcmp(split_got.data(), split_got2.data(),
+                                           split_got.size() * sizeof(float)) == 0);
+            std::snprintf(buf, sizeof buf,
+                          "split M=%d pos0=%d n_top_pool=%d splits=%d: max_abs=%.3e mean_abs=%.3e rel_l2=%.3e bad(>2e-2)=%d nan=%d",
+                          s.M, s.pos0, s.n_top_pool, n_splits, sst.max_abs, sst.mean_abs,
+                          sst.rel_l2, sst.bad, sst.nan_n);
+            check(sst.nan_n == 0, buf);
+            check(sst.bad == 0, "split-K XMX outputs within 2e-2 of the FP32 reference");
+            check(sst.rel_l2 < 2e-2, "split-K relative L2 drift below 2e-2");
+            check(sdet, "two split-K XMX launches are bit-identical");
+        }
+        if (s.M >= 2 && env_on("B70_QSA_ATTN_DECODE_XMX")) {
+            // Exercise the env dispatcher path with the graph's argument shape (verify M=2..8).
+            b70::launch_qsa_sparse_attn_256<true>(
+                d.q, dQ, nullptr, nullptr, dK, dKs, dV, dVs, dTb, dOutDisp,
+                s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale,
+                b70::DdTreePlan{}, dUg, dUm, dUc, union_cap, dPart, scratch_floats);
+            d.q.wait();
+            std::vector<float> disp(Q.size());
+            d.q.memcpy(disp.data(), dOutDisp, disp.size() * sizeof(float));
+            d.q.wait();
+            const CompareStats dst = compare_out(ref, disp);
+            std::snprintf(buf, sizeof buf,
+                          "dispatch M=%d pos0=%d: max_abs=%.3e rel_l2=%.3e bad=%d nan=%d",
+                          s.M, s.pos0, dst.max_abs, dst.rel_l2, dst.bad, dst.nan_n);
+            check(dst.nan_n == 0, buf);
+            check(dst.bad == 0, "env-dispatched decode XMX within 2e-2 of the FP32 reference");
+        }
+        sycl::free(dPart, d.q);
+        sycl::free(dOutSplit, d.q);
+        sycl::free(dOutSplit2, d.q);
+        sycl::free(dOutDisp, d.q);
+    }
 
     sycl::free(dQ, d.q); sycl::free(dK, d.q); sycl::free(dV, d.q);
     sycl::free(dKs, d.q); sycl::free(dVs, d.q); sycl::free(dTb, d.q);
@@ -163,6 +242,16 @@ int main() {
     run_shape(d, {24, 30, 8}, rng);
     run_shape(d, {40, 2048, 32}, rng);
     run_shape(d, {17, 300, 8}, rng);
+    // Small-M decode/verify shapes (M=1..8): dense, mixed dense/sparse, mixed tails,
+    // full 8-row tiles, and divergent top_blocks (high union ~5x512 blocks).
+    run_shape(d, {1, 30, 8}, rng);
+    run_shape(d, {1, 2048, 32}, rng);
+    run_shape(d, {2, 2048, 32}, rng);
+    run_shape(d, {3, 2051, 32}, rng);
+    run_shape(d, {5, 2047, 512}, rng);
+    run_shape(d, {5, 8192, 512}, rng);
+    run_shape(d, {8, 300, 8}, rng);
+    run_shape(d, {8, 2048, 64}, rng);
     if (failures) {
         std::printf("QSA SPARSE XMX GPU TEST FAILED (%d)\n", failures);
         return 1;

@@ -1163,6 +1163,76 @@ static void test_qsa_tile8_union_semantics() {
     std::printf("[PASS] QSA tile8 union builder contract: dense/sparse rows, masks, ascending blocks, tail coverage\n");
 }
 
+static void test_qsa_tile8_union_small_m() {
+    // Small-M decode/verify tile: M=1..8 sparse rows with independent top_blocks, mixed tails.
+    // Also checks the split-K tile range partition used by the decode XMX kernel.
+    const int kpool = 4, n_top_pool = 32;
+    const int union_cap = b70::qsa_tile8_union_cap(n_top_pool);
+    uint32_t rng = 0x9e3779b9u;
+    auto next_rng = [&]() { rng = rng * 1664525u + 1013904223u; return rng; };
+    for (int M = 1; M <= 8; ++M) {
+        const int pos0 = 2048 + (M & 3);
+        std::vector<int32_t> tb(static_cast<size_t>(M) * n_top_pool);
+        for (int m = 0; m < M; ++m) {
+            const int p = pos0 + m;
+            const int nv = (p + 1) / kpool;
+            assert(nv > n_top_pool);
+            std::vector<int32_t> pool(static_cast<size_t>(nv));
+            for (int g = 0; g < nv; ++g) pool[static_cast<size_t>(g)] = g;
+            for (int j = 0; j < n_top_pool; ++j) {
+                const int pick = static_cast<int>(next_rng() % static_cast<uint32_t>(nv - j));
+                std::swap(pool[static_cast<size_t>(j)], pool[static_cast<size_t>(j + pick)]);
+                tb[static_cast<size_t>(m) * n_top_pool + j] = pool[static_cast<size_t>(j)];
+            }
+            std::sort(tb.begin() + static_cast<long>(m) * n_top_pool,
+                      tb.begin() + static_cast<long>(m + 1) * n_top_pool);
+        }
+        std::map<int, uint8_t> umap;
+        for (int m = 0; m < M; ++m) {
+            for (int j = 0; j < n_top_pool; ++j) {
+                const int g = tb[static_cast<size_t>(m) * n_top_pool + j];
+                umap[g] |= static_cast<uint8_t>(1u << m);
+            }
+        }
+        assert(!umap.empty() && static_cast<int>(umap.size()) <= union_cap);
+        const int n_main = (static_cast<int>(umap.size()) + 3) / 4;
+        for (int r = 0; r < M; ++r) {
+            const int p = pos0 + r;
+            const int ts = ((p + 1) >> 2) << 2;
+            std::vector<int> got;
+            for (const auto& [g, mask] : umap) {
+                if ((mask >> r) & 1u) {
+                    for (int k = 0; k < kpool; ++k) got.push_back(g * kpool + k);
+                }
+            }
+            for (int t = ts; t <= p; ++t) got.push_back(t);
+            std::vector<int> want;
+            for (int j = 0; j < n_top_pool; ++j) {
+                const int g = tb[static_cast<size_t>(r) * n_top_pool + j];
+                for (int k = 0; k < kpool; ++k) want.push_back(g * kpool + k);
+            }
+            for (int t = ts; t <= p; ++t) want.push_back(t);
+            std::sort(got.begin(), got.end());
+            std::sort(want.begin(), want.end());
+            assert(got == want);
+            assert(n_main > 0);
+        }
+    }
+    for (int nt = 0; nt <= 64; ++nt) {
+        for (int ns = 1; ns <= 32; ++ns) {
+            int prev = 0;
+            for (int s = 0; s < ns; ++s) {
+                const int b = (s * nt) / ns;
+                const int e = ((s + 1) * nt) / ns;
+                assert(b == prev && b <= e && e <= nt);
+                prev = e;
+            }
+            assert(prev == nt);
+        }
+    }
+    std::printf("[PASS] QSA tile8-union small-M + split-K tile partition (M=1..8)\n");
+}
+
 static void test_qwen4_qsa_score_chunk_select() {
     // E28 step 2: chunking the indexer score matrix must not change which blocks the top-k picks.
     const int k = 512;                       // n_top_pool at top_k=2048 / kpool=4
@@ -5360,6 +5430,7 @@ int main() {
     test_qwen4_qsa_kpool_and_tail();
     test_qwen4_qsa_verify_boundary_cap();
     test_qsa_tile8_union_semantics();
+    test_qsa_tile8_union_small_m();
     test_qwen4_qsa_score_chunk_select();
     test_qsa_score_128_xmx_mask_and_index();
     test_qsa_score_128_decode_scalar_mask_m1_m5();
