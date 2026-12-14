@@ -642,6 +642,9 @@ static int dispatch_shifted_inkling2(int argc, char** argv, bool wide) {
 }
 
 int main(int argc, char** argv) {
+    // Level Zero VMM KV (B70_VMM_KV) needs the free-VRAM aspect, which only exists
+    // when the sysman environment variable is set before the SYCL runtime initializes.
+    ::setenv("ZES_ENABLE_SYSMAN", "1", /*overwrite=*/0);
     // 1) Drop-in compatibility dispatch when invoked via ink_run / ink_run_multi symlink
     const std::string prog_name = path_basename(argc > 0 ? argv[0] : nullptr);
     if (prog_name == "ink_run") {
