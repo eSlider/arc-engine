@@ -8,10 +8,14 @@
 //   icpx -fsycl -fsycl-targets=intel_gpu_bmg_g21 -O2 -std=c++20 -w -I shared \
 //        b70-engine/tests/gdn_wy_xmx_gpu_test.cpp -o /tmp/gdn_wy_gpu_test
 // JIT: replace -fsycl-targets with spir64.
+#include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -167,6 +171,144 @@ static void run_case(sycl::queue& q, const char* tag, int M, int H_k, int H_v,
     sycl::free(dQk, q); sycl::free(dGe, q);
 }
 
+static void run_ba_fusion_case(sycl::queue& q, const char* tag, int M, int hv_local, int K, int ks, uint32_t seed) {
+    const int N = 2 * hv_local;
+    const int n_blocks = K / 32;
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+    std::vector<float> X(static_cast<size_t>(M) * K);
+    for (auto& x : X) x = 2.0f * u01(rng) - 1.0f;
+    const size_t qs_bytes = static_cast<size_t>(N) * K;
+    const size_t sc_bytes = static_cast<size_t>(N) * n_blocks * 2;
+    std::vector<uint8_t> W(qs_bytes + sc_bytes, 0);
+    for (size_t i = 0; i < qs_bytes; ++i) W[i] = static_cast<uint8_t>(rng() & 0xFFu);
+    const uint16_t sc_bits = 0x2400;  // fp16 0.015625
+    for (size_t i = 0; i < static_cast<size_t>(N) * n_blocks; ++i) {
+        std::memcpy(W.data() + qs_bytes + i * 2, &sc_bits, 2);
+    }
+    std::vector<float> dt(hv_local), sa(hv_local);
+    for (int h = 0; h < hv_local; ++h) { dt[h] = 0.2f * (2.0f * u01(rng) - 1.0f); sa[h] = -0.1f - 0.4f * u01(rng); }
+    uint8_t* dW = sycl::malloc_device<uint8_t>(W.size(), q);
+    float* dX = sycl::malloc_device<float>(X.size(), q);
+    float* dDT = sycl::malloc_device<float>(dt.size(), q);
+    float* dSA = sycl::malloc_device<float>(sa.size(), q);
+    float* dRaw = sycl::malloc_device<float>(static_cast<size_t>(M) * N, q);
+    float* dB0 = sycl::malloc_device<float>(static_cast<size_t>(M) * hv_local, q);
+    float* dG0 = sycl::malloc_device<float>(static_cast<size_t>(M) * hv_local, q);
+    float* dB1 = sycl::malloc_device<float>(static_cast<size_t>(M) * hv_local, q);
+    float* dG1 = sycl::malloc_device<float>(static_cast<size_t>(M) * hv_local, q);
+    q.memcpy(dW, W.data(), W.size());
+    q.memcpy(dX, X.data(), X.size() * sizeof(float));
+    q.memcpy(dDT, dt.data(), dt.size() * sizeof(float));
+    q.memcpy(dSA, sa.data(), sa.size() * sizeof(float));
+    q.wait();
+
+    setenv("B70_GDN_FUSION", "0", 1);
+    if (!b70::try_launch_gdn_beta_alpha_xmx_esimd(q, b70::GGML_Q8_0_P, dW, dX, dRaw, N, K, M)) {
+        std::fprintf(stderr, "FAIL: baseline beta_alpha launch returned false (%s)\n", tag);
+        std::exit(1);
+    }
+    b70::launch_gdn_beta_g_merged(q, dRaw, dDT, dSA, dB0, dG0, M, hv_local);
+    q.wait();
+    setenv("B70_GDN_FUSION", "1", 1);
+    setenv("B70_GDN_BA_KSPLIT", std::to_string(ks).c_str(), 1);
+    if (!b70::try_launch_gdn_beta_alpha_fused_prefill(q, b70::GGML_Q8_0_P, dW, dX, dDT, dSA, dB1, dG1,
+                                                       hv_local, K, M)) {
+        std::fprintf(stderr, "FAIL: fused beta_alpha launch returned false (%s)\n", tag);
+        std::exit(1);
+    }
+    q.wait();
+    unsetenv("B70_GDN_FUSION");
+    unsetenv("B70_GDN_BA_KSPLIT");
+    auto load = [&](float* d, size_t n) {
+        std::vector<float> v(n);
+        q.memcpy(v.data(), d, n * sizeof(float)).wait();
+        return v;
+    };
+    auto b0 = load(dB0, static_cast<size_t>(M) * hv_local);
+    auto g0 = load(dG0, static_cast<size_t>(M) * hv_local);
+    auto b1 = load(dB1, static_cast<size_t>(M) * hv_local);
+    auto g1 = load(dG1, static_cast<size_t>(M) * hv_local);
+    auto rel_max = [](const std::vector<float>& a, const std::vector<float>& b) {
+        double num = 0.0, den = 0.0;
+        float md = 0.0f;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+            num += d * d; den += static_cast<double>(a[i]) * a[i];
+            md = std::max(md, std::fabs(a[i] - b[i]));
+        }
+        return std::pair<double, float>(std::sqrt(num / (den + 1e-30)), md);
+    };
+    const auto rb = rel_max(b0, b1);
+    const auto rg = rel_max(g0, g1);
+    std::printf("[ba-fuse %s ks=%d] beta rel=%.3e max=%.3e | g rel=%.3e max=%.3e\n",
+                tag, ks, rb.first, rb.second, rg.first, rg.second);
+    std::fflush(stdout);
+    if (!(rb.first < 1e-5 && rg.first < 1e-5 && rb.second < 1e-4f && rg.second < 1e-4f)) {
+        std::fprintf(stderr, "FAIL: fused beta_alpha mismatch (%s)\n", tag);
+        std::exit(1);
+    }
+    sycl::free(dW, q); sycl::free(dX, q); sycl::free(dDT, q); sycl::free(dSA, q);
+    sycl::free(dRaw, q); sycl::free(dB0, q); sycl::free(dG0, q); sycl::free(dB1, q); sycl::free(dG1, q);
+}
+
+static void bench_ba(sycl::queue& q, int ks) {
+    const int M = 512, hv_local = 16, N = 32, K = 2048, n_blocks = K / 32;
+    std::vector<float> X(static_cast<size_t>(M) * K, 0.5f);
+    const size_t qs_bytes = static_cast<size_t>(N) * K;
+    std::vector<uint8_t> W(qs_bytes + static_cast<size_t>(N) * n_blocks * 2, 0);
+    for (size_t i = 0; i < qs_bytes; ++i) W[i] = static_cast<uint8_t>((i * 37u) & 0xFFu);
+    const uint16_t sc_bits = 0x2400;
+    for (size_t i = 0; i < static_cast<size_t>(N) * n_blocks; ++i)
+        std::memcpy(W.data() + qs_bytes + i * 2, &sc_bits, 2);
+    std::vector<float> dt(hv_local, 0.0f), sa(hv_local, -0.2f);
+    uint8_t* dW = sycl::malloc_device<uint8_t>(W.size(), q);
+    float* dX = sycl::malloc_device<float>(X.size(), q);
+    float* dDT = sycl::malloc_device<float>(dt.size(), q);
+    float* dSA = sycl::malloc_device<float>(sa.size(), q);
+    float* dRaw = sycl::malloc_device<float>(static_cast<size_t>(M) * N, q);
+    float* dB = sycl::malloc_device<float>(static_cast<size_t>(M) * hv_local, q);
+    float* dG = sycl::malloc_device<float>(static_cast<size_t>(M) * hv_local, q);
+    q.memcpy(dW, W.data(), W.size());
+    q.memcpy(dX, X.data(), X.size() * sizeof(float));
+    q.memcpy(dDT, dt.data(), dt.size() * sizeof(float));
+    q.memcpy(dSA, sa.data(), sa.size() * sizeof(float));
+    q.wait();
+    auto run_old = [&]() {
+        b70::try_launch_gdn_beta_alpha_xmx_esimd(q, b70::GGML_Q8_0_P, dW, dX, dRaw, N, K, M);
+        b70::launch_gdn_beta_g_merged(q, dRaw, dDT, dSA, dB, dG, M, hv_local);
+    };
+    auto run_new = [&]() {
+        b70::try_launch_gdn_beta_alpha_fused_prefill(q, b70::GGML_Q8_0_P, dW, dX, dDT, dSA, dB, dG,
+                                                     hv_local, K, M);
+    };
+    using clk = std::chrono::steady_clock;
+    const int iters = 100;
+    setenv("B70_GDN_FUSION", "0", 1);
+    for (int i = 0; i < 5; ++i) run_old();
+    q.wait();
+    auto t0 = clk::now();
+    for (int i = 0; i < iters; ++i) run_old();
+    q.wait();
+    auto t1 = clk::now();
+    setenv("B70_GDN_FUSION", "1", 1);
+    setenv("B70_GDN_BA_KSPLIT", std::to_string(ks).c_str(), 1);
+    for (int i = 0; i < 5; ++i) run_new();
+    q.wait();
+    auto t2 = clk::now();
+    for (int i = 0; i < iters; ++i) run_new();
+    q.wait();
+    auto t3 = clk::now();
+    unsetenv("B70_GDN_FUSION");
+    unsetenv("B70_GDN_BA_KSPLIT");
+    const double old_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+    const double new_ms = std::chrono::duration<double, std::milli>(t3 - t2).count() / iters;
+    std::printf("[ba-bench ks=%d] old=%.3f ms new=%.3f ms (%.2fx)\n", ks, old_ms, new_ms, old_ms / new_ms);
+    std::fflush(stdout);
+    sycl::free(dW, q); sycl::free(dX, q); sycl::free(dDT, q); sycl::free(dSA, q);
+    sycl::free(dRaw, q); sycl::free(dB, q); sycl::free(dG, q);
+}
+
 int main() {
     try {
         sycl::device dev = b70::enumerate_intel_gpus().at(0);
@@ -174,7 +316,14 @@ int main() {
         std::printf("dev=%s\n", dev.get_info<sycl::info::device::name>().c_str());
         run_case(q, "partial-hf", 80, 2, 4, 1, 2, 0x51A7u);
         run_case(q, "single-chunk", 16, 2, 2, 0, 0, 0x91B3u);
-        std::printf("[PASS] GDN WY XMX prep+recur GPU parity\n");
+        run_ba_fusion_case(q, "hv16-m80", 80, 16, 2048, 8, 0x91A7u);
+        run_ba_fusion_case(q, "hv16-m513", 513, 16, 2048, 8, 0xA1A7u);
+        run_ba_fusion_case(q, "hv16-m80-ks4", 80, 16, 2048, 4, 0xB1A7u);
+        run_ba_fusion_case(q, "hv16-m512-ks8", 512, 16, 2048, 8, 0xC1A7u);
+        bench_ba(q, 4);
+        bench_ba(q, 8);
+        bench_ba(q, 2);
+        std::printf("[PASS] GDN WY XMX prep+recur + beta_alpha fusion GPU parity\n");
         return 0;
     } catch (const sycl::exception& e) {
         std::fprintf(stderr, "SYCL error: %s\n", e.what());
