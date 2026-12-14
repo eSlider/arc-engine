@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -347,6 +348,151 @@ inline QsaKpoolPlan qsa_kpool_plan_chunk(int pos0, int M, int kpool, int top_k) 
     pl.tail_start  = pl.nv_blocks * kpool;
     pl.needs_sparse = (pl.nv_blocks > (top_k / kpool));
     return pl;
+}
+
+// ---------------------------------------------------------------------------------------------
+// QSA indexer score-matrix chunking (E28 step 2). Host-safe: no SYCL.
+//
+// The score matrix is [rows, visible_blocks] and is sized by the *context*, not by the batch:
+// prefill_mb_cap(512) x max_blocks x 4 B = 0.50 GiB/rank at 1M ctx. Keeping only `cap` block
+// columns live and walking the block axis in chunks removes that term without changing which
+// blocks the top-k selects:
+//   * a block dropped by its own chunk's top-k can never be in the global top-k, because the
+//     chunk already holds k blocks that outrank it (see qsa_topk_chunked_ref);
+//   * the merge runs the same 8-pass radix select over the union of the per-chunk candidates,
+//     so the output set and its ascending order are identical to the single-shot select.
+// ---------------------------------------------------------------------------------------------
+struct QsaScoreChunkPlan {
+    int cap = 0;        // block columns per chunk (0 = single-shot: the whole row is live)
+    int n_chunks = 1;   // chunks covering max_blocks
+    int cand_w = 0;     // candidate slots per row = sum over chunks of min(chunk width, n_top_pool)
+};
+
+// Bit pattern of a score as the top-k radix sees it: non-positive values rank as 0u.
+inline uint32_t qsa_score_bits(float v) {
+    if (!(v > 0.0f)) return 0u;
+    uint32_t u = 0u;
+    std::memcpy(&u, &v, sizeof u);
+    return u;
+}
+
+inline QsaScoreChunkPlan qsa_score_chunk_plan(int max_blocks, int n_top_pool, int cap) {
+    QsaScoreChunkPlan p;
+    if (cap <= 0 || n_top_pool <= 0 || cap >= max_blocks) return p;
+    p.cap = cap;
+    p.n_chunks = (max_blocks + cap - 1) / cap;
+    for (int c = 0; c < p.n_chunks; ++c) {
+        const int lo = c * cap;
+        const int hi = (c + 1) * cap < max_blocks ? (c + 1) * cap : max_blocks;
+        p.cand_w += (hi - lo) < n_top_pool ? (hi - lo) : n_top_pool;
+    }
+    return p;
+}
+
+// Candidate slots row `nv` (visible blocks) spends on chunk c: the chunk's visible blocks, capped at k.
+inline int qsa_chunk_cand_count(int nv, int cap, int c, int k) {
+    const int lo = c * cap;
+    const int hi = (lo + cap) < nv ? (lo + cap) : nv;
+    if (hi <= lo) return 0;
+    const int w = hi - lo;
+    return w < k ? w : k;
+}
+
+// First candidate slot of chunk c in row `nv` (earlier chunks first, so the row stays index-ascending).
+inline int qsa_chunk_cand_offset(int nv, int cap, int c, int k) {
+    int off = 0;
+    for (int j = 0; j < c; ++j) off += qsa_chunk_cand_count(nv, cap, j, k);
+    return off;
+}
+
+inline int qsa_chunk_cand_total(int nv, int cap, int n_chunks, int k) {
+    int total = 0;
+    for (int c = 0; c < n_chunks; ++c) total += qsa_chunk_cand_count(nv, cap, c, k);
+    return total;
+}
+
+// Deterministic host reference of the GPU 8-pass 4-bit MSB radix select (launch_qsa_topk_blocks):
+// non-positive scores rank as 0u, ties are settled by the lowest block index.
+struct QsaRadixSel {
+    uint32_t thresh = 0u;  // bit pattern of the k-th largest score
+    int tie_budget = 0;    // exact ties at `thresh` that still fit
+};
+
+inline QsaRadixSel qsa_radix_select_ref(const float* s, int n, int k) {
+    QsaRadixSel sel;
+    if (!s || n <= 0 || k <= 0) return sel;
+    uint32_t prefix = 0u, prefix_mask = 0u;
+    int remaining = k;
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        uint32_t hist[16] = {};
+        for (int b = 0; b < n; ++b) {
+            const uint32_t u = qsa_score_bits(s[b]);
+            if ((u & prefix_mask) == prefix) hist[(u >> shift) & 0xFu]++;
+        }
+        for (int bin = 15; bin >= 0; --bin) {
+            if (static_cast<int>(hist[bin]) < remaining) {
+                remaining -= static_cast<int>(hist[bin]);
+            } else {
+                prefix |= static_cast<uint32_t>(bin) << shift;
+                break;
+            }
+        }
+        prefix_mask |= 0xFu << shift;
+    }
+    sel.thresh = prefix;
+    sel.tie_budget = remaining;
+    return sel;
+}
+
+// Single-shot select (== launch_qsa_topk_blocks): ascending block indices, `k` of them when n > k.
+inline void qsa_topk_global_ref(const float* s, int n, int k, int32_t* out) {
+    if (!s || !out || k <= 0 || n <= k) return;
+    const QsaRadixSel sel = qsa_radix_select_ref(s, n, k);
+    int slot = 0, ties = 0;
+    for (int b = 0; b < n; ++b) {
+        const uint32_t u = qsa_score_bits(s[b]);
+        if (u > sel.thresh || (u == sel.thresh && ties < sel.tie_budget)) out[slot++] = b;
+        ties += (u == sel.thresh);
+    }
+}
+
+// Chunked select (== score-range kernel + chunk top-k + merge). Must match qsa_topk_global_ref exactly.
+inline void qsa_topk_chunked_ref(const float* s, int n, int k, int cap, int n_chunks, int32_t* out) {
+    if (!s || !out || k <= 0 || n <= k) return;
+    std::vector<float> cs;
+    std::vector<int32_t> cb;
+    for (int c = 0; c < n_chunks; ++c) {
+        const int lo = c * cap;
+        const int hi = (lo + cap) < n ? (lo + cap) : n;
+        const int count = qsa_chunk_cand_count(n, cap, c, k);
+        if (count <= 0) continue;
+        if (hi - lo <= count) {                       // whole chunk survives
+            for (int b = lo; b < hi; ++b) { cs.push_back(s[b]); cb.push_back(b); }
+            continue;
+        }
+        const QsaRadixSel sel = qsa_radix_select_ref(s + lo, hi - lo, count);
+        int ties = 0;
+        for (int b = lo; b < hi; ++b) {
+            const uint32_t u = qsa_score_bits(s[b]);
+            if (u > sel.thresh || (u == sel.thresh && ties < sel.tie_budget)) {
+                cs.push_back(s[b]);
+                cb.push_back(b);
+            }
+            ties += (u == sel.thresh);
+        }
+    }
+    const int total = static_cast<int>(cs.size());
+    if (total <= k) {                                  // no merge needed
+        for (int j = 0; j < total; ++j) out[j] = cb[static_cast<size_t>(j)];
+        return;
+    }
+    const QsaRadixSel sel = qsa_radix_select_ref(cs.data(), total, k);
+    int slot = 0, ties = 0;
+    for (int j = 0; j < total; ++j) {
+        const uint32_t u = qsa_score_bits(cs[static_cast<size_t>(j)]);
+        if (u > sel.thresh || (u == sel.thresh && ties < sel.tie_budget)) out[slot++] = cb[static_cast<size_t>(j)];
+        ties += (u == sel.thresh);
+    }
 }
 
 // Exact Milakov-Gimelshein global (argmax, max_logit, sum_exp, p_max) reduction across TP >= 1 shards.
@@ -6091,13 +6237,12 @@ inline void launch_qsa_store_k_raw(
 // NeoX RoPE (rope_dim 64) at pos_first -> F16). slot_of(t) = raw-ring slot of logical position t. Shared by the
 // chain launcher and the Wave-8I DDTree launcher so both run the very same arithmetic.
 template <class SlotFn>
-inline void qsa_pool_block_128_sg(const sycl::sub_group& sg, int lane, const float* k_raw_ring, const float* k_norm_w,
-                                  sycl::half* dst, int pos_first, int kpool, float inv_kp, float eps, float theta,
-                                  SlotFn slot_of) {
+inline void qsa_pool_block_128_vals_sg(const sycl::sub_group& sg, int lane, const float* k_raw_ring,
+                                       const float* k_norm_w, float* val, int pos_first, int kpool,
+                                       float inv_kp, float eps, float theta, SlotFn slot_of) {
     constexpr int SG = 16;
     constexpr int D = 128;
     constexpr int N_P = D / SG; // 8
-    float val[N_P];
     #pragma unroll
     for (int p = 0; p < N_P; ++p) val[p] = 0.0f;
 
@@ -6137,9 +6282,42 @@ inline void qsa_pool_block_128_sg(const sycl::sub_group& sg, int lane, const flo
         val[1] = y0 * c1 - y1 * s1;
         val[3] = y0 * s1 + y1 * c1;
     }
+}
 
+template <class SlotFn>
+inline void qsa_pool_block_128_sg(const sycl::sub_group& sg, int lane, const float* k_raw_ring, const float* k_norm_w,
+                                  sycl::half* dst, int pos_first, int kpool, float inv_kp, float eps, float theta,
+                                  SlotFn slot_of) {
+    constexpr int SG = 16;
+    constexpr int D = 128;
+    constexpr int N_P = D / SG; // 8
+    float val[N_P];
+    qsa_pool_block_128_vals_sg(sg, lane, k_raw_ring, k_norm_w, val, pos_first, kpool, inv_kp, eps, theta, slot_of);
     #pragma unroll
     for (int p = 0; p < N_P; ++p) dst[lane + p * SG] = static_cast<sycl::half>(val[p]);
+}
+
+// E28 step 3: the same row stored as E4M3 codes plus one per-row scale (amax / 448). One byte per value keeps
+// the indexer scan, which is memory bound at depth (704 MiB/rank/token at 1M), proportionally cheaper.
+template <class SlotFn>
+inline void qsa_pool_block_128_fp8_sg(const sycl::sub_group& sg, int lane, const float* k_raw_ring,
+                                      const float* k_norm_w, uint8_t* dst_q, sycl::half* dst_scale,
+                                      int pos_first, int kpool, float inv_kp, float eps, float theta,
+                                      SlotFn slot_of) {
+    constexpr int SG = 16;
+    constexpr int D = 128;
+    constexpr int N_P = D / SG; // 8
+    float val[N_P];
+    qsa_pool_block_128_vals_sg(sg, lane, k_raw_ring, k_norm_w, val, pos_first, kpool, inv_kp, eps, theta, slot_of);
+    float amax = 0.0f;
+    #pragma unroll
+    for (int p = 0; p < N_P; ++p) amax = sycl::max(amax, sycl::fabs(val[p]));
+    amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+    const float scale = amax > 0.0f ? amax * (1.0f / 448.0f) : 1.0f;
+    const float inv = 1.0f / scale;
+    #pragma unroll
+    for (int p = 0; p < N_P; ++p) dst_q[lane + p * SG] = e4m3_encode(val[p] * inv);
+    if (lane == 0) dst_scale[0] = static_cast<sycl::half>(scale);
 }
 
 // QSA Indexer: pool newly completed blocks [b_first .. b_last_excl - 1]
@@ -6172,6 +6350,39 @@ inline void launch_qsa_pool_blocks_128(
             qsa_pool_block_128_sg(sg, lane, k_raw_ring, k_norm_w, idx_k_pooled + static_cast<size_t>(b) * D,
                                   pos_first, kpool, inv_kp, eps, theta,
                                   [=](int t) { return t % raw_ring; });
+        }
+    ));
+}
+
+// E28 step 3: E4M3 variant of the chain launcher (one byte per pooled value + one scale per block row).
+inline void launch_qsa_pool_blocks_128_fp8(
+    sycl::queue& q,
+    const float* k_raw_ring, int raw_ring,
+    const float* k_norm_w,
+    uint8_t* idx_k_pooled_q, sycl::half* idx_k_pooled_sc,
+    int b_first, int n_new, int kpool,
+    float eps, float theta
+) {
+    if (n_new <= 0) return;
+    constexpr int SG = 16;
+    constexpr int D = 128;
+    constexpr int WG_SG = 16;
+    const int num_wgs = (n_new + WG_SG - 1) / WG_SG;
+    const float inv_kp = 1.0f / static_cast<float>(kpool);
+
+    prof_emit(q.parallel_for(
+        sycl::nd_range<1>(num_wgs * WG_SG * SG, WG_SG * SG),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            auto sg = it.get_sub_group();
+            int sg_id = static_cast<int>(sg.get_group_linear_id());
+            int lane  = static_cast<int>(sg.get_local_linear_id());
+            int bi    = static_cast<int>(it.get_group(0)) * WG_SG + sg_id;
+            if (bi >= n_new) return;
+            int b = b_first + bi;
+            int pos_first = b * kpool;
+            qsa_pool_block_128_fp8_sg(sg, lane, k_raw_ring, k_norm_w, idx_k_pooled_q + static_cast<size_t>(b) * D,
+                                      idx_k_pooled_sc + b, pos_first, kpool, inv_kp, eps, theta,
+                                      [=](int t) { return t % raw_ring; });
         }
     ));
 }
@@ -6218,20 +6429,25 @@ inline void launch_qsa_pool_blocks_128_tree(
 // QSA Indexer Scoring: score[m, b] = (1/sqrt(128)) * sum_{h=0..idx_n_head-1} max(dot(q_idx[m,h], idx_k_pooled[b]), 0)
 // Wave-8I TREE: row m sits at logical position pos0 + depth(m); a visible block that contains positions >= pos0 is
 // read from tree_pooled[ancestor of m that completed it] instead of the committed idx_k_pooled.
+// E28: only blocks [b_lo, b_lo + scan_w) are scored into a row of `stride` columns; the single-shot path passes
+// b_lo = 0, scan_w = stride = visible blocks. When k_pooled_q != nullptr the committed pool is E4M3 + per-row
+// scale (step 3) and is dequantized on read; the tree scratch stays F16.
 template <bool TREE>
 inline void launch_qsa_score_128_impl(
     sycl::queue& q,
-    const float* q_idx,         // [M, idx_n_head, 128]
-    const sycl::half* k_pooled, // [max_blocks, 128]
-    float* scores,              // [M, n_pool_stride]
-    int M, int pos0, int kpool, int n_top_pool, int n_pool_stride, int idx_n_head,
+    const float* q_idx,          // [M, idx_n_head, 128]
+    const sycl::half* k_pooled,  // [max_blocks, 128] F16 pool (null when fp8)
+    const uint8_t* k_pooled_q,   // [max_blocks, 128] E4M3 codes (null when F16)
+    const sycl::half* k_pooled_sc, // [max_blocks] per-row E4M3 scale
+    float* scores,               // [M, stride]
+    int M, int pos0, int kpool, int n_top_pool, int scan_w, int stride, int b_lo, int idx_n_head,
     [[maybe_unused]] DdTreePlan tree, [[maybe_unused]] const sycl::half* tree_pooled
 ) {
     constexpr int SG = 16;
     constexpr int D = 128;
     constexpr int N_P = D / SG; // 8
     constexpr int WG_SG = 16;
-    const int total = M * n_pool_stride;
+    const int total = M * scan_w;
     const int num_wgs = (total + WG_SG - 1) / WG_SG;
     const float scale = 1.0f / std::sqrt(static_cast<float>(D));
 
@@ -6243,21 +6459,31 @@ inline void launch_qsa_score_128_impl(
             int lane  = static_cast<int>(sg.get_local_linear_id());
             int mb    = static_cast<int>(it.get_group(0)) * WG_SG + sg_id;
             if (mb >= total) return;
-            int m = mb / n_pool_stride;
-            int b = mb % n_pool_stride;
+            int m = mb / scan_w;
+            int b = b_lo + (mb % scan_w);
             int row_off = m;
             if constexpr (TREE) row_off = ddt_depth(tree, m);
             int nv = (pos0 + row_off + 1) / kpool;
             if (nv <= n_top_pool || b >= nv) return;
 
-            const sycl::half* kp = k_pooled + static_cast<size_t>(b) * D;
+            const sycl::half* kp = k_pooled ? k_pooled + static_cast<size_t>(b) * D : nullptr;
+            const uint8_t* kq = k_pooled_q ? k_pooled_q + static_cast<size_t>(b) * D : nullptr;
+            float ksc = k_pooled_q ? static_cast<float>(k_pooled_sc[b]) : 0.0f;
             if constexpr (TREE) {
                 const int last = b * kpool + kpool - 1;
-                if (last >= pos0) kp = tree_pooled + static_cast<size_t>(ddt_anc_at_depth(ddt_anc(tree, m), last - pos0)) * D;
+                if (last >= pos0) {
+                    kp = tree_pooled + static_cast<size_t>(ddt_anc_at_depth(ddt_anc(tree, m), last - pos0)) * D;
+                    kq = nullptr;
+                }
             }
             float kv[N_P];
-            #pragma unroll
-            for (int p = 0; p < N_P; ++p) kv[p] = static_cast<float>(kp[lane + p * SG]);
+            if (kq) {
+                #pragma unroll
+                for (int p = 0; p < N_P; ++p) kv[p] = e4m3_to_f32(kq[lane + p * SG]) * ksc;
+            } else {
+                #pragma unroll
+                for (int p = 0; p < N_P; ++p) kv[p] = static_cast<float>(kp[lane + p * SG]);
+            }
 
             float total_s = 0.0f;
             for (int h = 0; h < idx_n_head; ++h) {
@@ -6268,7 +6494,7 @@ inline void launch_qsa_score_128_impl(
                 dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
                 if (dot > 0.0f) total_s += dot;
             }
-            if (lane == 0) scores[static_cast<size_t>(m) * n_pool_stride + b] = total_s * scale;
+            if (lane == 0) scores[static_cast<size_t>(m) * stride + static_cast<size_t>(b - b_lo)] = total_s * scale;
         }
     ));
 }
@@ -6278,20 +6504,107 @@ inline void launch_qsa_score_128(
     const float* q_idx,         // [M, idx_n_head, 128]
     const sycl::half* k_pooled, // [max_blocks, 128]
     float* scores,              // [M, n_pool_stride]
-    int M, int pos0, int kpool, int n_top_pool, int n_pool_stride, int idx_n_head
+    int M, int pos0, int kpool, int n_top_pool, int n_pool_stride, int idx_n_head,
+    const uint8_t* k_pooled_q = nullptr, const sycl::half* k_pooled_sc = nullptr
 ) {
-    launch_qsa_score_128_impl<false>(q, q_idx, k_pooled, scores, M, pos0, kpool, n_top_pool, n_pool_stride, idx_n_head,
-                                     DdTreePlan{}, nullptr);
+    launch_qsa_score_128_impl<false>(q, q_idx, k_pooled, k_pooled_q, k_pooled_sc, scores, M, pos0, kpool, n_top_pool,
+                                     n_pool_stride, n_pool_stride, 0, idx_n_head, DdTreePlan{}, nullptr);
 }
 
 inline void launch_qsa_score_128_tree(
     sycl::queue& q, const float* q_idx, const sycl::half* k_pooled, const sycl::half* tree_pooled, float* scores,
-    int pos0, int kpool, int n_top_pool, int n_pool_stride, int idx_n_head, const DdTreePlan& tree
+    int pos0, int kpool, int n_top_pool, int n_pool_stride, int idx_n_head, const DdTreePlan& tree,
+    const uint8_t* k_pooled_q = nullptr, const sycl::half* k_pooled_sc = nullptr
 ) {
     if (tree.n < 2 || tree.n > kDdTreeRows || tree_pooled == nullptr)
         throw std::invalid_argument("launch_qsa_score_128_tree: invalid tree launch");
-    launch_qsa_score_128_impl<true>(q, q_idx, k_pooled, scores, tree.n, pos0, kpool, n_top_pool, n_pool_stride, idx_n_head,
-                                    tree, tree_pooled);
+    launch_qsa_score_128_impl<true>(q, q_idx, k_pooled, k_pooled_q, k_pooled_sc, scores, tree.n, pos0, kpool,
+                                    n_top_pool, n_pool_stride, n_pool_stride, 0, idx_n_head, tree, tree_pooled);
+}
+
+// E28 chunked scoring: blocks [b_lo, b_lo + scan_w) into a row of `stride` columns (>= cap block columns).
+inline void launch_qsa_score_128_chunk(
+    sycl::queue& q, const float* q_idx, const sycl::half* k_pooled, float* scores,
+    int M, int pos0, int kpool, int n_top_pool, int scan_w, int stride, int b_lo, int idx_n_head,
+    const uint8_t* k_pooled_q = nullptr, const sycl::half* k_pooled_sc = nullptr
+) {
+    if (scan_w <= 0) return;
+    launch_qsa_score_128_impl<false>(q, q_idx, k_pooled, k_pooled_q, k_pooled_sc, scores, M, pos0, kpool, n_top_pool,
+                                     scan_w, stride, b_lo, idx_n_head, DdTreePlan{}, nullptr);
+}
+
+inline void launch_qsa_score_128_chunk_tree(
+    sycl::queue& q, const float* q_idx, const sycl::half* k_pooled, const sycl::half* tree_pooled, float* scores,
+    int pos0, int kpool, int n_top_pool, int scan_w, int stride, int b_lo, int idx_n_head, const DdTreePlan& tree,
+    const uint8_t* k_pooled_q = nullptr, const sycl::half* k_pooled_sc = nullptr
+) {
+    if (tree.n < 2 || tree.n > kDdTreeRows || tree_pooled == nullptr)
+        throw std::invalid_argument("launch_qsa_score_128_chunk_tree: invalid tree launch");
+    if (scan_w <= 0) return;
+    launch_qsa_score_128_impl<true>(q, q_idx, k_pooled, k_pooled_q, k_pooled_sc, scores, tree.n, pos0, kpool,
+                                    n_top_pool, scan_w, stride, b_lo, idx_n_head, tree, tree_pooled);
+}
+
+// Selected threshold of an 8-pass radix select: the k-th largest score (as raw bits) and how many exact
+// ties with it still fit.
+struct QsaRadixSelWg {
+    uint32_t thresh = 0u;
+    uint32_t tie_budget = 0u;
+};
+
+// Deterministic 8-pass 4-bit MSB radix select of the k-th largest score among `n` contiguous floats.
+// Non-positive scores rank as 0u and exact ties are settled by the lowest position, matching the
+// pre-E28 inline kernel exactly. `hist_acc` needs 16 u32 and `state_acc` 2 u32 of work-group local
+// memory; both are passed as accessors because local_accessor::get_multi_ptr() is device-only and must
+// be reached from inside the kernel lambda, never from the host scope. Every work-item must call it.
+template <typename HistAcc, typename StateAcc>
+inline QsaRadixSelWg qsa_radix_select_wg(sycl::nd_item<1> it, const HistAcc& hist_acc,
+                                         const StateAcc& state_acc, const float* s, int n, int k) {
+    auto hist  = hist_acc.template get_multi_ptr<sycl::access::decorated::no>();
+    auto state = state_acc.template get_multi_ptr<sycl::access::decorated::no>();
+    const int tid = static_cast<int>(it.get_local_id(0));
+    const int wg  = static_cast<int>(it.get_local_range(0));
+    if (tid == 0) {
+        state[0] = 0u;
+        state[1] = static_cast<uint32_t>(k);
+    }
+    it.barrier(sycl::access::fence_space::local_space);
+    uint32_t prefix_mask = 0u;
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        if (tid < 16) hist[tid] = 0u;
+        it.barrier(sycl::access::fence_space::local_space);
+        const uint32_t cur_prefix = state[0];
+        for (int b = tid; b < n; b += wg) {
+            const float v = s[b];
+            const uint32_t u = (v > 0.0f) ? sycl::bit_cast<uint32_t>(v) : 0u;
+            if ((u & prefix_mask) == cur_prefix) {
+                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                    sycl::memory_scope::work_group, sycl::access::address_space::local_space>
+                    aref(hist[(u >> shift) & 0xFu]);
+                aref.fetch_add(1u);
+            }
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        if (tid == 0) {
+            uint32_t rem = state[1];
+            for (int bin = 15; bin >= 0; --bin) {
+                const uint32_t cnt = hist[bin];
+                if (cnt < rem) {
+                    rem -= cnt;
+                } else {
+                    state[0] = cur_prefix | (static_cast<uint32_t>(bin) << shift);
+                    state[1] = rem;
+                    break;
+                }
+            }
+        }
+        prefix_mask |= (0xFu << shift);
+        it.barrier(sycl::access::fence_space::local_space);
+    }
+    QsaRadixSelWg sel;
+    sel.thresh = state[0];
+    sel.tie_budget = state[1];
+    return sel;
 }
 
 // QSA Top-K Block Selection via 8-pass 4-bit MSB Radix Select in SLM
@@ -6319,49 +6632,9 @@ inline void launch_qsa_topk_blocks_impl(
             const float* srow = scores + static_cast<size_t>(m) * n_pool_stride;
             int32_t* out_row  = top_blocks + static_cast<size_t>(m) * n_top_pool;
 
-            if (tid == 0) {
-                state[0] = 0u;
-                state[1] = static_cast<uint32_t>(n_top_pool);
-            }
-            it.barrier(sycl::access::fence_space::local_space);
-
-            uint32_t prefix_mask = 0u;
-            for (int shift = 28; shift >= 0; shift -= 4) {
-                if (tid < 16) hist[tid] = 0u;
-                it.barrier(sycl::access::fence_space::local_space);
-
-                uint32_t cur_prefix = state[0];
-                for (int b = tid; b < nv; b += WG) {
-                    float v = srow[b];
-                    uint32_t u = (v > 0.0f) ? sycl::bit_cast<uint32_t>(v) : 0u;
-                    if ((u & prefix_mask) == cur_prefix) {
-                        uint32_t bin = (u >> shift) & 0xFu;
-                        sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
-                            sycl::memory_scope::work_group, sycl::access::address_space::local_space> aref(hist[bin]);
-                        aref.fetch_add(1u);
-                    }
-                }
-                it.barrier(sycl::access::fence_space::local_space);
-
-                if (tid == 0) {
-                    uint32_t rem = state[1];
-                    for (int bin = 15; bin >= 0; --bin) {
-                        uint32_t cnt = hist[bin];
-                        if (cnt < rem) {
-                            rem -= cnt;
-                        } else {
-                            state[0] = cur_prefix | (static_cast<uint32_t>(bin) << shift);
-                            state[1] = rem;
-                            break;
-                        }
-                    }
-                }
-                prefix_mask |= (0xFu << shift);
-                it.barrier(sycl::access::fence_space::local_space);
-            }
-
-            const uint32_t thresh = state[0];
-            const uint32_t tie_budget = state[1];
+            const QsaRadixSelWg sel = qsa_radix_select_wg(it, hist, state, srow, nv, n_top_pool);
+            const uint32_t thresh = sel.thresh;
+            const uint32_t tie_budget = sel.tie_budget;
             // Each lane owns a contiguous interval. The two prefixes give its
             // first output slot, including only the earliest tie_budget ties.
             const int whole = nv / WG, extra = nv % WG;
@@ -6402,6 +6675,165 @@ inline void launch_qsa_topk_blocks_tree(
 ) {
     if (tree.n < 2 || tree.n > kDdTreeRows) throw std::invalid_argument("launch_qsa_topk_blocks_tree: tree rows");
     launch_qsa_topk_blocks_impl<true>(q, scores, top_blocks, tree.n, pos0, kpool, n_top_pool, n_pool_stride, tree);
+}
+
+// E28 chunked top-k, stage 1: keep chunk [b_lo, b_lo + cap) of row `m`'s scored blocks as candidates.
+// A chunk wider than k contributes its own top-k (at slot qsa_chunk_cand_offset of the compact row);
+// a chunk no wider than k contributes every block. Either way the row stays ascending by block index,
+// so the merge can walk it in order. TREE: per-row visibility from pos0 + depth(m), as above.
+template <bool TREE>
+inline void launch_qsa_topk_chunk_impl(
+    sycl::queue& q,
+    const float* scores,   // [M, cap] — this chunk's columns only
+    float* cand_s,         // [M, cand_w] scores of the surviving blocks
+    int32_t* cand_b,       // [M, cand_w] their global block ids
+    int M, int pos0, int kpool, int n_top_pool, int cap, int cand_w, int b_lo, [[maybe_unused]] DdTreePlan tree
+) {
+    constexpr int WG = 256;
+    const int chunk = b_lo / cap;
+    prof_emit(q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> hist(16, h);
+        sycl::local_accessor<uint32_t, 1> state(2, h);
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * WG, WG), [=](sycl::nd_item<1> it) {
+            int m   = static_cast<int>(it.get_group(0));
+            int tid = static_cast<int>(it.get_local_id(0));
+            int row_off = m;
+            if constexpr (TREE) row_off = ddt_depth(tree, m);
+            const int nv = (pos0 + row_off + 1) / kpool;
+            if (nv <= n_top_pool) return;
+            const int hi = sycl::min(nv, b_lo + cap);
+            const int n_loc = hi - b_lo;
+            if (n_loc <= 0) return;
+
+            const float* srow = scores + static_cast<size_t>(m) * cap;
+            const int count = qsa_chunk_cand_count(nv, cap, chunk, n_top_pool);
+            const int off   = m * cand_w + qsa_chunk_cand_offset(nv, cap, chunk, n_top_pool);
+            if (n_loc <= count) {   // the whole chunk survives; keep it ascending
+                for (int j = tid; j < n_loc; j += WG) {
+                    cand_s[off + j] = srow[j];
+                    cand_b[off + j] = b_lo + j;
+                }
+                return;
+            }
+
+            const QsaRadixSelWg sel = qsa_radix_select_wg(it, hist, state, srow, n_loc, count);
+            const uint32_t thresh = sel.thresh;
+            const uint32_t tie_budget = sel.tie_budget;
+            const int whole = n_loc / WG, extra = n_loc % WG;
+            const int begin = tid * whole + sycl::min(tid, extra);
+            const int end = begin + whole + static_cast<int>(tid < extra);
+            uint32_t greater = 0, equal = 0;
+            for (int b = begin; b < end; ++b) {
+                const float v = srow[b];
+                const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
+                greater += u > thresh;
+                equal += u == thresh;
+            }
+            uint32_t slot = sycl::exclusive_scan_over_group(it.get_group(), greater, sycl::plus<uint32_t>());
+            uint32_t ties = sycl::exclusive_scan_over_group(it.get_group(), equal, sycl::plus<uint32_t>());
+            slot += sycl::min(ties, tie_budget);
+            for (int b = begin; b < end; ++b) {
+                const float v = srow[b];
+                const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
+                if (u > thresh || (u == thresh && ties < tie_budget)) {
+                    cand_s[off + slot] = v;
+                    cand_b[off + slot] = b_lo + b;
+                    ++slot;
+                }
+                ties += u == thresh;
+            }
+        });
+    }));
+}
+
+// E28 chunked top-k, stage 2: select the global top-k out of the per-chunk candidates, ascending by block
+// index (identical to launch_qsa_topk_blocks over the full score row; see qsa_topk_chunked_ref).
+template <bool TREE>
+inline void launch_qsa_merge_impl(
+    sycl::queue& q,
+    const float* cand_s,   // [M, cand_w]
+    const int32_t* cand_b, // [M, cand_w]
+    int32_t* top_blocks,   // [M, n_top_pool]
+    int M, int pos0, int kpool, int n_top_pool, int cap, int cand_w, int n_chunks, [[maybe_unused]] DdTreePlan tree
+) {
+    constexpr int WG = 256;
+    prof_emit(q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> hist(16, h);
+        sycl::local_accessor<uint32_t, 1> state(2, h);
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * WG, WG), [=](sycl::nd_item<1> it) {
+            int m   = static_cast<int>(it.get_group(0));
+            int tid = static_cast<int>(it.get_local_id(0));
+            int row_off = m;
+            if constexpr (TREE) row_off = ddt_depth(tree, m);
+            const int nv = (pos0 + row_off + 1) / kpool;
+            if (nv <= n_top_pool) return;
+
+            const float* srow = cand_s + static_cast<size_t>(m) * cand_w;
+            const int32_t* brow = cand_b + static_cast<size_t>(m) * cand_w;
+            int32_t* out_row = top_blocks + static_cast<size_t>(m) * n_top_pool;
+            const int total = qsa_chunk_cand_total(nv, cap, n_chunks, n_top_pool);
+            if (total <= n_top_pool) {   // one candidate chunk: already the answer, ascending
+                for (int j = tid; j < total; j += WG) out_row[j] = brow[j];
+                return;
+            }
+
+            const QsaRadixSelWg sel = qsa_radix_select_wg(it, hist, state, srow, total, n_top_pool);
+            const uint32_t thresh = sel.thresh;
+            const uint32_t tie_budget = sel.tie_budget;
+            const int whole = total / WG, extra = total % WG;
+            const int begin = tid * whole + sycl::min(tid, extra);
+            const int end = begin + whole + static_cast<int>(tid < extra);
+            uint32_t greater = 0, equal = 0;
+            for (int j = begin; j < end; ++j) {
+                const float v = srow[j];
+                const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
+                greater += u > thresh;
+                equal += u == thresh;
+            }
+            uint32_t slot = sycl::exclusive_scan_over_group(it.get_group(), greater, sycl::plus<uint32_t>());
+            uint32_t ties = sycl::exclusive_scan_over_group(it.get_group(), equal, sycl::plus<uint32_t>());
+            slot += sycl::min(ties, tie_budget);
+            for (int j = begin; j < end; ++j) {
+                const float v = srow[j];
+                const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
+                if (u > thresh || (u == thresh && ties < tie_budget)) out_row[slot++] = brow[j];
+                ties += u == thresh;
+            }
+        });
+    }));
+}
+
+inline void launch_qsa_topk_chunk(
+    sycl::queue& q, const float* scores, float* cand_s, int32_t* cand_b,
+    int M, int pos0, int kpool, int n_top_pool, int cap, int cand_w, int b_lo
+) {
+    launch_qsa_topk_chunk_impl<false>(q, scores, cand_s, cand_b, M, pos0, kpool, n_top_pool, cap, cand_w, b_lo,
+                                      DdTreePlan{});
+}
+
+inline void launch_qsa_topk_chunk_tree(
+    sycl::queue& q, const float* scores, float* cand_s, int32_t* cand_b,
+    int pos0, int kpool, int n_top_pool, int cap, int cand_w, int b_lo, const DdTreePlan& tree
+) {
+    if (tree.n < 2 || tree.n > kDdTreeRows) throw std::invalid_argument("launch_qsa_topk_chunk_tree: tree rows");
+    launch_qsa_topk_chunk_impl<true>(q, scores, cand_s, cand_b, tree.n, pos0, kpool, n_top_pool, cap, cand_w, b_lo, tree);
+}
+
+inline void launch_qsa_merge(
+    sycl::queue& q, const float* cand_s, const int32_t* cand_b, int32_t* top_blocks,
+    int M, int pos0, int kpool, int n_top_pool, int cap, int cand_w, int n_chunks
+) {
+    launch_qsa_merge_impl<false>(q, cand_s, cand_b, top_blocks, M, pos0, kpool, n_top_pool, cap, cand_w, n_chunks,
+                                 DdTreePlan{});
+}
+
+inline void launch_qsa_merge_tree(
+    sycl::queue& q, const float* cand_s, const int32_t* cand_b, int32_t* top_blocks,
+    int pos0, int kpool, int n_top_pool, int cap, int cand_w, int n_chunks, const DdTreePlan& tree
+) {
+    if (tree.n < 2 || tree.n > kDdTreeRows) throw std::invalid_argument("launch_qsa_merge_tree: tree rows");
+    launch_qsa_merge_impl<true>(q, cand_s, cand_b, top_blocks, tree.n, pos0, kpool, n_top_pool, cap, cand_w, n_chunks,
+                                tree);
 }
 
 // GQA-8 XMX DPAS Sparse Attention for HD=256 FP16 prefill (M >= 16, grf_size<256>, 0 B spill/private!)

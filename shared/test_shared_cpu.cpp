@@ -1012,6 +1012,156 @@ static void test_qwen4_qsa_kpool_and_tail() {
     std::printf("[PASS] Qwen4 QSA kpool=4 block completion, tail selection & sparse threshold\n");
 }
 
+static void test_qwen4_qsa_score_chunk_select() {
+    // E28 step 2: chunking the indexer score matrix must not change which blocks the top-k picks.
+    const int k = 512;                       // n_top_pool at top_k=2048 / kpool=4
+
+    // ---- planner algebra -------------------------------------------------------------------------
+    // cap 0 (and cap >= max_blocks) means "single-shot": the legacy layout.
+    auto p_off = b70::qsa_score_chunk_plan(262145, k, 0);
+    assert(p_off.cap == 0 && p_off.n_chunks == 1 && p_off.cand_w == 0);
+    auto p_fit = b70::qsa_score_chunk_plan(262145, k, 262145);
+    assert(p_fit.cap == 0 && p_fit.n_chunks == 1 && p_fit.cand_w == 0);
+    // 1M ctx at 64K block columns: blocks 0..262143 fill four chunks, the 5th holds the last block.
+    auto p_1m = b70::qsa_score_chunk_plan(262145, k, 65536);
+    assert(p_1m.cap == 65536 && p_1m.n_chunks == 5 && p_1m.cand_w == 4 * k + 1);
+    // A tail chunk narrower than k adds only its own width.
+    auto p_tail = b70::qsa_score_chunk_plan(65536 + 300, k, 65536);
+    assert(p_tail.n_chunks == 2 && p_tail.cand_w == k + 300);
+    // Per-row slots are the chunk width capped at k, laid out chunk-major (keeps a row index-ascending).
+    assert(b70::qsa_chunk_cand_count(1000, 512, 0, k) == k);          // wide chunk -> its top-k
+    assert(b70::qsa_chunk_cand_count(300, 512, 0, k) == 300);         // narrow chunk -> all blocks
+    assert(b70::qsa_chunk_cand_count(1000, 512, 2, k) == 0);          // beyond the visible range
+    assert(b70::qsa_chunk_cand_offset(1000, 512, 1, k) == k);
+    assert(b70::qsa_chunk_cand_total(1000, 512, 5, k) == k + 488);
+
+    // ---- chunked select == single-shot select ----------------------------------------------------
+    std::vector<int32_t> ref(static_cast<size_t>(k)), got(static_cast<size_t>(k));
+    auto check = [&](const std::vector<float>& s, int cap) {
+        const int n = static_cast<int>(s.size());
+        const auto plan = b70::qsa_score_chunk_plan(n, k, cap);
+        const int n_chunks = plan.cap > 0 ? plan.n_chunks : 1;
+        std::fill(ref.begin(), ref.end(), -1);
+        std::fill(got.begin(), got.end(), -1);
+        b70::qsa_topk_global_ref(s.data(), n, k, ref.data());
+        b70::qsa_topk_chunked_ref(s.data(), n, k, plan.cap > 0 ? plan.cap : n, n_chunks, got.data());
+        for (int j = 0; j < k; ++j) {
+            assert(got[static_cast<size_t>(j)] == ref[static_cast<size_t>(j)]);
+            if (j) assert(got[static_cast<size_t>(j)] > got[static_cast<size_t>(j - 1)]);   // ascending
+        }
+    };
+
+    // Distinct scores: the ranking is unambiguous at every cap.
+    {
+        std::vector<float> s(4096);
+        uint32_t rng = 12345u;
+        for (size_t i = 0; i < s.size(); ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            s[i] = static_cast<float>(rng >> 8) / 16777216.0f + 1e-3f;
+        }
+        check(s, 64);
+        check(s, 1000);
+        check(s, 4096);
+    }
+    // Quantised scores: heavy ties across chunk boundaries, exactly where the tie rule matters.
+    {
+        std::vector<float> s(3000);
+        for (size_t i = 0; i < s.size(); ++i) s[i] = static_cast<float>((i * 7) % 5) * 0.25f;
+        check(s, 64);
+        check(s, 700);
+        check(s, 3000);
+    }
+    // All-equal scores: the select must return the 512 lowest block indices, chunked or not.
+    {
+        std::vector<float> s(5000, 0.5f);
+        check(s, 64);
+        check(s, 900);
+    }
+    // Non-positive scores rank as 0u and keep the lowest indices, as the GPU kernel does.
+    {
+        std::vector<float> s(2000);
+        for (size_t i = 0; i < s.size(); ++i) s[i] = (i % 3 == 0) ? -1.0f : 0.0f;
+        check(s, 128);
+    }
+    // Fewer visible blocks than k: nothing is selected (caller stays dense), chunked or not.
+    {
+        std::vector<float> s(300, 1.0f);
+        std::vector<int32_t> out(static_cast<size_t>(k), -5);
+        b70::qsa_topk_chunked_ref(s.data(), 300, k, 64, 5, out.data());
+        for (int v : out) assert(v == -5);
+    }
+    // Real depth: 1M ctx has 262145 pooled blocks, 4 full chunks at cap 65536 plus the 1-block tail.
+    {
+        const int n = 262145;
+        std::vector<float> s(static_cast<size_t>(n));
+        uint32_t rng = 424242u;
+        for (int i = 0; i < n; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            // Coarse quantisation leaves long ties across chunk boundaries; the tail is offset so the
+            // boundary at 262144 sees both a tie group and a strictly larger run.
+            s[static_cast<size_t>(i)] = static_cast<float>((rng >> 20) % 64) * 0.03125f +
+                                        (i >= 262144 ? 0.5f : 0.0f);
+        }
+        std::vector<int32_t> ref_big(static_cast<size_t>(k)), got_big(static_cast<size_t>(k));
+        b70::qsa_topk_global_ref(s.data(), n, k, ref_big.data());
+        b70::qsa_topk_chunked_ref(s.data(), n, k, 65536, 5, got_big.data());
+        for (int j = 0; j < k; ++j) assert(got_big[static_cast<size_t>(j)] == ref_big[static_cast<size_t>(j)]);
+        // The 1-block tail chunk (score 2.4375, the row maximum) is selected in both.
+        bool has_tail = false;
+        for (int j = 0; j < k; ++j) has_tail |= (ref_big[static_cast<size_t>(j)] == 262144);
+        assert(has_tail);
+    }
+
+    std::printf("[PASS] E28 QSA score-matrix chunking: planner algebra + top-k identical to single-shot\n");
+}
+
+static void test_e28_e4m3_pool_codec() {
+    // E28 step 3: the indexer pool stores E4M3 + one scale per block row. Codec must be exact on the grid
+    // (encode(decode(c)) == c), saturating, and within 2^-4 relative error for any value in range.
+    auto enc = [](float v) { return b70::e4m3_encode(v); };
+    auto dec = [](uint8_t b) { return b70::e4m3_to_f32(b); };
+
+    // Reference codes (e4m3fn: bias 7, min normal 2^-6, min subnormal 2^-9, max 448 = 0x7E).
+    assert(enc(0.0f) == 0x00 && enc(-0.0f) == 0x00);
+    assert(enc(1.0f) == 0x38 && enc(-1.0f) == 0xB8);
+    assert(enc(0.5f) == 0x30 && enc(2.0f) == 0x40);
+    assert(enc(0.015625f) == 0x08);          // 2^-6, the smallest normal
+    assert(enc(0.001953125f) == 0x01);       // 2^-9, the smallest subnormal
+    assert(enc(240.0f) == 0x77);             // 1.875 * 2^7
+    assert(enc(448.0f) == 0x7E);
+    assert(enc(1000.0f) == 0x7E);            // saturates instead of inf
+    assert(enc(-1000.0f) == 0xFE);
+
+    // Every finite code round-trips, and no code decodes above the 448 ceiling.
+    for (int b = 0; b <= 0x7E; ++b) {
+        const float v = dec(static_cast<uint8_t>(b));
+        assert(enc(v) == static_cast<uint8_t>(b));
+        assert(v <= 448.0f);
+    }
+
+    // Relative error bound: 3 mantissa bits => <= 2^-4 of the magnitude (of the row scale near zero).
+    uint32_t rng = 987654321u;
+    for (int i = 0; i < 20000; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        const float u = (static_cast<float>(rng >> 8) / 16777216.0f) * 2.0f - 1.0f;
+        const float x = u * 448.0f;
+        const float y = dec(enc(x));
+        const float tol = std::fabs(x) * 0.0625f + 0.001953125f * 0.5f;  // 2^-4 + half a subnormal step
+        assert(std::fabs(y - x) <= tol);
+        assert((x < 0.0f) == (y < 0.0f) || y == 0.0f);
+    }
+
+    // Row-scale contract used by the kernels: amax / 448 keeps the whole row inside the code range.
+    const float amax = 3.75f;
+    const float scale = amax / 448.0f;
+    for (float v : {3.75f, -3.75f, 0.0f, 1.0f}) {
+        const float back = dec(enc(v / scale)) * scale;
+        assert(std::fabs(back - v) <= 0.0625f * amax + 1e-6f);
+    }
+
+    std::printf("[PASS] E28 E4M3 indexer-pool codec: exact grid round-trip, saturation, 2^-4 bound\n");
+}
+
 static void test_qwen4_split_gguf_autodiscovery() {
     namespace fs = std::filesystem;
     fs::path dir = fs::temp_directory_path() / "b70_test_qwen4_split";
@@ -4838,6 +4988,8 @@ int main() {
     test_qwen4_hc_mix_and_combine();
     test_qwen4_hc_chain_plan();
     test_qwen4_qsa_kpool_and_tail();
+    test_qwen4_qsa_score_chunk_select();
+    test_e28_e4m3_pool_codec();
     test_qwen4_split_gguf_autodiscovery();
     test_qwen4_p0_bounds_and_metadata_validation();
     test_qwen4_mtp_pos0_and_softplus();
