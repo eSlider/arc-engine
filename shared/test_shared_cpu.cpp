@@ -1211,6 +1211,66 @@ static void test_qsa_score_128_xmx_mask_and_index() {
     std::printf("[PASS] XMX QSA score grid/mask/index host mirror (chunk b_lo/scan_w/stride + single-shot)\n");
 }
 
+static void test_qsa_score_128_decode_scalar_mask_m1_m5() {
+    // Decode/verify scalar score kernel mirror: one SG owns a block column and scores all M rows
+    // (M = 1..5) from one K read. Masks per row (pos0 + m + 1) / kpool must leave invisible cells
+    // untouched; valid cells must match the XMX host mirror (same math, different grid).
+    auto run = [](int M, int pos0, int kpool, int n_top_pool, int scan_w, int stride, int b_lo, int H) {
+        constexpr int D = 128;
+        const int max_b = b_lo + scan_w + 4;
+        std::vector<float> q(static_cast<size_t>(M) * H * D);
+        std::vector<float> k(static_cast<size_t>(max_b) * D);
+        uint32_t rng = 0x9e37u + static_cast<uint32_t>(M * 131 + pos0 * 7 + b_lo * 13);
+        for (auto& v : q) {
+            rng = rng * 1664525u + 1013904223u;
+            v = (static_cast<float>((rng >> 8) & 0xFFFFu) / 32896.0f - 1.0f) * 1.25f;
+        }
+        for (auto& v : k) {
+            rng = rng * 1664525u + 1013904223u;
+            v = (static_cast<float>((rng >> 8) & 0xFFFFu) / 32896.0f - 1.0f);
+        }
+        std::vector<float> got(static_cast<size_t>(M) * stride, -991.0f);
+        std::vector<float> ref(static_cast<size_t>(M) * stride, -991.0f);
+        b70::qsa_score_128_scalar_ref(q.data(), k.data(), got.data(), M, pos0, kpool, n_top_pool,
+                                      scan_w, stride, b_lo, H);
+        b70::qsa_score_128_xmx_ref(q.data(), k.data(), ref.data(), M, pos0, kpool, n_top_pool,
+                                   scan_w, stride, b_lo, H);
+        const float scale = 1.0f / std::sqrt(128.0f);
+        for (int m = 0; m < M; ++m) {
+            const int nv = (pos0 + m + 1) / kpool;
+            for (int g = 0; g < stride; ++g) {
+                const float a = got[static_cast<size_t>(m) * stride + g];
+                const float b = ref[static_cast<size_t>(m) * stride + g];
+                const bool visible = g < scan_w && nv > n_top_pool && (b_lo + g) < nv;
+                if (!visible) {
+                    assert(a == -991.0f && b == -991.0f);
+                    continue;
+                }
+                const float* kp = k.data() + static_cast<size_t>(b_lo + g) * D;
+                float total = 0.0f;
+                for (int h = 0; h < H; ++h) {
+                    const float* qp = q.data() + (static_cast<size_t>(m) * H + h) * D;
+                    float dot = 0.0f;
+                    for (int d = 0; d < D; ++d) dot += qp[d] * kp[d];
+                    if (dot > 0.0f) total += dot;
+                }
+                const float want = total * scale;
+                assert(std::fabs(a - want) <= 2e-5f * (1.0f + std::fabs(want)));
+                assert(std::fabs(a - b) <= 2e-5f * (1.0f + std::fabs(b)));
+            }
+        }
+    };
+    for (int M = 1; M <= 5; ++M) {
+        // Chunked: b_lo > 0, scan_w < stride, rows cross the n_top_pool visibility threshold.
+        run(M, 11, 4, 3, 13, 17, 2, 4);
+        // Single-shot with per-row visible block counts differing by at most one block.
+        run(M, 20, 4, 8, 40, 40, 0, 4);
+        // Multiple heads and a dense range covering several WG rounds.
+        run(M, 900, 4, 20, 1701, 1701, 0, 4);
+    }
+    std::printf("[PASS] Decode/verify scalar QSA score mirror (M=1..5 masks, chunk b_lo/scan_w, one-SG K reuse)\n");
+}
+
 static void test_e28_e4m3_pool_codec() {
     // E28 step 3: the indexer pool stores E4M3 + one scale per block row. Codec must be exact on the grid
     // (encode(decode(c)) == c), saturating, and within 2^-4 relative error for any value in range.
@@ -5096,6 +5156,7 @@ int main() {
     test_qwen4_qsa_verify_boundary_cap();
     test_qwen4_qsa_score_chunk_select();
     test_qsa_score_128_xmx_mask_and_index();
+    test_qsa_score_128_decode_scalar_mask_m1_m5();
     test_e28_e4m3_pool_codec();
     test_qwen4_split_gguf_autodiscovery();
     test_qwen4_p0_bounds_and_metadata_validation();

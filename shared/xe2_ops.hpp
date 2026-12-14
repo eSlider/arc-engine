@@ -521,6 +521,35 @@ inline void qsa_topk_chunked_ref(const float* s, int n, int k, int cap, int n_ch
 // the load is only about staying inside the allocation.
 inline constexpr int qsa_score_xmx_pad_rows = 32;
 
+// Host mirror of the decode/verify scalar score kernel: one subgroup owns block column g = b - b_lo
+// and scores all M rows (M <= 8) from a single K read. Row m is visible only when it owns block b
+// (comp = (pos0 + m + 1) / kpool > n_top_pool and b < comp); other cells stay untouched.
+inline void qsa_score_128_scalar_ref(
+    const float* q_idx,      // [M, idx_n_head, 128]
+    const float* k_pooled,   // [max_blocks, 128]
+    float* scores,           // [M, stride]
+    int M, int pos0, int kpool, int n_top_pool, int scan_w, int stride, int b_lo, int idx_n_head
+) {
+    constexpr int D = 128;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    for (int g = 0; g < scan_w; ++g) {
+        const int b = b_lo + g;
+        const float* kp = k_pooled + static_cast<size_t>(b) * D;
+        for (int m = 0; m < M; ++m) {
+            const int nv = (pos0 + m + 1) / kpool;
+            if (nv <= n_top_pool || b >= nv) continue;
+            float total_s = 0.0f;
+            for (int h = 0; h < idx_n_head; ++h) {
+                const float* qp = q_idx + (static_cast<size_t>(m) * idx_n_head + h) * D;
+                float dot = 0.0f;
+                for (int d = 0; d < D; ++d) dot += qp[d] * kp[d];
+                if (dot > 0.0f) total_s += dot;
+            }
+            scores[static_cast<size_t>(m) * stride + g] = total_s * scale;
+        }
+    }
+}
+
 // Host mirror of the XMX QSA score kernel's grid/mask/indexing: 16 queries per WG (one per subgroup lane),
 // 8 SGs x 4 tiles x 8 K-rows = 256 block columns per WG. `k_pooled` is the full [max_blocks, 128] pool
 // (F16 values widened to float); `scores` entries outside the kernel mask are left untouched.
@@ -6736,6 +6765,65 @@ inline void launch_qsa_score_128_xmx(
     }));
 }
 
+// Decode/verify (M <= 8) bit-exact score kernel: one SG owns a block column and scores every row
+// against one K_pooled read, preserving the scalar lane/head accumulation order exactly.
+// E4M3 pools are dequantized once per block, same values as the legacy per-(m, b) kernel.
+inline void launch_qsa_score_128_decode_scalar(
+    sycl::queue& q,
+    const float* q_idx,          // [M, idx_n_head, 128]
+    const sycl::half* k_pooled,  // [max_blocks, 128] F16 pool (null when fp8)
+    const uint8_t* k_pooled_q,   // [max_blocks, 128] E4M3 codes (null when F16)
+    const sycl::half* k_pooled_sc, // [max_blocks] per-row E4M3 scale
+    float* scores,               // [M, stride]
+    int M, int pos0, int kpool, int n_top_pool, int scan_w, int stride, int b_lo, int idx_n_head
+) {
+    constexpr int SG = 16;
+    constexpr int D = 128;
+    constexpr int N_P = D / SG; // 8
+    constexpr int WG_SG = 16;
+    const int num_wgs = (scan_w + WG_SG - 1) / WG_SG;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+    prof_emit(q.parallel_for(
+        sycl::nd_range<1>(num_wgs * WG_SG * SG, WG_SG * SG),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            auto sg = it.get_sub_group();
+            int sg_id = static_cast<int>(sg.get_group_linear_id());
+            int lane  = static_cast<int>(sg.get_local_linear_id());
+            int g     = static_cast<int>(it.get_group(0)) * WG_SG + sg_id;
+            if (g >= scan_w) return;
+            int b = b_lo + g;
+
+            const sycl::half* kp = k_pooled ? k_pooled + static_cast<size_t>(b) * D : nullptr;
+            const uint8_t* kq = k_pooled_q ? k_pooled_q + static_cast<size_t>(b) * D : nullptr;
+            float ksc = k_pooled_q ? static_cast<float>(k_pooled_sc[b]) : 0.0f;
+            float kv[N_P];
+            if (kq) {
+                #pragma unroll
+                for (int p = 0; p < N_P; ++p) kv[p] = e4m3_to_f32(kq[lane + p * SG]) * ksc;
+            } else {
+                #pragma unroll
+                for (int p = 0; p < N_P; ++p) kv[p] = static_cast<float>(kp[lane + p * SG]);
+            }
+
+            for (int m = 0; m < M; ++m) {
+                int nv = (pos0 + m + 1) / kpool;
+                if (nv <= n_top_pool || b >= nv) continue;
+                float total_s = 0.0f;
+                for (int h = 0; h < idx_n_head; ++h) {
+                    const float* qp = q_idx + (static_cast<size_t>(m) * idx_n_head + h) * D;
+                    float dot = 0.0f;
+                    #pragma unroll
+                    for (int p = 0; p < N_P; ++p) dot += qp[lane + p * SG] * kv[p];
+                    dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+                    if (dot > 0.0f) total_s += dot;
+                }
+                if (lane == 0) scores[static_cast<size_t>(m) * stride + static_cast<size_t>(g)] = total_s * scale;
+            }
+        }
+    ));
+}
+
 // QSA Indexer Scoring: score[m, b] = (1/sqrt(128)) * sum_{h=0..idx_n_head-1} max(dot(q_idx[m,h], idx_k_pooled[b]), 0)
 // Wave-8I TREE: row m sits at logical position pos0 + depth(m); a visible block that contains positions >= pos0 is
 // read from tree_pooled[ancestor of m that completed it] instead of the committed idx_k_pooled.
@@ -6758,9 +6846,18 @@ inline void launch_qsa_score_128_impl(
     constexpr int D = 128;
     static const bool use_xmx = env_flag("B70_QSA_IDX_XMX", false);
     if constexpr (!TREE) {
+        static const bool use_decode_scalar = env_flag("B70_QSA_IDX_DECODE_SCALAR", false);
+        static const bool use_xmx_m1 = env_flag("B70_QSA_IDX_XMX_M1", false);
+        if (use_decode_scalar && M >= 1 && M <= 8 && scan_w > 0 &&
+            (k_pooled != nullptr || k_pooled_q != nullptr)) {
+            launch_qsa_score_128_decode_scalar(q, q_idx, k_pooled, k_pooled_q, k_pooled_sc, scores,
+                                               M, pos0, kpool, n_top_pool, scan_w, stride, b_lo, idx_n_head);
+            return;
+        }
         // The XMX path owns prefill-sized batches on the F16 pool (4 heads); decode/verify (M <= 8),
-        // E4M3 pools and the DDTree verify scratch all stay on the scalar kernel.
-        if (use_xmx && M >= 32 && idx_n_head == 4 && scan_w > 0 &&
+        // E4M3 pools and the DDTree verify scratch all stay on the scalar kernel unless opted in.
+        if (((use_xmx && M >= 32) || (use_xmx_m1 && M >= 1 && M <= 8)) &&
+            idx_n_head == 4 && scan_w > 0 &&
             k_pooled != nullptr && k_pooled_q == nullptr && q_f16_scratch != nullptr) {
             const int mpad = ((M + 15) / 16) * 16;
             launch_qsa_q_f16_convert(q, q_idx, q_f16_scratch, M, mpad);
@@ -6939,6 +7036,104 @@ inline QsaRadixSelWg qsa_radix_select_wg(sycl::nd_item<1> it, const HistAcc& his
     return sel;
 }
 
+// Decode/verify (M <= 8) single-shot top-k: same deterministic 4x8-bit radix threshold and
+// tie_budget as launch_qsa_topk_blocks, but 512 threads per row and one 256-bin histogram per
+// SG (32 x 1 KiB SLM) to remove the 256-lane atomic histogram contention.
+inline void launch_qsa_topk_blocks_decode_persg(
+    sycl::queue& q,
+    const float* scores,   // [M, n_pool_stride]
+    int32_t* top_blocks,   // [M, n_top_pool]
+    int M, int pos0, int kpool, int n_top_pool, int n_pool_stride
+) {
+    constexpr int WG = 512;
+    constexpr int SG = 16;
+    constexpr int NSG = WG / SG;
+    prof_emit(q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> hist(NSG * 256, h);
+        sycl::local_accessor<uint32_t, 1> comb(256, h);
+        sycl::local_accessor<uint32_t, 1> state(2, h);
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * WG, WG), [=](sycl::nd_item<1> it) {
+            const int m = static_cast<int>(it.get_group(0));
+            const int tid = static_cast<int>(it.get_local_id(0));
+            const int sg_id = tid / SG;
+            const int nv = (pos0 + m + 1) / kpool;
+            if (nv <= n_top_pool) return;
+
+            const float* srow = scores + static_cast<size_t>(m) * n_pool_stride;
+            int32_t* out_row = top_blocks + static_cast<size_t>(m) * n_top_pool;
+            auto hraw = hist.get_multi_ptr<sycl::access::decorated::no>();
+            auto craw = comb.get_multi_ptr<sycl::access::decorated::no>();
+            auto st = state.get_multi_ptr<sycl::access::decorated::no>();
+            if (tid == 0) {
+                st[0] = 0u;
+                st[1] = static_cast<uint32_t>(n_top_pool);
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            uint32_t prefix_mask = 0u;
+            for (int shift = 24; shift >= 0; shift -= 8) {
+                for (int i = tid; i < NSG * 256; i += WG) hraw[i] = 0u;
+                it.barrier(sycl::access::fence_space::local_space);
+                const uint32_t cur_prefix = st[0];
+                for (int b = tid; b < nv; b += WG) {
+                    const float v = srow[b];
+                    const uint32_t u = (v > 0.0f) ? sycl::bit_cast<uint32_t>(v) : 0u;
+                    if ((u & prefix_mask) == cur_prefix) {
+                        const int bin = (u >> shift) & 0xFF;
+                        sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                            sycl::memory_scope::work_group, sycl::access::address_space::local_space>
+                            aref(hraw[sg_id * 256 + bin]);
+                        aref.fetch_add(1u);
+                    }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                if (tid < 256) {
+                    uint32_t sum = 0;
+                    #pragma unroll
+                    for (int s = 0; s < NSG; ++s) sum += hraw[s * 256 + tid];
+                    craw[tid] = sum;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                if (tid == 0) {
+                    uint32_t rem = st[1];
+                    for (int bin = 255; bin >= 0; --bin) {
+                        const uint32_t cnt = craw[bin];
+                        if (cnt < rem) {
+                            rem -= cnt;
+                        } else {
+                            st[0] = cur_prefix | (static_cast<uint32_t>(bin) << shift);
+                            st[1] = rem;
+                            break;
+                        }
+                    }
+                }
+                prefix_mask |= (0xFFu << shift);
+                it.barrier(sycl::access::fence_space::local_space);
+            }
+            const uint32_t thresh = st[0];
+            const uint32_t tie_budget = st[1];
+            const int whole = nv / WG, extra = nv % WG;
+            const int begin = tid * whole + sycl::min(tid, extra);
+            const int end = begin + whole + static_cast<int>(tid < extra);
+            uint32_t greater = 0, equal = 0;
+            for (int b = begin; b < end; ++b) {
+                const float v = srow[b];
+                const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
+                greater += u > thresh;
+                equal += u == thresh;
+            }
+            uint32_t slot = sycl::exclusive_scan_over_group(it.get_group(), greater, sycl::plus<uint32_t>());
+            uint32_t ties = sycl::exclusive_scan_over_group(it.get_group(), equal, sycl::plus<uint32_t>());
+            slot += sycl::min(ties, tie_budget);
+            for (int b = begin; b < end; ++b) {
+                const float v = srow[b];
+                const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
+                if (u > thresh || (u == thresh && ties < tie_budget)) out_row[slot++] = b;
+                ties += u == thresh;
+            }
+        });
+    }));
+}
+
 // QSA Top-K Block Selection via MSB Radix Select in SLM (single-shot: 4 passes of 8 bits; the
 // E28 chunk/merge kernels below keep 8 passes of 4 bits). Break ties by lowest block index and
 // emit selected indices in ascending order.
@@ -6951,6 +7146,14 @@ inline void launch_qsa_topk_blocks_impl(
     int M, int pos0, int kpool, int n_top_pool, int n_pool_stride, [[maybe_unused]] DdTreePlan tree
 ) {
     constexpr int WG = 256;
+    if constexpr (!TREE) {
+        static const bool use_decode_topk = env_flag("B70_QSA_IDX_DECODE_SCALAR", false);
+        if (use_decode_topk && M >= 1 && M <= 8) {
+            launch_qsa_topk_blocks_decode_persg(q, scores, top_blocks, M, pos0, kpool,
+                                                n_top_pool, n_pool_stride);
+            return;
+        }
+    }
     prof_emit(q.submit([&](sycl::handler& h) {
         // Single-shot top-k (and the E28 single-chunk fallback): 4 passes of 8 bits scan the score row
         // half as many times as the 4-bit radix. The selected threshold bits and tie budget are identical;
