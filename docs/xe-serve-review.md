@@ -160,3 +160,10 @@ decode kernels are 0-spill.
 
 Still unproven: loading a real XeBit checkpoint and producing a token, plus
 numeric parity. That is the next milestone.
+
+## Final outcome (2026-12-14)
+
+The DG2 port was pushed as far as the compiler allows: all 27 modules load and
+the server runs, but the output is numerically wrong because IGC emits no DPAS
+for DG2 float types (and its int8 DPAS is wrong for 16-wide subgroups). Details,
+evidence and the measured (invalid) throughput: `docs/xe-serve-dg2-verdict.md`.
