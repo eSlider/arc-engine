@@ -8086,6 +8086,9 @@ inline void launch_qsa_score_128_impl(
                                                M, pos0, kpool, n_top_pool, scan_w, stride, b_lo, idx_n_head);
             return;
         }
+        // Tombstone: small-M (M=1..8) XMX indexer score with two-plane F16 Q (QsaScore128XmxSmallMKernel) was
+        // tried 2026-12-14: 60K decode -1.54% ms/step (below 2-3% threshold), 4K slightly worse; quality green
+        // (PPL -0.06%, greedy 100%, md5/needle match). Not enabled: decode/verify stays on the bit-exact scalar path.
         // The XMX path owns prefill-sized batches on the F16 pool (4 heads); decode/verify (M <= 8),
         // E4M3 pools and the DDTree verify scratch all stay on the scalar kernel.
         if (use_xmx && M >= 32 &&
