@@ -4431,6 +4431,8 @@ private:
             }
         }
         const bool want_xe_rot = emit_cur_fp16 && !wide && cfg.is_xebit4_hf && (cfg.had_block == 128) && ((cfg.n_embd % 128) == 0);
+        // HC int8 XMX (HcUpI8XmxMixFwhtKernel) was tried 2026-12-14: memory-bound,
+        // -0.75 ms/step @60K (-0.08 % wall), 0 spill; not enabled. Don't re-port without cutting bytes.
         const bool can_fuse_up = (Md <= 8) && (hc == 4) &&
             (up_q8_ok || (hw.up.type == GGML_Q5_K && (hc_lr % 256 == 0)) ||
              (hw.up.type == GGML_BF16 && hc_lr == 256 && esimd_decode_on));
@@ -5622,6 +5624,9 @@ private:
                     }
                 }
             } else if (Md == 1 || (Md <= 7 && xebit_bits_of(lw.w_gate_exps.type) > 0)) {
+                // Verify M=2..7 grouped XMX was tried: generic MoeGroupedXmxXeBit4Kernel bits=3
+                // (+21 % ms/step, 75 % greedy) and xe-serve #145 x3 group port (+3.6 % MoE,
+                // 75 % greedy) both rejected 2026-12-14; M<=7 stays on scalar/per-pair XeBit3 path.
                 bool moe_act_rot = false;
                 bool moe_w8g_grouped = false;  // Wave-8G grouped M = 6..8 gate-up ran; down must use the grouped path
                 const int xb = xebit_bits_of(lw.w_gate_exps.type);

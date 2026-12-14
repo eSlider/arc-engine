@@ -6868,7 +6868,6 @@ inline void launch_qsa_score_128_impl(
     static const bool use_xmx = env_flag("B70_QSA_IDX_XMX", false);
     if constexpr (!TREE) {
         static const bool use_decode_scalar = env_flag("B70_QSA_IDX_DECODE_SCALAR", false);
-        static const bool use_xmx_m1 = env_flag("B70_QSA_IDX_XMX_M1", false);
         if (use_decode_scalar && M >= 1 && M <= 8 && scan_w > 0 &&
             (k_pooled != nullptr || k_pooled_q != nullptr)) {
             launch_qsa_score_128_decode_scalar(q, q_idx, k_pooled, k_pooled_q, k_pooled_sc, scores,
@@ -6876,8 +6875,8 @@ inline void launch_qsa_score_128_impl(
             return;
         }
         // The XMX path owns prefill-sized batches on the F16 pool (4 heads); decode/verify (M <= 8),
-        // E4M3 pools and the DDTree verify scratch all stay on the scalar kernel unless opted in.
-        if (((use_xmx && M >= 32) || (use_xmx_m1 && M >= 1 && M <= 8)) &&
+        // E4M3 pools and the DDTree verify scratch all stay on the scalar kernel.
+        if (use_xmx && M >= 32 &&
             idx_n_head == 4 && scan_w > 0 &&
             k_pooled != nullptr && k_pooled_q == nullptr && q_f16_scratch != nullptr) {
             const int mpad = ((M + 15) / 16) * 16;
