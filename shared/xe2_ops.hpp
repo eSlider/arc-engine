@@ -8557,6 +8557,38 @@ inline void launch_argmax_val_batched(
     }));
 }
 
+// E32: JSON-schema mask applied in place to a vocab shard's logits before the
+// existing deterministic argmax. Disallowed tokens become -inf; every rank
+// checks the same global mask bitset (mask_bits = full vocabulary width).
+inline sycl::event launch_apply_allowed_mask(
+    sycl::queue& q, float* logits, int B, int local_vocab, int vocab_offset,
+    const uint32_t* mask_words, uint32_t mask_bits, uint32_t mask_stride
+) {
+    if (B <= 0 || local_vocab <= 0 || vocab_offset < 0 || !logits || !mask_words)
+        throw std::invalid_argument("apply_allowed_mask: invalid arguments");
+    const uint32_t need_words = mask_bits / 32u + (mask_bits % 32u != 0u);
+    if (mask_bits == 0 || mask_stride < need_words)
+        throw std::invalid_argument("apply_allowed_mask: mask width mismatch");
+    const size_t total = static_cast<size_t>(B) * static_cast<size_t>(local_vocab);
+    constexpr int WG = 256;
+    const size_t global = ((total + WG - 1) / WG) * WG;
+    return prof_emit(q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(global, WG), [=](sycl::nd_item<1> it) {
+            const size_t idx = it.get_global_id(0);
+            if (idx >= total) return;
+            const int b = static_cast<int>(idx / static_cast<size_t>(local_vocab));
+            const int i = static_cast<int>(idx % static_cast<size_t>(local_vocab));
+            const uint32_t gid = static_cast<uint32_t>(vocab_offset + i);
+            bool allowed = false;
+            if (gid < mask_bits) {
+                const uint32_t* row = mask_words + static_cast<size_t>(b) * mask_stride;
+                allowed = ((row[gid >> 5u] >> (gid & 31u)) & 1u) != 0u;
+            }
+            if (!allowed) logits[idx] = -std::numeric_limits<float>::infinity();
+        });
+    }));
+}
+
 // Rescale a partial softmax sum. Equal infinite maxima also have unit weight.
 inline float argmax_rescale_sum(float sum, float from_max, float to_max) {
     if (sum == 0.0f || from_max == to_max) return sum;

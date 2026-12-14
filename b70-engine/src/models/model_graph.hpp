@@ -2,13 +2,151 @@
 // models/model_graph.hpp — Thin common interface implemented by every architecture graph
 // (single-sequence prefill/decode + optional wide-batch B<=32 multi-sequence decode).
 
+#include "../json_schema_mask.hpp"
+
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace b70 {
+
+// E32: greedy selection hit a state with no allowed finite logit token.
+struct JsonDeadEnd : std::runtime_error {
+    JsonDeadEnd() : std::runtime_error("json_mask: no allowed token") {}
+};
+
+inline uint32_t json_mask_word_count(uint32_t bits) noexcept {
+    return bits / 32u + (bits % 32u != 0);
+}
+
+// Adaptive-disabled first increment: the plan builder is kept for the later
+// MTP/DFlash verify path; Qwen4 decode_step_mtp falls back to single-step decode
+// whenever json_active() (see Qwen4Graph::decode_step_mtp / b70_engine G).
+struct JsonVerifyPlan {
+    uint32_t mask_bits = 0, mask_words = 0;
+    json_schema::Mask masks;
+    std::vector<uint8_t> valid;
+
+    int rows() const noexcept { return static_cast<int>(valid.size()); }
+    std::span<const uint32_t> row(int m) const {
+        if (m < 0 || m >= rows()) throw std::out_of_range("json mask: verify row");
+        return std::span<const uint32_t>(masks).subspan(size_t(m) * mask_words, mask_words);
+    }
+
+    static bool mask_has_bit(const json_schema::Mask& mask) noexcept {
+        for (uint32_t w : mask) if (w) return true;
+        return false;
+    }
+
+    JsonVerifyPlan() = default;
+    JsonVerifyPlan(json_schema::Engine& root, uint32_t bits, int count)
+        : mask_bits(bits), mask_words(json_mask_word_count(bits)) {
+        if (count < 1) throw std::invalid_argument("json mask: invalid verify width");
+        if (root.stopped()) return;
+        const auto& m0 = root.allowed_mask();
+        if (!mask_has_bit(m0)) return;
+        if (mask_words && static_cast<size_t>(count) >
+                              SIZE_MAX / sizeof(uint32_t) / static_cast<size_t>(mask_words))
+            throw std::overflow_error("json mask: verify plan overflow");
+        masks.reserve(size_t(count) * mask_words);
+        valid.reserve(count);
+        append(m0, true);
+    }
+
+    void chain(const json_schema::Engine& root, const int32_t* ver_toks, int M) {
+        if (!rows() || M == 1) return;
+        auto cursor = root;
+        for (int m = 1; m < M; ++m) {
+            if (!cursor.step(ver_toks[m]) || cursor.stopped()) break;
+            const auto& mask = cursor.allowed_mask();
+            if (!mask_has_bit(mask)) break;
+            append(mask, true);
+        }
+    }
+
+    static bool json_tree_checkpoint_enabled() {
+        static const bool on = [] {
+            const char* value = std::getenv("ARCANE_JSON_TREE_CHECKPOINT");
+            return !value || !value[0] ||
+                   (std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0);
+        }();
+        return on;
+    }
+
+    template<class Parent>
+    void tree(const json_schema::Engine& root, const int32_t* ver_toks, int M, Parent parent) {
+        if (!rows()) return;
+        if (json_tree_checkpoint_enabled()) {
+            if (M <= 1) return;
+            auto cursor = root;
+            std::vector<std::optional<json_schema::detail::State>> states(static_cast<size_t>(M));
+            states[0] = cursor.checkpoint();
+            for (int m = 1; m < M; ++m) {
+                const int p = parent(m);
+                if (p < 0 || p >= m) throw std::invalid_argument("json mask: invalid tree parent");
+                if (states[static_cast<size_t>(p)]) {
+                    cursor.restore_checkpoint(*states[static_cast<size_t>(p)]);
+                    if (cursor.step(ver_toks[m]) && !cursor.stopped()) {
+                        const auto& next_mask = cursor.allowed_mask();
+                        if (mask_has_bit(next_mask)) {
+                            append(next_mask, true);
+                            states[static_cast<size_t>(m)] = cursor.checkpoint();
+                            continue;
+                        }
+                    }
+                }
+                const size_t offset = masks.size();
+                masks.resize(offset + mask_words);
+                std::copy_n(masks.begin(), mask_words, masks.begin() + offset);
+                valid.push_back(false);
+            }
+            return;
+        }
+        std::vector<int> path;
+        for (int m = 1; m < M; ++m) {
+            path.clear();
+            for (int i = m; i > 0; ) {
+                path.push_back(i);
+                const int p = parent(i);
+                if (p < 0 || p >= i) throw std::invalid_argument("json mask: invalid tree parent");
+                i = p;
+            }
+            auto cursor = root;
+            bool ok = true;
+            for (auto it = path.rbegin(); it != path.rend(); ++it) {
+                if (!cursor.step(ver_toks[*it]) || cursor.stopped()) { ok = false; break; }
+            }
+            const json_schema::Mask* next_mask = nullptr;
+            if (ok) {
+                next_mask = &cursor.allowed_mask();
+                if (!mask_has_bit(*next_mask)) ok = false;
+            }
+            if (ok) append(*next_mask, true);
+            else {
+                const size_t offset = masks.size();
+                masks.resize(offset + mask_words);
+                std::copy_n(masks.begin(), mask_words, masks.begin() + offset);
+                valid.push_back(false);
+            }
+        }
+    }
+
+private:
+    void append(const json_schema::Mask& mask, bool reachable) {
+        if (mask.size() != mask_words) throw std::logic_error("json mask: vocabulary width mismatch");
+        masks.insert(masks.end(), mask.begin(), mask.end());
+        valid.push_back(reachable);
+    }
+};
 
 class ModelGraph {
 public:
@@ -83,6 +221,50 @@ public:
     ) {
         throw std::runtime_error("Wide-batch multi-sequence decode not implemented for this graph");
     }
+
+    // E32 structured JSON output (serve J schema_hex): graphs opt in only after
+    // wiring every greedy target head (prefill pick + decode step).
+    virtual bool supports_json_schema() const { return false; }
+    virtual bool json_active() const { return json_engine_ != nullptr; }
+    virtual bool json_complete() const {
+        return !json_engine_ || json_engine_->stopped() || json_engine_->accepting();
+    }
+    virtual void set_json_mode(std::unique_ptr<json_schema::Engine> engine, uint32_t mask_bits = 0) {
+        if (engine && (!supports_json_schema() || !mask_bits))
+            throw std::invalid_argument("json mask: unsupported graph or empty vocabulary");
+        json_mask_bits_ = engine ? mask_bits : 0;
+        json_engine_ = std::move(engine);
+    }
+    bool json_stopped() const { return json_engine_ && json_engine_->stopped(); }
+    const json_schema::Mask& json_allowed_mask() {
+        if (!json_engine_) throw std::logic_error("json mask: no active schema");
+        return json_engine_->allowed_mask();
+    }
+    uint32_t json_mask_bits() const { return json_mask_bits_; }
+    uint32_t json_mask_words() const { return json_mask_word_count(json_mask_bits_); }
+    void json_reset() { if (json_engine_) json_engine_->reset(); }
+    // The worker calls this once per emitted token, including EOS, after
+    // selection. F and rejected drafts never commit.
+    void json_commit(int32_t token) {
+        if (json_engine_ && (token < 0 || !json_engine_->step(uint32_t(token)))) throw JsonDeadEnd();
+    }
+    JsonVerifyPlan json_verify_plan(const int32_t* ver_toks, int M) const {
+        if (!json_engine_) return {};
+        JsonVerifyPlan plan(*json_engine_, json_mask_bits_, M);
+        plan.chain(*json_engine_, ver_toks, M);
+        return plan;
+    }
+    template<class Parent>
+    JsonVerifyPlan json_tree_plan(const int32_t* ver_toks, int M, Parent parent) const {
+        if (!json_engine_) return {};
+        JsonVerifyPlan plan(*json_engine_, json_mask_bits_, M);
+        plan.tree(*json_engine_, ver_toks, M, parent);
+        return plan;
+    }
+
+protected:
+    std::unique_ptr<json_schema::Engine> json_engine_;
+    uint32_t json_mask_bits_ = 0;
 };
 
 } // namespace b70
