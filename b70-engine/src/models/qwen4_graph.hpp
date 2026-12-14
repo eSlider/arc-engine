@@ -34,6 +34,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -7219,6 +7220,25 @@ private:
     }
 
 public:
+    // Teacher-forced NLL support: copy the logits row produced by the last forward_chunk(compute_logits=true)
+    // for the WHOLE vocabulary (every TP rank's shard) into `out` (resized to vocab_size). The caller turns the
+    // row into a log-softmax and reads the probability of a chosen next token (PPL gate, tools/b70_engine).
+    bool copy_last_logits(std::vector<float>& out) override {
+        const size_t vocab = static_cast<size_t>(cfg.vocab_size);
+        if (out.size() != vocab) out.assign(vocab, -std::numeric_limits<float>::infinity());
+        size_t covered = 0;
+        for (int r = 0; r < tp; ++r) {
+            const int v_off = ranks[r].v_start, v_cnt = ranks[r].v_count;
+            if (!ranks[r].d_logits || v_cnt <= 0 || v_off < 0 ||
+                static_cast<size_t>(v_off + v_cnt) > vocab)
+                return false;
+            devs[r].q.memcpy(out.data() + v_off, ranks[r].d_logits, static_cast<size_t>(v_cnt) * sizeof(float));
+            devs[r].q.wait_and_throw();
+            covered += static_cast<size_t>(v_cnt);
+        }
+        return covered == vocab;
+    }
+
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
         if (M <= 0 || M > prefill_chunk_cap) throw std::runtime_error("Invalid chunk size");
         if (M > max_ctx - cur_pos) throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
