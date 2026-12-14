@@ -5,6 +5,8 @@
 #   - inkling2_single_tu: Mega-Win #62 Inkling-2-Mini (1x/TP2/TP4, DFlash2, DSpark, Vision, Cache, Split)
 #   - inkling2_wide_tu  : Mega-Win #62 Inkling-2-Mini Wide (B=1..32, Ring9, 2x Split+Pipe, -multi-bench)
 # Uses -fsycl-device-code-split=per_source so each engine's AOT device modules stay cleanly isolated.
+# After linking, tools/spill-gate audits every embedded .ze_info for spills
+# (B70_SPILL_GATE=report|fail|off, default report).
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="${1:-/tmp/b70-engine-build/b70_engine}"
@@ -121,5 +123,50 @@ if [ "$(basename "$OUT")" = "b70_engine" ]; then
 elif [ "$(basename "$OUT")" = "arcane" ]; then
   ln -sf arcane "$(dirname "$OUT")/b70_engine"
 fi
+
+# 0-spill audit of every AOT device image (.ze_info spill_size) after linking.
+# B70_SPILL_GATE=report (default) prints spills and keeps going; fail exits
+# nonzero on any spilling kernel; off skips the audit.
+SPILL_GATE_MODE="${B70_SPILL_GATE:-report}"
+case "$SPILL_GATE_MODE" in
+  report|fail|off) ;;
+  *) echo "ERROR: B70_SPILL_GATE must be report, fail or off (got '$SPILL_GATE_MODE')" >&2; exit 2 ;;
+esac
+case "$SYCL_TARGETS" in
+  *spir*)
+    [ "$SPILL_GATE_MODE" = "off" ] || echo "==> Spill gate skipped: JIT/SPIR-V build has no AOT Zebin images"
+    ;;
+  *)
+    if [ "$SPILL_GATE_MODE" != "off" ]; then
+      SPILL_GATE_BIN="${B70_SPILL_GATE_BIN:-}"
+      if [ -z "$SPILL_GATE_BIN" ]; then
+        if ! command -v go >/dev/null 2>&1; then
+          if [ "$SPILL_GATE_MODE" = "fail" ]; then
+            echo "ERROR: B70_SPILL_GATE=fail requires go to build tools/spill-gate" >&2
+            exit 1
+          fi
+          echo "WARNING: go not found; spill gate skipped (mode=report)" >&2
+          SPILL_GATE_BIN=""
+        else
+          SPILL_GATE_BIN="$(cd "$OBJ_DIR" && pwd)/spill-gate"
+          echo "==> Building tools/spill-gate..."
+          ( cd "$HERE/../tools" && go build -o "$SPILL_GATE_BIN" ./spill-gate )
+        fi
+      fi
+      if [ -n "$SPILL_GATE_BIN" ]; then
+        SPILL_GATE_ARGS=(-only-spills)
+        if [ "$SPILL_GATE_MODE" = "fail" ]; then
+          SPILL_GATE_ARGS+=(-fail-on-spill)
+        fi
+        echo "==> Spill gate ($SPILL_GATE_MODE, .ze_info metadata)..."
+        if ! "$SPILL_GATE_BIN" "${SPILL_GATE_ARGS[@]}" "$OUT"; then
+          echo "ERROR: spill gate failed (B70_SPILL_GATE=$SPILL_GATE_MODE)" >&2
+          exit 1
+        fi
+      fi
+    fi
+    ;;
+esac
+
 ls -lh "$OUT"
 echo "Built unified Arcane ($OUT) successfully."
