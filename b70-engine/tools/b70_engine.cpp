@@ -10,6 +10,7 @@
 #include "../../shared/tokenizer.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -742,6 +743,9 @@ int main(int argc, char** argv) {
     std::string system_text;
     std::string tokens_csv;
     std::string decode_csv;
+    std::string ppl_file;       // --ppl-file: teacher-forced NLL over a text corpus (quality gate)
+    int ppl_tokens = 8192;      // --ppl-tokens: positions scored
+    int ppl_prefill = 0;        // --ppl-prefill: KV warmup tokens consumed before scoring
     int gen_n = 32;
 
     for (int i = 1; i < argc; ++i) {
@@ -870,6 +874,9 @@ int main(int argc, char** argv) {
         else if (a == "--serve") serve = true;
         else if (a == "--tokenize-only") tokenize_only = true;
         else if ((a == "-p" || a == "--prompt") && i + 1 < argc) { prompt_text = argv[++i]; has_prompt = true; }
+        else if (a == "--ppl-file" && i + 1 < argc) ppl_file = argv[++i];
+        else if (a == "--ppl-tokens" && i + 1 < argc) ppl_tokens = std::atoi(argv[++i]);
+        else if (a == "--ppl-prefill" && i + 1 < argc) ppl_prefill = std::atoi(argv[++i]);
         else if (a == "--chat" && i + 1 < argc) { chat_text = argv[++i]; has_chat = true; }
         else if (a == "--system" && i + 1 < argc) system_text = argv[++i];
         else if (a == "--think") chat_effort = "high";
@@ -918,6 +925,9 @@ int main(int argc, char** argv) {
                 "                     effort system turn; --think = high, default off) |\n"
                 "                   --tokens/--prompt-ids 1,2,3 --gen 64 |\n"
                 "                   --tokenize-only (--prompt \"...\" | --chat \"...\" | --decode 1,2,3)]\n"
+                "                  [--ppl-file <text> [--ppl-tokens 8192] [--ppl-prefill 0]]\n"
+                "                    teacher-forced PPL/NLL over a text corpus on the running checkpoint\n"
+                "                    (quality gate: same corpus and chunk for every tier)\n"
                 "       b70_engine [--inkling2-single | --inkling2-wide] <inkling2.gguf> <card> <tokens.txt|/dev/null> [n_gen] [ctx]\n"
                 "       b70_engine -multi-bench <n_seqs> <n_gen> <ctx> <inkling2.gguf> <card> <tokens.txt|/dev/null>\n"
             );
@@ -1168,7 +1178,7 @@ int main(int argc, char** argv) {
 
     try {
         std::unique_ptr<b70::GGUFTokenizer> tok;
-        if (serve || has_prompt || has_chat) {
+        if (serve || has_prompt || has_chat || !ppl_file.empty()) {
             try {
                 tok = std::make_unique<b70::GGUFTokenizer>(b70::GGUFTokenizer::from_gguf(model_path));
             } catch (const std::exception& e) {
@@ -1184,6 +1194,47 @@ int main(int argc, char** argv) {
         if (serve) {
             eng.set_spec_stats(true);  // per-request DFlash-2 AL / acceptance lines on stderr
             run_serve_loop(eng, tok.get());
+            return 0;
+        }
+
+        // --ppl-file: teacher-forced PPL/NLL over a text corpus, one M=1 step per scored position.
+        // Same text and the same chunk for every tier: the gate compares two checkpoint builds of the
+        // same binary, so only the weights differ.
+        if (!ppl_file.empty()) {
+            if (!tok) throw std::runtime_error("--ppl-file needs the native tokenizer (GGUF) of the model");
+            std::ifstream pin(ppl_file, std::ios::binary);
+            if (!pin) throw std::runtime_error("--ppl-file: cannot read " + ppl_file);
+            const std::string text((std::istreambuf_iterator<char>(pin)), std::istreambuf_iterator<char>());
+            const std::vector<int32_t> ids = tok->encode(text, false, true);
+            if (ids.size() < 16) throw std::runtime_error("--ppl-file: corpus too short");
+            int n_score = std::min<int>(ppl_tokens, static_cast<int>(ids.size()) - 1);
+            int n_pre = std::min<int>(ppl_prefill, static_cast<int>(ids.size()) - 1 - n_score);
+            if (n_pre < 0) n_pre = 0;
+            std::printf("@@PPLSTART corpus_tokens=%zu prefill=%d scored=%d ctx=%d\n", ids.size(), n_pre, n_score,
+                        max_ctx);
+            std::fflush(stdout);
+            if (n_pre > 0) eng.prefill(std::vector<int32_t>(ids.begin(), ids.begin() + n_pre));
+            std::vector<float> row;
+            double nll = 0.0;
+            int counted = 0;
+            const auto pt0 = std::chrono::steady_clock::now();
+            for (int i = n_pre; i < n_pre + n_score; ++i) {
+                eng.forward_chunk(&ids[i], 1, /*compute_logits=*/true);
+                if (!eng.copy_last_logits(row)) throw std::runtime_error("--ppl-file: logits row unavailable");
+                double mx = -std::numeric_limits<double>::infinity();
+                for (float v : row) mx = std::max<double>(mx, v);
+                double z = 0.0;
+                for (float v : row) z += std::exp(static_cast<double>(v) - mx);
+                const int32_t tgt = ids[i + 1];
+                nll += (mx + std::log(z)) - static_cast<double>(row[static_cast<size_t>(tgt)]);
+                ++counted;
+            }
+            const auto pt1 = std::chrono::steady_clock::now();
+            const double pms = std::chrono::duration<double, std::milli>(pt1 - pt0).count();
+            const double mean_nll = nll / std::max(1, counted);
+            std::printf("@@PPL tokens=%d prefill=%d nll=%.6f ppl=%.4f ms=%.1f tok_per_s=%.2f\n", counted, n_pre,
+                        mean_nll, std::exp(mean_nll), pms, counted * 1000.0 / std::max(1.0, pms));
+            std::fflush(stdout);
             return 0;
         }
 
