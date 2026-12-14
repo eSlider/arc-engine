@@ -4509,6 +4509,244 @@ struct EsimdXmxQ8PBf162PartKernel {
     }
 };
 
+// Fused GDN beta_alpha Q8_0_P kernel for prefill (B70_GDN_FUSION): reads FP32 X directly,
+// performs the exact same 2-part BF16 split in registers (bit-identical to launch_xmx_split_x<2>)
+// and accumulates 32-K-block dot products scaled by the block scale in the same DPAS sequence as
+// EsimdXmxQ8PBf162PartKernel, eliminating the [M,K] split scratch write+read and one launch.
+// K-split slices run in parallel (default 8) and are reduced in launch order, which changes only
+// FP32 partial-summation rounding (~1e-7 rel) vs the single-accumulator baseline.
+template <int MT, int WG_N, int GRF = 128>
+struct EsimdGdnBetaAlphaQ8PFusedKernel {
+    static_assert(GRF == 128 || GRF == 256, "EsimdGdnBetaAlphaQ8PFusedKernel: GRF is 128 or 256");
+    static constexpr int M_TILE = MT * 8;
+    const uint8_t* W;
+    const float* X;
+    float* Y;
+    int N, K, M;
+    int gm_count, k_splits;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<GRF>
+        };
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        namespace es  = sycl::ext::intel::esimd;
+        namespace esx = sycl::ext::intel::experimental::esimd;
+        namespace xmx = sycl::ext::intel::esimd::xmx;
+        using bf = sycl::ext::oneapi::bfloat16;
+        using hf = sycl::half;
+
+        const int gn_i = static_cast<int>(it.get_group(0));
+        const int gy   = static_cast<int>(it.get_group(1));
+        const int gm_i = gy % gm_count;
+        const int ks   = gy / gm_count;
+        const int ln   = static_cast<int>(it.get_local_id(0));
+        const int n0   = (gn_i * WG_N + ln) * 16;
+        const int m0   = gm_i * M_TILE;
+        if (n0 >= N || m0 >= M || ks >= k_splits) return;
+
+        const int n_blocks = K / 32;
+        const int b_per = n_blocks / k_splits;
+        const int b_begin = ks * b_per;
+        const int b_end   = b_begin + b_per;
+        float* Y_ks = Y + static_cast<size_t>(ks) * static_cast<size_t>(M) * static_cast<size_t>(N);
+        const uint32_t* W32 = reinterpret_cast<const uint32_t*>(W);
+        const uint32_t* D32 = reinterpret_cast<const uint32_t*>(W + static_cast<size_t>(N) * static_cast<size_t>(K));
+        const unsigned w_surf_w = static_cast<unsigned>(K) - 1u;
+        const unsigned w_surf_h = static_cast<unsigned>(N) - 1u;
+        const unsigned d_surf_w = static_cast<unsigned>(n_blocks * 2) - 1u;
+        const unsigned x_surf_w = static_cast<unsigned>(K * 4) - 1u;
+        const unsigned x_surf_h = static_cast<unsigned>(M) - 1u;
+
+        es::simd<float, 128> tot[MT];
+        #pragma unroll
+        for (int mi = 0; mi < MT; ++mi) tot[mi] = 0.0f;
+
+        for (int b0 = b_begin; b0 < b_end; b0 += 8) {
+            es::simd<uint32_t, 64> d_tr = esx::lsc_load_2d<uint32_t, 4, 16, 1, true, false>(
+                D32, d_surf_w, w_surf_h, d_surf_w, b0 >> 1, n0);
+            for (int bj = 0; bj < 8; ++bj) {
+                const int b = b0 + bj;
+                es::simd<uint32_t, 128> w_tr = esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
+                    W32, w_surf_w, w_surf_h, w_surf_w, b * 8, n0);
+                const es::simd<uint32_t, 16> dp = d_tr.template select<16, 1>((bj >> 1) * 16);
+                es::simd<uint16_t, 16> d16 = ((bj & 1) == 0) ? (dp & 0xFFFFu) : (dp >> 16);
+                const es::simd<float, 16> df = es::simd<float, 16>(d16.template bit_cast_view<hf>());
+
+                es::simd<float, 128> blk_c[MT];
+                #pragma unroll
+                for (int mi = 0; mi < MT; ++mi) blk_c[mi] = 0.0f;
+
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    es::simd<uint32_t, 64> w4 = w_tr.template select<64, 1>(h * 64);
+                    es::simd<bf, 256> b_vnni;
+                    #pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        const es::simd<uint32_t, 16> u = w4.template select<16, 1>(w * 16);
+                        b_vnni.template select<16, 2>(w * 64 +  0) = es::simd<bf, 16>(es::simd<float, 16>(es::simd<int8_t, 16>(u & 0xFFu)));
+                        b_vnni.template select<16, 2>(w * 64 +  1) = es::simd<bf, 16>(es::simd<float, 16>(es::simd<int8_t, 16>((u >> 8) & 0xFFu)));
+                        b_vnni.template select<16, 2>(w * 64 + 32) = es::simd<bf, 16>(es::simd<float, 16>(es::simd<int8_t, 16>((u >> 16) & 0xFFu)));
+                        b_vnni.template select<16, 2>(w * 64 + 33) = es::simd<bf, 16>(es::simd<float, 16>(es::simd<int8_t, 16>(u >> 24)));
+                    }
+                    const int k_off = b * 32 + h * 16;
+                    #pragma unroll
+                    for (int mi = 0; mi < MT; ++mi) {
+                        es::simd<float, 128> xv;
+                        if (m0 + mi * 8 + 8 <= M) {
+                            xv = esx::lsc_load_2d<float, 16, 8, 1, false, false>(
+                                X, x_surf_w, x_surf_h, x_surf_w, k_off, m0 + mi * 8);
+                        } else {
+                            xv = 0.0f;
+                            #pragma unroll
+                            for (int r = 0; r < 8; ++r) {
+                                const int mr = m0 + mi * 8 + r;
+                                if (mr < M) {
+                                    xv.template select<16, 1>(r * 16) =
+                                        es::block_load<float, 16>(X + static_cast<size_t>(mr) * K + k_off);
+                                }
+                            }
+                        }
+                        es::simd<uint32_t, 128> xu = xv.template bit_cast_view<uint32_t>();
+                        es::simd<uint16_t, 128> a0u =
+                            (xu + 0x7fffu + ((xu >> 16u) & 1u)) >> 16u;
+                        es::simd<uint32_t, 128> hi_bits = es::simd<uint32_t, 128>(a0u) << 16u;
+                        es::simd<float, 128> hi = hi_bits.template bit_cast_view<float>();
+                        es::simd<float, 128> rem = xv - hi;
+                        es::simd<uint32_t, 128> ru = rem.template bit_cast_view<uint32_t>();
+                        es::simd<uint16_t, 128> a1u =
+                            (ru + 0x7fffu + ((ru >> 16u) & 1u)) >> 16u;
+                        es::simd<bf, 128> a0 = a0u.template bit_cast_view<bf>();
+                        es::simd<bf, 128> a1 = a1u.template bit_cast_view<bf>();
+                        blk_c[mi] = xmx::dpas<8, 8, float>(blk_c[mi], b_vnni, a0);
+                        blk_c[mi] = xmx::dpas<8, 8, float>(blk_c[mi], b_vnni, a1);
+                    }
+                }
+                #pragma unroll
+                for (int mi = 0; mi < MT; ++mi) {
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        tot[mi].template select<16, 1>(r * 16) += blk_c[mi].template select<16, 1>(r * 16) * df;
+                    }
+                }
+            }
+        }
+        const unsigned y_surf_w = static_cast<unsigned>(N * 4) - 1u;
+        const unsigned y_surf_h = static_cast<unsigned>(M) - 1u;
+        #pragma unroll
+        for (int mi = 0; mi < MT; ++mi) {
+            if (m0 + mi * 8 + 8 <= M) {
+                esx::lsc_store_2d<float, 16, 8>(Y_ks, y_surf_w, y_surf_h, y_surf_w, n0, m0 + mi * 8, tot[mi]);
+            } else {
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int mr = m0 + mi * 8 + r;
+                    if (mr < M) {
+                        es::simd<float, 16> rv = tot[mi].template select<16, 1>(r * 16);
+                        if (n0 + 16 <= N) {
+                            es::block_store<float, 16>(Y_ks + static_cast<size_t>(mr) * N + n0, rv);
+                        } else {
+                            for (int c = 0; c < 16; ++c) {
+                                if (n0 + c < N) Y_ks[static_cast<size_t>(mr) * N + n0 + c] = float(rv[c]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+};
+
+// K-split partial reduction + GDN beta/alpha activation (B70_GDN_FUSION).
+inline void launch_gdn_beta_alpha_ksplit_reduce(
+    sycl::queue& q,
+    const float* partials, const float* dt_bias, const float* ssm_a,
+    float* beta_out, float* g_out,
+    int M, int hv_local, int k_splits
+) {
+    const int N = 2 * hv_local;
+    const int total = M * hv_local;
+    const int wg = 128;
+    const int glob = ((total + wg - 1) / wg) * wg;
+    const size_t plane = static_cast<size_t>(M) * static_cast<size_t>(N);
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+        const int idx = static_cast<int>(it.get_global_id(0));
+        if (idx >= total) return;
+        const int m = idx / hv_local;
+        const int h = idx % hv_local;
+        float br = 0.0f, ar = 0.0f;
+        for (int ks = 0; ks < k_splits; ++ks) {
+            const float* row = partials + static_cast<size_t>(ks) * plane +
+                               static_cast<size_t>(m) * static_cast<size_t>(N);
+            br += row[h];
+            ar += row[hv_local + h];
+        }
+        beta_out[idx] = 1.0f / (1.0f + sycl::exp(-br));
+        const float a = ar + dt_bias[h];
+        const float sp = (a > 20.0f) ? a : sycl::log1p(sycl::exp(a));
+        g_out[idx] = sp * ssm_a[h];
+    }));
+}
+
+inline bool try_launch_gdn_beta_alpha_fused_prefill(
+    sycl::queue& q,
+    uint32_t wtype, const uint8_t* W_ba, const float* X,
+    const float* dt_bias, const float* ssm_a,
+    float* beta_out, float* g_out,
+    int hv_local, int K, int M
+) {
+    static const bool use_fusion = env_flag("B70_GDN_FUSION", false);
+    if (!use_fusion || wtype != GGML_Q8_0_P || M < 33 || hv_local <= 0 || (hv_local % 16) != 0 ||
+        K < 256 || (K % 256) != 0) {
+        return false;
+    }
+    const int N = 2 * hv_local;
+    const uintptr_t wa = reinterpret_cast<uintptr_t>(W_ba);
+    const uintptr_t da = reinterpret_cast<uintptr_t>(W_ba + static_cast<size_t>(N) * static_cast<size_t>(K));
+    const uintptr_t xa = reinterpret_cast<uintptr_t>(X);
+    const uintptr_t ba = reinterpret_cast<uintptr_t>(beta_out);
+    const uintptr_t ga = reinterpret_cast<uintptr_t>(g_out);
+    if ((wa & 63u) != 0u || (da & 63u) != 0u || (xa & 15u) != 0u ||
+        (ba & 15u) != 0u || (ga & 15u) != 0u) {
+        return false;
+    }
+    const int n_blocks = K / 32;
+    static const int env_ks = env_int("B70_GDN_BA_KSPLIT", 8);
+    int ks = 1;
+    for (int cand = env_ks; cand >= 2; --cand) {
+        if ((n_blocks % cand) == 0 && ((n_blocks / cand) % 8) == 0) { ks = cand; break; }
+    }
+    if (ks <= 1) return false;
+    const int gm = (M + 7) / 8;
+    const size_t need_ks = static_cast<size_t>(ks) * static_cast<size_t>(M) * static_cast<size_t>(N);
+    sycl::ext::oneapi::bfloat16* dP = nullptr;
+    float* dSX = nullptr;
+    float* dKS = nullptr;
+    xmx_scratch_pool().acquire(q, 0, 0, dP, dSX, need_ks, &dKS);
+    if (dKS == nullptr || (reinterpret_cast<uintptr_t>(dKS) & 15u) != 0u) return false;
+    constexpr int MT = 1;
+    constexpr int WG_N = 2;
+    const int gn = (N + WG_N * 16 - 1) / (WG_N * 16);
+    auto launch_fused = [&](auto grf_tag) {
+        constexpr int GRF_C = decltype(grf_tag)::value;
+        prof_emit(q.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(gn) * WG_N,
+                                             static_cast<size_t>(gm) * static_cast<size_t>(ks)),
+                              sycl::range<2>(WG_N, 1u)),
+            EsimdGdnBetaAlphaQ8PFusedKernel<MT, WG_N, GRF_C>{
+                W_ba, X, dKS, N, K, M, gm, ks
+            }
+        ));
+    };
+    if (::b70::prefill_grf256_enabled()) launch_fused(std::integral_constant<int, 256>{});
+    else                                 launch_fused(std::integral_constant<int, 128>{});
+    launch_gdn_beta_alpha_ksplit_reduce(q, dKS, dt_bias, ssm_a, beta_out, g_out,
+                                        M, hv_local, ks);
+    return true;
+}
+
 inline bool try_launch_gdn_beta_alpha_xmx_esimd(
     sycl::queue& q,
     uint32_t wtype, const uint8_t* W_ba, const float* X, float* ba_raw,
@@ -4522,6 +4760,24 @@ inline bool try_launch_gdn_beta_alpha_xmx_esimd(
     const uintptr_t da = reinterpret_cast<uintptr_t>(W_ba + static_cast<size_t>(N) * static_cast<size_t>(K));
     const uintptr_t ya = reinterpret_cast<uintptr_t>(ba_raw);
     if ((wa & 63u) != 0u || (da & 63u) != 0u || (ya & 63u) != 0u) return false;
+    if (env_flag("B70_GDN_FUSION", false) && (N % 32) == 0 && (M >= 8) &&
+        ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u)) {
+        constexpr int MT = 1;
+        constexpr int WG_N = 2;
+        const int gm = (M + 7) / 8;
+        const int gn = (N + WG_N * 16 - 1) / (WG_N * 16);
+        auto launch_fused = [&](auto grf_tag) {
+            constexpr int GRF_C = decltype(grf_tag)::value;
+            prof_emit(q.parallel_for(
+                sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(gn) * WG_N, static_cast<size_t>(gm)),
+                                  sycl::range<2>(WG_N, 1u)),
+                EsimdGdnBetaAlphaQ8PFusedKernel<MT, WG_N, GRF_C>{W_ba, X, ba_raw, N, K, M, gm, 1}
+            ));
+        };
+        if (::b70::prefill_grf256_enabled()) launch_fused(std::integral_constant<int, 256>{});
+        else                                 launch_fused(std::integral_constant<int, 128>{});
+        return true;
+    }
     constexpr int MT = 1;
     constexpr int WG_N = 4;
     const int Mpad = ((M + 7) / 8) * 8;

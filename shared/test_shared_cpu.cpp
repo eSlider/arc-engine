@@ -5409,6 +5409,75 @@ static void test_gdn_wy_prep_recur_host_ref() {
     std::printf("[PASS] GDN WY prep/recur host mirror (partial chunks, HF/planar head map, vs FP32 recurrence)\n");
 }
 
+static void test_gdn_beta_alpha_fusion_host_ref() {
+    // Mirrors the B70_GDN_FUSION Q8_0_P beta/alpha path: 32-K-block dot scaled by the
+    // block scale, accumulated per K-split slice and reduced, then sigmoid/softplus.
+    const int M = 17, hv = 16, N = 2 * hv, K = 2048, n_blocks = K / 32, ks = 8, b_per = n_blocks / ks;
+    uint32_t rng = 0x1234ABCDu;
+    auto rnd = [&]() {
+        rng = rng * 1664525u + 1013904223u;
+        return (static_cast<float>((rng >> 8) & 0xFFFFu) / 32768.0f) - 1.0f;
+    };
+    std::vector<float> X(static_cast<size_t>(M) * K);
+    std::vector<int8_t> W(static_cast<size_t>(N) * K);
+    std::vector<uint16_t> S(static_cast<size_t>(N) * n_blocks);
+    for (size_t i = 0; i < X.size(); ++i) {
+        const float v = 2.0f * rnd();
+        uint16_t hi, lo;
+        b70::bf16_split2(v, hi, lo);
+        X[i] = b70::bf16_bits_to_f32(hi) + b70::bf16_bits_to_f32(lo);
+    }
+    for (auto& w : W) w = static_cast<int8_t>(static_cast<int>(rnd() * 120.0f));
+    for (auto& s : S) s = 0x2400u;  // fp16 0.015625
+    std::vector<float> dt(hv), sa(hv);
+    for (int h = 0; h < hv; ++h) { dt[h] = 0.2f * rnd(); sa[h] = -0.1f - 0.4f * (rnd() * 0.5f + 0.5f); }
+    auto f16_to_f32 = [](uint16_t bits) {
+        const uint32_t sign = (bits >> 15) & 1u, exp = (bits >> 10) & 31u, man = bits & 1023u;
+        uint32_t u;
+        if (exp == 0) u = (man == 0) ? (sign << 31) : (sign << 31) | (127u - 15u) << 23;  // test uses normal 0x2400
+        else u = (sign << 31) | ((exp + 112u) << 23) | (man << 13);
+        return std::bit_cast<float>(u);
+    };
+    double num = 0.0, den = 0.0, bnum = 0.0, bden = 0.0, gnum = 0.0, gden = 0.0;
+    for (int m = 0; m < M; ++m) {
+        for (int n = 0; n < N; ++n) {
+            float raw_ref = 0.0f;
+            float part[16] = {};
+            for (int b = 0; b < n_blocks; ++b) {
+                float blk = 0.0f;
+                const int8_t* wr = W.data() + static_cast<size_t>(n) * K + static_cast<size_t>(b) * 32;
+                const float* xr = X.data() + static_cast<size_t>(m) * K + static_cast<size_t>(b) * 32;
+                for (int k = 0; k < 32; ++k) blk += static_cast<float>(wr[k]) * xr[k];
+                const float sc = f16_to_f32(S[static_cast<size_t>(n) * n_blocks + b]);
+                raw_ref += blk * sc;
+                part[b / b_per] += blk * sc;
+            }
+            float raw_ks = 0.0f;
+            for (int s = 0; s < ks; ++s) raw_ks += part[s];
+            const double d = static_cast<double>(raw_ks) - raw_ref;
+            num += d * d; den += static_cast<double>(raw_ref) * raw_ref;
+            const int hv_i = n % hv;
+            const bool is_beta = n < hv;
+            auto act = [&](float raw) {
+                if (is_beta) return 1.0f / (1.0f + std::exp(-raw));
+                const float a = raw + dt[hv_i];
+                const float sp = (a > 20.0f) ? a : std::log1p(std::exp(a));
+                return sp * sa[hv_i];
+            };
+            const float v_ref = act(raw_ref), v_ks = act(raw_ks);
+            const double ad = static_cast<double>(v_ks) - v_ref;
+            if (is_beta) { bnum += ad * ad; bden += static_cast<double>(v_ref) * v_ref; }
+            else         { gnum += ad * ad; gden += static_cast<double>(v_ref) * v_ref; }
+            assert(std::fabs(ad) < 2e-5f);
+        }
+    }
+    assert(std::sqrt(num / (den + 1e-30)) < 1e-5);
+    assert(std::sqrt(bnum / (bden + 1e-30)) < 1e-5);
+    assert(std::sqrt(gnum / (gden + 1e-30)) < 1e-5);
+    std::printf("[PASS] GDN beta_alpha K-split fusion host mirror (M=%d N=%d K=%d ks=%d, rel < 1e-5)\n",
+                M, N, K, ks);
+}
+
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
@@ -5435,6 +5504,7 @@ int main() {
     test_qsa_score_128_xmx_mask_and_index();
     test_qsa_score_128_decode_scalar_mask_m1_m5();
     test_gdn_wy_prep_recur_host_ref();
+    test_gdn_beta_alpha_fusion_host_ref();
     test_e28_e4m3_pool_codec();
     test_qwen4_split_gguf_autodiscovery();
     test_qwen4_p0_bounds_and_metadata_validation();
