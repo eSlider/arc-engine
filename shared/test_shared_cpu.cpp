@@ -27,6 +27,7 @@
 #include <cmath>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <string>
 #include <cstdio>
 #include <cstring>
@@ -1053,6 +1054,113 @@ static void test_qwen4_qsa_verify_boundary_cap() {
     assert(b70::qsa_cap_verify_rows(2047, 5, 4, 2048) == 4 && b70::qsa_cap_verify_rows(2050, 5, 4, 2048) == 1);
 
     std::printf("[PASS] Qwen4 QSA verify boundary cap (pos 2045..2055, kpool/top_k geometries)\n");
+}
+
+static void test_qsa_tile8_union_semantics() {
+    // Host reference for the QSA XMX sparse-prefill union builder: rows in an 8-query tile with
+    // nv > n_top_pool contribute selected blocks; dense rows contribute all complete blocks [0, nv).
+    // A block is kpool=4 tokens; masks are 8-bit per-row; entries are ascending; tail is per-row.
+    const int kpool = 4, n_top_pool = 8;
+    assert(b70::qsa_tile8_union_cap(n_top_pool) == 8 * n_top_pool);
+    const int union_cap = b70::qsa_tile8_union_cap(n_top_pool);
+    const int M = 21, pos0 = 31; // spans dense (p=31..34) and sparse rows (p=35+), last tile partial (5 rows)
+    std::vector<int32_t> tb(static_cast<size_t>(M) * n_top_pool, 0);
+    uint32_t rng = 0x5a17u;
+    auto next_rng = [&]() { rng = rng * 1664525u + 1013904223u; return rng; };
+    for (int m = 0; m < M; ++m) {
+        const int p = pos0 + m;
+        const int nv = (p + 1) / kpool;
+        if (nv > n_top_pool) {
+            std::vector<int32_t> pool(static_cast<size_t>(nv));
+            for (int g = 0; g < nv; ++g) pool[static_cast<size_t>(g)] = g;
+            for (int j = 0; j < n_top_pool; ++j) {
+                const int pick = static_cast<int>(next_rng() % static_cast<uint32_t>(nv - j));
+                std::swap(pool[static_cast<size_t>(j)], pool[static_cast<size_t>(j + pick)]);
+                tb[static_cast<size_t>(m) * n_top_pool + j] = pool[static_cast<size_t>(j)];
+            }
+        }
+    }
+
+    const int n_tiles = (M + 7) / 8;
+    for (int tile = 0; tile < n_tiles; ++tile) {
+        const int m0 = tile * 8;
+        const int m_end = std::min(m0 + 8, M);
+        const int q_cnt = m_end - m0;
+        // Expected coverage per row: blocks and tail tokens.
+        std::vector<std::vector<int>> row_tokens(static_cast<size_t>(q_cnt));
+        for (int r = 0; r < q_cnt; ++r) {
+            const int p = pos0 + m0 + r;
+            const int nv = (p + 1) / kpool;
+            if (nv > n_top_pool) {
+                for (int j = 0; j < n_top_pool; ++j) {
+                    const int g = tb[static_cast<size_t>(m0 + r) * n_top_pool + j];
+                    for (int k = 0; k < kpool; ++k) row_tokens[static_cast<size_t>(r)].push_back(g * kpool + k);
+                }
+                const int ts = ((p + 1) >> 2) << 2;
+                for (int t = ts; t <= p; ++t) row_tokens[static_cast<size_t>(r)].push_back(t);
+            } else {
+                for (int t = 0; t <= p; ++t) row_tokens[static_cast<size_t>(r)].push_back(t);
+            }
+            for (int t : row_tokens[static_cast<size_t>(r)]) assert(t <= p);
+        }
+        // Build the union map the kernel builds: unique complete blocks ascending + 8-bit row mask.
+        std::map<int, uint8_t> umap;
+        for (int r = 0; r < q_cnt; ++r) {
+            const int p = pos0 + m0 + r;
+            const int nv = (p + 1) / kpool;
+            if (nv > n_top_pool) {
+                for (int j = 0; j < n_top_pool; ++j) {
+                    const int g = tb[static_cast<size_t>(m0 + r) * n_top_pool + j];
+                    umap[g] |= static_cast<uint8_t>(1u << r);
+                }
+            } else {
+                for (int g = 0; g < nv; ++g) umap[g] |= static_cast<uint8_t>(1u << r);
+            }
+        }
+        assert(static_cast<int>(umap.size()) <= union_cap);
+        // Tail tile: every complete block token comes from the union with its row bit; each row's
+        // remaining attended tokens are exactly the tail tokens of its own unfinished block.
+        const int pos_last = pos0 + m_end - 1;
+        const int tail_min = ((pos0 + m0 + 1) >> 2) << 2;
+        const int tail_span_raw = pos_last - tail_min + 1;
+        const int tail_span = tail_span_raw > 16 ? 16 : (tail_span_raw > 0 ? tail_span_raw : 0);
+        for (int r = 0; r < q_cnt; ++r) {
+            const int p = pos0 + m0 + r;
+            std::vector<bool> seen(static_cast<size_t>(p + 1), false);
+            for (const auto& [g, mask] : umap) {
+                if ((mask >> r) & 1u) {
+                    for (int k = 0; k < kpool; ++k) {
+                        const int tok = g * kpool + k;
+                        assert(tok <= p && tok < static_cast<int>(seen.size()) && !seen[static_cast<size_t>(tok)]);
+                        seen[static_cast<size_t>(tok)] = true;
+                    }
+                }
+            }
+            for (int key = 0; key < tail_span; ++key) {
+                const int tok = tail_min + key;
+                const int ts = ((p + 1) >> 2) << 2;
+                if (tok >= ts && tok <= p) {
+                    assert(!seen[static_cast<size_t>(tok)]);
+                    seen[static_cast<size_t>(tok)] = true;
+                }
+            }
+            // For every row, union-masked blocks + own tail must equal its expected token set.
+            std::vector<int> got;
+            for (const auto& [g, mask] : umap) {
+                if ((mask >> r) & 1u) for (int k = 0; k < kpool; ++k) got.push_back(g * kpool + k);
+            }
+            for (int key = 0; key < tail_span; ++key) {
+                const int tok = tail_min + key;
+                const int ts = ((p + 1) >> 2) << 2;
+                if (tok >= ts && tok <= p) got.push_back(tok);
+            }
+            std::sort(got.begin(), got.end());
+            auto want = row_tokens[static_cast<size_t>(r)];
+            std::sort(want.begin(), want.end());
+            assert(got == want);
+        }
+    }
+    std::printf("[PASS] QSA tile8 union builder contract: dense/sparse rows, masks, ascending blocks, tail coverage\n");
 }
 
 static void test_qwen4_qsa_score_chunk_select() {
@@ -5251,6 +5359,7 @@ int main() {
     test_qwen4_hc_chain_plan();
     test_qwen4_qsa_kpool_and_tail();
     test_qwen4_qsa_verify_boundary_cap();
+    test_qsa_tile8_union_semantics();
     test_qwen4_qsa_score_chunk_select();
     test_qsa_score_128_xmx_mask_and_index();
     test_qsa_score_128_decode_scalar_mask_m1_m5();
