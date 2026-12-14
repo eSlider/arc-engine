@@ -4161,7 +4161,9 @@ inline bool try_launch_esimd_xmx_hc_up_pre_mean(
 inline bool try_launch_esimd_xmx_hc_up_pre_mean_fwht(
     sycl::queue& q,
     uint32_t wtype, const uint8_t* W, const float* Xn,
-    float* CurOut, int E, int hc_lr, int M, int had_seed
+    float* CurOut, int E, int hc_lr, int M, int had_seed,
+    const float* Res = nullptr, const float* NormW = nullptr,
+    const float* Inv = nullptr, int InvStride = 0
 ) {
     if (wtype != GGML_Q8_0_P || !xebit4_hc_up_fwht_prefill_enabled() ||
         !xebit4_hc_up_fwht_prefill_shape_ok(E, hc_lr, M)) {
@@ -4174,7 +4176,8 @@ inline bool try_launch_esimd_xmx_hc_up_pre_mean_fwht(
     float* dSX = nullptr;
     xmx_scratch_pool().acquire(q, lo_plane, 0, dP_raw, dSX);
     return launch_xebit4_esimd_xmx_hc_up_pre_mean_fwht(
-        q, W, reinterpret_cast<const sycl::half*>(dP_raw), Xn, CurOut, E, hc_lr, M, had_seed);
+        q, W, reinterpret_cast<const sycl::half*>(dP_raw), Xn, CurOut, E, hc_lr, M, had_seed,
+        Res, NormW, Inv, InvStride);
 }
 
 // Fused Xe2 ESIMD XMX HC-Up (Lossless BF16, K=256) + Sigmoid + Xn*Gate + Mean/4 + optional 2-part BF16 CurP (grf_size<128>, 0 B spill!)

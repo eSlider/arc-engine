@@ -4122,7 +4122,7 @@ inline void launch_xebit4_hc_pre_gated_mean_fwht_f16(
 //      sign vector (2 GRFs) is loaded only after the loop, when g_acc is dead.
 // HC int8 XMX twin (HcUpI8XmxMixFwhtKernel) was tried 2026-12-14: memory-bound,
 // -0.75 ms/step @60K (-0.08 % wall), 0 spill; rejected without cutting bytes.
-template <int MT, int WG_N, int GRF = 128>
+template <int MT, int WG_N, int GRF = 128, int XN_MODE = 0>
 struct EsimdXmxHcUpPreMeanFwhtKernel {
     static_assert(GRF == 128 || GRF == 256, "EsimdXmxHcUpPreMeanFwhtKernel: GRF is 128 or 256");
     static_assert(WG_N * 16 == 128, "EsimdXmxHcUpPreMeanFwhtKernel: one WG must span exactly one 128-column FWHT block");
@@ -4131,7 +4131,11 @@ struct EsimdXmxHcUpPreMeanFwhtKernel {
     static constexpr uint32_t SLM_BYTES = 8u * 128u * sizeof(float); // 8 rows x 128 cols staging tile
     const uint8_t* W;          // Q8_0_P up: [4E, K] int8 qs + [4E, K/32] fp16 scales
     const sycl::half* P_lo;    // [M, K] FP16 SiLU(lo) left in the XMX scratch by hc_down_inject (emit_up_p1)
-    const float* Xn;           // [M, 4E]
+    const float* Xn;           // [M, 4E] FP32 (XN_MODE == 0)
+    const float* Res;          // [M, 4E] FP32 residual (XN_MODE == 1)
+    const float* NormW;        // [4, E] RMSNorm weight (XN_MODE == 1)
+    const float* Inv;          // [4, InvStride] rsqrt(mean-square+eps) (XN_MODE == 1)
+    int InvStride;
     const int8_t* signs;       // [E]
     float* CurOut;             // [M, E]
     sycl::half* CurRot;        // [Mpad, E]
@@ -4249,10 +4253,29 @@ struct EsimdXmxHcUpPreMeanFwhtKernel {
                 y.merge(0.0f, -x > 88.0f);
                 return y;
             };
+            es::simd<float, 16> wv = es::simd<float, 16>(0.0f);
+            if constexpr (XN_MODE == 1) {
+                wv = es::block_load<float, 16>(NormW + static_cast<size_t>(s) * static_cast<size_t>(E) + e0);
+            }
             #pragma unroll
             for (int mi = 0; mi < MT; ++mi) {
-                es::simd<float, 128> xnv = esx::lsc_load_2d<float, 16, 8, 1, false, false>(
-                    Xn, xn_surf_w, xn_surf_h, xn_surf_w, n0, m0 + mi * 8);
+                es::simd<float, 128> xnv;
+                if constexpr (XN_MODE == 1) {
+                    xnv = esx::lsc_load_2d<float, 16, 8, 1, false, false>(
+                        Res, xn_surf_w, xn_surf_h, xn_surf_w, n0, m0 + mi * 8);
+                    const es::simd<float, 8> iv = es::block_load<float, 8>(
+                        Inv + static_cast<size_t>(s) * static_cast<size_t>(InvStride) + m0 + mi * 8);
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        auto xr = xnv.template select<16, 1>(r * 16);
+                        xr *= iv[r];
+                        xr *= wv;
+                        xnv.template select<16, 1>(r * 16) = xr;
+                    }
+                } else {
+                    xnv = esx::lsc_load_2d<float, 16, 8, 1, false, false>(
+                        Xn, xn_surf_w, xn_surf_h, xn_surf_w, n0, m0 + mi * 8);
+                }
                 es::simd<float, 128> sig;
                 sig.template select<64, 1>(0)  = exact_sigmoid64(g_acc[mi].template select<64, 1>(0));
                 sig.template select<64, 1>(64) = exact_sigmoid64(g_acc[mi].template select<64, 1>(64));
@@ -4327,13 +4350,18 @@ inline bool xebit4_hc_up_fwht_prefill_shape_ok(int E, int hc_lr, int M) noexcept
 // Returns false (nothing launched) when the shape or a 64-byte alignment does not fit.
 inline bool launch_xebit4_esimd_xmx_hc_up_pre_mean_fwht(
     sycl::queue& q, const uint8_t* W, const sycl::half* P_lo, const float* Xn,
-    float* cur_f32, int E, int hc_lr, int M, int had_seed
+    float* cur_f32, int E, int hc_lr, int M, int had_seed,
+    const float* Res = nullptr, const float* NormW = nullptr,
+    const float* Inv = nullptr, int InvStride = 0
 ) {
     if (!xebit4_hc_up_fwht_prefill_shape_ok(E, hc_lr, M)) return false;
     auto aligned64 = [](const void* p) noexcept { return (reinterpret_cast<uintptr_t>(p) & 63u) == 0u; };
     const size_t N = static_cast<size_t>(4) * static_cast<size_t>(E);
+    const bool xn_res = Res != nullptr;
     if (!aligned64(W) || !aligned64(W + N * static_cast<size_t>(hc_lr)) || !aligned64(P_lo) ||
-        !aligned64(Xn) || !aligned64(cur_f32)) {
+        !aligned64(cur_f32) ||
+        (!xn_res && !aligned64(Xn)) ||
+        (xn_res && (!NormW || !Inv || !aligned64(Res) || !aligned64(NormW) || !aligned64(Inv)))) {
         return false;
     }
     const int mpad_xe = xebit4_xmx_mpad(M);
@@ -4343,19 +4371,24 @@ inline bool launch_xebit4_esimd_xmx_hc_up_pre_mean_fwht(
 
     constexpr int MT = 4;
     constexpr int WG_N = 8; // WG = 8 threads: under the TP>1 NEO IOH cliff (ESIMD WG <= 8)
-    using KernBase = EsimdXmxHcUpPreMeanFwhtKernel<MT, WG_N>;
-    const int gm = mpad_xe / KernBase::M_TILE;   // mpad_xe is a multiple of 32 = M_TILE
+    constexpr int M_TILE = MT * 8;
+    const int gm = mpad_xe / M_TILE;   // mpad_xe is a multiple of 32 = M_TILE
     const int gn = E / (WG_N * 16);
-    auto launch_one = [&](auto grf_tag) {
+    auto launch_one = [&](auto grf_tag, auto mode_tag) {
         constexpr int GRF_C = decltype(grf_tag)::value;
-        using Kern = EsimdXmxHcUpPreMeanFwhtKernel<MT, WG_N, GRF_C>;
+        constexpr int XN_MODE = decltype(mode_tag)::value;
+        using Kern = EsimdXmxHcUpPreMeanFwhtKernel<MT, WG_N, GRF_C, XN_MODE>;
         prof_emit(q.parallel_for(
             sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(gn) * WG_N, static_cast<size_t>(gm)),
                               sycl::range<2>(WG_N, 1u)),
-            Kern{W, P_lo, Xn, d_signs, cur_f32, P_rot, E, hc_lr, M, mpad_xe}));
+            Kern{W, P_lo, Xn, Res, NormW, Inv, InvStride, d_signs, cur_f32, P_rot, E, hc_lr, M, mpad_xe}));
     };
-    if (::b70::prefill_grf256_enabled()) launch_one(std::integral_constant<int, 256>{});
-    else                                 launch_one(std::integral_constant<int, 128>{});
+    auto launch_grf = [&](auto grf_tag) {
+        if (xn_res) launch_one(grf_tag, std::integral_constant<int, 1>{});
+        else        launch_one(grf_tag, std::integral_constant<int, 0>{});
+    };
+    if (::b70::prefill_grf256_enabled()) launch_grf(std::integral_constant<int, 256>{});
+    else                                 launch_grf(std::integral_constant<int, 128>{});
     return true;
 }
 

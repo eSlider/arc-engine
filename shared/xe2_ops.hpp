@@ -4399,6 +4399,9 @@ struct HcPostCombineAndNorm2048Kernel {
     sycl::half* next_xn_fp16;
     sycl::ext::oneapi::bfloat16* next_xn_bf16;
     size_t next_xn_bf16_plane;
+    bool skip_fp32_xn;       // B70_HC_TRAFFIC: hc_up recomputes Xn from res_hc
+    float* next_inv;         // [hc, next_inv_stride]: rsqrt(mean-square + eps) per (stream, row)
+    int next_inv_stride;
     int hc;
     float eps;
     const float* cvec_dir;   // [n_layers * 2048] unit directions, or null
@@ -4426,7 +4429,6 @@ struct HcPostCombineAndNorm2048Kernel {
         sycl::float4* r4       = reinterpret_cast<sycl::float4*>(res_hc      + static_cast<size_t>(ms) * 2048);
         const sycl::float4* b4 = reinterpret_cast<const sycl::float4*>(block_out   + static_cast<size_t>(m)  * 2048);
         const sycl::float4* w4 = reinterpret_cast<const sycl::float4*>(next_w_norm + static_cast<size_t>(s)  * 2048);
-        sycl::float4* o4       = reinterpret_cast<sycl::float4*>(next_xn     + static_cast<size_t>(ms) * 2048);
 
         const sycl::float4 rv0 = r4[tid];
         const sycl::float4 rv1 = r4[tid + 256];
@@ -4465,6 +4467,9 @@ struct HcPostCombineAndNorm2048Kernel {
         it.barrier(sycl::access::fence_space::local_space);
         const float tot = sycl::reduce_over_group(sg, ssum[lane], sycl::plus<float>());
         const float inv = sycl::rsqrt(tot * (1.0f / 2048.0f) + eps);
+        if (next_inv != nullptr) {
+            next_inv[static_cast<size_t>(s) * static_cast<size_t>(next_inv_stride) + static_cast<size_t>(m)] = inv;
+        }
 
         const sycl::float4 wv0 = w4[tid];
         const sycl::float4 wv1 = w4[tid + 256];
@@ -4472,8 +4477,11 @@ struct HcPostCombineAndNorm2048Kernel {
                               v0.z() * inv * wv0.z(), v0.w() * inv * wv0.w());
         const sycl::float4 y1(v1.x() * inv * wv1.x(), v1.y() * inv * wv1.y(),
                               v1.z() * inv * wv1.z(), v1.w() * inv * wv1.w());
-        o4[tid]       = y0;
-        o4[tid + 256] = y1;
+        if (!skip_fp32_xn) {
+            sycl::float4* o4 = reinterpret_cast<sycl::float4*>(next_xn + static_cast<size_t>(ms) * 2048);
+            o4[tid]       = y0;
+            o4[tid + 256] = y1;
+        }
         if (next_xn_fp16) {
             sycl::half4* h4 = reinterpret_cast<sycl::half4*>(next_xn_fp16 + static_cast<size_t>(ms) * 2048);
             h4[tid]       = sycl::half4(static_cast<sycl::half>(y0.x()), static_cast<sycl::half>(y0.y()),
@@ -4516,7 +4524,9 @@ inline void launch_hc_post_combine_and_norm(
     sycl::half* next_xn_fp16 = nullptr,
     sycl::ext::oneapi::bfloat16* next_xn_bf16 = nullptr,
     size_t next_xn_bf16_plane = 0,
-    const float* cvec_dir = nullptr, float cvec_scale = 0.0f, int cvec_layer = -1
+    const float* cvec_dir = nullptr, float cvec_scale = 0.0f, int cvec_layer = -1,
+    bool skip_fp32_xn = false,
+    float* next_inv = nullptr, int next_inv_stride = 0
 ) {
     const bool vec4_2048 = (E == 2048) &&
                            ((reinterpret_cast<uintptr_t>(res_hc) & 15u) == 0u) &&
@@ -4534,7 +4544,7 @@ inline void launch_hc_post_combine_and_norm(
             sycl::local_accessor<float, 1> ssum(NSG, h);
             h.parallel_for(
                 sycl::nd_range<1>(static_cast<size_t>(n_groups) * WG, WG),
-                HcPostCombineAndNorm2048Kernel{res_hc, block_out, inject, next_w_norm, next_xn, next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, hc, eps, cvec_dir, cvec_scale, cvec_layer, ssum}
+                HcPostCombineAndNorm2048Kernel{res_hc, block_out, inject, next_w_norm, next_xn, next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, skip_fp32_xn && next_xn_fp16 != nullptr, next_inv, next_inv_stride, hc, eps, cvec_dir, cvec_scale, cvec_layer, ssum}
             );
         }));
         return;
