@@ -6555,6 +6555,7 @@ struct QsaScore128XmxKernel {
     const sycl::half* k_pool;  // [rows, 128] F16, already offset by b_lo
     float* scores;             // [M, stride] FP32
     int M, pos0, kpool, n_top_pool, b_lo, scan_w, stride;
+    sycl::local_accessor<float, 1> st_slm; // [NSG][16][17] coalesced score store transpose
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -6673,25 +6674,43 @@ struct QsaScore128XmxKernel {
         auto add = [&](MatC& dst, MatC& src) {
             jm::joint_matrix_apply(sg, dst, src, [](float& x, float& y) { x += y; });
         };
-        auto store_tile = [&](MatC& mat, int tile_base) {
+        float* st_sg = &st_slm[0] + static_cast<size_t>(sg_id) * (16 * 17);
+        auto store_tile_slm = [&](MatC& mat, int r_off) {
             int r = 0;
             jm::joint_matrix_apply(sg, mat, [&](float& x) {
-                const int g = tile_base + r;
-                if (m < M && g >= 0 && g < comp_rel && g < scan_w && g < stride) {
-                    scores[static_cast<size_t>(m) * stride + g] = x * inv_s;
-                }
+                st_sg[lane * 17 + r_off + r] = x * inv_s;
                 ++r;
             });
         };
-        auto finish_tile = [&](MatC& h0, MatC& h1, MatC& h2, MatC& h3, int tile_base) {
+        auto finish_tile_slm = [&](MatC& h0, MatC& h1, MatC& h2, MatC& h3, int r_off) {
             relu(h0); relu(h1); relu(h2); relu(h3);
             add(h0, h1); add(h0, h2); add(h0, h3);
-            store_tile(h0, tile_base);
+            store_tile_slm(h0, r_off);
         };
-        finish_tile(a00, a01, a02, a03, g0 + 0 * 8);
-        finish_tile(a10, a11, a12, a13, g0 + 1 * 8);
-        finish_tile(a20, a21, a22, a23, g0 + 2 * 8);
-        finish_tile(a30, a31, a32, a33, g0 + 3 * 8);
+        const int r_lim = sycl::min(16, M - m_wg);
+        auto write_half = [&](int g_base) {
+            const int g_col = g_base + lane;
+            const bool g_ok = (g_col < scan_w && g_col < stride);
+            for (int rr = 0; rr < r_lim; ++rr) {
+                const int mrow = m_wg + rr;
+                const int ca = (pos0 + mrow + 1) / kpool;
+                const int cr = (ca > n_top_pool) ? (ca - b_lo) : 0;
+                if (g_ok && g_col < cr) {
+                    scores[static_cast<size_t>(mrow) * stride + g_col] = st_sg[rr * 17 + lane];
+                }
+            }
+        };
+        // Intra-SG SLM transpose: 16 scattered 4B stores -> coalesced 64B bursts along stride,
+        // bit-identical values; 8.5 KiB total, no WG barriers.
+        finish_tile_slm(a00, a01, a02, a03, 0);
+        finish_tile_slm(a10, a11, a12, a13, 8);
+        sycl::group_barrier(sg);
+        write_half(g0);
+        sycl::group_barrier(sg);
+        finish_tile_slm(a20, a21, a22, a23, 0);
+        finish_tile_slm(a30, a31, a32, a33, 8);
+        sycl::group_barrier(sg);
+        write_half(g0 + 16);
     }
 };
 
@@ -6756,12 +6775,14 @@ inline void launch_qsa_score_128_xmx(
                      QsaScore128XmxKernel::BLOCKS_PER_WG;
     const int n_qb = (M + 15) / 16;
     prof_emit(q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> st_slm(
+            QsaScore128XmxKernel::NSG * 16 * 17, h);
         const sycl::nd_range<2> nr(
             sycl::range<2>(static_cast<size_t>(n_gx),
                            static_cast<size_t>(n_qb) * QsaScore128XmxKernel::NSG * QsaScore128XmxKernel::SG),
             sycl::range<2>(1, QsaScore128XmxKernel::NSG * QsaScore128XmxKernel::SG));
         h.parallel_for(nr, QsaScore128XmxKernel{q_f16, k_pooled, scores, M, pos0, kpool, n_top_pool,
-                                                b_lo, scan_w, stride});
+                                                b_lo, scan_w, stride, st_slm});
     }));
 }
 
