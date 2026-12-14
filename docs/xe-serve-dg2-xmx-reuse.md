@@ -23,7 +23,7 @@ DG2, and DG2 has no 2D block I/O.
 
 | Rank | Repo | License | Stack | Reusable code | Measured evidence | Reuse |
 |---:|---|---|---|---|---|---|
-| 1 | [`marfrit/arcint`](https://github.com/marfrit/arcint) | Apache-2.0 (llama.cpp patches also MIT) | C++ / llama.cpp `ggml-opencl`, OpenCL C | SG8 int8 DPAS GEMM `mul_mm_q40_i8_sg8.cl`, Q4_K int8 DPAS, MoE row-sets `mul_mm_id_i8_sg8.cl`; `gated_delta_net_intel.cl`; SG8 flash-attn; `docs/a770-reference.md` | A770: Llama2-7B Q4_0 pp512 2,813 t/s; Qwen3.6-35B-A3B prefill 1,344 t/s @4K, decode 76.4 t/s served | Port kernels; A770 paths untested after 1.7.0 |
+| 1 | [`marfrit/arcint`](https://github.com/marfrit/arcint) | Apache-2.0 (llama.cpp patches also MIT) | C++ / llama.cpp `ggml-opencl`, OpenCL C | SG8 int8 DPAS GEMM `mul_mm_q40_i8_sg8.cl`, Q4_K int8 DPAS, MoE row-sets `mul_mm_id_i8_sg8.cl`; `gated_delta_net_intel.cl`; SG8 flash-attn; `docs/a770-reference.md` | A770: Llama2-7B Q4_0 pp512 2,813 t/s; Qwen3.6-27B-A3B-Coder prefill 1,344.4 t/s @4K (ub512, mixed quant, q8_0:q4_0 KV, MTP4), decode 76.4 t/s served | Port kernels; A770 paths untested after 1.7.0 |
 | 2 | [`rizagp/inferzero`](https://github.com/rizagp/inferzero) | Apache-2.0 | C++20 **Level Zero** + OpenCL C AOT/cache | `zero/kernels/gemm_xw8.cl` (SG8 int8 wide-tile prompt GEMM, `dpasw`, `XW_PACKA/PACKW`, fused gate+up), `gemm_x8.cl` (`-DMOE_TILES`), `moe_xw8.cl`, `h8.cl`, `gdn_x.cl` (`-DGDN_XMX8`); host `zero/clrt.h`, `zero/xe2/engine_xw.h`, `zero/gemm/kind_defaults.h` | A770: Qwen4-35B-A3B pp4096 ~810 -> ~912 t/s (`ARC_MOE_Q2_GEMM`), ~960 t/s with `ARC_HC_W8`; 27B 4K prompt 1,774 t/s with `ARC_GEMM_XW_DPASW` | Best host/Level Zero fit; A770 attention is DP4a (XMX attention removed as slower) |
 | 3 | [`Damix48/e2.c`](https://github.com/Damix48/e2.c) | MIT | C + OpenCL C + Level Zero | `src/gpu/kernels/e2.cl`: SG8 int8/f16 DPAS GEMM `k_gemm_dpas*`, f16 attention; `src/gpu/l0.c` ocloc SPIR-V + Level Zero loader/replay | Arc 140T (same SG8 Xe-HPG class): 196-token doc 12.4 ms; no A770 result | Clean minimal reference; validate on A770 |
 | 4 | [`openvinotoolkit/openvino`](https://github.com/openvinotoolkit/openvino) | Apache-2.0 | C++ intel_gpu JIT + OpenCL C | `ocl_v2/sdpa_ocl_hpg_pa_prefill.cl` (DG2/ARL-H SG8 attention prefill), `gather_matmul*.cl` / `expert_gemm_compute.cl` (SG8 + split DPAS); PR #40967 `ocl_perf_guide` | DG2 SG8 f16/bf16 M=1/2/4/8 validated; SG16 `short8` silently emits 0 DPAS; 16x16 tile / 4x2 subgroups / 256 GRF microbenchmark | Attention/prefill reference; kernels are coupled to OpenVINO JIT macros; PR #40967 is open/unmerged |
@@ -139,6 +139,29 @@ Per-slot/small tiles are needed for M=29; prompt-tile GEMMs win for M>=512.
 - W8 fallback/reference: inferzero `gemm_x8 -DMOE_TILES` DPASW / `moe_xw8`.
 - Dense XeBit3 candidates are faster than T1 `m32_sk4` but dense XeBit3 is 0%
   of this checkpoint (only routed experts are XeBit3); keep for other tiers.
+
+## T2c static adaptation of arcint prefill patches
+
+Extracted prefill workflow from arcint (`PREFILL-ANALYSIS.md` in scratch):
+activations are int8 per-256 blocks packed as `xq[k/32][tp][32B]` + `xd[k/256][tp]`
+(8 tokens x 32 B = one `block_read8`). Dense SG8 GEMM uses WG=8/TMM=32,
+K%256==0, ncols>=16. MoE row-sets sort route pairs `p=token*topk+slot` by
+expert into 32-pair tiles `int4(e, first, count, 0)`; a subgroup owns `NR`
+sets of 8 weight rows and reuses one A load. `ID_NOAF` drove +12.2% on A770
+coder @4K (1,915 -> 2,150 t/s). Correction: the 1,344.4 t/s @4K number is
+Qwen3.6-27B-A3B-Coder (not 35B): ub512, mixed quant, q8_0:q4_0 KV, MTP4.
+
+Adapted in `/tmp/opencode/t2c-arcint/adapted/`: XeBit3 3b/4b group-16 SG8
+decoder, MoE row-sets `mul_mm_id_xebit3_i8_sg8.cl`, dense/quant template
+`mul_mm_xebit3_i8_sg8.cl`, route tiles. CPU ocloc for `dg2-g10-a0`: all
+NR1-4/TMM8-64/3b/4b configs 0 spill, grf=256, SIMD8 (MoE 3b NR2 TMM32:
+8 static dpas; dense 32 dpas). Without 256-GRF flag spill 1376 B; full
+subblock unroll spill 3584 B. GDN `gated_delta_net_intel.cl` A770 form:
+0 spill, 256 GRF, 49,408 B SLM, 0 dpas (head dim 128). Flash-attn:
+`flash_attn_port.cl`/`flash_attn_dec27.cl` are Xe2 SG16 + 2D block IO (0 dpas
+on DG2); DG2 SG8 prompt attention is `flash_attn_dpas.cl`; at `5648aab` it
+needs `const int bkv0 = 0;` at line 683 to compile SG8 (then 0 spill,
+96/48 dpas, SLM 46,080/25,600 B). No GPU timings in the static phase.
 
 ## Remaining open questions
 
