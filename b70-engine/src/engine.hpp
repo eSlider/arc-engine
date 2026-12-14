@@ -10,6 +10,7 @@
 #include "../../shared/safetensors.hpp"
 #include "models/dense_graph.hpp"
 #include "models/gemma4_graph.hpp"
+#include "models/prefill_backend.hpp"
 #include "models/qwen35_graph.hpp"
 #include "models/qwen4_graph.hpp"
 #include "json_engine.hpp"
@@ -43,6 +44,7 @@ public:
     int prefill_total_hint = -1;   // #582: absolute prompt end of the current F sequence (-1 = cur_pos + size)
 
     std::unique_ptr<ModelGraph> graph;
+    std::unique_ptr<PrefillBackend> prefill_backend;
 
     // dflash_dir (Wave-8B): native Qwen4 DFlash-2 drafter directory; spec_k = max drafts 1..7 (-1 -> 7).
     // Only qwen4exp supports it; any other architecture throws.
@@ -58,6 +60,7 @@ public:
         : cards(card_list.empty() ? std::vector<int>{0} : card_list),
           wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))),
           q8_kv(use_q8_kv) {
+        prefill_backend = make_prefill_backend_from_env();
         auto t0 = std::chrono::steady_clock::now();
         const int df2_spec = dflash_dir.empty() ? -1 : spec_k;
         auto reject_dflash = [&](const std::string& arch) {
@@ -272,21 +275,16 @@ public:
     bool copy_last_logits(std::vector<float>& out) { return graph->copy_last_logits(out); }
 
     int32_t prefill(const std::vector<int32_t>& toks) {
-        if (toks.empty()) return -1;
-        if (graph) graph->notify_prefill_total(prefill_total_hint > 0
-                                                   ? prefill_total_hint
-                                                   : cur_pos + static_cast<int>(toks.size()));
-        const int g_max = graph ? graph->max_prefill_chunk() : MAX_PREFILL_CHUNK;
-        const int max_chunk = std::max(1, std::min(g_max, env_int("B70_PREFILL_CHUNK", g_max)));
-        size_t off = 0;
-        int32_t next_tok = -1;
-        while (off < toks.size()) {
-            int chunk = static_cast<int>(std::min<size_t>(static_cast<size_t>(max_chunk), toks.size() - off));
-            bool is_last = (off + chunk == toks.size());
-            next_tok = forward_chunk(toks.data() + off, chunk, is_last);
-            off += chunk;
-        }
-        return next_tok;
+        PrefillContext ctx;
+        ctx.graph = graph.get();
+        ctx.cur_pos = cur_pos;
+        ctx.prefill_total_hint = prefill_total_hint;
+        ctx.max_prefill_chunk_fallback = MAX_PREFILL_CHUNK;
+        ctx.self = this;
+        ctx.forward_chunk = [](void* self, const int32_t* tokens, int M, bool compute_logits) -> int32_t {
+            return static_cast<UniversalEngine*>(self)->forward_chunk(tokens, M, compute_logits);
+        };
+        return prefill_backend->run(toks, ctx);
     }
 
     int32_t decode_step(int32_t tok) {
