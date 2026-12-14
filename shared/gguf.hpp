@@ -342,6 +342,54 @@ inline float ue4m3_to_f32(uint8_t x) {
     return raw * 0.5f;
 }
 
+// Signed E4M3 (e4m3fn: S1E4M3, bias 7, max 448, 0x7F/0xFF are NaN) for the QSA indexer pool (E28 step 3).
+// Symmetric values with 3 mantissa bits: |rel err| <= 2^-4 of the value, or <= 2^-4 of the row scale for
+// subnormals. Decode is exact for every code the encoder emits.
+inline float e4m3_to_f32(uint8_t b) {
+    const int e = (b >> 3) & 0xF, m = b & 0x7;
+    if (e == 0xF && m == 0x7) return 0.0f;   // 0x7F/0xFF are NaN; e4m3_encode never emits them
+    float raw;
+#ifndef B70_SHARED_HOST_ONLY
+    raw = (e == 0) ? sycl::ldexp(static_cast<float>(m), -9)
+                   : sycl::ldexp(1.0f + static_cast<float>(m) / 8.0f, e - 7);
+    return (b & 0x80u) ? -raw : raw;
+#else
+    raw = (e == 0) ? std::ldexp(static_cast<float>(m), -9)
+                   : std::ldexp(1.0f + static_cast<float>(m) / 8.0f, e - 7);
+    return (b & 0x80u) ? -raw : raw;
+#endif
+}
+
+// Round-to-nearest, saturating encode of a value already scaled into the e4m3 range (|v| <= 448).
+inline uint8_t e4m3_encode(float v) {
+#ifndef B70_SHARED_HOST_ONLY
+    const bool neg = v < 0.0f;
+    float a = sycl::fabs(v);
+#else
+    const bool neg = v < 0.0f;
+    float a = std::fabs(v);
+#endif
+    const uint8_t sign = neg ? 0x80u : 0u;
+    if (!(a > 0.0f)) return 0;                       // zero and NaN collapse to +0
+    if (a > 448.0f) a = 448.0f;                      // e4m3fn saturates instead of going to inf
+    if (a < 0.015625f) {                             // subnormal grid, step 2^-9
+        const int m = static_cast<int>(a * 512.0f + 0.5f);
+        return m < 8 ? static_cast<uint8_t>(sign | m) : static_cast<uint8_t>(sign | 8u);
+    }
+    int e = 0;
+#ifndef B70_SHARED_HOST_ONLY
+    float mant = sycl::frexp(a, &e) * 2.0f;   // a = mant * 2^e, mant in [1, 2)
+#else
+    float mant = std::frexp(a, &e) * 2.0f;
+#endif
+    --e;                                             // e in [-6, 8]
+    int m = static_cast<int>((mant - 1.0f) * 8.0f + 0.5f);
+    if (m >= 8) { m = 0; ++e; }
+    int ef = e + 7;
+    if (ef > 15) { ef = 15; m = 6; }                 // 448 = 1.75 * 2^8
+    return static_cast<uint8_t>(sign | (static_cast<unsigned>(ef) << 3) | static_cast<unsigned>(m));
+}
+
 // Exact IEEE-754 negation by sign-bit flip. Unary minus on an IEEE-754 value is
 // defined as "flip bit 31": magnitude, exponent, the NaN payload and ±0 all
 // survive untouched, so this is bit-identical to -v for every 32-bit pattern
