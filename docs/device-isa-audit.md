@@ -8,7 +8,9 @@ busy); every number below is static metadata or instruction counts, and the
 (`b70-engine/src/models/qwen4_graph.hpp:5002-5161`) and `docs/moe-prefetch.md`.
 
 Reproduce with `tools/zebin-extract` + `ocloc disasm -device bmg-g21`; the
-exact commands are in the tool's package comment.
+exact commands are in the tool's package comment. The CPU-only spill audit is
+`cd tools && go run ./spill-gate [-only-spills] [-fail-on-spill] build/b70_engine`
+and runs automatically after every AOT link (`B70_SPILL_GATE=report|fail|off`).
 
 ## Why this exists
 

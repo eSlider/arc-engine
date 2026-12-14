@@ -30,7 +30,8 @@ Usage: scripts/build.sh [options]
   --no-inkling      omit the Inkling-2 backend (default when ../inkling2 is absent)
   -h, --help        this help
 
-Environment: B70_SYCL_TARGETS, B70_LINK_JOBS, B70_NO_INKLING, B70_MIN_FREE_GIB.
+Environment: B70_SYCL_TARGETS, B70_LINK_JOBS, B70_NO_INKLING, B70_MIN_FREE_GIB,
+B70_SPILL_GATE=report|fail|off (AOT .ze_info spill audit, default report).
 EOF
 }
 
