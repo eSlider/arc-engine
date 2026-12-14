@@ -151,6 +151,13 @@ and ~2x slower on decode on this card, and the 16 GiB VRAM limit forces expert
 streaming. The fork stays as a research artifact with a working correctness
 workaround and DPAS/SG8 findings. The serving stack remains llama.cpp.
 
+## Reusable DG2 XMX references
+
+Permissively licensed DG2 SG8 OpenCL C kernels exist for prompt GEMM, MoE,
+attention and GDN; none is a drop-in for XeBit3. The ranked shortlist,
+licences, measured numbers and task mapping are in
+`docs/xe-serve-dg2-xmx-reuse.md` (Gitea epic #63).
+
 ## Reproduce
 
 ```bash
