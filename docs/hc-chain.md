@@ -40,6 +40,29 @@ the launch-gap budget itself is no longer 11 % of a token.
 | env | default | meaning |
 |---|---|---|
 | `B70_HC_CHAIN_M8` | `1` | `0` — send the widest decode fold (M = 8) back to the three-kernel XMX family (pre-#617 gate) |
+| `B70_HC_TRAFFIC` | `0` | `1` — prefill-only: skip the FP32 `next_xn` write and recompute Xn in `hc_up` from `res_hc` (Q8_0_P XeBit4 shape M>=33) |
+
+## Traffic reduction (`B70_HC_TRAFFIC`)
+
+The prefill HC path already writes both the FP32 normalized Xn (`d_hc_xn`) and the FP16
+P-plane consumed by `hc_down_inject` (Q8_0_P XMX with `reuse_xn_p`). With
+`B70_HC_TRAFFIC=1` the combine kernel suppresses the FP32 `next_xn` store and records the
+per-stream `rsqrt(mean-square + eps)` in `d_hc_inv` `[hc, stride]`. `res_hc` is untouched
+between combine and `hc_up`, so the XeBit4 `EsimdXmxHcUpPreMeanFwhtKernel` recomputes
+`Xn = (res_hc * inv) * norm_w` in-kernel (`XN_MODE=1` template instantiation) instead of
+reading a separate FP32 Xn plane. This removes the 16.8 MB FP32 write per 512-token mix
+(the scalar residual and norm weight loads are tiny). Arithmetic is the same multiply
+order as combine (within ~2 ULP); the FP16 P-plane for the down GEMM is unchanged.
+Decode (`M <= 8`) and non-Q8_0_P shapes are untouched.
+
+A first variant that also read the FP16 P-plane as Xn in `hc_up` (removing both the FP32
+write and half of the FP32 read, ~25 MB/mix) was faster (+6 % prefill) but failed quality:
+PPL stayed equal while greedy agreement fell to 3 % and needle-60K dropped to 0/3. FP16
+rounding in the residual-branch `hc_up` multiply is not acceptable; recomputing FP32 Xn
+from `res_hc` keeps PPL/greedy/short/verify/needle md5 bit-identical (~+3 % prefill).
+
+Tests: `b70-engine/tests/hc_traffic_fwht_gpu_test.cpp` checks `XN_MODE=1` matches
+`XN_MODE=0` within 2 ULP and the host FWHT reference on ragged M=35 and M=64 shapes.
 
 The fold is on by default since #626: the Q8_0_P 8-row block runs the same ESIMD
 family as 1..4 rows and is per-row identical to M = 1, so `--mode lossless` stays
