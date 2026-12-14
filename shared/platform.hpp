@@ -49,6 +49,13 @@ inline bool env_flag(const char* name, bool default_val = false) {
     return std::atoi(v) != 0;
 }
 
+// A/B switch for the 256-GRF prefill instances of the XeBit4 MoE/GEMM and ESIMD XMX
+// kernels. Decode M=1 never reaches these kernels and keeps its 128-GRF instances.
+inline bool prefill_grf256_enabled() {
+    static const bool on = env_flag("B70_PREFILL_GRF256", false);
+    return on;
+}
+
 // 4096-byte page-aligned ordinary pageable RAM (ZERO mlock / ZERO USM-host).
 constexpr size_t PAGE_ALIGN_BYTES = 4096u;
 
