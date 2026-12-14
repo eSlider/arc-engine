@@ -417,6 +417,40 @@ inline bool vmm_supported(const sycl::queue& q) noexcept {
         return false;
     }
 }
+#else
+// Non-Level-Zero builds compile the same API as a fail-closed shell so call
+// sites need no #if and an accidental call throws instead of failing to build.
+class VmmKvPool {
+    [[noreturn]] static void unavailable() {
+        throw std::runtime_error("VMM paged KV requires Level Zero headers (level_zero/ze_api.h)");
+    }
+
+public:
+    VmmKvPool(sycl::queue&, int, size_t, size_t, size_t = 512ULL << 20) { unavailable(); }
+    VmmKvPool(const VmmKvPool&) = delete;
+    VmmKvPool& operator=(const VmmKvPool&) = delete;
+    VmmKvPool(VmmKvPool&&) noexcept = default;
+    VmmKvPool& operator=(VmmKvPool&&) noexcept = default;
+    ~VmmKvPool() = default;
+
+    void close() { unavailable(); }
+    static bool retry_pending_closes() noexcept { return true; }
+    size_t page_size() const { unavailable(); }
+    size_t queried_page_size() const { unavailable(); }
+    size_t slot_va_size() const { unavailable(); }
+    size_t committed_bytes(int) const { unavailable(); }
+    size_t total_physical_allocated_bytes() const { unavailable(); }
+    size_t free_pool_bytes() const { unavailable(); }
+    size_t total_committed_bytes() const { unavailable(); }
+    size_t physical_create_count() const { unavailable(); }
+    void* slot_ptr(int) const { unavailable(); }
+    size_t ensure_committed(int, size_t, bool = true) { unavailable(); }
+    size_t release_slot(int, size_t = 0) { unavailable(); }
+    void release_all_slots() { unavailable(); }
+    size_t shrink_free_pool(size_t = 0) { unavailable(); }
+};
+inline bool vmm_supported(const sycl::queue&) noexcept { return false; }
+#endif
 
 // Host<->VMM transfers cannot use q.memcpy (the reservation is not USM): bounce
 // through a regular device buffer with a copy kernel (same shape as upstream's
@@ -471,15 +505,4 @@ inline void vmm_copy_host_dev(sycl::queue& q, bool to_dev, void* vmm_ptr, void* 
         }
     }
 }
-#else
-// Non-Level-Zero builds compile the empty shell so call sites need no #if.
-class VmmKvPool {
-public:
-    template <class... A>
-    explicit VmmKvPool(A&&...) {
-        throw std::runtime_error("VMM KV unavailable on this platform");
-    }
-};
-inline bool vmm_supported(const sycl::queue&) noexcept { return false; }
-#endif
 } // namespace b70
