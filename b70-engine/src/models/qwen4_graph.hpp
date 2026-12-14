@@ -5216,16 +5216,25 @@ private:
                 launch_gdn_beta_alpha_xmx(q, lw.w_ba.type, lw.w_ba.ptr, rk.d_cur, lw.ssm_dt_bias, lw.ssm_a,
                                           beta_buf, g_buf, hv_local, cfg.n_embd, M, /*reuse_p=*/false);
             } else {
-                {
-                    ScopedProfSink _(pr, "gdn_beta_alpha", static_cast<double>(lw.w_ba.nbytes));
-                    if (!(!wide && Md >= 33 && lw.w_ba.type == GGML_Q8_0_P &&
-                          try_launch_gdn_beta_alpha_xmx_esimd(q, lw.w_ba.type, lw.w_ba.ptr, rk.d_cur, rk.d_ba_raw, 2 * hv_local, cfg.n_embd, M))) {
-                        launch_gemm(q, lw.w_ba.type, lw.w_ba.ptr, rk.d_cur, rk.d_ba_raw, 2 * hv_local, cfg.n_embd, M);
-                    }
+                bool fused_ba_done = false;
+                if (!wide && Md >= 33 && lw.w_ba.type == GGML_Q8_0_P && env_flag("B70_GDN_FUSION", false)) {
+                    ScopedProfSink _(pr, "gdn_beta_alpha", static_cast<double>(lw.w_ba.nbytes) + static_cast<double>(M) * hv_local * 16.0);
+                    fused_ba_done = try_launch_gdn_beta_alpha_fused_prefill(
+                        q, lw.w_ba.type, lw.w_ba.ptr, rk.d_cur, lw.ssm_dt_bias, lw.ssm_a,
+                        beta_buf, g_buf, hv_local, cfg.n_embd, M);
                 }
-                {
-                    ScopedProfSink _(pr, "gdn_beta_alpha", static_cast<double>(M) * hv_local * 16.0);
-                    launch_gdn_beta_g_merged(q, rk.d_ba_raw, lw.ssm_dt_bias, lw.ssm_a, beta_buf, g_buf, M, hv_local);
+                if (!fused_ba_done) {
+                    {
+                        ScopedProfSink _(pr, "gdn_beta_alpha", static_cast<double>(lw.w_ba.nbytes));
+                        if (!(!wide && Md >= 33 && lw.w_ba.type == GGML_Q8_0_P &&
+                              try_launch_gdn_beta_alpha_xmx_esimd(q, lw.w_ba.type, lw.w_ba.ptr, rk.d_cur, rk.d_ba_raw, 2 * hv_local, cfg.n_embd, M))) {
+                            launch_gemm(q, lw.w_ba.type, lw.w_ba.ptr, rk.d_cur, rk.d_ba_raw, 2 * hv_local, cfg.n_embd, M);
+                        }
+                    }
+                    {
+                        ScopedProfSink _(pr, "gdn_beta_alpha", static_cast<double>(M) * hv_local * 16.0);
+                        launch_gdn_beta_g_merged(q, rk.d_ba_raw, lw.ssm_dt_bias, lw.ssm_a, beta_buf, g_buf, M, hv_local);
+                    }
                 }
             }
         } else {
