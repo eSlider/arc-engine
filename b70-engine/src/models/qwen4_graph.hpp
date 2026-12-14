@@ -218,6 +218,7 @@ public:
         int32_t* d_tokens = nullptr;
         int32_t* d_slots = nullptr;          // [MAX_WIDE_SLOTS]
         int32_t* d_pos = nullptr;            // [MAX_WIDE_SLOTS]
+        uint32_t* d_json_mask = nullptr;     // [json_mask_words(cfg.vocab_size)] E32 allowed-token bitset
         uint32_t* d_argmax_buf = nullptr;    // contiguous [ids[logit_batch_cap], vals[logit_batch_cap]] for 1-memcpy D2H
         int32_t* d_argmax_ids = nullptr;     // alias into d_argmax_buf[0..logit_batch_cap-1]
         float*   d_argmax_vals = nullptr;    // alias into d_argmax_buf[logit_batch_cap..2*logit_batch_cap-1]
@@ -540,6 +541,7 @@ public:
     bool has_ple = false;
     bool has_mtp = false;
     int mtp_draft = 0;
+    std::vector<uint32_t> json_step_mask_;   // E32: host copy of the current allowed-token row for rank uploads
     AdaptiveMtpConfig mtp_adaptive{};
     int mtp_min_nd = 1;
     int mtp_drop_tail_min_d = 1;
@@ -3527,6 +3529,8 @@ private:
             rk.d_tokens          = devs[r].alloc_dev<int32_t>(prefill_chunk_cap);
             rk.d_slots           = devs[r].alloc_dev<int32_t>(MAX_WIDE_SLOTS);
             rk.d_pos             = devs[r].alloc_dev<int32_t>(MAX_WIDE_SLOTS);
+            rk.d_json_mask       = devs[r].alloc_dev<uint32_t>(
+                json_mask_word_count(static_cast<uint32_t>(std::max(cfg.vocab_size, 1))));
             // [ids[cap], vals[cap], draft_vals[MV_MAX]]: the draft logits ride the argmax D2H (Wave-8E speed mode).
             rk.d_argmax_buf      = devs[r].alloc_dev<uint32_t>(2 * logit_batch_cap + MV_MAX);
             rk.d_argmax_ids      = reinterpret_cast<int32_t*>(rk.d_argmax_buf);
@@ -3873,6 +3877,7 @@ public:
 
     // DFlash-2 drives the same speculative decode entry point (decode_step_mtp dispatches to decode_step_dflash).
     bool supports_mtp() const override { return mtp_draft > 0 || spec_max > 0; }
+    bool supports_json_schema() const override { return true; }
     int mtp_draft_count() const override { return (spec_max > 0) ? spec_max : mtp_draft; }
     void set_spec_stats(bool on) override { df2_stats = df2_stats || on; }
 
@@ -5813,6 +5818,16 @@ private:
                 launch_gemm(q, lm_w.type, lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, B_out);
             }
         }
+        const bool json_apply = json_active() && !use_mtp_res && !wide && B_out == 1 && draft_toks == nullptr;
+        if (json_apply) {
+            const uint32_t words = json_mask_words();
+            if (json_step_mask_.size() != words || id_map != nullptr)
+                throw std::logic_error("Qwen4 JSON mask row mismatch");
+            q.memcpy(rk.d_json_mask, json_step_mask_.data(),
+                     json_step_mask_.size() * sizeof(uint32_t));
+            launch_apply_allowed_mask(q, rk.d_logits, B_out, v_cnt, v_off, rk.d_json_mask,
+                                      json_mask_bits(), words);
+        }
         {
             ScopedProfSink _(pr, l_arg, static_cast<double>(B_out) * v_cnt * 4.0);
             launch_argmax_val_batched(q, rk.d_logits, B_out, v_cnt, v_off,
@@ -5866,6 +5881,7 @@ private:
             }
         }
 
+        float json_best_v = -std::numeric_limits<float>::infinity();
         for (int b = 0; b < B_out; ++b) {
             float best_v = -1e38f;
             int32_t best_i = 0;
@@ -5882,6 +5898,11 @@ private:
             }
             out_ids[b] = best_i;
             if (out_best_vals) out_best_vals[b] = best_v;
+            if (b == 0) json_best_v = best_v;
+        }
+        if (json_apply) {
+            if (!(json_best_v > -std::numeric_limits<float>::infinity()) || best_id_dead(out_ids[0]))
+                throw JsonDeadEnd();
         }
         if (out_draft_vals) {
             for (int j = 0; j < n_draft; ++j) {
@@ -5898,6 +5919,8 @@ private:
             }
         }
     }
+
+    static bool best_id_dead(int32_t id) noexcept { return id < 0 || id == 0x7FFFFFFF; }
 
     void run_lm_head_argmax_rank(int r, bool use_mtp_res, int row_offset, int B_out, int32_t* out_ids, bool wide = false,
                                  const int32_t* draft_toks = nullptr, int n_draft = 0,
@@ -7276,6 +7299,15 @@ public:
             return last;
         }
 
+        if (compute_logits && json_active()) {
+            if (json_stopped()) throw JsonDeadEnd();
+            const auto& mask = json_allowed_mask();
+            const uint32_t words = json_mask_words();
+            if (json_mask_bits() != static_cast<uint32_t>(cfg.vocab_size) || mask.size() != words)
+                throw std::logic_error("Qwen4 JSON mask vocabulary width mismatch");
+            json_step_mask_.assign(mask.begin(), mask.end());
+        }
+
         const int pos0 = cur_pos;
         const bool defer_ple_to_l0 = has_ple && (n_trunk > 0) && !ranks[0].layers[0].is_ple;
         const bool use_uring_l0 = has_ple && defer_ple_to_l0 && (tp == 1) && ple_uring.enabled && (M <= 8);
@@ -7412,6 +7444,7 @@ public:
     void forward_wide_batch(
         const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int B, int32_t* out_next_tokens
     ) override {
+        if (json_active()) throw std::invalid_argument("Qwen4 JSON output requires a single sequence");
         if (B <= 0 || B > wide_slots || B > MAX_WIDE_SLOTS) {
             throw std::runtime_error("Invalid Qwen4 wide batch size " + std::to_string(B) +
                                      " (wide_slots=" + std::to_string(wide_slots) + ")");
@@ -7512,6 +7545,15 @@ public:
             if (out_drafted) *out_drafted = 0;
             if (out_accepted) *out_accepted = 0;
             out_tokens.clear();
+            return;
+        }
+        if (json_active()) {
+            // First increment: no speculative decode under a JSON mask; target
+            // greedy decode uses the masked argmax path in forward_chunk.
+            if (json_stopped()) throw JsonDeadEnd();
+            if (out_drafted) *out_drafted = 0;
+            if (out_accepted) *out_accepted = 0;
+            out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
             return;
         }
         validate_token_ids(&cur_tok, 1, cfg.vocab_size);

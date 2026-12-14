@@ -77,13 +77,14 @@ static std::vector<int> parse_csv_cards(const std::string& s) {
 }
 
 static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* tok) {
+    b70::EngineJson json(*eng.graph, eng.cfg, tok);
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
-    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s ckpt=%d %s%s\n",
+    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s json_schema=%d ckpt=%d %s%s\n",
                 eng.cfg.arch.c_str(), eng.max_ctx, eng.kv_name(),
                 eng.cfg.vocab_size, eng.cfg.eos_id, eng.cards.size(), eng.wide_slots,
                 eng.mtp_draft_count(), eng.mtp_is_adaptive() ? 1 : 0, tok ? 1 : 0, eng.spec_kind(),
-                eng.checkpoint_slots(),
+                json.supported() ? 1 : 0, eng.checkpoint_slots(),
                 eng.quality_desc(" ").c_str(), eng.wire_desc(" ").c_str());
     std::fflush(stdout);
 
@@ -148,8 +149,31 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                 std::printf("@@ERR bad_option\n");
             }
             std::fflush(stdout);
+        } else if (cmd == "J") {
+            std::vector<std::string> token_store;
+            std::string token;
+            while (iss >> token) token_store.push_back(token);
+            std::vector<std::string_view> fields;
+            fields.push_back("J");
+            for (const auto& s : token_store) fields.push_back(s);
+            const bool is_reset = fields.size() == 2 && fields[1] == "reset";
+            if (eng.cur_pos > 0 || pending_tok >= 0) {
+                std::printf("@@ERR bad_sampling reset sequence before changing structured output\n");
+            } else if (!json.supported() && !is_reset) {
+                std::printf("@@ERR bad_sampling unsupported\n");
+            } else {
+                // Host-only and transactional: invalid schemas leave the previous mode intact.
+                try {
+                    b70::set_json_command(fields, json);
+                    std::printf("@@OK\n");
+                } catch (const std::exception& e) {
+                    std::printf("@@ERR bad_request J: %s\n", e.what());
+                }
+            }
+            std::fflush(stdout);
         } else if (cmd == "R") {
             eng.reset();
+            if (eng.graph) eng.graph->json_reset();   // retain schema/stop overlay until J reset
             pending_tok = -1;
             std::printf("@@OK\n");
             std::fflush(stdout);
@@ -239,10 +263,27 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
             int32_t t;
             while (iss >> t) toks.push_back(t);
             auto t0 = std::chrono::steady_clock::now();
-            pending_tok = eng.prefill(toks);
+            try {
+                pending_tok = eng.prefill(toks);
+                if (json.active() && (pending_tok < 0 || pending_tok >= eng.cfg.vocab_size))
+                    throw b70::JsonDeadEnd();
+            } catch (const b70::JsonDeadEnd&) {
+                pending_tok = -1;
+                std::printf("@@ERR json_dead_end\n");
+                std::fflush(stdout);
+                continue;
+            } catch (const std::exception& e) {
+                pending_tok = -1;
+                std::printf("@@ERR failed F: %s\n", e.what());
+                std::fflush(stdout);
+                continue;
+            }
             auto t1 = std::chrono::steady_clock::now();
             double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
             std::printf("@@FED %zu %d %.2f\n", toks.size(), pending_tok, ms);
+            std::fflush(stdout);
+        } else if (cmd == "W" && json.active()) {
+            std::printf("@@ERR bad_sampling structured output requires single-sequence F and G\n");
             std::fflush(stdout);
         } else if (cmd == "W") {
             // Wide batch step: W <B> <slot0:pos0:tok0> <slot1:pos1:tok1> ...
@@ -276,8 +317,17 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
             std::vector<int32_t> stops;
             int32_t st;
             while (iss >> st) stops.push_back(st);
-            if (stops.empty() && eng.cfg.eos_id >= 0) stops.push_back(eng.cfg.eos_id);
-            if (eng.cfg.eot_id >= 0) stops.push_back(eng.cfg.eot_id);
+            const bool constrained = json.active();
+            if (constrained) {
+                if (!json.match_stops(stops)) {
+                    std::printf("@@ERR bad_request G: stop ids do not match J\n");
+                    std::fflush(stdout);
+                    continue;   // keep the pending prediction for a corrected request
+                }
+            } else {
+                if (stops.empty() && eng.cfg.eos_id >= 0) stops.push_back(eng.cfg.eos_id);
+                if (eng.cfg.eot_id >= 0) stops.push_back(eng.cfg.eot_id);
+            }
 
             auto is_stop = [&](int32_t id) {
                 for (int32_t s : stops) if (s == id) return true;
@@ -287,65 +337,79 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
             auto t0 = std::chrono::steady_clock::now();
             int gen_n = 0;
             int32_t cur = pending_tok;
+            pending_tok = -1;
             std::vector<int32_t> step_toks;
             char out_buf[256];
             // B70_TP_DIAG: the same step/acceptance counters the --prompt path prints in DECODE, so a
             // slow serve request can be told apart from a slow engine (they were confused in #618).
             const bool diag_gen = b70::env_flag("B70_TP_DIAG", false);
             int total_drafted = 0, total_accepted = 0, mtp_steps = 0;
-            if (gen_n < max_gen && cur >= 0) {
-                if (is_stop(cur)) {
-                    std::printf("@@EOS %d\n", cur);
-                    std::fflush(stdout);
-                    cur = -1;
-                } else {
-                    std::printf("@@TOK %d\n", cur);
-                    std::fflush(stdout);
-                    gen_n++;
-                }
-            }
-            while (gen_n < max_gen && cur >= 0 && eng.cur_pos + 1 < eng.max_ctx) {
-                if (eng.mtp_draft_count() > 0) {
-                    int rem = max_gen - gen_n;
-                    int dn = 0, an = 0;
-                    eng.decode_step_mtp(cur, rem, step_toks, &dn, &an, &stops);
-                    total_drafted += dn;
-                    total_accepted += an;
-                    ++mtp_steps;
-                    if (step_toks.empty()) break;
-                    int bpos = 0;
-                    bool stopped = false;
-                    for (size_t si = 0; si < step_toks.size(); ++si) {
-                        int32_t t = step_toks[si];
-                        if (is_stop(t)) {
-                            bpos += std::snprintf(out_buf + bpos, sizeof(out_buf) - static_cast<size_t>(bpos), "@@EOS %d\n", t);
-                            stopped = true;
-                            break;
-                        }
-                        bpos += std::snprintf(out_buf + bpos, sizeof(out_buf) - static_cast<size_t>(bpos), "@@TOK %d\n", t);
-                        gen_n++;
-                        cur = t;
-                        if (gen_n >= max_gen) { stopped = true; break; }
-                    }
-                    if (bpos > 0) {
-                        std::fwrite(out_buf, 1, static_cast<size_t>(bpos), stdout);
-                        std::fflush(stdout);
-                    }
-                    if (stopped) break;
-                } else {
-                    cur = eng.decode_step(cur);
-                    if (cur < 0) break;
+            try {
+                if (gen_n < max_gen && cur >= 0) {
+                    if (constrained) eng.graph->json_commit(cur);
                     if (is_stop(cur)) {
                         std::printf("@@EOS %d\n", cur);
                         std::fflush(stdout);
-                        break;
+                        cur = -1;
+                    } else {
+                        std::printf("@@TOK %d\n", cur);
+                        std::fflush(stdout);
+                        gen_n++;
                     }
-                    std::printf("@@TOK %d\n", cur);
-                    std::fflush(stdout);
-                    gen_n++;
                 }
+                while (gen_n < max_gen && cur >= 0 && eng.cur_pos + 1 < eng.max_ctx) {
+                    if (eng.mtp_draft_count() > 0 && !constrained) {
+                        int rem = max_gen - gen_n;
+                        int dn = 0, an = 0;
+                        eng.decode_step_mtp(cur, rem, step_toks, &dn, &an, &stops);
+                        total_drafted += dn;
+                        total_accepted += an;
+                        ++mtp_steps;
+                        if (step_toks.empty()) break;
+                        int bpos = 0;
+                        bool stopped = false;
+                        for (size_t si = 0; si < step_toks.size(); ++si) {
+                            int32_t t = step_toks[si];
+                            if (is_stop(t)) {
+                                bpos += std::snprintf(out_buf + bpos, sizeof(out_buf) - static_cast<size_t>(bpos), "@@EOS %d\n", t);
+                                stopped = true;
+                                break;
+                            }
+                            bpos += std::snprintf(out_buf + bpos, sizeof(out_buf) - static_cast<size_t>(bpos), "@@TOK %d\n", t);
+                            gen_n++;
+                            cur = t;
+                            if (gen_n >= max_gen) { stopped = true; break; }
+                        }
+                        if (bpos > 0) {
+                            std::fwrite(out_buf, 1, static_cast<size_t>(bpos), stdout);
+                            std::fflush(stdout);
+                        }
+                        if (stopped) break;
+                    } else {
+                        cur = eng.decode_step(cur);
+                        if (constrained) eng.graph->json_commit(cur);
+                        if (cur < 0) break;
+                        if (is_stop(cur)) {
+                            std::printf("@@EOS %d\n", cur);
+                            std::fflush(stdout);
+                            break;
+                        }
+                        std::printf("@@TOK %d\n", cur);
+                        std::fflush(stdout);
+                        gen_n++;
+                    }
+                }
+            } catch (const b70::JsonDeadEnd&) {
+                pending_tok = -1;
+                std::printf("@@ERR json_dead_end\n");
+                std::fflush(stdout);
+                continue;
+            } catch (const std::exception& e) {
+                pending_tok = -1;
+                std::printf("@@ERR failed G: %s\n", e.what());
+                std::fflush(stdout);
+                continue;
             }
-            pending_tok = -1;
             auto t1 = std::chrono::steady_clock::now();
             double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
             if (diag_gen && mtp_steps > 0) {
@@ -359,7 +423,11 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                              ms / mtp_steps);
                 std::fflush(stderr);
             }
-            std::printf("@@DONE %d %.2f\n", gen_n, ms);
+            if (constrained) {
+                std::printf("@@DONE %d %.2f json_complete=%d\n", gen_n, ms, json.complete() ? 1 : 0);
+            } else {
+                std::printf("@@DONE %d %.2f\n", gen_n, ms);
+            }
             std::fflush(stdout);
         } else {
             std::printf("@@ERR unknown_cmd\n");

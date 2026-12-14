@@ -12,6 +12,7 @@
 #include "models/gemma4_graph.hpp"
 #include "models/qwen35_graph.hpp"
 #include "models/qwen4_graph.hpp"
+#include "json_engine.hpp"
 
 #include <algorithm>
 #include <chrono>
