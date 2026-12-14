@@ -50,6 +50,7 @@ build/b70_engine \
 | `scripts/next-version.sh` | Semver bump from conventional commits |
 | `scripts/package-release.sh` | linux-x86_64 tarball + `.sha256` |
 | `tools/zebin-extract/` | AOT Zebin extractor for `ocloc disasm` |
+| `tools/spill-gate/` | AOT `.ze_info` 0-spill audit (`B70_SPILL_GATE=report\|fail`) |
 | `docker/` | Image entrypoint + rootfs helpers |
 | `Dockerfile` | Runtime image (`ubuntu:26.04` + release binary) |
 | `docker-compose.yml` | Consumer compose stack |
