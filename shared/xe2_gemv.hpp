@@ -2010,7 +2010,9 @@ inline void dispatch_gemv_mr(
         static const bool use_esimd = env_flag("B70_ESIMD_DECODE", true);
         static const bool df_esimd  = env_flag("B70_DF2_ESIMD_M8", true);
         const bool m1_shape_ok = (M_BATCH > 1 && !vmode) || (N >= 4096) || (K <= 1024);
-        if (use_esimd && (M_BATCH <= 4 || vmode || (df_esimd && ::b70::drafter_mode_on())) && m1_shape_ok && N >= 1024 && (K % 256) == 0 &&
+        const bool esimd_rows_ok = M_BATCH <= ::b70::q8p_esimd_max_rows(
+            vmode || (df_esimd && ::b70::drafter_mode_on()), ::b70::q8p_esimd_m8_env());
+        if (use_esimd && esimd_rows_ok && m1_shape_ok && N >= 1024 && (K % 256) == 0 &&
             ((reinterpret_cast<uintptr_t>(W) & 15u) == 0u) &&
             ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u)) {
             launch_gemv_q8p_esimd<M_BATCH>(q, W, X, Y, N, K, bias, add_to_y);
@@ -6288,12 +6290,13 @@ inline void launch_gemv_kpar(
     // Wave-8C: the ESIMD K-parallel kernels take 5..8 rows in verify mode only
     // (non-verify chunks of 5..8 keep the typed kernels they always used).
     const bool vmode = ::b70::verify_mode_on();
+    const int q8p_max_rows = ::b70::q8p_esimd_max_rows(vmode, ::b70::q8p_esimd_m8_env());
     auto esimd_rows_ok = [vmode](int chunk) { return chunk <= 4 || (vmode && chunk <= ::b70::kVerifyChunkMax); };
     auto run_chunk = [&](int off, int chunk) {
         const float* xc = X + static_cast<size_t>(off) * K;
         float* yc = Y + static_cast<size_t>(off) * N;
         if constexpr (WType == GGML_Q8_0_P) {
-            if (use_esimd && esimd_rows_ok(chunk) &&
+            if (use_esimd && chunk <= q8p_max_rows &&
                 ((reinterpret_cast<uintptr_t>(W) & 15u) == 0u) &&
                 ((reinterpret_cast<uintptr_t>(xc) & 15u) == 0u)) {
                 if (N > 256 && (K % 1024) == 0) {
@@ -7902,7 +7905,7 @@ inline void launch_hc_up_pre_mean(
             });
         } else {
             if constexpr (T == GGML_Q8_0_P) {
-                if (use_esimd && (chunk <= 4 || (vmode && chunk <= ::b70::kVerifyChunkMax)) && hc_lr == 256 &&
+                if (use_esimd && chunk <= ::b70::q8p_esimd_max_rows(vmode, ::b70::q8p_esimd_m8_env()) && hc_lr == 256 &&
                     ((reinterpret_cast<uintptr_t>(W_up) & 15u) == 0u) &&
                     ((reinterpret_cast<uintptr_t>(loc) & 15u) == 0u)) {
                     with_rows_1to8(chunk, [&](auto mt) {
@@ -8401,7 +8404,7 @@ inline void launch_shexp_gate_up_swiglu(
             return;
         } else {
         if constexpr (T == GGML_Q8_0_P) {
-            if (use_esimd && (chunk <= 4 || (vmode && chunk <= ::b70::kVerifyChunkMax)) &&
+            if (use_esimd && chunk <= ::b70::q8p_esimd_max_rows(vmode, ::b70::q8p_esimd_m8_env()) &&
                 ((reinterpret_cast<uintptr_t>(W_gate) & 15u) == 0u) &&
                 (!W_up || ((reinterpret_cast<uintptr_t>(W_up) & 15u) == 0u)) &&
                 ((reinterpret_cast<uintptr_t>(xc) & 15u) == 0u)) {

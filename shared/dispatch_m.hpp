@@ -37,6 +37,8 @@
 // A 256-GRF kernel may use at most 32 threads per work-group on Xe2, so every
 // launcher that reaches a wide instantiation keeps WG_TH <= 32.
 
+#include "platform.hpp"
+
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -92,6 +94,19 @@ inline int verify_chunk_width() noexcept {
 inline void set_verify_chunk_width(int v) noexcept {
     const int c = (v < 1) ? 1 : ((v > kVerifyChunkMax) ? kVerifyChunkMax : v);
     verify_chunk_width_storage().store(c, std::memory_order_relaxed);
+}
+
+// #decode-verify-xmx: Q8_0_P ESIMD decode GEMVs (hc_up/hc_head/lm_head/shexp)
+// serve rows 5..8 outside VerifyScope when B70_Q8P_ESIMD_M8=1 instead of
+// falling back to the SIMT/wide kernels. Per-row bits match M = 1 (same as the
+// Q8_0_P ESIMD family already used by verify mode and hc_down). Default off.
+inline bool q8p_esimd_m8_env() noexcept {
+    static const bool v = env_flag("B70_Q8P_ESIMD_M8", false);
+    return v;
+}
+
+inline int q8p_esimd_max_rows(bool vmode, bool m8_enabled) noexcept {
+    return (vmode || m8_enabled) ? kVerifyChunkMax : 4;
 }
 
 // Internal row-chunk width cap for launchers that loop over row chunks.
