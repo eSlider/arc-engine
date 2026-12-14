@@ -5134,6 +5134,103 @@ static void test_wave8k_df2_depth_policy() {
     wave8k::test_depth_policy_report();
 }
 
+static void test_gdn_wy_prep_recur_host_ref() {
+    auto run_case = [](int M, int H_k, int H_v, int hv_offset, int hf_v_per_k, uint32_t seed) {
+        const int n_chunks = (M + 63) / 64;
+        const size_t mat_n = static_cast<size_t>(H_v) * n_chunks * 64 * 128;
+        const size_t kd_n  = static_cast<size_t>(H_v) * n_chunks * 128 * 64;
+        const size_t qk_n  = static_cast<size_t>(H_v) * n_chunks * 64 * 64;
+        std::vector<float> Q(static_cast<size_t>(M) * H_k * 128);
+        std::vector<float> K(static_cast<size_t>(M) * H_k * 128);
+        std::vector<float> V(static_cast<size_t>(M) * H_v * 128);
+        std::vector<float> g(static_cast<size_t>(M) * H_v);
+        std::vector<float> beta(static_cast<size_t>(M) * H_v);
+        uint32_t rng = seed;
+        auto next = [&]() {
+            rng = rng * 1664525u + 1013904223u;
+            return (static_cast<float>((rng >> 8) & 0xFFFFu) / 32768.0f) - 1.0f;
+        };
+        for (auto& x : Q) x = next();
+        for (auto& x : K) x = next();
+        for (auto& x : V) x = 0.15f * next();
+        for (auto& x : g) x = -0.001f - 0.01f * std::fabs(next());
+        for (auto& x : beta) x = 0.05f + 0.9f * (next() * 0.5f + 0.5f);
+        // GDN K/Q are per-head L2-normalized by conv1d+l2norm upstream; keep the synthetic
+        // trajectory in the model's stable regime (random N(0,1) K with beta ~1 explodes).
+        for (int m = 0; m < M; ++m) {
+            for (int h = 0; h < H_k; ++h) {
+                float* qr = Q.data() + (static_cast<size_t>(m) * H_k + h) * 128;
+                float* kr = K.data() + (static_cast<size_t>(m) * H_k + h) * 128;
+                float qn = 0.0f, kn = 0.0f;
+                for (int d = 0; d < 128; ++d) { qn += qr[d] * qr[d]; kn += kr[d] * kr[d]; }
+                const float qi = 1.0f / std::sqrt(qn + 1e-12f);
+                const float ki = 1.0f / std::sqrt(kn + 1e-12f);
+                for (int d = 0; d < 128; ++d) { qr[d] *= qi; kr[d] *= ki; }
+            }
+        }
+
+        std::vector<float> S0(static_cast<size_t>(H_v) * 128 * 128);
+        for (auto& x : S0) x = 0.05f * next();
+        std::vector<float> Swy = S0, Sseq = S0;
+
+        std::vector<uint16_t> wy_w(mat_n), wy_u(mat_n), wy_qd(mat_n);
+        std::vector<uint16_t> wy_kd(kd_n), wy_qk(qk_n);
+        std::vector<float> g_end(static_cast<size_t>(H_v) * n_chunks);
+        b70::gdn_wy_prep_cpu_ref(Q.data(), K.data(), V.data(), g.data(), beta.data(),
+                                 M, H_k, H_v, hv_offset, hf_v_per_k,
+                                 wy_w.data(), wy_u.data(), wy_kd.data(), wy_qd.data(), wy_qk.data(),
+                                 g_end.data());
+        std::vector<float> out_wy(static_cast<size_t>(M) * H_v * 128);
+        std::vector<float> out_seq(static_cast<size_t>(M) * H_v * 128);
+        b70::gdn_wy_recur_cpu_ref(wy_w.data(), wy_u.data(), wy_kd.data(), wy_qd.data(), wy_qk.data(),
+                                  g_end.data(), Swy.data(), out_wy.data(), M, H_v);
+        b70::gdn_wy_seq_step_cpu_ref(Q.data(), K.data(), V.data(), g.data(), beta.data(),
+                                     Sseq.data(), out_seq.data(), M, H_k, H_v, hv_offset, hf_v_per_k);
+
+        // Partial-chunk tail rows must be exactly zero in the prep outputs consumed by recur.
+        const int tail = M - (n_chunks - 1) * 64 - 1;  // last valid offset within final chunk
+        for (int hv = 0; hv < H_v; ++hv) {
+            const size_t woff = (static_cast<size_t>(hv) * n_chunks + (n_chunks - 1)) * 64 * 128;
+            const size_t kdoff = (static_cast<size_t>(hv) * n_chunks + (n_chunks - 1)) * 128 * 64;
+            const size_t qkoff = (static_cast<size_t>(hv) * n_chunks + (n_chunks - 1)) * 64 * 64;
+            for (size_t i = static_cast<size_t>(tail + 1) * 128; i < 64 * 128; ++i) {
+                assert(wy_w[woff + i] == 0 && wy_u[woff + i] == 0 && wy_qd[woff + i] == 0);
+            }
+            for (int t = tail + 1; t < 64; ++t) {
+                for (int k = 0; k < 128; ++k) assert(wy_kd[kdoff + static_cast<size_t>(t) * 128 + k] == 0);
+            }
+            for (int i = 0; i < 64; ++i) {
+                for (int j = 0; j < 64; ++j) {
+                    const bool live = (static_cast<size_t>(i) <= static_cast<size_t>(tail)) && (j <= i);
+                    if (!live) assert(wy_qk[qkoff + static_cast<size_t>(i) * 64 + j] == 0);
+                }
+            }
+        }
+        // WY host mirror vs exact sequential FP32 recurrence: BF16-rounded operands bound the drift.
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < out_wy.size(); ++i) {
+            const double d = static_cast<double>(out_wy[i]) - static_cast<double>(out_seq[i]);
+            num += d * d;
+            den += static_cast<double>(out_seq[i]) * static_cast<double>(out_seq[i]);
+        }
+        const double rel_out = std::sqrt(num / (den + 1e-12));
+        assert(rel_out < 0.005);
+        double snum = 0.0, sden = 0.0;
+        for (size_t i = 0; i < Swy.size(); ++i) {
+            const double d = static_cast<double>(Swy[i]) - static_cast<double>(Sseq[i]);
+            snum += d * d;
+            sden += static_cast<double>(Sseq[i]) * static_cast<double>(Sseq[i]);
+        }
+        const double rel_state = std::sqrt(snum / (sden + 1e-12));
+        assert(rel_state < 0.005);
+    };
+    // Partial chunks + HF grouped GDN head mapping (hv_offset != 0).
+    run_case(80, 2, 4, 1, 2, 0x51A7u);
+    // Single partial chunk + planar GDN head mapping.
+    run_case(16, 2, 2, 0, 0, 0x91B3u);
+    std::printf("[PASS] GDN WY prep/recur host mirror (partial chunks, HF/planar head map, vs FP32 recurrence)\n");
+}
+
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
@@ -5157,6 +5254,7 @@ int main() {
     test_qwen4_qsa_score_chunk_select();
     test_qsa_score_128_xmx_mask_and_index();
     test_qsa_score_128_decode_scalar_mask_m1_m5();
+    test_gdn_wy_prep_recur_host_ref();
     test_e28_e4m3_pool_codec();
     test_qwen4_split_gguf_autodiscovery();
     test_qwen4_p0_bounds_and_metadata_validation();

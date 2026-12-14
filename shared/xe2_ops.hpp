@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -20,6 +21,7 @@
   #include <sycl/sycl.hpp>
   #include <sycl/ext/intel/esimd.hpp>
   #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+  #include <sycl/ext/oneapi/matrix/matrix.hpp>
 #endif
 
 namespace b70 {
@@ -832,6 +834,269 @@ inline void ple_compute_ngram_rows_tree(
         ple_compute_ngram_rows(win, pre, 1, ngram_size, heads_per_ngram, eos_token_id,
                                layer_multipliers, head_offsets, head_vocab_sizes,
                                out_rows + static_cast<size_t>(r) * n_heads);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Qwen4 GDN WY (chunked DeltaNet) host reference — mirrors the B70_GDN_WY_XMX device
+// prep/recurrence path (BF16 operands, exact FP32 inversion, FP32 accumulation/state).
+// Layouts:
+//   Q, K: [M, H_k, 128] FP32; V: [M, H_v, 128] FP32; g, beta: [M, H_v] FP32
+//   wy_w, wy_u, wy_qd: [H_v, n_chunks, 64, 128] BF16; wy_kd: [H_v, n_chunks, 128, 64] BF16;
+//   wy_qk: [H_v, n_chunks, 64, 64] BF16; chunk_g_end: [H_v, n_chunks] FP32;
+//   ssm_state: [H_v, 128, 128] FP32 (row v, col k); out: [M, H_v, 128] FP32.
+// -----------------------------------------------------------------------------
+inline constexpr int gdn_wy_chunk = 64;
+inline constexpr float gdn_wy_q_scale = 0.08838834764831845f;  // 1/sqrt(128)
+
+inline uint16_t gdn_wy_f32_to_bf16_rne(float x) {
+    uint32_t u = 0;
+    std::memcpy(&u, &x, sizeof(u));
+    const uint32_t lsb = (u >> 16) & 1u;
+    return static_cast<uint16_t>((u + 0x7FFFu + lsb) >> 16);
+}
+inline float gdn_wy_bf16_bits_to_f32(uint16_t b) {
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+inline float gdn_wy_bf16_round_f32(float x) {
+    return gdn_wy_bf16_bits_to_f32(gdn_wy_f32_to_bf16_rne(x));
+}
+
+inline void gdn_wy_prep_cpu_ref(
+    const float* Q, const float* K, const float* V,
+    const float* g, const float* beta,
+    int M, int H_k, int H_v, int hv_offset, int hf_v_per_k,
+    uint16_t* wy_w, uint16_t* wy_u, uint16_t* wy_kd, uint16_t* wy_qd, uint16_t* wy_qk,
+    float* chunk_g_end
+) {
+    const int n_chunks = (M + 63) / 64;
+    const size_t mat_elems = static_cast<size_t>(64) * 128;
+    const size_t kd_elems = static_cast<size_t>(128) * 64;
+    const size_t qk_elems = static_cast<size_t>(64) * 64;
+    std::vector<float> kf(mat_elems), qf(mat_elems), vf(mat_elems);
+    std::vector<float> Lstrict(qk_elems), Tinv(qk_elems);
+    std::vector<uint16_t> Tw_bf(qk_elems), Tu_bf(qk_elems);
+    std::vector<float> G(64), B(64);
+
+    for (int hv = 0; hv < H_v; ++hv) {
+        const int hk = (hf_v_per_k > 0) ? (((hv_offset + hv) / hf_v_per_k) % H_k)
+                                        : ((hv_offset + hv) % H_k);
+        for (int c = 0; c < n_chunks; ++c) {
+            const int t0 = c * 64;
+            const int L = (t0 + 64 <= M) ? 64 : (M - t0);
+            const size_t off128 = (static_cast<size_t>(hv) * n_chunks + c) * mat_elems;
+            const size_t offkd  = (static_cast<size_t>(hv) * n_chunks + c) * kd_elems;
+            const size_t off64  = (static_cast<size_t>(hv) * n_chunks + c) * qk_elems;
+            uint16_t* w_out   = wy_w + off128;
+            uint16_t* u_out   = wy_u + off128;
+            uint16_t* qd_out  = wy_qd + off128;
+            uint16_t* kd_out  = wy_kd + offkd;
+            uint16_t* qk_out  = wy_qk + off64;
+
+            float gacc = 0.0f;
+            for (int t = 0; t < 64; ++t) {
+                if (t < L) {
+                    gacc += g[static_cast<size_t>(t0 + t) * H_v + hv];
+                    B[t] = beta[static_cast<size_t>(t0 + t) * H_v + hv];
+                } else {
+                    B[t] = 0.0f;
+                }
+                G[t] = gacc;
+            }
+            const float G_end = G[L - 1];
+            chunk_g_end[static_cast<size_t>(hv) * n_chunks + c] = std::exp(G_end);
+
+            for (size_t i = 0; i < mat_elems; ++i) {
+                qf[i] = 0.0f; kf[i] = 0.0f; vf[i] = 0.0f; qd_out[i] = 0;
+            }
+            for (int t = 0; t < L; ++t) {
+                const size_t qk_row = (static_cast<size_t>(t0 + t) * H_k + hk) * 128;
+                const size_t v_row  = (static_cast<size_t>(t0 + t) * H_v + hv) * 128;
+                const float eg = std::exp(G[t]);
+                for (int d = 0; d < 128; ++d) {
+                    const float qs = Q[qk_row + d] * gdn_wy_q_scale;
+                    const float ks = K[qk_row + d];
+                    const size_t idx = static_cast<size_t>(t) * 128 + d;
+                    qf[idx] = gdn_wy_bf16_round_f32(qs);
+                    kf[idx] = gdn_wy_bf16_round_f32(ks);
+                    vf[idx] = gdn_wy_bf16_round_f32(V[v_row + d]);
+                    qd_out[idx] = gdn_wy_f32_to_bf16_rne(qs * eg);
+                }
+            }
+            for (size_t i = 0; i < kd_elems; ++i) kd_out[i] = 0;
+            for (int t = 0; t < L; ++t) {
+                const float sc = std::exp(G_end - G[t]);
+                for (int k = 0; k < 128; ++k) {
+                    const float v = kf[static_cast<size_t>(t) * 128 + k] * sc;
+                    kd_out[static_cast<size_t>(t) * 128 + k] = gdn_wy_f32_to_bf16_rne(v);
+                }
+            }
+
+            std::fill(Lstrict.begin(), Lstrict.end(), 0.0f);
+            std::fill(qk_out, qk_out + qk_elems, static_cast<uint16_t>(0));
+            for (int i = 0; i < L; ++i) {
+                const size_t ki = static_cast<size_t>(i) * 128;
+                for (int j = 0; j <= i; ++j) {
+                    const size_t kj = static_cast<size_t>(j) * 128;
+                    float dot_kk = 0.0f, dot_qk = 0.0f;
+                    for (int d = 0; d < 128; ++d) {
+                        dot_kk += kf[ki + d] * kf[kj + d];
+                        dot_qk += qf[ki + d] * kf[kj + d];
+                    }
+                    const float e = std::exp(G[i] - G[j]);
+                    if (j < i) Lstrict[static_cast<size_t>(i) * 64 + j] = B[i] * e * dot_kk;
+                    qk_out[static_cast<size_t>(i) * 64 + j] =
+                        gdn_wy_f32_to_bf16_rne(e * dot_qk);
+                }
+            }
+
+            // T = (I + A_lower)^-1, exact FP32 forward substitution.
+            std::fill(Tinv.begin(), Tinv.end(), 0.0f);
+            for (int i = 0; i < 64; ++i) Tinv[static_cast<size_t>(i) * 64 + i] = 1.0f;
+            for (int i = 1; i < 64; ++i) {
+                for (int j = 0; j < i; ++j) {
+                    float s = 0.0f;
+                    for (int k = j; k < i; ++k) {
+                        s += Lstrict[static_cast<size_t>(i) * 64 + k] *
+                             Tinv[static_cast<size_t>(k) * 64 + j];
+                    }
+                    Tinv[static_cast<size_t>(i) * 64 + j] = -s;
+                }
+            }
+            for (int i = 0; i < 64; ++i) {
+                for (int j = 0; j < 64; ++j) {
+                    const size_t ij = static_cast<size_t>(i) * 64 + j;
+                    const bool live = (i < L) && (j < L) && (j <= i);
+                    const float tv = live ? Tinv[ij] : 0.0f;
+                    const float bj = (j < L) ? B[j] : 0.0f;
+                    Tw_bf[ij] = gdn_wy_f32_to_bf16_rne(tv * bj * std::exp(G[j]));
+                    Tu_bf[ij] = gdn_wy_f32_to_bf16_rne(tv * bj);
+                }
+            }
+            std::fill(w_out, w_out + mat_elems, static_cast<uint16_t>(0));
+            std::fill(u_out, u_out + mat_elems, static_cast<uint16_t>(0));
+            for (int i = 0; i < L; ++i) {
+                for (int d = 0; d < 128; ++d) {
+                    float aw = 0.0f, au = 0.0f;
+                    for (int j = 0; j <= i; ++j) {
+                        const size_t tj = static_cast<size_t>(j) * 128 + d;
+                        aw += gdn_wy_bf16_bits_to_f32(Tw_bf[static_cast<size_t>(i) * 64 + j]) * kf[tj];
+                        au += gdn_wy_bf16_bits_to_f32(Tu_bf[static_cast<size_t>(i) * 64 + j]) * vf[tj];
+                    }
+                    w_out[static_cast<size_t>(i) * 128 + d] = gdn_wy_f32_to_bf16_rne(aw);
+                    u_out[static_cast<size_t>(i) * 128 + d] = gdn_wy_f32_to_bf16_rne(au);
+                }
+            }
+        }
+    }
+}
+
+inline void gdn_wy_recur_cpu_ref(
+    const uint16_t* wy_w, const uint16_t* wy_u, const uint16_t* wy_kd,
+    const uint16_t* wy_qd, const uint16_t* wy_qk, const float* chunk_g_end,
+    float* ssm_state, float* out, int M, int H_v
+) {
+    const int n_chunks = (M + 63) / 64;
+    const size_t mat_elems = static_cast<size_t>(64) * 128;
+    const size_t kd_elems = static_cast<size_t>(128) * 64;
+    const size_t qk_elems = static_cast<size_t>(64) * 64;
+    std::vector<float> Sbf(128 * 128), Ubf(64 * 128), ws(64 * 128);
+    for (int hv = 0; hv < H_v; ++hv) {
+        float* S = ssm_state + static_cast<size_t>(hv) * 128 * 128;
+        for (int c = 0; c < n_chunks; ++c) {
+            const int t0 = c * 64;
+            const int L = (t0 + 64 <= M) ? 64 : (M - t0);
+            const size_t off128 = (static_cast<size_t>(hv) * n_chunks + c) * mat_elems;
+            const size_t offkd  = (static_cast<size_t>(hv) * n_chunks + c) * kd_elems;
+            const size_t off64  = (static_cast<size_t>(hv) * n_chunks + c) * qk_elems;
+            const uint16_t* w_p  = wy_w + off128;
+            const uint16_t* u_p  = wy_u + off128;
+            const uint16_t* qd_p = wy_qd + off128;
+            const uint16_t* kd_p = wy_kd + offkd;
+            const uint16_t* qk_p = wy_qk + off64;
+            const float g_end = chunk_g_end[static_cast<size_t>(hv) * n_chunks + c];
+
+            for (int v = 0; v < 128; ++v) {
+                for (int k = 0; k < 128; ++k) {
+                    Sbf[static_cast<size_t>(v) * 128 + k] =
+                        gdn_wy_bf16_round_f32(S[static_cast<size_t>(v) * 128 + k]);
+                }
+            }
+            for (int i = 0; i < L; ++i) {
+                for (int v = 0; v < 128; ++v) {
+                    float dot = 0.0f;
+                    for (int k = 0; k < 128; ++k) {
+                        dot += gdn_wy_bf16_bits_to_f32(w_p[static_cast<size_t>(i) * 128 + k]) *
+                               Sbf[static_cast<size_t>(v) * 128 + k];
+                    }
+                    ws[static_cast<size_t>(i) * 128 + v] = dot;
+                    const float ub = gdn_wy_bf16_bits_to_f32(u_p[static_cast<size_t>(i) * 128 + v]);
+                    Ubf[static_cast<size_t>(i) * 128 + v] =
+                        gdn_wy_bf16_round_f32(ub - dot);
+                }
+            }
+            for (int i = 0; i < L; ++i) {
+                for (int v = 0; v < 128; ++v) {
+                    float dot = 0.0f;
+                    for (int k = 0; k < 128; ++k) {
+                        dot += gdn_wy_bf16_bits_to_f32(qd_p[static_cast<size_t>(i) * 128 + k]) *
+                               Sbf[static_cast<size_t>(v) * 128 + k];
+                    }
+                    for (int j = 0; j <= i; ++j) {
+                        dot += gdn_wy_bf16_bits_to_f32(qk_p[static_cast<size_t>(i) * 64 + j]) *
+                               Ubf[static_cast<size_t>(j) * 128 + v];
+                    }
+                    out[(static_cast<size_t>(t0 + i) * H_v + hv) * 128 + v] = dot;
+                }
+            }
+            for (int v = 0; v < 128; ++v) {
+                for (int k = 0; k < 128; ++k) {
+                    float val = g_end * S[static_cast<size_t>(v) * 128 + k];
+                    for (int t = 0; t < L; ++t) {
+                        val += gdn_wy_bf16_bits_to_f32(kd_p[static_cast<size_t>(t) * 128 + k]) *
+                               Ubf[static_cast<size_t>(t) * 128 + v];
+                    }
+                    S[static_cast<size_t>(v) * 128 + k] = val;
+                }
+            }
+        }
+    }
+}
+
+// Sequential per-token FP32 recurrence reference (old B70 GDN chunk path arithmetic: Q is
+// scaled by 1/sqrt(128) here so outputs match the WY path, which folds q_scale into Q).
+inline void gdn_wy_seq_step_cpu_ref(
+    const float* Q, const float* K, const float* V,
+    const float* g, const float* beta,
+    float* ssm_state, float* out,
+    int M, int H_k, int H_v, int hv_offset, int hf_v_per_k
+) {
+    for (int hv = 0; hv < H_v; ++hv) {
+        const int hk = (hf_v_per_k > 0) ? (((hv_offset + hv) / hf_v_per_k) % H_k)
+                                        : ((hv_offset + hv) % H_k);
+        float* S = ssm_state + static_cast<size_t>(hv) * 128 * 128;
+        for (int m = 0; m < M; ++m) {
+            const float decay = std::exp(g[static_cast<size_t>(m) * H_v + hv]);
+            const float bv = beta[static_cast<size_t>(m) * H_v + hv];
+            const float* kp = K + (static_cast<size_t>(m) * H_k + hk) * 128;
+            const float* qp = Q + (static_cast<size_t>(m) * H_k + hk) * 128;
+            const float* vp = V + (static_cast<size_t>(m) * H_v + hv) * 128;
+            for (int v = 0; v < 128; ++v) {
+                float* row = S + static_cast<size_t>(v) * 128;
+                float pred = 0.0f;
+                for (int k = 0; k < 128; ++k) pred += row[k] * kp[k];
+                const float delta = (vp[v] - pred) * bv;
+                float o = 0.0f;
+                for (int k = 0; k < 128; ++k) {
+                    row[k] = decay * row[k] + delta * kp[k];
+                    o += row[k] * qp[k];
+                }
+                out[(static_cast<size_t>(m) * H_v + hv) * 128 + v] = o * gdn_wy_q_scale;
+            }
+        }
     }
 }
 
@@ -4942,6 +5207,931 @@ inline void launch_gdn_chunkwise_prefill_128(
     }));
 }
 
+// -----------------------------------------------------------------------------
+// Qwen4 GDN WY XMX prefill (B70_GDN_WY_XMX=1, S=128, chunked prefill M >= 32).
+// Port of xe-serve qwen4_gdn_wy_prep_c64 + qwen4_gdn_wy_recur_c64 (Apache-2.0):
+//   prep  : per (hv, 64-token chunk): BF16 Q/K/V operands, BF16 XMX DPAS for
+//           K·Kᵀ/Q·Kᵀ and W/U, exact FP32 16x16 block triangular inversion;
+//   recur : 4 WGs/head (32 v-rows each), FP32 state in registers, BF16 XMX DPAS
+//           for W@S/Qd@S/QK@U/Kdᵀ@U (FP32 accumulation, FP32 state/output).
+// Small prefill (M < 32), decode/verify (M <= 8), ring/snapshot/DC-GDN/driver-tree
+// paths stay on the legacy kernels.
+// Adopted from xe-serve PR #101 / main d87f7ed: hardware FP32->BF16 RTNE conversion
+// (sycl::ext::oneapi::bfloat16 lowers to a BF16 mov, vectorized across SIMD16).
+// Per-WG K/Q/S/U scratch lives in global/L2 memory, not SLM: IGC lowers
+// joint_matrix_load from local SLM to 16 scalar block loads per tile, while global
+// loads become one hardware 2D block load. PR #101's conflict-free U_blk[8*128]
+// packed layout targets OpenCL sub_group block intrinsics and is not used here;
+// the BF16 math and accumulation order match the xe-serve algorithm.
+// -----------------------------------------------------------------------------
+namespace gdn_wy_dev {
+using bf16 = sycl::ext::oneapi::bfloat16;
+
+// Hardware RTNE FP32->BF16 conversion (sycl::ext::oneapi::bfloat16 lowers to
+// __devicelib_ConvertFToBF16INTEL on Xe2; mirrors xe-serve #101 / main d87f7ed).
+inline bf16 to_bf16(float x) { return bf16(x); }
+inline float from_bf16(bf16 x) { return static_cast<float>(x); }
+
+inline int slot_bi(int slot) {
+    switch (slot) {
+        case 0: return 0;
+        case 1: return 1; case 2: return 1;
+        case 3: return 2; case 4: return 2; case 5: return 2;
+        case 6: return 3; case 7: return 3; case 8: return 3; case 9: return 3;
+        case 10: return 0; case 11: return 0; case 12: return 0;
+        case 13: return 1; default: return 1;
+    }
+}
+inline int slot_bj(int slot) {
+    switch (slot) {
+        case 0: return 0;
+        case 1: return 0; case 2: return 1;
+        case 3: return 0; case 4: return 1; case 5: return 2;
+        case 6: return 0; case 7: return 1; case 8: return 2; case 9: return 3;
+        case 10: return 1; case 11: return 2; case 12: return 3;
+        case 13: return 2; default: return 3;
+    }
+}
+inline int gdn_slot(int bi, int jb) {
+    if (jb == 1 && bi == 2) return 10;
+    if (jb == 1 && bi == 3) return 11;
+    if (jb == 2 && bi == 3) return 12;
+    return ((bi * (bi + 1)) >> 1) + jb;
+}
+inline float* blk_ptr(float* T, int slot) {
+    return T + (slot_bi(slot) * 16) * 64 + slot_bj(slot) * 16;
+}
+inline const float* blk_ptr(const float* T, int slot) {
+    return T + (slot_bi(slot) * 16) * 64 + slot_bj(slot) * 16;
+}
+inline void blk_load(const float* blk, int lane, float* row) {
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) row[r] = blk[r * 64 + lane];
+}
+inline void blk_store(float* blk, int lane, const float* row) {
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) blk[r * 64 + lane] = row[r];
+}
+inline void blk_acc_reg(const sycl::sub_group& sg, const float* a_row, const float* b_row, float* acc) {
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        const float bk = b_row[k];
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            const float a = sycl::select_from_group(sg, a_row[r], static_cast<uint32_t>(k));
+            acc[r] = mac(acc[r], a, bk);
+        }
+    }
+}
+inline void blk_acc(const sycl::sub_group& sg, const float* T, int aslot, int bslot, float* acc) {
+    float a_row[16], b_row[16];
+    blk_load(blk_ptr(T, aslot), sg.get_local_linear_id(), a_row);
+    blk_load(blk_ptr(T, bslot), sg.get_local_linear_id(), b_row);
+    // NOTE: blk_acc_reg expects a_row[r] at lane k = A[r][k]; blk_load gives that.
+    blk_acc_reg(sg, a_row, b_row, acc);
+}
+inline void blk_finish(const sycl::sub_group& sg, float* T, int dslot, int out, const float* m) {
+    const int lane = static_cast<int>(sg.get_local_linear_id());
+    float d_row[16], t_acc[16];
+    blk_load(blk_ptr(T, dslot), lane, d_row);
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) t_acc[r] = 0.0f;
+    blk_acc_reg(sg, d_row, m, t_acc);
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) t_acc[r] = -t_acc[r];
+    blk_store(blk_ptr(T, out), lane, t_acc);
+}
+inline void blk_acc_r4(const sycl::sub_group& sg, const float* T, int aslot, int bslot,
+                       int r0, int lane, float* acc) {
+    const float* ap = blk_ptr(T, aslot) + r0 * 64 + lane;
+    const float a0 = ap[0], a1 = ap[64], a2 = ap[128], a3 = ap[192];
+    float b_row[16];
+    blk_load(blk_ptr(T, bslot), lane, b_row);
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        const float bk = b_row[k];
+        acc[0] = mac(acc[0], sycl::select_from_group(sg, a0, static_cast<uint32_t>(k)), bk);
+        acc[1] = mac(acc[1], sycl::select_from_group(sg, a1, static_cast<uint32_t>(k)), bk);
+        acc[2] = mac(acc[2], sycl::select_from_group(sg, a2, static_cast<uint32_t>(k)), bk);
+        acc[3] = mac(acc[3], sycl::select_from_group(sg, a3, static_cast<uint32_t>(k)), bk);
+    }
+}
+inline void blk_finish_r4(const sycl::sub_group& sg, float* T, int dslot, int mslot, int out,
+                          int r0, int lane) {
+    float t_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    blk_acc_r4(sg, T, dslot, mslot, r0, lane, t_acc);
+    float* op = blk_ptr(T, out) + r0 * 64 + lane;
+    op[0] = -t_acc[0]; op[64] = -t_acc[1]; op[128] = -t_acc[2]; op[192] = -t_acc[3];
+}
+inline void blk_acc_r2(const sycl::sub_group& sg, const float* T, int aslot, int bslot,
+                       int r0, int lane, float* acc) {
+    const float* ap = blk_ptr(T, aslot) + r0 * 64 + lane;
+    const float a0 = ap[0], a1 = ap[64];
+    float b_row[16];
+    blk_load(blk_ptr(T, bslot), lane, b_row);
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        const float bk = b_row[k];
+        acc[0] = mac(acc[0], sycl::select_from_group(sg, a0, static_cast<uint32_t>(k)), bk);
+        acc[1] = mac(acc[1], sycl::select_from_group(sg, a1, static_cast<uint32_t>(k)), bk);
+    }
+}
+inline void blk_finish_r2(const sycl::sub_group& sg, float* T, int dslot, int mslot, int out,
+                          int r0, int lane) {
+    float t_acc[2] = {0.0f, 0.0f};
+    blk_acc_r2(sg, T, dslot, mslot, r0, lane, t_acc);
+    float* op = blk_ptr(T, out) + r0 * 64 + lane;
+    op[0] = -t_acc[0]; op[64] = -t_acc[1];
+}
+
+struct ScratchPool {
+    struct Entry {
+        sycl::device dev;
+        sycl::context ctx;
+        bf16* bf = nullptr;
+        size_t bf_cap = 0;
+        bf16* tmp = nullptr;   // per-WG global K/Q (prep) and S/U (recur) scratch
+        size_t tmp_cap = 0;
+        float* g_end = nullptr;
+        size_t g_cap = 0;
+    };
+    std::mutex mu;
+    std::vector<Entry> entries;
+
+    ~ScratchPool() {
+        for (auto& e : entries) {
+            try { if (e.bf || e.tmp || e.g_end) { sycl::queue q(e.ctx, e.dev); q.wait(); } } catch (...) {}
+            if (e.bf) { try { sycl::free(e.bf, e.ctx); } catch (...) {} }
+            if (e.tmp) { try { sycl::free(e.tmp, e.ctx); } catch (...) {} }
+            if (e.g_end) { try { sycl::free(e.g_end, e.ctx); } catch (...) {} }
+        }
+    }
+
+    void acquire(sycl::queue& q, size_t need_bf, size_t need_g, size_t need_tmp,
+                 bf16*& bf, float*& g_end, bf16*& tmp) {
+        std::lock_guard<std::mutex> lk(mu);
+        const sycl::device dev = q.get_device();
+        const sycl::context ctx = q.get_context();
+        Entry* found = nullptr;
+        for (auto& e : entries) {
+            if (e.dev == dev) { found = &e; break; }
+        }
+        if (!found) {
+            entries.push_back(Entry{dev, ctx});
+            found = &entries.back();
+        } else if (found->ctx != ctx) {
+            try { q.wait(); } catch (...) {}
+            if (found->bf) sycl::free(found->bf, found->ctx);
+            if (found->tmp) sycl::free(found->tmp, found->ctx);
+            if (found->g_end) sycl::free(found->g_end, found->ctx);
+            found->bf = nullptr; found->bf_cap = 0;
+            found->tmp = nullptr; found->tmp_cap = 0;
+            found->g_end = nullptr; found->g_cap = 0;
+            found->ctx = ctx;
+        }
+        if (need_bf > found->bf_cap) {
+            if (found->bf) { q.wait(); sycl::free(found->bf, ctx); found->bf = nullptr; found->bf_cap = 0; }
+            found->bf = sycl::malloc_device<bf16>(need_bf, dev, ctx);
+            if (!found->bf) throw std::runtime_error("GdnWyScratchPool: failed to allocate WY scratch");
+            found->bf_cap = need_bf;
+        }
+        if (need_tmp > found->tmp_cap) {
+            if (found->tmp) { q.wait(); sycl::free(found->tmp, ctx); found->tmp = nullptr; found->tmp_cap = 0; }
+            found->tmp = sycl::malloc_device<bf16>(need_tmp, dev, ctx);
+            if (!found->tmp) throw std::runtime_error("GdnWyScratchPool: failed to allocate tmp scratch");
+            found->tmp_cap = need_tmp;
+        }
+        if (need_g > found->g_cap) {
+            if (found->g_end) { q.wait(); sycl::free(found->g_end, ctx); found->g_end = nullptr; found->g_cap = 0; }
+            found->g_end = sycl::malloc_device<float>(need_g, dev, ctx);
+            if (!found->g_end) throw std::runtime_error("GdnWyScratchPool: failed to allocate g_end scratch");
+            found->g_cap = need_g;
+        }
+        bf = found->bf;
+        tmp = found->tmp;
+        g_end = found->g_end;
+    }
+};
+
+inline ScratchPool& scratch_pool() {
+    static ScratchPool pool;
+    return pool;
+}
+}  // namespace gdn_wy_dev
+
+struct GdnWyPrepC64XmxKernel {
+    static constexpr int WG = 128;
+    const float* Q;
+    const float* K;
+    const float* V;
+    const float* g;
+    const float* beta;
+    sycl::ext::oneapi::bfloat16* wy_w;
+    sycl::ext::oneapi::bfloat16* wy_u;
+    sycl::ext::oneapi::bfloat16* wy_kd;
+    sycl::ext::oneapi::bfloat16* wy_qd;
+    sycl::ext::oneapi::bfloat16* wy_qk;
+    float* chunk_g_end;
+    int M, H_k, H_v, hv_offset, hf_v_per_k, n_chunks;
+    sycl::ext::oneapi::bfloat16* kq_base;                      // [2, Hv, n_chunks, 64, 128] global tmp
+    sycl::local_accessor<float, 1> T_s;                        // 64*64
+    sycl::local_accessor<float, 1> G_s;                        // 64
+    sycl::local_accessor<float, 1> B_s;                        // 64
+    sycl::local_accessor<float, 1> E_s;                        // 64: exp(G[t])
+    sycl::local_accessor<float, 1> F_s;                        // 64: exp(G_end - G[t])
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        using namespace gdn_wy_dev;
+        namespace jm = sycl::ext::oneapi::experimental::matrix;
+        using bf16 = sycl::ext::oneapi::bfloat16;
+        using MatA_r = jm::joint_matrix<sycl::sub_group, bf16, jm::use::a, 8, 16, jm::layout::row_major>;
+        using MatB_c = jm::joint_matrix<sycl::sub_group, bf16, jm::use::b, 16, 16, jm::layout::col_major>;
+        using MatB_r = jm::joint_matrix<sycl::sub_group, bf16, jm::use::b, 16, 16, jm::layout::row_major>;
+        using MatC = jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 8, 16>;
+
+        const auto sg = it.get_sub_group();
+        const int tid = static_cast<int>(it.get_local_id(0));
+        const int sg_id = tid >> 4;
+        const int lane = tid & 15;
+        const int gid = static_cast<int>(it.get_group(0));
+        const int c = gid % n_chunks;
+        const int hv = gid / n_chunks;
+        const int hk = (hf_v_per_k > 0) ? (((hv_offset + hv) / hf_v_per_k) % H_k)
+                                        : ((hv_offset + hv) % H_k);
+        const int t0 = c * 64;
+        const int L = (t0 + 64 <= M) ? 64 : (M - t0);
+        const int i0 = sg_id * 8;
+        const int bi = sg_id >> 1;
+        const size_t off128 = (static_cast<size_t>(hv) * n_chunks + c) * (64 * 128);
+        const size_t offkd  = (static_cast<size_t>(hv) * n_chunks + c) * (128 * 64);
+        const size_t off64  = (static_cast<size_t>(hv) * n_chunks + c) * (64 * 64);
+        const bf16 zero_bf = to_bf16(0.0f);
+
+        if (tid < 64) {
+            const size_t gh = static_cast<size_t>(t0 + tid) * H_v + hv;
+            G_s[tid] = (tid < L) ? g[gh] : 0.0f;
+            B_s[tid] = (tid < L) ? beta[gh] : 0.0f;
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        if (tid < 64) {
+            const float scan = sycl::inclusive_scan_over_group(sg, G_s[tid], sycl::plus<float>());
+            G_s[tid] = scan;
+            if ((tid & 15) == 15) F_s[tid >> 4] = scan;
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        if (tid < 64) {
+            float prefix = 0.0f;
+            const int grp = tid >> 4;
+            if (grp > 0) prefix += F_s[0];
+            if (grp > 1) prefix += F_s[1];
+            if (grp > 2) prefix += F_s[2];
+            G_s[tid] += prefix;
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+
+        const float G_end = G_s[L - 1];
+        if (tid < 64) {
+            E_s[tid] = (tid < L) ? sycl::exp(G_s[tid]) : 0.0f;
+            F_s[tid] = (tid < L) ? sycl::exp(G_end - G_s[tid]) : 0.0f;
+        }
+        if (tid == 0) chunk_g_end[static_cast<size_t>(hv) * n_chunks + c] = sycl::exp(G_end);
+        it.barrier(sycl::access::fence_space::local_space);
+
+        const size_t mat_scratch = static_cast<size_t>(H_v) * n_chunks * 64 * 128;
+        bf16* Kg = kq_base + off128;                      // K / V BF16 scratch
+        bf16* Qg = kq_base + mat_scratch + off128;        // Q / A_T BF16 scratch
+        auto gp = [](const bf16* p) {
+            return sycl::address_space_cast<sycl::access::address_space::global_space,
+                                            sycl::access::decorated::no>(p);
+        };
+        float* Tp = T_s.template get_multi_ptr<sycl::access::decorated::no>().get();
+        auto pack2 = [](bf16 a, bf16 b) -> uint32_t {
+            return static_cast<uint32_t>(sycl::bit_cast<uint16_t>(a)) |
+                   (static_cast<uint32_t>(sycl::bit_cast<uint16_t>(b)) << 16);
+        };
+        auto store4 = [&](bf16* p, bf16 a, bf16 b, bf16 c, bf16 d) {
+            *reinterpret_cast<sycl::uint2*>(p) = sycl::uint2(pack2(a, b), pack2(c, d));
+        };
+        const sycl::uint2 zero4(0u, 0u);
+        for (int idx4 = tid; idx4 < 64 * 32; idx4 += WG) {
+            const int t = idx4 >> 5;
+            const int d = (idx4 & 31) * 4;
+            const size_t row4 = static_cast<size_t>(t) * 128 + d;
+            if (t < L) {
+                const size_t qk_row = (static_cast<size_t>(t0 + t) * H_k + hk) * 128 + d;
+                const sycl::float4 qv = *reinterpret_cast<const sycl::float4*>(Q + qk_row);
+                const sycl::float4 kv = *reinterpret_cast<const sycl::float4*>(K + qk_row);
+                const float sc_q = gdn_wy_q_scale;
+                const bf16 k0 = to_bf16(kv.x()), k1 = to_bf16(kv.y()), k2 = to_bf16(kv.z()), k3 = to_bf16(kv.w());
+                const float q0 = qv.x() * sc_q, q1 = qv.y() * sc_q, q2 = qv.z() * sc_q, q3 = qv.w() * sc_q;
+                const float et = E_s[t], ft = F_s[t];
+                store4(Kg + row4, k0, k1, k2, k3);
+                store4(Qg + row4, to_bf16(q0), to_bf16(q1), to_bf16(q2), to_bf16(q3));
+                store4(wy_qd + off128 + row4, to_bf16(q0 * et), to_bf16(q1 * et), to_bf16(q2 * et), to_bf16(q3 * et));
+                // Kd stored row-major [t][k] (scaled K); recur loads it as MatA col_major.
+                store4(wy_kd + offkd + row4,
+                       to_bf16(from_bf16(k0) * ft), to_bf16(from_bf16(k1) * ft),
+                       to_bf16(from_bf16(k2) * ft), to_bf16(from_bf16(k3) * ft));
+            } else {
+                *reinterpret_cast<sycl::uint2*>(Kg + row4) = zero4;
+                *reinterpret_cast<sycl::uint2*>(Qg + row4) = zero4;
+                *reinterpret_cast<sycl::uint2*>(wy_qd + off128 + row4) = zero4;
+                *reinterpret_cast<sycl::uint2*>(wy_kd + offkd + row4) = zero4;
+            }
+        }
+        it.barrier(sycl::access::fence_space::global_and_local);
+
+        // K·Kᵀ and Q·Kᵀ via BF16 XMX DPAS; build (I+A) lower triangle and QK.
+        // Row operands (K/Q rows i0..i0+7 across K=128) are independent of jb: load once.
+        MatA_r ka[8], qa[8];
+        #pragma unroll
+        for (int kb = 0; kb < 8; ++kb) {
+            jm::joint_matrix_load(sg, ka[kb], gp(Kg + i0 * 128 + kb * 16), 128);
+            jm::joint_matrix_load(sg, qa[kb], gp(Qg + i0 * 128 + kb * 16), 128);
+        }
+        for (int jb = 0; jb < 4; ++jb) {
+            const int jbase = jb * 16;
+            if (jb <= bi) {
+                MatC acc_kk, acc_qk;
+                jm::joint_matrix_fill(sg, acc_kk, 0.0f);
+                jm::joint_matrix_fill(sg, acc_qk, 0.0f);
+                #pragma unroll
+                for (int kb = 0; kb < 8; ++kb) {
+                    const int koff = kb * 16;
+                    MatB_c kbm;
+                    jm::joint_matrix_load(sg, kbm, gp(Kg + jbase * 128 + koff), 128);
+                    jm::joint_matrix_mad(sg, acc_kk, ka[kb], kbm, acc_kk);
+                    jm::joint_matrix_mad(sg, acc_qk, qa[kb], kbm, acc_qk);
+                }
+                float tv[8], qv[8];
+                int r = 0;
+                jm::joint_matrix_apply(sg, acc_kk, [&](float& x) { tv[r++] = x; });
+                r = 0;
+                jm::joint_matrix_apply(sg, acc_qk, [&](float& x) { qv[r++] = x; });
+                const int j = jbase + lane;
+                const float gj = G_s[j];
+                #pragma unroll
+                for (int rr = 0; rr < 8; ++rr) {
+                    const int i = i0 + rr;
+                    float tval = 0.0f;
+                    bf16 qval = zero_bf;
+                    if (i < L && j <= i) {
+                        const float e = sycl::exp(G_s[i] - gj);
+                        if (j < i) tval = B_s[i] * e * tv[rr];
+                        else if (i == j) tval = 1.0f;
+                        qval = to_bf16(e * qv[rr]);
+                    } else if (i == j) {
+                        tval = 1.0f;
+                    }
+                    Tp[i * 64 + j] = tval;
+                    wy_qk[off64 + static_cast<size_t>(i) * 64 + j] = qval;
+                }
+            } else {
+                const int j = jbase + lane;
+                #pragma unroll
+                for (int rr = 0; rr < 8; ++rr) {
+                    const int i = i0 + rr;
+                    Tp[i * 64 + j] = 0.0f;
+                    wy_qk[off64 + static_cast<size_t>(i) * 64 + j] = zero_bf;
+                }
+            }
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+
+        // Exact FP32 block-16 triangular inversion T = (I + A)^-1 (same block order as xe-serve).
+        if (sg_id < 4) {
+            const int slot = (sg_id * (sg_id + 3)) >> 1;
+            float col_t[16];
+            blk_load(blk_ptr(Tp, slot), lane, col_t);
+            for (int i = 1; i < 16; ++i) {
+                float s = (lane < i) ? -col_t[i] : ((lane == i) ? 1.0f : 0.0f);
+                for (int m = 0; m < i; ++m) {
+                    const float a_im = sycl::select_from_group(sg, col_t[i], static_cast<uint32_t>(m));
+                    if (lane < m) s = mac(s, -a_im, col_t[m]);
+                }
+                col_t[i] = s;
+            }
+            blk_store(blk_ptr(Tp, slot), lane, col_t);
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+
+        if (sg_id < 3) {
+            float m_acc[16];
+            #pragma unroll
+            for (int r = 0; r < 16; ++r) m_acc[r] = 0.0f;
+            if (sg_id == 0) {
+                blk_acc(sg, Tp, 1, 0, m_acc);
+                blk_finish(sg, Tp, 2, 1, m_acc);
+            } else if (sg_id == 1) {
+                blk_acc(sg, Tp, 4, 2, m_acc);
+                blk_finish(sg, Tp, 5, 10, m_acc);
+            } else {
+                blk_acc(sg, Tp, 8, 5, m_acc);
+                blk_finish(sg, Tp, 9, 12, m_acc);
+            }
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+
+        {
+            const int r0 = (sg_id < 4) ? (sg_id * 4) : ((sg_id - 4) * 4);
+            float m_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (sg_id < 4) {
+                blk_acc_r4(sg, Tp, 3, 0, r0, lane, m_acc);
+                blk_acc_r4(sg, Tp, 4, 1, r0, lane, m_acc);
+                float* mp = blk_ptr(Tp, 13) + r0 * 64 + lane;
+                mp[0] = m_acc[0]; mp[64] = m_acc[1]; mp[128] = m_acc[2]; mp[192] = m_acc[3];
+            } else {
+                blk_acc_r4(sg, Tp, 7, 2, r0, lane, m_acc);
+                blk_acc_r4(sg, Tp, 8, 10, r0, lane, m_acc);
+                float* mp = blk_ptr(Tp, 14) + r0 * 64 + lane;
+                mp[0] = m_acc[0]; mp[64] = m_acc[1]; mp[128] = m_acc[2]; mp[192] = m_acc[3];
+            }
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        if (sg_id < 4) blk_finish_r4(sg, Tp, 5, 13, 3, sg_id * 4, lane);
+        else          blk_finish_r4(sg, Tp, 9, 14, 11, (sg_id - 4) * 4, lane);
+        it.barrier(sycl::access::fence_space::local_space);
+
+        {
+            const int r0 = sg_id * 2;
+            float m_acc[2] = {0.0f, 0.0f};
+            blk_acc_r2(sg, Tp, 6, 0, r0, lane, m_acc);
+            blk_acc_r2(sg, Tp, 7, 1, r0, lane, m_acc);
+            blk_acc_r2(sg, Tp, 8, 3, r0, lane, m_acc);
+            float* mp = blk_ptr(Tp, 13) + r0 * 64 + lane;
+            mp[0] = m_acc[0]; mp[64] = m_acc[1];
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        blk_finish_r2(sg, Tp, 9, 13, 6, sg_id * 2, lane);
+        it.barrier(sycl::access::fence_space::local_space);
+
+        // A_TW = T @ diag(bet * exp(G)) in Q_s (64x64 BF16), using the packed inverse slots.
+        for (int idx4 = tid; idx4 < 64 * 16; idx4 += WG) {
+            const int i = idx4 >> 4;
+            const int j = (idx4 & 15) * 4;
+            float tv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (i < L && j < L && j <= i) {
+                const int bi2 = i >> 4, bj2 = j >> 4;
+                const int sl = gdn_slot(bi2, bj2);
+                const float* tp = blk_ptr(Tp, sl) + (i & 15) * 64 + (j & 15);
+                tv[0] = tp[0];
+                if (j + 1 <= i && j + 1 < L) tv[1] = tp[1];
+                if (j + 2 <= i && j + 2 < L) tv[2] = tp[2];
+                if (j + 3 <= i && j + 3 < L) tv[3] = tp[3];
+            }
+            bf16 out[4];
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float sc = (j + e < L) ? (B_s[j + e] * E_s[j + e]) : 0.0f;
+                out[e] = to_bf16(tv[e] * sc);
+            }
+            store4(Qg + static_cast<size_t>(i) * 64 + j, out[0], out[1], out[2], out[3]);
+        }
+        it.barrier(sycl::access::fence_space::global_and_local);
+
+        // W = A_TW @ K (2 row-groups x 4 col-groups: B reused across 4 m-blocks,
+        // A reused across the SG's 2 column tiles).
+        {
+            const int rg = sg_id & 1;      // rows [rg*32, rg*32+31] (4 m-blocks)
+            const int cg = sg_id >> 1;     // cols [cg*32, cg*32+31] (2 N tiles)
+            MatB_r b[2][4];
+            #pragma unroll
+            for (int db = 0; db < 2; ++db) {
+                #pragma unroll
+                for (int kb = 0; kb < 4; ++kb) {
+                    jm::joint_matrix_load(sg, b[db][kb],
+                        gp(Kg + (kb * 16) * 128 + (cg * 2 + db) * 16), 128);
+                }
+            }
+            for (int mb = 0; mb < 4; ++mb) {
+                const int mbase = rg * 32 + mb * 8;
+                MatA_r a[4];
+                #pragma unroll
+                for (int kb = 0; kb < 4; ++kb) {
+                    jm::joint_matrix_load(sg, a[kb], gp(Qg + mbase * 64 + kb * 16), 64);
+                }
+                #pragma unroll
+                for (int db = 0; db < 2; ++db) {
+                    MatC acc;
+                    jm::joint_matrix_fill(sg, acc, 0.0f);
+                    #pragma unroll
+                    for (int kb = 0; kb < 4; ++kb) {
+                        jm::joint_matrix_mad(sg, acc, a[kb], b[db][kb], acc);
+                    }
+                    float ov[8];
+                    int r = 0;
+                    jm::joint_matrix_apply(sg, acc, [&](float& x) { ov[r++] = x; });
+                    const int col = (cg * 2 + db) * 16 + lane;
+                    #pragma unroll
+                    for (int rr = 0; rr < 8; ++rr) {
+                        const int i = mbase + rr;
+                        wy_w[off128 + static_cast<size_t>(i) * 128 + col] =
+                            (i < L) ? to_bf16(ov[rr]) : zero_bf;
+                    }
+                }
+            }
+        }
+        it.barrier(sycl::access::fence_space::global_and_local);
+
+        // Stage V into K scratch (free after W), build A_TU = T @ diag(bet) in Q scratch.
+        for (int idx4 = tid; idx4 < 64 * 32; idx4 += WG) {
+            const int t = idx4 >> 5;
+            const int d = (idx4 & 31) * 4;
+            const size_t row4 = static_cast<size_t>(t) * 128 + d;
+            if (t < L) {
+                const size_t v_row = (static_cast<size_t>(t0 + t) * H_v + hv) * 128 + d;
+                const sycl::float4 vv = *reinterpret_cast<const sycl::float4*>(V + v_row);
+                store4(Kg + row4, to_bf16(vv.x()), to_bf16(vv.y()), to_bf16(vv.z()), to_bf16(vv.w()));
+            } else {
+                *reinterpret_cast<sycl::uint2*>(Kg + row4) = zero4;
+            }
+        }
+        for (int idx4 = tid; idx4 < 64 * 16; idx4 += WG) {
+            const int i = idx4 >> 4;
+            const int j = (idx4 & 15) * 4;
+            float tv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (i < L && j < L && j <= i) {
+                const int bi2 = i >> 4, bj2 = j >> 4;
+                const int sl = gdn_slot(bi2, bj2);
+                const float* tp = blk_ptr(Tp, sl) + (i & 15) * 64 + (j & 15);
+                tv[0] = tp[0];
+                if (j + 1 <= i && j + 1 < L) tv[1] = tp[1];
+                if (j + 2 <= i && j + 2 < L) tv[2] = tp[2];
+                if (j + 3 <= i && j + 3 < L) tv[3] = tp[3];
+            }
+            bf16 out[4];
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float bj = (j + e < L) ? B_s[j + e] : 0.0f;
+                out[e] = to_bf16(tv[e] * bj);
+            }
+            store4(Qg + static_cast<size_t>(i) * 64 + j, out[0], out[1], out[2], out[3]);
+        }
+        it.barrier(sycl::access::fence_space::global_and_local);
+
+        // U = A_TU @ V (same 2x4 SG tiling as W).
+        {
+            const int rg = sg_id & 1;
+            const int cg = sg_id >> 1;
+            MatB_r b[2][4];
+            #pragma unroll
+            for (int db = 0; db < 2; ++db) {
+                #pragma unroll
+                for (int kb = 0; kb < 4; ++kb) {
+                    jm::joint_matrix_load(sg, b[db][kb],
+                        gp(Kg + (kb * 16) * 128 + (cg * 2 + db) * 16), 128);
+                }
+            }
+            for (int mb = 0; mb < 4; ++mb) {
+                const int mbase = rg * 32 + mb * 8;
+                MatA_r a[4];
+                #pragma unroll
+                for (int kb = 0; kb < 4; ++kb) {
+                    jm::joint_matrix_load(sg, a[kb], gp(Qg + mbase * 64 + kb * 16), 64);
+                }
+                #pragma unroll
+                for (int db = 0; db < 2; ++db) {
+                    MatC acc;
+                    jm::joint_matrix_fill(sg, acc, 0.0f);
+                    #pragma unroll
+                    for (int kb = 0; kb < 4; ++kb) {
+                        jm::joint_matrix_mad(sg, acc, a[kb], b[db][kb], acc);
+                    }
+                    float ov[8];
+                    int r = 0;
+                    jm::joint_matrix_apply(sg, acc, [&](float& x) { ov[r++] = x; });
+                    const int col = (cg * 2 + db) * 16 + lane;
+                    #pragma unroll
+                    for (int rr = 0; rr < 8; ++rr) {
+                        const int i = mbase + rr;
+                        wy_u[off128 + static_cast<size_t>(i) * 128 + col] =
+                            (i < L) ? to_bf16(ov[rr]) : zero_bf;
+                    }
+                }
+            }
+        }
+    }
+};
+
+struct GdnWyRecurC64XmxKernel {
+    static constexpr int WG = 128;
+    const sycl::ext::oneapi::bfloat16* wy_w;
+    const sycl::ext::oneapi::bfloat16* wy_u;
+    const sycl::ext::oneapi::bfloat16* wy_kd;
+    const sycl::ext::oneapi::bfloat16* wy_qd;
+    const sycl::ext::oneapi::bfloat16* wy_qk;
+    const float* chunk_g_end;
+    float* ssm_state;
+    float* out;
+    int M, H_v, n_chunks;
+    sycl::ext::oneapi::bfloat16* su_base;  // per-WG global S_blk[128*32] + U_blk[64*32]
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        using namespace gdn_wy_dev;
+        namespace jm = sycl::ext::oneapi::experimental::matrix;
+        using bf16 = sycl::ext::oneapi::bfloat16;
+        using MatA = jm::joint_matrix<sycl::sub_group, bf16, jm::use::a, 8, 16, jm::layout::row_major>;
+        using MatA_c = jm::joint_matrix<sycl::sub_group, bf16, jm::use::a, 8, 16, jm::layout::col_major>;
+        using MatB = jm::joint_matrix<sycl::sub_group, bf16, jm::use::b, 16, 16, jm::layout::row_major>;
+        using MatC = jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 8, 16>;
+
+        const auto sg = it.get_sub_group();
+        const int tid = static_cast<int>(it.get_local_id(0));
+        const int sg_id = tid >> 4;
+        const int lane = tid & 15;
+        const int gid = static_cast<int>(it.get_group(0));
+        const int vblk = gid & 3;
+        const int hv = gid >> 2;
+        const int v0 = vblk * 32;
+        const int i0 = sg_id * 8;
+
+        float sA0[8], sA1[8], sB0[8], sB1[8];
+        {
+            const size_t kbase = static_cast<size_t>(sg_id) * 16;
+            for (int r = 0; r < 8; ++r) {
+                sA0[r] = ssm_state[(static_cast<size_t>(hv) * 128 + v0 + lane) * 128 + kbase + r];
+                sA1[r] = ssm_state[(static_cast<size_t>(hv) * 128 + v0 + lane) * 128 + kbase + 8 + r];
+                sB0[r] = ssm_state[(static_cast<size_t>(hv) * 128 + v0 + 16 + lane) * 128 + kbase + r];
+                sB1[r] = ssm_state[(static_cast<size_t>(hv) * 128 + v0 + 16 + lane) * 128 + kbase + 8 + r];
+            }
+        }
+        bf16* Sg = su_base + static_cast<size_t>(gid) * (128 * 32 + 64 * 32);
+        bf16* Ug = Sg + 128 * 32;
+        auto gp = [](const bf16* p) {
+            return sycl::address_space_cast<sycl::access::address_space::global_space,
+                                            sycl::access::decorated::no>(p);
+        };
+        const bf16 zero_bf = to_bf16(0.0f);
+
+        for (int c = 0; c < n_chunks; ++c) {
+            const int t0 = c * 64;
+            const int L = (t0 + 64 <= M) ? 64 : (M - t0);
+            const size_t off128 = (static_cast<size_t>(hv) * n_chunks + c) * (64 * 128);
+            const size_t offkd  = (static_cast<size_t>(hv) * n_chunks + c) * (128 * 64);
+            const size_t off64  = (static_cast<size_t>(hv) * n_chunks + c) * (64 * 64);
+            const float g_end = chunk_g_end[static_cast<size_t>(hv) * n_chunks + c];
+
+            // 1. Pack BF16 state into S scratch [k=128][v=32] (global/L2; joint_matrix
+            //    loads from local SLM are emulated by IGC with 16 scalar loads per tile,
+            //    while global row_major loads compile to one hardware 2D block load).
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                Sg[(sg_id * 16 + r) * 32 + lane] = to_bf16(sA0[r]);
+                Sg[(sg_id * 16 + 8 + r) * 32 + lane] = to_bf16(sA1[r]);
+                Sg[(sg_id * 16 + r) * 32 + 16 + lane] = to_bf16(sB0[r]);
+                Sg[(sg_id * 16 + 8 + r) * 32 + 16 + lane] = to_bf16(sB1[r]);
+            }
+            it.barrier(sycl::access::fence_space::global_and_local);
+
+            // 2. ws = W @ Sᵀ and o = Qd @ Sᵀ (2 v-tiles of 16 columns each).
+            MatC ws0, ws1, o0, o1;
+            jm::joint_matrix_fill(sg, ws0, 0.0f);
+            jm::joint_matrix_fill(sg, ws1, 0.0f);
+            jm::joint_matrix_fill(sg, o0, 0.0f);
+            jm::joint_matrix_fill(sg, o1, 0.0f);
+            for (int kb = 0; kb < 8; ++kb) {
+                const int koff = kb * 16;
+                MatA aw, aq;
+                MatB b0, b1;
+                jm::joint_matrix_load(sg, aw, gp(wy_w + off128 + static_cast<size_t>(i0) * 128 + koff), 128);
+                jm::joint_matrix_load(sg, aq, gp(wy_qd + off128 + static_cast<size_t>(i0) * 128 + koff), 128);
+                jm::joint_matrix_load(sg, b0, gp(Sg + koff * 32 + 0), 32);
+                jm::joint_matrix_load(sg, b1, gp(Sg + koff * 32 + 16), 32);
+                jm::joint_matrix_mad(sg, ws0, aw, b0, ws0);
+                jm::joint_matrix_mad(sg, ws1, aw, b1, ws1);
+                jm::joint_matrix_mad(sg, o0, aq, b0, o0);
+                jm::joint_matrix_mad(sg, o1, aq, b1, o1);
+            }
+            float wsv0[8], wsv1[8];
+            {
+                int r = 0;
+                jm::joint_matrix_apply(sg, ws0, [&](float& x) { wsv0[r++] = x; });
+                r = 0;
+                jm::joint_matrix_apply(sg, ws1, [&](float& x) { wsv1[r++] = x; });
+            }
+            #pragma unroll
+            for (int rr = 0; rr < 8; ++rr) {
+                const int i = i0 + rr;
+                #pragma unroll
+                for (int vt = 0; vt < 2; ++vt) {
+                    const int vcol = vt * 16 + lane;
+                    bf16 ubf = zero_bf;
+                    if (i < L) {
+                        const float ub = from_bf16(wy_u[off128 + static_cast<size_t>(i) * 128 + v0 + vcol]);
+                        const float wv = (vt == 0) ? wsv0[rr] : wsv1[rr];
+                        ubf = to_bf16(ub - wv);
+                    }
+                    Ug[i * 32 + vcol] = ubf;
+                }
+            }
+            it.barrier(sycl::access::fence_space::global_and_local);
+
+            // 3. o += QK @ U (causal tiles only).
+            for (int tb = 0; tb < 4; ++tb) {
+                const int tk = tb * 16;
+                if (tk > i0 + 7) break;
+                MatA aqk;
+                MatB bu0, bu1;
+                jm::joint_matrix_load(sg, aqk, gp(wy_qk + off64 + static_cast<size_t>(i0) * 64 + tk), 64);
+                jm::joint_matrix_load(sg, bu0, gp(Ug + tk * 32 + 0), 32);
+                jm::joint_matrix_load(sg, bu1, gp(Ug + tk * 32 + 16), 32);
+                jm::joint_matrix_mad(sg, o0, aqk, bu0, o0);
+                jm::joint_matrix_mad(sg, o1, aqk, bu1, o1);
+            }
+            float ov0[8], ov1[8];
+            {
+                int r = 0;
+                jm::joint_matrix_apply(sg, o0, [&](float& x) { ov0[r++] = x; });
+                r = 0;
+                jm::joint_matrix_apply(sg, o1, [&](float& x) { ov1[r++] = x; });
+            }
+            #pragma unroll
+            for (int rr = 0; rr < 8; ++rr) {
+                const int i = i0 + rr;
+                if (i < L) {
+                    float* op = out + (static_cast<size_t>(t0 + i) * H_v + hv) * 128 + v0;
+                    op[lane] = ov0[rr];
+                    op[16 + lane] = ov1[rr];
+                }
+            }
+
+            // 4. S = g_end * S + Kdᵀ @ U (FP32 state, BF16 DPAS).
+            MatC c00, c01, c10, c11;
+            jm::joint_matrix_fill(sg, c00, 0.0f);
+            jm::joint_matrix_fill(sg, c01, 0.0f);
+            jm::joint_matrix_fill(sg, c10, 0.0f);
+            jm::joint_matrix_fill(sg, c11, 0.0f);
+            {
+                int r = 0;
+                jm::joint_matrix_apply(sg, c00, [&](float& x) { x = g_end * sA0[r++]; });
+                r = 0;
+                jm::joint_matrix_apply(sg, c01, [&](float& x) { x = g_end * sA1[r++]; });
+                r = 0;
+                jm::joint_matrix_apply(sg, c10, [&](float& x) { x = g_end * sB0[r++]; });
+                r = 0;
+                jm::joint_matrix_apply(sg, c11, [&](float& x) { x = g_end * sB1[r++]; });
+            }
+            for (int tb = 0; tb < 4; ++tb) {
+                const int tk = tb * 16;
+                MatA_c a0, a1;
+                MatB bu0, bu1;
+                jm::joint_matrix_load(sg, a0, gp(wy_kd + offkd + static_cast<size_t>(tk) * 128 + sg_id * 16 + 0), 128);
+                jm::joint_matrix_load(sg, a1, gp(wy_kd + offkd + static_cast<size_t>(tk) * 128 + sg_id * 16 + 8), 128);
+                jm::joint_matrix_load(sg, bu0, gp(Ug + tk * 32 + 0), 32);
+                jm::joint_matrix_load(sg, bu1, gp(Ug + tk * 32 + 16), 32);
+                jm::joint_matrix_mad(sg, c00, a0, bu0, c00);
+                jm::joint_matrix_mad(sg, c01, a1, bu0, c01);
+                jm::joint_matrix_mad(sg, c10, a0, bu1, c10);
+                jm::joint_matrix_mad(sg, c11, a1, bu1, c11);
+            }
+            {
+                int r = 0;
+                jm::joint_matrix_apply(sg, c00, [&](float& x) { sA0[r++] = x; });
+                r = 0;
+                jm::joint_matrix_apply(sg, c01, [&](float& x) { sA1[r++] = x; });
+                r = 0;
+                jm::joint_matrix_apply(sg, c10, [&](float& x) { sB0[r++] = x; });
+                r = 0;
+                jm::joint_matrix_apply(sg, c11, [&](float& x) { sB1[r++] = x; });
+            }
+        }
+        {
+            const size_t kbase = static_cast<size_t>(sg_id) * 16;
+            for (int r = 0; r < 8; ++r) {
+                ssm_state[(static_cast<size_t>(hv) * 128 + v0 + lane) * 128 + kbase + r] = sA0[r];
+                ssm_state[(static_cast<size_t>(hv) * 128 + v0 + lane) * 128 + kbase + 8 + r] = sA1[r];
+                ssm_state[(static_cast<size_t>(hv) * 128 + v0 + 16 + lane) * 128 + kbase + r] = sB0[r];
+                ssm_state[(static_cast<size_t>(hv) * 128 + v0 + 16 + lane) * 128 + kbase + 8 + r] = sB1[r];
+            }
+        }
+    }
+};
+
+inline void launch_gdn_wy_prep_xmx_128_raw(
+    sycl::queue& q,
+    const float* Q, const float* K, const float* V,
+    const float* g, const float* beta,
+    sycl::ext::oneapi::bfloat16* wy_w, sycl::ext::oneapi::bfloat16* wy_u,
+    sycl::ext::oneapi::bfloat16* wy_kd, sycl::ext::oneapi::bfloat16* wy_qd,
+    sycl::ext::oneapi::bfloat16* wy_qk, float* chunk_g_end,
+    sycl::ext::oneapi::bfloat16* kq_base,
+    int M, int H_k, int H_v, int hv_offset, int hf_v_per_k
+) {
+    using bf16 = sycl::ext::oneapi::bfloat16;
+    const int n_chunks = (M + gdn_wy_chunk - 1) / gdn_wy_chunk;
+    prof_emit(q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> T_s(64 * 64, h);
+        sycl::local_accessor<float, 1> G_s(64, h);
+        sycl::local_accessor<float, 1> B_s(64, h);
+        sycl::local_accessor<float, 1> E_s(64, h);
+        sycl::local_accessor<float, 1> F_s(64, h);
+        h.parallel_for(
+            sycl::nd_range<1>(static_cast<size_t>(n_chunks) * H_v * GdnWyPrepC64XmxKernel::WG,
+                              GdnWyPrepC64XmxKernel::WG),
+            GdnWyPrepC64XmxKernel{Q, K, V, g, beta, wy_w, wy_u, wy_kd, wy_qd, wy_qk, chunk_g_end,
+                                  M, H_k, H_v, hv_offset, hf_v_per_k, n_chunks, kq_base,
+                                  T_s, G_s, B_s, E_s, F_s}
+        );
+    }));
+}
+
+inline void launch_gdn_wy_prep_xmx_128(
+    sycl::queue& q,
+    const float* Q, const float* K, const float* V,
+    const float* g, const float* beta,
+    sycl::ext::oneapi::bfloat16* wy_w, sycl::ext::oneapi::bfloat16* wy_u,
+    sycl::ext::oneapi::bfloat16* wy_kd, sycl::ext::oneapi::bfloat16* wy_qd,
+    sycl::ext::oneapi::bfloat16* wy_qk, float* chunk_g_end,
+    int M, int H_k, int H_v, int hv_offset, int hf_v_per_k
+) {
+    using bf16 = sycl::ext::oneapi::bfloat16;
+    const int n_chunks = (M + gdn_wy_chunk - 1) / gdn_wy_chunk;
+    const size_t mat = static_cast<size_t>(H_v) * n_chunks * 64 * 128;
+    bf16* unused_bf = nullptr;
+    float* unused_g = nullptr;
+    bf16* kq_base = nullptr;
+    gdn_wy_dev::scratch_pool().acquire(q, 0, 0, 2 * mat, unused_bf, unused_g, kq_base);
+    launch_gdn_wy_prep_xmx_128_raw(q, Q, K, V, g, beta, wy_w, wy_u, wy_kd, wy_qd, wy_qk,
+                                   chunk_g_end, kq_base, M, H_k, H_v, hv_offset, hf_v_per_k);
+}
+
+inline void launch_gdn_wy_recur_xmx_128_raw(
+    sycl::queue& q,
+    const sycl::ext::oneapi::bfloat16* wy_w, const sycl::ext::oneapi::bfloat16* wy_u,
+    const sycl::ext::oneapi::bfloat16* wy_kd, const sycl::ext::oneapi::bfloat16* wy_qd,
+    const sycl::ext::oneapi::bfloat16* wy_qk, const float* chunk_g_end,
+    float* ssm_state, float* out, sycl::ext::oneapi::bfloat16* su_base, int M, int H_v
+) {
+    using bf16 = sycl::ext::oneapi::bfloat16;
+    const int n_chunks = (M + gdn_wy_chunk - 1) / gdn_wy_chunk;
+    prof_emit(q.parallel_for(
+        sycl::nd_range<1>(static_cast<size_t>(4) * H_v * GdnWyRecurC64XmxKernel::WG,
+                          GdnWyRecurC64XmxKernel::WG),
+        GdnWyRecurC64XmxKernel{wy_w, wy_u, wy_kd, wy_qd, wy_qk, chunk_g_end, ssm_state, out,
+                               M, H_v, n_chunks, su_base}
+    ));
+}
+
+inline void launch_gdn_wy_recur_xmx_128(
+    sycl::queue& q,
+    const sycl::ext::oneapi::bfloat16* wy_w, const sycl::ext::oneapi::bfloat16* wy_u,
+    const sycl::ext::oneapi::bfloat16* wy_kd, const sycl::ext::oneapi::bfloat16* wy_qd,
+    const sycl::ext::oneapi::bfloat16* wy_qk, const float* chunk_g_end,
+    float* ssm_state, float* out, int M, int H_v
+) {
+    using bf16 = sycl::ext::oneapi::bfloat16;
+    const size_t su_elems = static_cast<size_t>(4) * H_v * (128 * 32 + 64 * 32);
+    bf16* unused_bf = nullptr;
+    float* unused_g = nullptr;
+    bf16* su_base = nullptr;
+    gdn_wy_dev::scratch_pool().acquire(q, 0, 0, su_elems, unused_bf, unused_g, su_base);
+    launch_gdn_wy_recur_xmx_128_raw(q, wy_w, wy_u, wy_kd, wy_qd, wy_qk, chunk_g_end,
+                                    ssm_state, out, su_base, M, H_v);
+}
+
+inline void launch_gdn_step_qwen4_wy_xmx_128(
+    sycl::queue& q,
+    const float* Q, const float* K, const float* V,
+    const float* g, const float* beta,
+    float* ssm_state, float* out,
+    int M, int H_k, int H_v, int hv_offset, int hf_v_per_k
+) {
+    using bf16 = sycl::ext::oneapi::bfloat16;
+    const int n_chunks = (M + gdn_wy_chunk - 1) / gdn_wy_chunk;
+    const size_t mat = static_cast<size_t>(H_v) * n_chunks * 64 * 128;
+    const size_t qk  = static_cast<size_t>(H_v) * n_chunks * 64 * 64;
+    const size_t prep_tmp = 2 * mat;
+    const size_t recur_tmp = static_cast<size_t>(4) * H_v * (128 * 32 + 64 * 32);
+    bf16* base = nullptr;
+    float* chunk_g_end = nullptr;
+    bf16* tmp = nullptr;
+    gdn_wy_dev::scratch_pool().acquire(q, 4 * mat + qk, static_cast<size_t>(H_v) * n_chunks,
+                                       prep_tmp + recur_tmp, base, chunk_g_end, tmp);
+    bf16* wy_w  = base;
+    bf16* wy_u  = wy_w + mat;
+    bf16* wy_kd = wy_u + mat;
+    bf16* wy_qd = wy_kd + mat;
+    bf16* wy_qk = wy_qd + mat;
+    launch_gdn_wy_prep_xmx_128_raw(q, Q, K, V, g, beta, wy_w, wy_u, wy_kd, wy_qd, wy_qk,
+                                   chunk_g_end, tmp, M, H_k, H_v, hv_offset, hf_v_per_k);
+    launch_gdn_wy_recur_xmx_128_raw(q, wy_w, wy_u, wy_kd, wy_qd, wy_qk, chunk_g_end,
+                                    ssm_state, out, tmp + prep_tmp, M, H_v);
+}
+
 // Compile-time unrolled 0-spill Qwen4 GDN recurrence with optional MTP ring-slab OR lazy-replay final-only write
 template <int S_CONST>
 inline void launch_gdn_step_qwen4_impl(
@@ -4961,7 +6151,16 @@ inline void launch_gdn_step_qwen4_impl(
     if (row_map4 != 0u && M > 8) throw std::invalid_argument("launch_gdn_step_qwen4_impl: row map needs M <= 8");
     if constexpr (S_CONST == 128) {
         static const bool use_chunk_gdn = env_flag("B70_GDN_CHUNK", true);
-        if (use_chunk_gdn && M >= 16 && ring_n_slabs <= 1 && state_snaps == nullptr && final_only_dst == nullptr) {
+        static const bool use_wy_xmx = env_flag("B70_GDN_WY_XMX", false);
+        if (use_chunk_gdn && M >= 16 && row_map4 == 0u && ring_n_slabs <= 1 &&
+            state_snaps == nullptr && final_only_dst == nullptr) {
+            // WY XMX owns prefill-sized chunks; small prefill (M < 32), decode (M=1),
+            // verify (M<=8) and snapshot/DDTree paths keep the legacy kernels.
+            if (use_wy_xmx && M >= 32) {
+                launch_gdn_step_qwen4_wy_xmx_128(q, Q, K, V, g, beta, ssm_state, out,
+                                                 M, H_k, H_v, hv_offset, hf_v_per_k);
+                return;
+            }
             launch_gdn_chunkwise_prefill_128(q, Q, K, V, g, beta, ssm_state, out, M, H_k, H_v, hv_offset, hf_v_per_k);
             return;
         }
