@@ -1115,6 +1115,59 @@ static void test_qwen4_qsa_score_chunk_select() {
     std::printf("[PASS] E28 QSA score-matrix chunking: planner algebra + top-k identical to single-shot\n");
 }
 
+static void test_qsa_score_128_xmx_mask_and_index() {
+    // Host mirror of the XMX QSA score kernel grid/mask: only columns g in [0, scan_w) with
+    // b_lo + g < (pos0 + m + 1) / kpool (and visible blocks > n_top_pool) are written; every
+    // other cell of the score matrix must stay untouched (the device kernel masks them off).
+    auto run = [](int M, int pos0, int kpool, int n_top_pool, int scan_w, int stride, int b_lo) {
+        constexpr int D = 128;
+        constexpr int H = 4;
+        const int max_b = b_lo + scan_w + 4;
+        std::vector<float> q(static_cast<size_t>(M) * H * D);
+        std::vector<float> k(static_cast<size_t>(max_b) * D);
+        uint32_t rng = 0x5151u + static_cast<uint32_t>(M * 131 + scan_w * 17 + b_lo);
+        for (auto& v : q) {
+            rng = rng * 1664525u + 1013904223u;
+            v = (static_cast<float>((rng >> 8) & 0xFFFFu) / 32896.0f - 1.0f) * 1.25f;
+        }
+        for (auto& v : k) {
+            rng = rng * 1664525u + 1013904223u;
+            v = (static_cast<float>((rng >> 8) & 0xFFFFu) / 32896.0f - 1.0f);
+        }
+        std::vector<float> scores(static_cast<size_t>(M) * stride, -777.0f);
+        b70::qsa_score_128_xmx_ref(q.data(), k.data(), scores.data(), M, pos0, kpool, n_top_pool,
+                                   scan_w, stride, b_lo, H);
+        const float scale = 1.0f / std::sqrt(128.0f);
+        for (int m = 0; m < M; ++m) {
+            const int comp_abs = (pos0 + m + 1) / kpool;
+            for (int g = 0; g < stride; ++g) {
+                const float got = scores[static_cast<size_t>(m) * stride + g];
+                const bool visible = comp_abs > n_top_pool && g < scan_w && (b_lo + g) < comp_abs && g < stride;
+                if (!visible) {
+                    assert(got == -777.0f);
+                    continue;
+                }
+                const float* kp = k.data() + static_cast<size_t>(b_lo + g) * D;
+                float total = 0.0f;
+                for (int h = 0; h < H; ++h) {
+                    const float* qp = q.data() + (static_cast<size_t>(m) * H + h) * D;
+                    float dot = 0.0f;
+                    for (int d = 0; d < D; ++d) dot += qp[d] * kp[d];
+                    if (dot > 0.0f) total += dot;
+                }
+                const float want = total * scale;
+                assert(std::fabs(got - want) <= 2e-5f * (1.0f + std::fabs(want)));
+            }
+        }
+    };
+    // Chunked scoring: b_lo > 0, scan_w < stride, M spans several 16-query WG tiles and rows with
+    // comp <= n_top_pool stay untouched while later rows are scored.
+    run(37, 7, 4, 3, 13, 17, 2);
+    // Single-shot: multiple 256-column WGs, cols past comp masked, all rows dense-prefix blocks scored.
+    run(33, 20, 4, 8, 300, 300, 0);
+    std::printf("[PASS] XMX QSA score grid/mask/index host mirror (chunk b_lo/scan_w/stride + single-shot)\n");
+}
+
 static void test_e28_e4m3_pool_codec() {
     // E28 step 3: the indexer pool stores E4M3 + one scale per block row. Codec must be exact on the grid
     // (encode(decode(c)) == c), saturating, and within 2^-4 relative error for any value in range.
@@ -4989,6 +5042,7 @@ int main() {
     test_qwen4_hc_chain_plan();
     test_qwen4_qsa_kpool_and_tail();
     test_qwen4_qsa_score_chunk_select();
+    test_qsa_score_128_xmx_mask_and_index();
     test_e28_e4m3_pool_codec();
     test_qwen4_split_gguf_autodiscovery();
     test_qwen4_p0_bounds_and_metadata_validation();
