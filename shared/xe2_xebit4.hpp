@@ -3580,6 +3580,8 @@ inline void launch_xebit4_moe_down_reduce_esimd(
 //    Reuses MoeGroupPlan from xe2_gemv.hpp!
 //    - MoeGroupedXmxXeBit4Kernel<MT>: FP16 DPAS against 3D XeBit4 expert bank
 //    - MoeSwigluFwhtF16EsimdKernel<BLOCK>: Fused SwiGLU + Signed FWHT + FP16 conversion (1 launch!)
+// Not used for M=2..7 verify: generic bits=3 (+21 % ms/step, 75 % greedy) and the
+// xe-serve #145 x3 group port (+3.6 % MoE, 75 % greedy) were rejected 2026-12-14.
 // -----------------------------------------------------------------------------
 template <int MT, int GRF = 128>
 struct MoeGroupedXmxXeBit4Kernel {
@@ -4118,6 +4120,8 @@ inline void launch_xebit4_hc_pre_gated_mean_fwht_f16(
 //      each thread DPASes an 8x16 tile per mi, the 8 tiles meet in 4 KiB of SLM, and thread ln FWHTs row ln.
 //      grf_size<128>: the DPAS loop holds the same live set as EsimdXmxHcUpPreMeanKernel (0 B spill there); the
 //      sign vector (2 GRFs) is loaded only after the loop, when g_acc is dead.
+// HC int8 XMX twin (HcUpI8XmxMixFwhtKernel) was tried 2026-12-14: memory-bound,
+// -0.75 ms/step @60K (-0.08 % wall), 0 spill; rejected without cutting bytes.
 template <int MT, int WG_N, int GRF = 128>
 struct EsimdXmxHcUpPreMeanFwhtKernel {
     static_assert(GRF == 128 || GRF == 256, "EsimdXmxHcUpPreMeanFwhtKernel: GRF is 128 or 256");

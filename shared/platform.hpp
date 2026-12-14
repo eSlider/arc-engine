@@ -51,6 +51,8 @@ inline bool env_flag(const char* name, bool default_val = false) {
 
 // A/B switch for the 256-GRF prefill instances of the XeBit4 MoE/GEMM and ESIMD XMX
 // kernels. Decode M=1 never reaches these kernels and keeps its 128-GRF instances.
+// IGC 2.28.4 ignores grf_size<256> for SYCL ESIMD (stays 128 GRF; naive flip -10 %);
+// only joint_matrix kernels (indexer XMX) get 256 GRF.
 inline bool prefill_grf256_enabled() {
     static const bool on = env_flag("B70_PREFILL_GRF256", false);
     return on;
