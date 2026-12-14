@@ -253,6 +253,7 @@ public:
         float* d_v = nullptr;
         float* d_attn = nullptr;
         float* d_idx_q = nullptr;         // [MAX_PREFILL_CHUNK, idx_n_head * idx_dim]
+        sycl::half* d_idx_q_f16 = nullptr; // [pad16(prefill_mb_cap), idx_n_head * idx_dim] XMX score scratch
         float* d_idx_k_raw = nullptr;     // [MAX_PREFILL_CHUNK, idx_dim]
         float* d_idx_scores = nullptr;    // [MAX_PREFILL_CHUNK, min(max_blocks, chunk cap)] (only when max_ctx > top_k)
         int32_t* d_top_blocks = nullptr;  // [MAX_PREFILL_CHUNK, n_top_pool]
@@ -3583,7 +3584,10 @@ private:
                 // E28: with block-axis chunking only `cap` score columns are live at a time, and each chunk
                 // publishes at most n_top_pool candidates per row (qsa_chunk.cand_w slots in total).
                 const int score_w = qsa_chunk.cap > 0 ? qsa_chunk.cap : max_blocks;
+                const int idx_rows_pad = ((prefill_mb_cap + 15) / 16) * 16;
                 rk.d_idx_q      = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * idx_n_head * idx_dim);
+                rk.d_idx_q_f16  = devs[r].alloc_dev<sycl::half>(
+                    static_cast<size_t>(2) * idx_rows_pad * idx_n_head * idx_dim);
                 rk.d_idx_k_raw  = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * idx_dim);
                 rk.d_idx_scores = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * score_w);
                 rk.d_top_blocks = devs[r].alloc_dev<int32_t>(static_cast<size_t>(prefill_mb_cap) * n_top_pool);
@@ -4600,7 +4604,10 @@ private:
             lw.idx_k_pooled_q  = devs[r].alloc_dev<uint8_t>(static_cast<size_t>(max_blocks) * static_cast<size_t>(idx_dim));
             lw.idx_k_pooled_sc = devs[r].alloc_dev<sycl::half>(static_cast<size_t>(max_blocks));
         } else {
-            lw.idx_k_pooled    = devs[r].alloc_dev<sycl::half>(static_cast<size_t>(max_blocks) * static_cast<size_t>(idx_dim));
+            // The XMX score kernel loads whole 8-block DPAS tiles past the score range; the tail is masked
+            // out, so the spare rows only need to exist in the allocation.
+            lw.idx_k_pooled    = devs[r].alloc_dev<sycl::half>(
+                static_cast<size_t>(max_blocks + qsa_score_xmx_pad_rows) * static_cast<size_t>(idx_dim));
         }
     }
 
@@ -4642,7 +4649,7 @@ private:
                 } else {
                     launch_qsa_score_128(q, rk.d_idx_q, lw.idx_k_pooled, rk.d_idx_scores,
                                          M, pos0, kpool, n_top_pool, stride, idx_n_head,
-                                         lw.idx_k_pooled_q, lw.idx_k_pooled_sc);
+                                         lw.idx_k_pooled_q, lw.idx_k_pooled_sc, rk.d_idx_q_f16);
                 }
             }
             {
@@ -4673,7 +4680,7 @@ private:
                 } else {
                     launch_qsa_score_128_chunk(q, rk.d_idx_q, lw.idx_k_pooled, rk.d_idx_scores,
                                                M, pos0, kpool, n_top_pool, scan_w, cap, b_lo, idx_n_head,
-                                               lw.idx_k_pooled_q, lw.idx_k_pooled_sc);
+                                               lw.idx_k_pooled_q, lw.idx_k_pooled_sc, rk.d_idx_q_f16);
                 }
             }
             {
