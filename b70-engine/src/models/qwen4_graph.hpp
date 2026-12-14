@@ -234,6 +234,7 @@ public:
         float* d_hc_lo = nullptr;         // [MAX_PREFILL_CHUNK, hc_lr]
         float* d_hc_inject = nullptr;     // [MAX_PREFILL_CHUNK, hc]
         float* d_hc_gate = nullptr;       // [MAX_PREFILL_CHUNK, hc_dim]
+        float* d_hc_inv = nullptr;        // B70_HC_TRAFFIC [hc, prefill_mb_cap+64] rms inv per (stream,row)
         float* d_cur = nullptr;           // [MAX_PREFILL_CHUNK, E]
         float* d_partial = nullptr;       // [MAX_PREFILL_CHUNK, E]
         uint8_t* d_partial_q16 = nullptr; // [tp_q16_bytes(prefill_chunk_cap * E) + padding]
@@ -3555,6 +3556,8 @@ private:
             rk.d_hc_lo      = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * hc_lr);
             rk.d_hc_inject  = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_cap) * hc);
             rk.d_hc_gate    = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * hc_dim);
+            rk.d_hc_inv     = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap + 64) * hc);
+            devs[r].q.memset(rk.d_hc_inv, 0, static_cast<size_t>(prefill_mb_cap + 64) * hc * sizeof(float));
             rk.d_cur        = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * cfg.n_embd);
             rk.d_partial    = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_cap) * cfg.n_embd);
             if (pipelined_prefill_enabled && (cfg.n_embd % static_cast<int>(TP_Q16_BLK)) == 0) {
@@ -4298,6 +4301,28 @@ private:
         return v;
     }
 
+    static bool hc_traffic_enabled() {
+        static const bool v = env_flag("B70_HC_TRAFFIC", false);
+        return v;
+    }
+
+    // B70_HC_TRAFFIC: prefill-only shortcut. hc_post_combine_and_norm skips the FP32 next_xn
+    // store and records inv_rms [hc, stride]; hc_up recomputes Xn = (res_hc * inv) * norm_w
+    // in-kernel from the untouched residual instead of reading a separate FP32 Xn plane.
+    bool hc_traffic_weights_ok(const HCWeights& hw) const {
+        return hc_traffic_enabled() && cfg.n_embd == 2048 && hc == 4 && hc_lr == 256 &&
+               cfg.is_xebit4_hf && cfg.had_block == 128 && hw.fused_down_inject &&
+               hw.down_inject.type == GGML_Q8_0_P && hw.up.type == GGML_Q8_0_P;
+    }
+
+    bool hc_traffic_ok(const HCWeights& hw, int m, bool wide, bool emit_cur_fp16) const {
+        if (!hc_traffic_weights_ok(hw) || wide || m < 33 || !emit_cur_fp16) return false;
+        static const bool xmx_prefill_on = env_flag("B70_XMX_PREFILL", true);
+        if (!xmx_prefill_on) return false;
+        return xebit4_hc_up_fwht_prefill_enabled() &&
+               xebit4_hc_up_fwht_prefill_shape_ok(cfg.n_embd, hc_lr, m);
+    }
+
     static bool can_reuse_cur(CurPack pack, uint32_t weight_type) {
         if (weight_type == GGML_XEBIT4) return pack == CurPack::xebit_rotated;
         if (weight_type == GGML_BF16) return pack == CurPack::xmx_bf16;
@@ -4356,6 +4381,7 @@ private:
             launch_hc_grouped_rmsnorm(q, x_hc, hw.norm, hc_xn, M, hc, cfg.n_embd, cfg.rms_eps);
             reuse_xn_p = false;
         }
+        const bool hc_traffic_p = reuse_xn_p && want_up_p1 && hc_traffic_ok(hw, M, wide, emit_cur_fp16);
         if (want_inject && hw.fused_down_inject) {
             const bool di_bf16_ok = (hw.down_inject.type == GGML_BF16 && (hc_dim % 512 == 0));
             const bool di_type_ok =
@@ -4475,9 +4501,18 @@ private:
                         ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes) +
                                                    static_cast<double>(M) * (static_cast<double>(hc_dim) + cfg.n_embd) * 4.0 +
                                                    static_cast<double>(M) * cfg.n_embd * 2.0);
-                        if (try_launch_esimd_xmx_hc_up_pre_mean_fwht(q, hw.up.type, hw.up.ptr, hc_xn, rk.d_cur,
-                                                                     cfg.n_embd, hc_lr, M, cfg.had_seed)) {
+                        if (try_launch_esimd_xmx_hc_up_pre_mean_fwht(
+                                q, hw.up.type, hw.up.ptr, hc_xn, rk.d_cur, cfg.n_embd, hc_lr, M, cfg.had_seed,
+                                hc_traffic_p ? x_hc : nullptr,
+                                hc_traffic_p ? hw.norm : nullptr,
+                                hc_traffic_p ? rk.d_hc_inv : nullptr,
+                                hc_traffic_p ? xebit4_xmx_mpad(M) : 0)) {
                             return CurPack::xebit_rotated;
+                        }
+                        if (hc_traffic_p) {
+                            // Guaranteed by hc_traffic_ok; if a future kernel gate rejects it, restore
+                            // the FP32 Xn before the generic path below (P1 is still at dP offset 0).
+                            launch_hc_grouped_rmsnorm(q, x_hc, hw.norm, hc_xn, M, hc, cfg.n_embd, cfg.rms_eps);
                         }
                     }
                 } else if (Md >= 33) {
@@ -6686,12 +6721,17 @@ private:
             {
                 const HcXnScratch ffn_p = acquire_hc_xn_p_mb(mh, lw.hc_ffn);
                 ffn_xn_p_ready = ffn_p.ready();
+                const bool traffic_p = ffn_p.fp16 != nullptr &&
+                                       hc_traffic_ok(lw.hc_ffn, mh, false, lw.has_shexp);
                 const double extra_b = ffn_p.bf16 ? (static_cast<double>(mh) * hc_dim * 4.0)
                                      : (ffn_p.fp16 ? (static_cast<double>(mh) * hc_dim * 2.0) : 0.0);
-                ScopedProfSink _(pr, "hc_combine", static_cast<double>(mh) * (3.0 * hc_dim + cfg.n_embd) * 4.0 + extra_b);
+                ScopedProfSink _(pr, "hc_combine", static_cast<double>(mh) * ((traffic_p ? 2.0 : 3.0) * hc_dim + cfg.n_embd) * 4.0 + extra_b);
                 launch_hc_post_combine_and_norm(q, res_hc_mb(s), partial_mb(s), hc_inj_mb(s),
                                                 lw.hc_ffn.norm, hc_xn_mb(s), mh, hc, cfg.n_embd, cfg.rms_eps,
-                                                ffn_p.fp16, ffn_p.bf16, ffn_p.bf16_plane);
+                                                ffn_p.fp16, ffn_p.bf16, ffn_p.bf16_plane,
+                                                nullptr, 0.0f, -1, traffic_p,
+                                                traffic_p ? rk.d_hc_inv : nullptr,
+                                                traffic_p ? xebit4_xmx_mpad(mh) : 0);
             }
             const CurPack ffn_cur_p_ready = run_hc_mix_rank(
                 r, res_hc_mb(s), lw.hc_ffn, mh, true, nullptr,
@@ -6708,13 +6748,17 @@ private:
             if (l + 1 < n_trunk && !rk.layers[l + 1].is_ple) {
                 const HcXnScratch next_p = allow_p16 ? acquire_hc_xn_p_mb(mh, rk.layers[l + 1].hc_attn) : HcXnScratch{};
                 xn_p_ready = next_p.ready();
+                const bool traffic_p = next_p.fp16 != nullptr &&
+                                       hc_traffic_ok(rk.layers[l + 1].hc_attn, mh, false, true);
                 const double extra_b = next_p.bf16 ? (static_cast<double>(mh) * hc_dim * 4.0)
                                      : (next_p.fp16 ? (static_cast<double>(mh) * hc_dim * 2.0) : 0.0);
-                ScopedProfSink _(pr, "hc_combine", static_cast<double>(mh) * (3.0 * hc_dim + cfg.n_embd) * 4.0 + extra_b);
+                ScopedProfSink _(pr, "hc_combine", static_cast<double>(mh) * ((traffic_p ? 2.0 : 3.0) * hc_dim + cfg.n_embd) * 4.0 + extra_b);
                 launch_hc_post_combine_and_norm(q, res_hc_mb(s), partial_mb(s), hc_inj_mb(s),
                                                 rk.layers[l + 1].hc_attn.norm, hc_xn_mb(s), mh, hc, cfg.n_embd, cfg.rms_eps,
                                                 next_p.fp16, next_p.bf16, next_p.bf16_plane,
-                                                cvec_v_l, cvec_s_l, l);
+                                                cvec_v_l, cvec_s_l, l, traffic_p,
+                                                traffic_p ? rk.d_hc_inv : nullptr,
+                                                traffic_p ? xebit4_xmx_mpad(mh) : 0);
                 norm_done = true;
             } else {
                 ScopedProfSink _(pr, "hc_combine", static_cast<double>(mh) * (2.0 * hc_dim + cfg.n_embd) * 4.0);
@@ -7148,12 +7192,17 @@ private:
             {
                 const HcXnScratchFlat ffn_p = acquire_hc_xn_p(lw.hc_ffn);
                 ffn_xn_p_ready = ffn_p.ready();
+                const bool traffic_p = ffn_p.fp16 != nullptr &&
+                                       hc_traffic_ok(lw.hc_ffn, M, wide, !wide && lw.has_shexp);
                 const double extra_b = ffn_p.bf16 ? (static_cast<double>(M) * hc_dim * 4.0)
                                      : (ffn_p.fp16 ? (static_cast<double>(M) * hc_dim * 2.0) : 0.0);
-                ScopedProfSink _(pr, "hc_combine", static_cast<double>(M) * (3.0 * hc_dim + cfg.n_embd) * 4.0 + extra_b);
+                ScopedProfSink _(pr, "hc_combine", static_cast<double>(M) * ((traffic_p ? 2.0 : 3.0) * hc_dim + cfg.n_embd) * 4.0 + extra_b);
                 launch_hc_post_combine_and_norm(q, rk.d_res_hc, rk.d_partial, rk.d_hc_inject,
                                                 lw.hc_ffn.norm, rk.d_hc_xn, M, hc, cfg.n_embd, cfg.rms_eps,
-                                                ffn_p.fp16, ffn_p.bf16, ffn_p.bf16_plane);
+                                                ffn_p.fp16, ffn_p.bf16, ffn_p.bf16_plane,
+                                                nullptr, 0.0f, -1, traffic_p,
+                                                traffic_p ? rk.d_hc_inv : nullptr,
+                                                traffic_p ? xebit4_xmx_mpad(M) : 0);
             }
 
             const CurPack ffn_cur_p_ready = run_hc_mix_rank(r, rk.d_res_hc, lw.hc_ffn, M, true, nullptr, /*skip_norm=*/true, /*reuse_xn_p=*/ffn_xn_p_ready, /*emit_cur_fp16=*/(!wide && lw.has_shexp), nullptr, nullptr, wide);
@@ -7165,13 +7214,17 @@ private:
             if (l + 1 < n_trunk && !rk.layers[l + 1].is_ple) {
                 const HcXnScratchFlat next_p = acquire_hc_xn_p(rk.layers[l + 1].hc_attn);
                 attn_xn_p_ready = next_p.ready();
+                const bool traffic_p = next_p.fp16 != nullptr &&
+                                       hc_traffic_ok(rk.layers[l + 1].hc_attn, M, wide, !wide);
                 const double extra_b = next_p.bf16 ? (static_cast<double>(M) * hc_dim * 4.0)
                                      : (next_p.fp16 ? (static_cast<double>(M) * hc_dim * 2.0) : 0.0);
-                ScopedProfSink _(pr, "hc_combine", static_cast<double>(M) * (3.0 * hc_dim + cfg.n_embd) * 4.0 + extra_b);
+                ScopedProfSink _(pr, "hc_combine", static_cast<double>(M) * ((traffic_p ? 2.0 : 3.0) * hc_dim + cfg.n_embd) * 4.0 + extra_b);
                 launch_hc_post_combine_and_norm(q, rk.d_res_hc, rk.d_partial, rk.d_hc_inject,
                                                 rk.layers[l + 1].hc_attn.norm, rk.d_hc_xn, M, hc, cfg.n_embd, cfg.rms_eps,
                                                 next_p.fp16, next_p.bf16, next_p.bf16_plane,
-                                                cvec_v_l, cvec_s_l, l);
+                                                cvec_v_l, cvec_s_l, l, traffic_p,
+                                                traffic_p ? rk.d_hc_inv : nullptr,
+                                                traffic_p ? xebit4_xmx_mpad(M) : 0);
                 attn_norm_done = true;
             } else {
                 ScopedProfSink _(pr, "hc_combine", static_cast<double>(M) * (2.0 * hc_dim + cfg.n_embd) * 4.0);
