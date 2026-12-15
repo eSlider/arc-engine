@@ -43,6 +43,16 @@ inline std::string take_qwen4_vision_path() {
     return path;
 }
 
+// b70_engine sets B70_QWEN4_VISION_CARD from --vision-card / the environment.
+inline std::string take_qwen4_vision_card() {
+    const char* env = std::getenv("B70_QWEN4_VISION_CARD");
+    std::string card = (env && *env) ? std::string(env) : std::string();
+#if defined(__linux__)
+    unsetenv("B70_QWEN4_VISION_CARD");
+#endif
+    return card;
+}
+
 inline int32_t resolve_qwen4_image_token(const GGUFFile* gguf, const std::string& model_path,
                                          const ModelConfig& cfg, int current) {
     if (current > 0 && current < cfg.vocab_size) return current;
@@ -103,6 +113,7 @@ public:
         auto t0 = std::chrono::steady_clock::now();
         const int df2_spec = dflash_dir.empty() ? -1 : spec_k;
         const std::string vis_path = take_qwen4_vision_path();
+        const std::string vis_card = take_qwen4_vision_card();
         auto reject_dflash = [&](const std::string& arch) {
             if (!dflash_dir.empty())
                 throw std::runtime_error("--dflash supports only qwen4exp targets (got arch=" + arch + ")");
@@ -119,7 +130,7 @@ public:
                 if (!vis_path.empty()) {
                     g->cfg.ple_image_token_id = resolve_qwen4_image_token(nullptr, gguf_path, g->cfg,
                                                                            g->cfg.ple_image_token_id);
-                    g->attach_vision(vis_path);
+                    g->attach_vision(vis_path, vis_card);
                 }
                 graph = std::move(g);
             } else {
@@ -152,7 +163,7 @@ public:
                 if (!vis_path.empty()) {
                     g->cfg.ple_image_token_id = resolve_qwen4_image_token(&gguf, gguf_path, g->cfg,
                                                                            g->cfg.ple_image_token_id);
-                    g->attach_vision(vis_path);
+                    g->attach_vision(vis_path, vis_card);
                 }
                 graph = std::move(g);
             } else {
