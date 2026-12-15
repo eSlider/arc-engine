@@ -719,6 +719,7 @@ public:
     size_t gdn_replay_layer_stride = 0;
     CvecOptions cvec_req;   // --cvec (loaded in finish_init_runtime_buffers)
     CvecTable cvec;         // host table; empty = off. Applied after each steered layer's FFN write.
+    int cvec_scale_milli = 1000;  // runtime `O cvec_scale_milli N`: 0 = off, 1000 = loaded scale, 0..4000
     int tp = 1;
     int cur_pos = 0;
     int mtp_pos = 0;
@@ -4507,6 +4508,13 @@ private:
 public:
     bool set_runtime_option(const std::string& key, int val) override {
         if (set_adaptive_mtp_tau_milli(mtp_adaptive, key.c_str(), val)) return true;
+        // Control-vector strength: 0 disables steering (nullptr direction on every layer),
+        // 1000 is the loaded scale, up to 4000. Without --cvec the option is a safe no-op.
+        if (key == "cvec_scale_milli") {
+            if (val < 0 || val > 4000) return false;
+            cvec_scale_milli = val;
+            return true;
+        }
         if (key == "df2_adaptive") {
             df2_adaptive = (val != 0);
             return true;
@@ -7378,7 +7386,7 @@ private:
         auto run_hc_combine_ffn = [&](int l, int s, bool& norm_done, bool& xn_p_ready, bool allow_p16) {
             const int mh = M_mb[s];
             // --cvec: after layer l's FFN write, before the next layer's norm (opt-in; null when off).
-            const float cvec_s_l = cvec.covers(l) ? cvec.scale[static_cast<size_t>(l)] : 0.0f;
+            const float cvec_s_l = cvec_scaled_scale(cvec, l, cvec_scale_milli);
             const float* cvec_v_l = cvec_s_l != 0.0f ? rk.d_cvec_dir : nullptr;
             if (l + 1 < n_trunk && !rk.layers[l + 1].is_ple) {
                 const HcXnScratch next_p = allow_p16 ? acquire_hc_xn_p_mb(mh, rk.layers[l + 1].hc_attn) : HcXnScratch{};
@@ -7861,7 +7869,7 @@ private:
             run_ffn_block_rank(r, lw, M, nullptr, ffn_cur_p_ready, nullptr, wide);
             if (tp > 1) prof_allreduce_rank(r, "tp_allreduce_moe", rk.d_partial, x_elems);
 
-            const float cvec_s_l = cvec.covers(l) ? cvec.scale[static_cast<size_t>(l)] : 0.0f;
+            const float cvec_s_l = cvec_scaled_scale(cvec, l, cvec_scale_milli);
             const float* cvec_v_l = cvec_s_l != 0.0f ? rk.d_cvec_dir : nullptr;
             if (l + 1 < n_trunk && !rk.layers[l + 1].is_ple) {
                 const HcXnScratchFlat next_p = acquire_hc_xn_p(rk.layers[l + 1].hc_attn);
