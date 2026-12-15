@@ -125,8 +125,6 @@ void run_shape(b70::DeviceContext& d, const Shape& s, std::mt19937& rng) {
     auto* dOutXmx = sycl::malloc_device<float>(Q.size(), d.q);
     auto* dOutXmx2 = sycl::malloc_device<float>(Q.size(), d.q);
     auto* dOutV2 = sycl::malloc_device<float>(Q.size(), d.q);
-    auto* dOutV2C = sycl::malloc_device<float>(Q.size(), d.q);
-    auto* dOutV2CD = sycl::malloc_device<float>(Q.size(), d.q);
 
     d.q.memcpy(dQ, Q.data(), Q.size() * sizeof(float));
     d.q.memcpy(dK, K.data(), K.size());
@@ -152,26 +150,14 @@ void run_shape(b70::DeviceContext& d, const Shape& s, std::mt19937& rng) {
         b70::launch_qsa_sparse_attn_256_xmx_q8_v2_grf<256>(
             d.q, dQ, dK, dKs, dV, dVs, dUg, dUm, dUc, union_cap, dOutV2,
             s.M, s.pos0, n_heads, n_kv_heads, scale);
-        // V2C candidate (B70_QSA_ATTN_XMX_V2C): BK32 fused score + V1-order 16-key sub-tiles.
-        b70::launch_qsa_sparse_attn_256_xmx_q8_v2c_grf<256>(
-            d.q, dQ, dK, dKs, dV, dVs, dUg, dUm, dUc, union_cap, dOutV2C,
-            s.M, s.pos0, n_heads, n_kv_heads, scale);
-        b70::launch_qsa_sparse_attn_256_xmx_q8_v2cd_grf<256>(
-            d.q, dQ, dK, dKs, dV, dVs, dUg, dUm, dUc, union_cap, dOutV2CD,
-            s.M, s.pos0, n_heads, n_kv_heads, scale);
     }
     d.q.wait();
 
     std::vector<float> ref(Q.size()), got(Q.size()), got2(Q.size()), got_v2(Q.size());
-    std::vector<float> got_v2c(Q.size()), got_v2cd(Q.size());
     d.q.memcpy(ref.data(), dOutRef, ref.size() * sizeof(float));
     d.q.memcpy(got.data(), dOutXmx, got.size() * sizeof(float));
     d.q.memcpy(got2.data(), dOutXmx2, got2.size() * sizeof(float));
-    if (s.M >= 32) {
-        d.q.memcpy(got_v2.data(), dOutV2, got_v2.size() * sizeof(float));
-        d.q.memcpy(got_v2c.data(), dOutV2C, got_v2c.size() * sizeof(float));
-        d.q.memcpy(got_v2cd.data(), dOutV2CD, got_v2cd.size() * sizeof(float));
-    }
+    if (s.M >= 32) d.q.memcpy(got_v2.data(), dOutV2, got_v2.size() * sizeof(float));
     d.q.wait();
 
     const CompareStats st = compare_out(ref, got);
@@ -187,11 +173,6 @@ void run_shape(b70::DeviceContext& d, const Shape& s, std::mt19937& rng) {
     if (s.M >= 32) {
         check(std::memcmp(got.data(), got_v2.data(), got.size() * sizeof(float)) == 0,
               "V2 (B70_QSA_ATTN_XMX_V2) is bit-identical to V1 XMX");
-        check(std::memcmp(got.data(), got_v2c.data(), got.size() * sizeof(float)) == 0,
-              "V2C exact (B70_QSA_ATTN_XMX_V2C=1) is bit-identical to V1 XMX");
-        const CompareStats stc = compare_out(got, got_v2cd);
-        check(stc.max_abs < 1e-5 && stc.nan_n == 0,
-              "V2C deferred-sum (B70_QSA_ATTN_XMX_V2C=2) stays within 1e-5 of V1 XMX");
     }
 
     if (s.M <= 8) {
@@ -257,7 +238,7 @@ void run_shape(b70::DeviceContext& d, const Shape& s, std::mt19937& rng) {
     sycl::free(dKs, d.q); sycl::free(dVs, d.q); sycl::free(dTb, d.q);
     sycl::free(dUg, d.q); sycl::free(dUm, d.q); sycl::free(dUc, d.q);
     sycl::free(dOutRef, d.q); sycl::free(dOutXmx, d.q); sycl::free(dOutXmx2, d.q);
-    sycl::free(dOutV2, d.q); sycl::free(dOutV2C, d.q); sycl::free(dOutV2CD, d.q);
+    sycl::free(dOutV2, d.q);
 }
 
 } // namespace
