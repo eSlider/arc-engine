@@ -178,6 +178,16 @@ public:
                          "running as balanced\n", quality_mode_name(quality), cfg.arch.c_str());
             apply_quality_mode(QualityMode::Balanced, speed_topk_cfg, speed_delta_cfg);
         }
+        // Wave-8F strict lossless (#579): TP prefill allreduce is forced to FP32 (q16=0) inside Qwen4Graph.
+        // An explicit non-zero B70_TP_PREFILL_Q16 is ignored in lossless; warn so it is not silently surprising.
+        if (mode == QualityMode::Lossless && cfg.arch == "qwen4exp" && cards.size() > 1) {
+            const char* q16 = std::getenv("B70_TP_PREFILL_Q16");
+            if (q16 && *q16 && std::atoi(q16) > 0) {
+                std::fprintf(stderr,
+                             "[b70_engine] WARN: B70_TP_PREFILL_Q16=%s ignored in --mode lossless "
+                             "(exact FP32 prefill allreduce; use --mode balanced/speed to quantize)\n", q16);
+            }
+        }
         // Wave-8G TP decode wire (Qwen4Graph implements BF16; auto is every graph's default). An explicit bf16
         // never runs lossless: fail closed instead of relabelling the mode.
         if (decode_wire != DecodeWire::Auto && !graph->set_runtime_option("decode_wire", static_cast<int>(decode_wire))) {
@@ -309,9 +319,11 @@ public:
     }
     bool is_picture(int32_t id) const noexcept { return graph && graph->is_picture(id); }
 
-    // "mode=lossless" | "mode=balanced" | "mode=speed<sep>topk=6<sep>delta=1.50" (topk/delta only in speed).
+    // "mode=lossless<sep>prefill=fp32" | "mode=balanced" | "mode=speed<sep>topk=6<sep>delta=1.50"
+    // (topk/delta only in speed; prefill=fp32 on TP > 1 marks the strict lossless exact FP32 prefill wire).
     std::string quality_desc(const char* sep) const {
         std::string d = std::string("mode=") + quality_mode_name(mode);
+        if (mode == QualityMode::Lossless && cards.size() > 1) d += std::string(sep) + "prefill=fp32";
         if (mode == QualityMode::Speed) {
             char buf[96];
             const int tk = active_moe_top_k();

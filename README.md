@@ -62,6 +62,12 @@ prefill on Qwen4 `IQ2_S` at 128K. See
   batch and an `IQ4_XS` dense path on the same XMX GEMM family as `Q4_K`
   (E31: 1093 tok/s at 11.5K, 1050 at 30K, 848 at 185K;
 exact medians in [docs/benches.md](docs/benches.md)).
+- **Quality modes.** `--mode lossless` (default) uses `f16` KV and exact FP32
+  TP allreduce on both decode and prefill (`B70_TP_PREFILL_Q16` forced `0`), with
+  identical greedy output for base, MTP and DFlash-2. `balanced` switches to
+  `q8_0` KV + Q16_64 prefill allreduce; `speed` adds MoE pruning, relaxed
+  acceptance and Q12_64 prefill allreduce. Exact contract, scope and env
+  precedence: [docs/quality-modes.md](docs/quality-modes.md).
 - **Two cards.** `--cards 0,1` splits the model. Four cards work the same way.
 - **Speculation when it pays.** `--mtp 1` is the default on natural English.
   DFlash2 (`--dflash`, `--spec`) is optional. Draft depth adapts; the default
@@ -162,6 +168,7 @@ GGUF only. `*.gguf` is gitignored.
 ## Docs
 
 [benches](docs/benches.md) ·
+[quality modes](docs/quality-modes.md) ·
 [launch overhead](docs/launch-overhead.md) ·
 [DG2 / A770M](docs/llama-sycl-dg2.md) ·
 [perf summary](docs/llama-perf-summary.md) ·
