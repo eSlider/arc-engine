@@ -1121,8 +1121,9 @@ int main(int argc, char** argv) {
                 "                  [--cvec <cvec.gguf>[:coef]] [--cvec-layers a b]  qwen4exp residual-stream control\n"
                 "                    vector (project mode, opt-in, default off; layers default 1..n_trunk-1)\n"
                 "                  [--mode|--quality lossless|balanced|speed] [--speed-topk <n>] [--speed-delta <nats>]\n"
-                "                    lossless (default, B70_MODE): FP16 KV, exact greedy output (MTP=0 == MTP == DFlash-2)\n"
-                "                    balanced: Q8_0 KV + ESIMD hc_up prefill (near-lossless)\n"
+                "                    lossless (default, B70_MODE): FP16 KV, exact greedy output (MTP=0 == MTP == DFlash-2),\n"
+                "                              exact FP32 TP prefill+decode allreduce (no Q16/Q12 quantization)\n"
+                "                    balanced: Q8_0 KV + ESIMD hc_up prefill + Q16_64 TP prefill allreduce (near-lossless)\n"
                 "                    speed   : balanced + MoE top-k pruning (--speed-topk; default 6, but every expert\n"
                 "                              while DFlash-2 drafts) + relaxed speculative acceptance within\n"
                 "                              --speed-delta nats of the target argmax (default 1.50); lossy\n"
@@ -1552,7 +1553,8 @@ int main(int argc, char** argv) {
 
         std::printf("PREFILL %zu tok in %.2f ms (%.1f tok/s)\n",
                     prompt.size(), pref_ms, prompt.size() * 1000.0 / std::max(pref_ms, 1e-3));
-        // Wave-8E: "mode=..." (+ ", topk=.., delta=.." in speed); Wave-8G: + ", wire=f32|bf16" on TP > 1.
+        // Wave-8E: "mode=..." (+ ", prefill=fp32" lossless TP > 1, ", topk=.., delta=.." in speed);
+        // Wave-8G: + ", wire=f32|bf16" on TP > 1.
         const std::string mode_s = eng.quality_desc(", ") + eng.wire_desc(", ");
         if (eng.mtp_draft_count() > 0 && (total_drafted > 0 || mtp_steps > 0)) {
             if (eng.mtp_is_adaptive()) {
