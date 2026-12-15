@@ -4082,6 +4082,9 @@ struct EsimdXmxHcUpPreMeanKernel {
 
 // HC XMX int8 (HcUpI8XmxMixFwhtKernel) was tried 2026-12-14: memory-bound,
 // -0.75 ms/step @60K (-0.08 % wall), 0 spill; not enabled. Don't re-port without cutting bytes.
+// HC up/down fused SLM down + MT variants tried 2026-12-15 (`feat/hc-updown-fusion`):
+// hc_down_inject +19.6 % (launches 644→334 didn't help), hc_up MT4 −3 %, prefill −1.4 %,
+// not bit-exact; HC chain is traffic/latency-bound — don't retry launch fusion alone.
 inline bool try_launch_esimd_xmx_hc_up_pre_mean(
     sycl::queue& q,
     uint32_t wtype, const uint8_t* W, const float* Xn,
