@@ -1,6 +1,6 @@
 # xe-serve on DG2/Xe1 (A770M): progress and remaining gaps
 
-Interim status 2026-12-14 for the XeBit3 DG2 port (Epic #63). Earlier
+Final status 2026-12-15 for the XeBit3 DG2 port (Epic #63). Earlier
 compiler/DPAS verdicts are in `docs/xe-serve-dg2-verdict.md`; reusable upstream
 references are in `docs/xe-serve-dg2-xmx-reuse.md`.
 
@@ -85,3 +85,67 @@ Baseline flags: `--kv-quant int8 --max-seq 8192 --moe-cache-slots auto
 4. Only if still >5–10× off after T6/T7/T9: focused big-tile/DPASW/inline-vISA
    or launch/fusion pass based on per-kernel profile; do not switch formats to
    chase speed.
+
+
+## Final results (2026-12-15, `origin/dg2` @ `01eb10a`)
+
+All hot XeBit3 paths now run native SG8 DPAS on the A770M:
+- T6 (#69): SG8 LM head / PLE / shared-dense XeBit4 kernels + T12 host
+  patches (#152 QSA boundary, #146 PLE mlock warning, #150 penalty window).
+  Profile M=29: **185.2 → 158.0 ms**; PLE **9.87 → 0.65 ms**, LMH **4.23 →
+  1.88 ms**. Fixes found on GPU: XeBit4 dense nibble order, BF16 partial
+  subgroup collective loads (`N/V=257`), MTP layer-major prefill parity.
+- T8c (#87): grouped M=2..8 XeBit3 SG8 verify kernels; oracle **28/28 PASS**,
+  grouped M=2/5/8 == M=1 `bitdiff=0`; performance neutral on 256 experts
+  (kept enabled, exact).
+- T7 (#70): 5 SG8 XeBit3 row-set kernels in `qwen4_dg2_sg8`; GPU oracle PASS
+  0/8; neutral/slower even when all experts resident (4–5% slower at long M
+  due to other overheads), kept opt-in (`XE_MOE_ROWSET=1` /
+  `XE_MOE_ROWSET_MIN_M`), default T3 tile64/128.
+- T9 (#72, folded T8 #71): `01eb10a` sizes DFlash-2 reserve from safetensors
+  (0.736 GiB instead of 1.236 GiB), enabling **all 256 experts + DFlash K=3
+  full-resident**. `tests/test_xedraft_contract_cpu.cpp` and 4 relevant CPU
+  suites pass.
+
+### Best A770M configs (greedy, n=3 medians, max_tokens=32; prefill/decode t/s)
+
+Full-res = `--no-mtp --no-vision --no-kv-unified --vram-reserve-mb 512
+--prefill-chunk 512 --max-seq 8192`.
+DFlash full-res = same + `--vram-reserve-mb 128 --prefill-chunk 256
+--dflash /media/ano/3TB/ai/models/qwen4-dflash2 --dflash-k 3 --max-seq 8192`.
+
+| config | 29 tok | 512 tok | 1024 tok | 2048 tok | 4096 tok |
+|---|---|---|---|---|---|
+| **Full-res + DFlash K3** | 224.7 / **118.6** | 719.3 / **121.1** | 700.7 / **116.8** | 687.2 / **100.2** | 680.9 / **105.2** |
+| Full-res + MTP-1207 K3 | 195.4 / 84.0 | 818.7 / 79.6 | 812.9 / 78.2 | 804.3 / 64.5 | 772.0 / 63.1 |
+| Full-res plain | 224.9 / 69.4 | **889.2** / 62.3 | **879.0** / 62.3 | **868.7** / 52.4 | **835.4** / 51.5 |
+| Partial + DFlash K3 | 207.8 / 55.8 | 841.6 / 60.3 | 867.3 / 57.6 | 820.1 / 50.4 | 821.7 / 52.9 |
+| Partial plain baseline | 208.1 / 23.2 | 838.8 / 23.0 | 863.9 / 22.5 | 844.5 / 21.0 | 833.4 / 20.4 |
+
+- Full-res + DFlash K3 acceptance **91.7–100%**; K=3 best (K=5 96.5, K=7
+  90.6 on short chat; adaptive off 99.2). DFlash full-res VRAM 14.97/15.11 GiB
+  at max-seq 8192 — tight; use `--max-seq 4096 --prefill-chunk 256` for
+  ~0.18 GiB more margin.
+- PLE: `--ngram-residency ram` + `ulimit -l unlimited` → `ram-pinned,
+  mlock=yes` (9.54 GiB, MemAvailable ~27–28 GiB full-resident); without ulimit
+  host RLIMIT triggers PR #146 warning and falls back to `mmap-fast`.
+- Partial-cache tuning: `XE_MOE_ROUTE_OVERLAP=1` +7% decode; per-layer 22.8,
+  rrip 23.2, CPU-cold 22.2, host-gb16 23.1.
+- Long-prompt stability: char2556 (568 tok), char4096 (911 tok), tok2048,
+  tok4096 ×3 all passed; all 6 config arms passed 4096×3; no
+  `0x70000001`/`0x70000003`/OOM; #61 closed. `ndiff=0` plain / MTP-1207 K3 /
+  DFlash K3 full-resident at 29 and 1056 tokens.
+- Compared with B-series (B580 20 XC/160 XMX 12 GB 456 GB/s; B70 32 XC/256
+  XMX 32 GB 608 GB/s): decode target 100+ t/s is reached on A770M with
+  full-resident + DFlash K3 (100–121 t/s); prefill is 681–889 t/s plain /
+  225–719 DFlash across 29–4096 (still below ~4k B-series due to DG2 SG8/1D
+  block IO/old KGP generation, not a format issue). RT cores are irrelevant.
+  llama.cpp Vulkan IQ2_S remains the separate fallback stack (540–640
+  prefill, ~29 decode plain / ~70 n-gram). Q2/GGUF not supported in xe-serve;
+  EXL3 3.17 exists (14.83 GiB excl duplicate ngram) but DG2 EXL3 remains
+  fail-closed and was not pursued.
+
+All open child issues closed; T10 docs/facts completed. Serving stack on this
+host remains llama.cpp (restored and healthy; A770M only). The DG2 fork stays
+as the native XeBit3 OpenCL C + Level Zero artifact, branch `dg2` @
+`01eb10a`.

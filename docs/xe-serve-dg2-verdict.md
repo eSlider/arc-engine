@@ -1,5 +1,17 @@
 # xe-serve on DG2/Xe1: outcome
 
+## Final outcome (2026-12-15)
+
+The FMA-shim stage below is the historical bring-up record. The DG2 port is
+now complete on `origin/dg2` @ `01eb10a`: native SG8 XMX DPAS kernels for
+XeBit3 MoE, HC, QSA/GDN, LMH/PLE/dense, DFlash2 and grouped verify, 31
+modules, numeric oracles and 0-spill gates. Best A770M XeBit3 results:
+full-resident + DFlash K=3 decode **100–121 t/s** at 29–4096 tokens
+(prefill 225–719 t/s); full-resident plain prefill **835–889 t/s** / decode
+51–69 t/s; long prompts up to 4096 tokens stable (no DEVICE_LOST); PLE
+`ram-pinned, mlock=yes`. Details and full tables:
+`docs/xe-serve-dg2-progress.md`. llama.cpp remains the serving stack.
+
 **Verdict: xe-serve produces correct output on the A770M with a DG2 FMA shim
 for DPAS.** It loads, serves, generates coherent tokens, and can be benchmarked
 on short prompts. It is still far slower than llama.cpp, and long prompts can
