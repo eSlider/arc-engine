@@ -24,6 +24,12 @@ struct JsonDeadEnd : std::runtime_error {
     JsonDeadEnd() : std::runtime_error("json_mask: no allowed token") {}
 };
 
+// ModelGraphBase::add_picture's default (no image encoder attached). The serve loop answers it with
+// "@@ERR no_vision"; every other add_picture failure is a bad request or a failure.
+struct NoVisionError : std::runtime_error {
+    NoVisionError() : std::runtime_error("vision encoder not loaded") {}
+};
+
 inline uint32_t json_mask_word_count(uint32_t bits) noexcept {
     return bits / 32u + (bits % 32u != 0);
 }
@@ -221,6 +227,16 @@ public:
     ) {
         throw std::runtime_error("Wide-batch multi-sequence decode not implemented for this graph");
     }
+
+    // Model-agnostic pictures (serve `I <key> <w> <h> <rgb file>`): encode an 8-bit RGB file
+    // (w x h, rows top first) with the graph's image encoder and register its rows; `reply` gets
+    // the "@@IMG ..." line. Prompt ids >= vocab are accepted only where is_picture() says so.
+    virtual bool supports_vision() const { return false; }
+    virtual void add_picture(int /*key*/, int /*w*/, int /*h*/, const std::string& /*rgb_path*/,
+                             std::string& /*reply*/) {
+        throw NoVisionError();
+    }
+    virtual bool is_picture(int32_t /*tok*/) const noexcept { return false; }
 
     // E32 structured JSON output (serve J schema_hex): graphs opt in only after
     // wiring every greedy target head (prefill pick + decode step).
