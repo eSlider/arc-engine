@@ -5522,6 +5522,43 @@ static void test_gdn_beta_alpha_fusion_host_ref() {
                 M, N, K, ks);
 }
 
+static void test_tp_p2p_bf16_wire_math() {
+    // The P2P decode kernel must match the existing host BF16 wire path bit for bit:
+    // FP32 partial -> BF16 RNE, FP32 rank-order sum, BF16 RNE, exact FP32 unpack.
+    const size_t N = 4104u;  // decode-sized, multiple of 8
+    std::mt19937 rng(9221);
+    std::uniform_real_distribution<float> dist(-500.0f, 500.0f);
+    std::vector<float> p0(N), p1(N), got(N), expect(N);
+    std::vector<uint16_t> b0(N), b1(N), bs(N);
+    const float specials[] = {
+        0.0f, -0.0f, 1.0f, -1.0f, 1e-40f, -1e-40f, 3.4028235e38f, -3.4028235e38f,
+        std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
+        std::numeric_limits<float>::quiet_NaN(), -std::numeric_limits<float>::quiet_NaN(),
+        1.0e-30f, 16777216.0f, 16777215.0f, -0.0001234567f
+    };
+    for (size_t i = 0; i < N; ++i) {
+        if (i < sizeof(specials) / sizeof(specials[0])) {
+            p0[i] = specials[i];
+            p1[i] = specials[(i + 3u) % (sizeof(specials) / sizeof(specials[0]))];
+        } else {
+            p0[i] = dist(rng);
+            p1[i] = dist(rng);
+        }
+    }
+    for (size_t i = 0; i < N; ++i) {
+        b0[i] = b70::tp_f32_to_bf16_rne(p0[i]);
+        b1[i] = b70::tp_f32_to_bf16_rne(p1[i]);
+    }
+    const uint16_t* srcs[2] = {b0.data(), b1.data()};
+    b70::tp_reduce_bf16_slice(bs.data(), srcs, 2, 0, N);
+    for (size_t i = 0; i < N; ++i) expect[i] = b70::tp_bf16_to_f32(bs[i]);
+    b70::tp_p2p_bf16_wire_ref(got.data(), p0.data(), p1.data(), N);
+    for (size_t i = 0; i < N; ++i) {
+        assert(std::bit_cast<uint32_t>(got[i]) == std::bit_cast<uint32_t>(expect[i]));
+    }
+    std::printf("[PASS] TP P2P BF16 wire math matches host BF16 wire bit-for-bit (%zu elems incl. edges)\n", N);
+}
+
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
@@ -5530,6 +5567,7 @@ int main() {
     test_planar_kquant_repack_and_dequant();
     test_tp_reduction_and_alignment();
     test_tp_allreduce_phase_protocol();
+    test_tp_p2p_bf16_wire_math();
     test_tp_q12_64_pack_and_reduce();
     test_tp_worker_pool_and_simd_bit_exact();
     test_checkpoint_store_and_layout();

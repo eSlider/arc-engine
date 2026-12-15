@@ -711,6 +711,17 @@ inline void tp_reduce_bf16_slice(uint16_t* dst, const uint16_t* const* srcs, int
     tp_reduce_bf16_scalar(dst, srcs, tp, lo, hi);
 }
 
+// Host reference for the B70_TP_P2P TP=2 BF16 decode wire: FP32 partial -> BF16 RNE, FP32 sum in
+// rank order 0,1 -> BF16 RNE -> exact FP32 unpack. Bit-identical to the host BF16 wire path.
+inline void tp_p2p_bf16_wire_ref(float* dst, const float* p0, const float* p1, size_t count) noexcept {
+    for (size_t i = 0; i < count; ++i) {
+        const uint16_t b0 = tp_f32_to_bf16_rne(p0[i]);
+        const uint16_t b1 = tp_f32_to_bf16_rne(p1[i]);
+        const uint16_t bs = tp_f32_to_bf16_rne(tp_bf16_to_f32(b0) + tp_bf16_to_f32(b1));
+        dst[i] = tp_bf16_to_f32(bs);
+    }
+}
+
 // ---- Graceful Linux CPU Affinity Pinning ----
 
 inline std::vector<int> tp_query_allowed_cpus() {
@@ -1163,6 +1174,108 @@ inline void sync_event_bounded(sycl::event& ev, int poll_us = 300) {
     ev.wait_and_throw();
 }
 
+// B70_TP_P2P decode allreduce kernel (TP=2): each rank pushes its BF16-rounded partial straight into
+// the peer's local VRAM slot over P2P, publishes a monotonic epoch flag in peer memory, spins on the
+// peer's flag, then sums both BF16 partials in rank order in FP32 and writes the unpacked FP32 result
+// back into `buf`. One launch per collective on the existing in-order queue: no host D2H/H2D or CPU
+// rendezvous. Output bits equal the host BF16 wire path (tp_allreduce_bf16_rank).
+struct TpP2PArBf16Kernel {
+    using V4 = sycl::vec<uint32_t, 4>;
+    float* buf;
+    uint16_t* my_recv;
+    uint16_t* peer_recv;
+    uint32_t* my_flags;
+    uint32_t* peer_flags;
+    uint32_t* err;
+    int rank;
+    int n_elems;
+    int slot_stride;
+    uint32_t ep;
+    int posted;
+
+    static inline uint32_t bf16_rne_bits(uint32_t u) {
+        return ((u & 0x7FFFFFFFu) > 0x7F800000u)
+            ? 0x7FC0u
+            : ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+    }
+    static inline uint32_t pack2(uint32_t ua, uint32_t ub) {
+        return bf16_rne_bits(ua) | (bf16_rne_bits(ub) << 16);
+    }
+    static inline float bf16_bits_to_f32(uint32_t b) {
+        return sycl::bit_cast<float>(b << 16);
+    }
+    static inline uint32_t f32_bits_to_bf16(float f) {
+        return bf16_rne_bits(sycl::bit_cast<uint32_t>(f));
+    }
+    static inline uint32_t sum_word(uint32_t ws, uint32_t wp, int rank) {
+        const uint32_t w0 = (rank == 0) ? ws : wp;
+        const uint32_t w1 = (rank == 0) ? wp : ws;
+        const float s0 = bf16_bits_to_f32(w0 & 0xFFFFu) + bf16_bits_to_f32(w1 & 0xFFFFu);
+        const float s1 = bf16_bits_to_f32((w0 >> 16) & 0xFFFFu) + bf16_bits_to_f32((w1 >> 16) & 0xFFFFu);
+        return f32_bits_to_bf16(s0) | (f32_bits_to_bf16(s1) << 16);
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        auto g = it.get_group();
+        const int lid = (int)it.get_local_linear_id();
+        const int nthreads = (int)it.get_local_range(0);
+        const int n_vec = n_elems >> 3;  // 8 elements per vector (2 x V4 FP32 -> 1 x V4 BF16)
+        const uint32_t slot = ep & 1u;
+        const size_t base = ((size_t)slot * 2u + (size_t)rank) * (size_t)slot_stride;
+        V4* pdst = reinterpret_cast<V4*>(peer_recv + base);
+        const V4* src4 = reinterpret_cast<const V4*>(buf);
+        for (int v = lid; v < n_vec; v += nthreads) {
+            const V4 a = src4[2 * v];
+            const V4 b = src4[2 * v + 1];
+            pdst[v] = V4(pack2(a[0], a[1]), pack2(a[2], a[3]),
+                         pack2(b[0], b[1]), pack2(b[2], b[3]));
+        }
+        sycl::group_barrier(g, sycl::memory_scope::system);
+        if (lid == 0) {
+            if (posted) {
+                volatile uint32_t* pv = reinterpret_cast<volatile uint32_t*>(peer_flags);
+                sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+                pv[rank] = ep;
+                sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+            } else {
+                sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::system,
+                                 sycl::access::address_space::global_space> pf(peer_flags[rank]);
+                pf.store(ep, sycl::memory_order::release);
+            }
+            const int peer = 1 - rank;
+            sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::system,
+                             sycl::access::address_space::global_space> mf(my_flags[peer]);
+            uint32_t spins = 0;
+            while ((int32_t)(mf.load(sycl::memory_order::acquire) - ep) < 0) {
+                if (++spins > 50000000u) { *err = 1u; break; }
+            }
+        }
+        sycl::group_barrier(g, sycl::memory_scope::system);
+        if (*err != 0u) return;
+        const size_t peer_base = ((size_t)slot * 2u + (size_t)(1 - rank)) * (size_t)slot_stride;
+        const V4* pv = reinterpret_cast<const V4*>(my_recv + peer_base);
+        V4* dst4 = reinterpret_cast<V4*>(buf);
+        for (int v = lid; v < n_vec; v += nthreads) {
+            const V4 a = src4[2 * v];
+            const V4 b = src4[2 * v + 1];
+            const uint32_t ow[4] = {
+                pack2(a[0], a[1]), pack2(a[2], a[3]),
+                pack2(b[0], b[1]), pack2(b[2], b[3])
+            };
+            const V4 pw = pv[v];
+            const uint32_t r0 = sum_word(ow[0], pw[0], rank);
+            const uint32_t r1 = sum_word(ow[1], pw[1], rank);
+            const uint32_t r2 = sum_word(ow[2], pw[2], rank);
+            const uint32_t r3 = sum_word(ow[3], pw[3], rank);
+            // Write the unpacked FP32 values (BF16 bits shifted back to the FP32 upper half).
+            dst4[2 * v]     = V4((r0 & 0xFFFFu) << 16, r0 & 0xFFFF0000u,
+                                 (r1 & 0xFFFFu) << 16, r1 & 0xFFFF0000u);
+            dst4[2 * v + 1] = V4((r2 & 0xFFFFu) << 16, r2 & 0xFFFF0000u,
+                                 (r3 & 0xFFFFu) << 16, r3 & 0xFFFF0000u);
+        }
+    }
+};
+
 struct TPAllReduce {
     enum DiagTag : int {
         DIAG_OTHER = 0,
@@ -1211,6 +1324,22 @@ struct TPAllReduce {
     std::array<void*, TP_MAX_RANKS> pin_wire{};
     std::vector<sycl::context> pin_ctx;
     size_t pin_wire_elems = 0;
+    // B70_TP_P2P: direct peer-VRAM BF16 decode allreduce (TP=2, shared Level Zero context).
+    // Ping-pong slots [2][tp] of `p2p_slot_stride` BF16 elements per rank, peer-written; one flag
+    // cache line per rank; monotonic per-rank epoch passed as a kernel scalar. No host round trip.
+    bool p2p_ready = false;
+    bool p2p_posted = false;
+    size_t p2p_cap_elems = 0;
+    size_t p2p_slot_stride = 0;
+    std::array<uint16_t*, TP_MAX_RANKS> p2p_recv{};
+    std::array<uint32_t*, TP_MAX_RANKS> p2p_flags{};
+    std::array<uint32_t*, TP_MAX_RANKS> p2p_err{};
+    std::array<uint32_t, TP_MAX_RANKS> p2p_epoch{};
+    std::vector<sycl::context> p2p_ctx;
+    std::vector<sycl::device> p2p_dev;
+#if defined(B70_HAS_L0_BCS_INTEROP)
+    ze_context_handle_t p2p_ze_ctx = nullptr;
+#endif
 
     inline uint16_t* pin_slice(int r, size_t idx) noexcept {
         return static_cast<uint16_t*>(pin_wire[r]) + tp_wire_slice_offset(idx, pin_wire_elems, 0u);
@@ -1232,6 +1361,33 @@ struct TPAllReduce {
         }
         pin_ctx.clear();
         pin_wire_elems = 0;
+    }
+    void release_p2p() noexcept {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        const auto& api = L0FastApi::get();
+        if (p2p_ze_ctx && api.mem_free) {
+            for (int r = 0; r < TP_MAX_RANKS; ++r) {
+                if (p2p_recv[r]) api.mem_free(p2p_ze_ctx, p2p_recv[r]);
+                if (p2p_flags[r]) api.mem_free(p2p_ze_ctx, p2p_flags[r]);
+                p2p_recv[r] = nullptr;
+                p2p_flags[r] = nullptr;
+                p2p_err[r] = nullptr;
+            }
+        }
+        p2p_ze_ctx = nullptr;
+#endif
+        for (int r = 0; r < TP_MAX_RANKS; ++r) {
+            p2p_recv[r] = nullptr;
+            p2p_flags[r] = nullptr;
+            p2p_err[r] = nullptr;
+        }
+        p2p_ctx.clear();
+        p2p_dev.clear();
+        p2p_ready = false;
+        p2p_posted = false;
+        p2p_cap_elems = 0;
+        p2p_slot_stride = 0;
+        p2p_epoch.fill(0u);
     }
     size_t local_reduce_max = 2048u;
     std::vector<PageAlignedBuffer<float>> host_partials;
@@ -1278,8 +1434,143 @@ struct TPAllReduce {
             raw_l0_ready = false;
         }
 #endif
+        release_p2p();
         release_wire();
         pinned_wire = false;
+    }
+
+    // B70_TP_P2P=1: allocate peer-written ping-pong BF16 slots + flags in device memory of a shared
+    // Level Zero context and make them resident on both cards. Fail-closed: any unsupported peer
+    // access or allocation failure leaves p2p_ready=false and the host BF16 wire path is used.
+    bool init_p2p(std::vector<DeviceContext>& devs, size_t cap_elems) noexcept {
+        release_p2p();
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (tp != 2 || !env_flag("B70_TP_P2P", false) || devs.size() < static_cast<size_t>(tp) || cap_elems == 0)
+            return false;
+        if (cap_elems > bf16_cap) cap_elems = bf16_cap;
+        if (cap_elems == 0) return false;
+        const auto& api = L0FastApi::get();
+        if (!api.can_access_peer || !api.make_resident || !api.mem_alloc_device || !api.mem_free) {
+            std::fprintf(stderr, "[b70_engine] WARN: B70_TP_P2P: Level Zero peer symbols unavailable; "
+                                 "keeping the host BF16 wire\n");
+            return false;
+        }
+        try {
+            auto ze_ctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(devs[0].ctx);
+            std::array<ze_device_handle_t, 2> zdev{};
+            for (int r = 0; r < 2; ++r) {
+                auto zc = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(devs[static_cast<size_t>(r)].ctx);
+                if (zc != ze_ctx) {
+                    std::fprintf(stderr, "[b70_engine] WARN: B70_TP_P2P needs one shared Level Zero context; "
+                                         "keeping the host BF16 wire\n");
+                    return false;
+                }
+                zdev[static_cast<size_t>(r)] =
+                    sycl::get_native<sycl::backend::ext_oneapi_level_zero>(devs[static_cast<size_t>(r)].dev);
+            }
+            const ze_bool_t ok01 = [&] { ze_bool_t c = 0; return api.can_access_peer(zdev[0], zdev[1], &c) == ZE_RESULT_SUCCESS && c; }();
+            const ze_bool_t ok10 = [&] { ze_bool_t c = 0; return api.can_access_peer(zdev[1], zdev[0], &c) == ZE_RESULT_SUCCESS && c; }();
+            if (!ok01 || !ok10) {
+                std::fprintf(stderr, "[b70_engine] WARN: B70_TP_P2P: cards lack peer access; keeping the host BF16 wire\n");
+                return false;
+            }
+            p2p_cap_elems = cap_elems;
+            p2p_slot_stride = (cap_elems + 7u) & ~size_t(7u);
+            const size_t recv_bytes = 2u * 2u * p2p_slot_stride * sizeof(uint16_t);
+            // Flags [0..63] and the error word [64..79] share one resident allocation: tiny standalone
+            // allocations rejected by zeContextMakeMemoryResident on this driver.
+            const size_t flag_bytes = 80u * sizeof(uint32_t);
+            p2p_ctx.reserve(2);
+            p2p_dev.reserve(2);
+            for (int r = 0; r < 2; ++r) {
+                p2p_ctx.push_back(devs[static_cast<size_t>(r)].ctx);
+                p2p_dev.push_back(devs[static_cast<size_t>(r)].dev);
+            }
+            // Peer-written buffers must be UNCOMPRESSED (XE_TP_P2P / xe-serve Issue #107): compressed
+            // device memory is not coherent for cross-device P2P stores.
+            ze_memory_compression_hints_ext_desc_t hint{};
+            hint.stype = ZE_STRUCTURE_TYPE_MEMORY_COMPRESSION_HINTS_EXT_DESC;
+            hint.pNext = nullptr;
+            hint.flags = ZE_MEMORY_COMPRESSION_HINTS_EXT_FLAG_UNCOMPRESSED;
+            ze_device_mem_alloc_desc_t ddesc{};
+            ddesc.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC;
+            ddesc.flags = 0;
+            ddesc.ordinal = 0;
+            ddesc.pNext = &hint;
+            p2p_ze_ctx = ze_ctx;
+            for (int r = 0; r < 2; ++r) {
+                void* pr = nullptr;
+                void* pf = nullptr;
+                ze_result_t rc = api.mem_alloc_device(ze_ctx, &ddesc, recv_bytes, 64, zdev[r], &pr);
+                if (rc == ZE_RESULT_SUCCESS && pr) p2p_recv[r] = static_cast<uint16_t*>(pr);
+                if (rc == ZE_RESULT_SUCCESS)
+                    rc = api.mem_alloc_device(ze_ctx, &ddesc, flag_bytes, 64, zdev[r], &pf);
+                if (rc == ZE_RESULT_SUCCESS && pf) p2p_flags[r] = static_cast<uint32_t*>(pf);
+                if (rc != ZE_RESULT_SUCCESS || !p2p_recv[r] || !p2p_flags[r]) {
+                    std::fprintf(stderr, "[b70_engine] WARN: B70_TP_P2P: uncompressed peer allocation failed "
+                                         "(Level Zero %d); keeping the host BF16 wire\n", (int)rc);
+                    release_p2p();
+                    return false;
+                }
+                p2p_err[r] = p2p_flags[r] + 64u;
+                devs[static_cast<size_t>(r)].q.memset(p2p_flags[r], 0, flag_bytes);
+            }
+            for (int r = 0; r < 2; ++r) devs[static_cast<size_t>(r)].q.wait_and_throw();
+            for (int dst = 0; dst < 2; ++dst) {
+                for (int r = 0; r < 2; ++r) {
+                    const ze_result_t r1 = api.make_resident(ze_ctx, zdev[static_cast<size_t>(dst)],
+                                                             p2p_recv[r], recv_bytes);
+                    const ze_result_t r2 = api.make_resident(ze_ctx, zdev[static_cast<size_t>(dst)],
+                                                             p2p_flags[r], flag_bytes);
+                    if (r1 != ZE_RESULT_SUCCESS || r2 != ZE_RESULT_SUCCESS) {
+                        std::fprintf(stderr, "[b70_engine] WARN: B70_TP_P2P: zeContextMakeMemoryResident failed "
+                                             "(%d/%d); keeping the host BF16 wire\n",
+                                     (int)r1, (int)r2);
+                        release_p2p();
+                        return false;
+                    }
+                }
+            }
+            p2p_epoch.fill(0u);
+            p2p_posted = env_flag("B70_TP_P2P_POSTED", false);
+            p2p_ready = true;
+            std::fprintf(stderr, "[b70_engine] TP P2P decode allreduce ready (TP=2, direct peer VRAM, %zu KiB/slot)\n",
+                         (2u * 2u * p2p_slot_stride * sizeof(uint16_t)) >> 10);
+            return true;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[b70_engine] WARN: B70_TP_P2P init failed (%s); keeping the host BF16 wire\n",
+                         e.what());
+            release_p2p();
+            return false;
+        }
+#else
+        (void)devs;
+        (void)cap_elems;
+        return false;
+#endif
+    }
+
+    // Enqueue one P2P BF16 decode allreduce for rank r on the rank's in-order queue. Returns false if
+    // the vector does not fit the preallocated slot (caller falls back to the host BF16 wire).
+    bool p2p_bf16_rank(int r, sycl::queue& q, float* buf, size_t count, sycl::event* out_ev = nullptr) {
+        if (!p2p_ready || (r != 0 && r != 1) || !buf || count == 0 ||
+            count > p2p_cap_elems || (count & 7u) != 0u || p2p_recv[r] == nullptr)
+            return false;
+        const uint32_t ep = ++p2p_epoch[static_cast<size_t>(r)];
+        const int peer = 1 - r;
+        TpP2PArBf16Kernel k{
+            buf, p2p_recv[r], p2p_recv[peer], p2p_flags[r], p2p_flags[peer], p2p_err[r],
+            r, static_cast<int>(count), static_cast<int>(p2p_slot_stride), ep, p2p_posted ? 1 : 0};
+        if (out_ev) {
+            *out_ev = q.submit([&](sycl::handler& h) {
+                h.parallel_for(sycl::nd_range<1>(256, 256), k);
+            });
+        } else {
+            q.submit([&](sycl::handler& h) {
+                h.parallel_for(sycl::nd_range<1>(256, 256), k);
+            });
+        }
+        return true;
     }
 
     bool init_l0(const std::vector<DeviceContext>& devs) noexcept {
