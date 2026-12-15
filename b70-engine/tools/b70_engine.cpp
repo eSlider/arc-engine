@@ -78,6 +78,8 @@ static std::vector<int> parse_csv_cards(const std::string& s) {
 
 static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* tok) {
     b70::EngineJson json(*eng.graph, eng.cfg, tok);
+    std::printf("@@CAP g2=1 sampling=0 host_cache=0 vision=%d wide_mask=0 slot_chunk=0 lookup=0 video=0 json_schema=%d ckpt=%d\n",
+                eng.graph->supports_vision() ? 1 : 0, json.supported() ? 1 : 0, eng.checkpoint_slots());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
     std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s json_schema=%d ckpt=%d %s%s\n",
@@ -184,6 +186,35 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
             } else {
                 eng.set_prefill_total_hint(total);
                 std::printf("@@OK\n");
+            }
+            std::fflush(stdout);
+        } else if (cmd == "I") {
+            // I <key> <width> <height> <rgb file>: encode a picture (8-bit RGB rows, top first; a regular
+            // file of exactly width x height x 3 bytes) with the --vision encoder and register its rows.
+            // Later F prompts feed the contiguous picture IDs first .. first + rows - 1 from the reply.
+            // Reply: "@@IMG <key> <rows> <first id> <seconds>[ cached]"; no encoder: "@@ERR no_vision".
+            if (!eng.graph || !eng.graph->supports_vision()) {
+                std::printf("@@ERR no_vision\n");
+                std::fflush(stdout);
+                continue;
+            }
+            int key = -1, w = 0, h = 0;
+            std::string rgb_path;
+            if (!(iss >> key >> w >> h) || key < 0 || w < 1 || h < 1 || !(iss >> rgb_path)) {
+                std::printf("@@ERR bad_request I: I <key> <width> <height> <rgb file>\n");
+                std::fflush(stdout);
+                continue;
+            }
+            try {
+                std::string out;
+                eng.add_picture(key, w, h, rgb_path, out);
+                std::printf("%s\n", out.c_str());
+            } catch (const b70::NoVisionError&) {
+                std::printf("@@ERR no_vision\n");
+            } catch (const std::invalid_argument& e) {
+                std::printf("@@ERR bad_request I: %s\n", e.what());
+            } catch (const std::exception& e) {
+                std::printf("@@ERR failed I: %s\n", e.what());
             }
             std::fflush(stdout);
         } else if (cmd == "S") {
@@ -726,6 +757,10 @@ int main(int argc, char** argv) {
     // Level Zero VMM KV (B70_VMM_KV) needs the free-VRAM aspect, which only exists
     // when the sysman environment variable is set before the SYCL runtime initializes.
     ::setenv("ZES_ENABLE_SYSMAN", "1", /*overwrite=*/0);
+#if defined(__linux__)
+    // Private CLI-to-factory handoff: an inherited path must never attach an encoder.
+    unsetenv("B70_QWEN4_VISION_PATH");
+#endif
     // 1) Drop-in compatibility dispatch when invoked via ink_run / ink_run_multi symlink
     const std::string prog_name = path_basename(argc > 0 ? argv[0] : nullptr);
     if (prog_name == "ink_run") {
@@ -980,6 +1015,9 @@ int main(int argc, char** argv) {
                 "  Architectures: inkling2 / inkling2_loop (Mega-Win #62 single/TP/DFlash2 & wide),\n"
                 "                 qwen4exp, gemma4, qwen35, qwen35moe, qwen3, qwen3moe, qwen2, llama, phi3\n"
                 "Usage: b70_engine --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
+                "                  --vision <mmproj.gguf>: Qwen4 (qwen4exp) image encoder (qwen3vl_merger mmproj).\n"
+                "                    The image encoder runs on the first card. In serve mode,\n"
+                "                    I <key> <w> <h> <rgb file> registers a picture and F prompts take its ids.\n"
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1, no --mtp > 0)\n"
                 "                  [--mtp 0..7] [--mtp-adaptive] [--mtp-min-nd <n>] [--mtp-tau <f>] [--mtp-tau-cum <f>]\n"
                 "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64] [--wide] [--kv f16|q8_0]\n"
@@ -1211,6 +1249,20 @@ int main(int argc, char** argv) {
             : b70::inkling2_single_main(static_cast<int>(ink_argv.size()), ink_argv.data());
     }
 
+    if (!vision_path.empty()) {
+        const bool qwen4_target = detected_arch == "qwen4exp" ||
+            (detected_arch.empty() && b70::is_safetensors_dir(model_path));
+        if (!qwen4_target) {
+            std::fprintf(stderr, "ERROR: --vision requires qwen4exp (got %s)\n",
+                         detected_arch.empty() ? "unknown" : detected_arch.c_str());
+            return 2;
+        }
+        if (slots > 1 || wide_bench > 0) {
+            std::fprintf(stderr, "ERROR: --vision runs one sequence (--slots 1, no --wide-bench)\n");
+            return 2;
+        }
+    }
+
     // Wave-8G: the BF16 decode wire rounds the TP partial sums; it never runs lossless (fail closed, no relabel).
     // Checked before --print-dispatch too so invalid combinations never report a launchable dispatch plan.
     if (!b70::decode_wire_allowed(decode_wire, quality)) {
@@ -1257,6 +1309,17 @@ int main(int argc, char** argv) {
     }
 
     try {
+#if defined(__linux__)
+        struct VisionPathHandoff {
+            bool armed = false;
+            ~VisionPathHandoff() { if (armed) ::unsetenv("B70_QWEN4_VISION_PATH"); }
+        } vision_handoff;
+        if (!vision_path.empty()) {
+            if (::setenv("B70_QWEN4_VISION_PATH", vision_path.c_str(), 1) != 0)
+                throw std::runtime_error("failed to pass --vision path to model factory");
+            vision_handoff.armed = true;
+        }
+#endif
         std::unique_ptr<b70::GGUFTokenizer> tok;
         if (serve || has_prompt || has_chat || !ppl_file.empty()) {
             try {

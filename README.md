@@ -69,6 +69,13 @@ exact medians in [docs/benches.md](docs/benches.md)).
 - **Serve with memory.** `--serve` keeps Qwen4 running state in host RAM
   (`--ckpt-slots`, `--ckpt-budget-mb`). A session switch restores the state
   instead of replaying the prompt.
+- **Qwen4 vision.** `--vision <mmproj.gguf>` (`qwen3vl_merger` tower, e.g.
+  `mmproj-F16.gguf`) attaches the native Qwen4 ViT on card 0 (~1 GiB VRAM) and
+  3D M-RoPE for picture rows. In `--serve`, `I <key> <w> <h> <rgb file>` encodes
+  an 8-bit RGB picture and answers `@@IMG <key> <rows> <first id> <seconds>`;
+  the prompt uses the contiguous ids `first .. first + rows - 1` between
+  `<|vision_start|>` and `<|vision_end|>`. Text-only prompts without `--vision`
+  take the unchanged path.
 
 ```mermaid
 graph LR

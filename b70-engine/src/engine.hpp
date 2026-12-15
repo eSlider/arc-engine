@@ -8,6 +8,7 @@
 
 #include "../../shared/gguf.hpp"
 #include "../../shared/safetensors.hpp"
+#include "../../shared/tokenizer.hpp"
 #include "models/dense_graph.hpp"
 #include "models/gemma4_graph.hpp"
 #include "models/prefill_backend.hpp"
@@ -18,12 +19,45 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 
 namespace b70 {
+
+// b70_engine sets B70_QWEN4_VISION_PATH from --vision <mmproj.gguf> on qwen4exp.
+// Consumed (and cleared) before the weights load so a failed launch never leaks the path.
+inline std::string take_qwen4_vision_path() {
+    const char* env = std::getenv("B70_QWEN4_VISION_PATH");
+    std::string path = (env && *env) ? std::string(env) : std::string();
+#if defined(__linux__)
+    unsetenv("B70_QWEN4_VISION_PATH");
+#endif
+    return path;
+}
+
+inline int32_t resolve_qwen4_image_token(const GGUFFile* gguf, const std::string& model_path,
+                                         const ModelConfig& cfg, int current) {
+    if (current > 0 && current < cfg.vocab_size) return current;
+    if (gguf) {
+        const auto ple_id = gguf->meta_i.find(cfg.arch + ".ple.image_token_id");
+        if (ple_id != gguf->meta_i.end() && ple_id->second > 0 && ple_id->second < cfg.vocab_size)
+            return static_cast<int32_t>(ple_id->second);
+    }
+    int32_t id = -1;
+    try {
+        id = GGUFTokenizer::from_gguf(model_path).token_id("<|image_pad|>");
+    } catch (const std::runtime_error& e) {
+        if (!std::string_view(e.what()).starts_with("GGUFTokenizer: missing tokenizer.ggml.tokens in ")) throw;
+    }
+    return id >= 0 && id < cfg.vocab_size ? id : 0;
+}
 
 class UniversalEngine {
 public:
@@ -63,6 +97,7 @@ public:
         prefill_backend = make_prefill_backend_from_env();
         auto t0 = std::chrono::steady_clock::now();
         const int df2_spec = dflash_dir.empty() ? -1 : spec_k;
+        const std::string vis_path = take_qwen4_vision_path();
         auto reject_dflash = [&](const std::string& arch) {
             if (!dflash_dir.empty())
                 throw std::runtime_error("--dflash supports only qwen4exp targets (got arch=" + arch + ")");
@@ -71,9 +106,17 @@ public:
             SafetensorsSet sf(gguf_path, ple_path);
             cfg = sf.cfg;
             max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
+            if (!vis_path.empty() && cfg.arch != "qwen4exp")
+                throw std::runtime_error("--vision supports only qwen4exp targets (got arch=" + cfg.arch + ")");
             if (cfg.arch == "qwen4exp") {
-                graph = std::make_unique<Qwen4Graph>(sf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive,
-                                                     dflash_dir, df2_spec, ckpt_slots, ckpt_budget_mb, cvec);
+                auto g = std::make_unique<Qwen4Graph>(sf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive,
+                                                      dflash_dir, df2_spec, ckpt_slots, ckpt_budget_mb, cvec);
+                if (!vis_path.empty()) {
+                    g->cfg.ple_image_token_id = resolve_qwen4_image_token(nullptr, gguf_path, g->cfg,
+                                                                           g->cfg.ple_image_token_id);
+                    g->attach_vision(vis_path);
+                }
+                graph = std::move(g);
             } else {
                 throw std::runtime_error("Unsupported safetensors architecture for b70_engine: " + cfg.arch);
             }
@@ -85,6 +128,8 @@ public:
             if (cfg.arch != "qwen4exp") xebit4_set_multi_gpu(cards.size() > 1);
             max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
             if (cfg.arch != "qwen4exp") reject_dflash(cfg.arch);
+            if (!vis_path.empty() && cfg.arch != "qwen4exp")
+                throw std::runtime_error("--vision supports only qwen4exp targets (got arch=" + cfg.arch + ")");
 
             if (cfg.arch == "llama" || cfg.arch == "qwen2" || cfg.arch == "qwen3" ||
                 cfg.arch == "phi3"  || cfg.arch == "qwen3moe") {
@@ -97,8 +142,14 @@ public:
             } else if (cfg.arch == "qwen35" || cfg.arch == "qwen35moe") {
                 graph = std::make_unique<Qwen35Graph>(gguf, cards, max_ctx, q8_kv);
             } else if (cfg.arch == "qwen4exp") {
-                graph = std::make_unique<Qwen4Graph>(gguf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive,
-                                                     dflash_dir, df2_spec, ckpt_slots, ckpt_budget_mb, cvec);
+                auto g = std::make_unique<Qwen4Graph>(gguf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive,
+                                                      dflash_dir, df2_spec, ckpt_slots, ckpt_budget_mb, cvec);
+                if (!vis_path.empty()) {
+                    g->cfg.ple_image_token_id = resolve_qwen4_image_token(&gguf, gguf_path, g->cfg,
+                                                                           g->cfg.ple_image_token_id);
+                    g->attach_vision(vis_path);
+                }
+                graph = std::move(g);
             } else {
                 throw std::runtime_error("Unsupported architecture for b70_engine: " + cfg.arch);
             }
@@ -245,6 +296,13 @@ public:
     }
     int active_moe_top_k() const { return graph ? graph->active_moe_top_k() : 0; }
     float active_speed_delta() const { return graph ? graph->active_speed_delta() : 0.0f; }
+    // Pictures, forwarded to the graph (ModelGraph::add_picture / is_picture).
+    bool supports_vision() const { return graph && graph->supports_vision(); }
+    void add_picture(int key, int w, int h, const std::string& path, std::string& reply) {
+        if (!graph) throw NoVisionError();
+        graph->add_picture(key, w, h, path, reply);
+    }
+    bool is_picture(int32_t id) const noexcept { return graph && graph->is_picture(id); }
 
     // "mode=lossless" | "mode=balanced" | "mode=speed<sep>topk=6<sep>delta=1.50" (topk/delta only in speed).
     std::string quality_desc(const char* sep) const {
