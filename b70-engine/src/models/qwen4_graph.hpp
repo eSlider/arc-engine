@@ -4533,6 +4533,9 @@ private:
         const bool want_xe_rot = emit_cur_fp16 && !wide && cfg.is_xebit4_hf && (cfg.had_block == 128) && ((cfg.n_embd % 128) == 0);
         // HC int8 XMX (HcUpI8XmxMixFwhtKernel) was tried 2026-12-14: memory-bound,
         // -0.75 ms/step @60K (-0.08 % wall), 0 spill; not enabled. Don't re-port without cutting bytes.
+        // HC up/down fused SLM down + MT variants tried 2026-12-15 (`feat/hc-updown-fusion`):
+        // hc_down_inject +19.6 % (launches 644→334 didn't help), hc_up MT4 −3 %, prefill −1.4 %,
+        // not bit-exact; HC chain is traffic/latency-bound — don't retry launch fusion alone.
         const bool can_fuse_up = (Md <= 8) && (hc == 4) &&
             (up_q8_ok || (hw.up.type == GGML_Q5_K && (hc_lr % 256 == 0)) ||
              (hw.up.type == GGML_BF16 && hc_lr == 256 && esimd_decode_on));
@@ -5748,6 +5751,10 @@ private:
                 // Verify M=2..7 grouped XMX was tried: generic MoeGroupedXmxXeBit4Kernel bits=3
                 // (+21 % ms/step, 75 % greedy) and xe-serve #145 x3 group port (+3.6 % MoE,
                 // 75 % greedy) both rejected 2026-12-14; M<=7 stays on scalar/per-pair XeBit3 path.
+                // MoE verify cross-row bit-exact reuse tried 2026-12-15 (`feat/moe-verify-rowreuse`):
+                // bit-exact but slower — 4K +1.5 %, 60K +0.8 %, fixed M=5 +8 % (down +25 % from
+                // occupancy E/32 vs M*E/32, gate_up leader serializes rows); duplicates already
+                // hit L2 — don't retry row reuse without changing down occupancy.
                 bool moe_act_rot = false;
                 bool moe_w8g_grouped = false;  // Wave-8G grouped M = 6..8 gate-up ran; down must use the grouped path
                 const int xb = xebit_bits_of(lw.w_gate_exps.type);
