@@ -3740,6 +3740,10 @@ inline void launch_xebit4_moe_down_reduce_esimd(
 //    - MoeSwigluFwhtF16EsimdKernel<BLOCK>: Fused SwiGLU + Signed FWHT + FP16 conversion (1 launch!)
 // Not used for M=2..7 verify: generic bits=3 (+21 % ms/step, 75 % greedy) and the
 // xe-serve #145 x3 group port (+3.6 % MoE, 75 % greedy) were rejected 2026-12-14.
+// MoE verify cross-row bit-exact reuse tried 2026-12-15 (`feat/moe-verify-rowreuse`):
+// bit-exact but slower — 4K +1.5 %, 60K +0.8 %, fixed M=5 +8 % (down +25 % from occupancy
+// E/32 vs M*E/32, gate_up leader serializes rows); duplicates already hit L2 — don't retry
+// row reuse without changing down occupancy.
 // -----------------------------------------------------------------------------
 template <int MT, int GRF = 128>
 struct MoeGroupedXmxXeBit4Kernel {
@@ -4280,6 +4284,9 @@ inline void launch_xebit4_hc_pre_gated_mean_fwht_f16(
 //      sign vector (2 GRFs) is loaded only after the loop, when g_acc is dead.
 // HC int8 XMX twin (HcUpI8XmxMixFwhtKernel) was tried 2026-12-14: memory-bound,
 // -0.75 ms/step @60K (-0.08 % wall), 0 spill; rejected without cutting bytes.
+// HC up/down fused SLM down + MT variants tried 2026-12-15 (`feat/hc-updown-fusion`):
+// hc_down_inject +19.6 % (launches 644→334 didn't help), hc_up MT4 −3 %, prefill −1.4 %,
+// not bit-exact; HC chain is traffic/latency-bound — don't retry launch fusion alone.
 template <int MT, int WG_N, int GRF = 128, int XN_MODE = 0>
 struct EsimdXmxHcUpPreMeanFwhtKernel {
     static_assert(GRF == 128 || GRF == 256, "EsimdXmxHcUpPreMeanFwhtKernel: GRF is 128 or 256");
