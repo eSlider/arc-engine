@@ -9716,6 +9716,19 @@ inline void launch_qsa_sparse_attn_256_xmx_q8(
     launch_qsa_tile8_union(q, top_blocks, union_g, union_mask, union_cnt,
                            M, pos0, kpool, n_top_pool, union_cap);
     static const int grf = env_int("B70_QSA_ATTN_XMX_GRF", 256);
+    static const int attn_xmx_v2c = env_int("B70_QSA_ATTN_XMX_V2C", 0);
+    if (attn_xmx_v2c == 1 && grf == 256) {
+        launch_qsa_sparse_attn_256_xmx_q8_v2c_grf<256>(
+            q, Q, k_q8, k_sc, v_q8, v_sc, union_g, union_mask, union_cnt,
+            union_cap, out, M, pos0, n_heads, n_kv_heads, scale);
+        return;
+    }
+    if (attn_xmx_v2c == 2 && grf == 256) {
+        launch_qsa_sparse_attn_256_xmx_q8_v2cd_grf<256>(
+            q, Q, k_q8, k_sc, v_q8, v_sc, union_g, union_mask, union_cnt,
+            union_cap, out, M, pos0, n_heads, n_kv_heads, scale);
+        return;
+    }
     static const bool attn_xmx_v2 = env_flag("B70_QSA_ATTN_XMX_V2", false);
     if (attn_xmx_v2 && grf == 256) {
         launch_qsa_sparse_attn_256_xmx_q8_v2_grf<256>(
