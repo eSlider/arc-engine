@@ -166,12 +166,17 @@ private:
 // -----------------------------------------------------------------------------
 // Wave-8E quality/speed mode (b70_engine --mode lossless|balanced|speed).
 //
-//   lossless (default): FP16 KV, every expert, exact greedy speculative acceptance. Output is the
-//                       unchanged model's greedy output (MTP=0 == MTP == DFlash-2), bit for bit.
-//   balanced          : Q8_0 KV (block-32) + ESIMD XMX hc_up prefill. Near-lossless, not bit-exact.
+//   lossless (default): FP16 KV, every expert, exact greedy speculative acceptance, exact FP32 TP
+//                       allreduce on both decode (f32 wire) and prefill (B70_TP_PREFILL_Q16 forced
+//                       to 0, no Q16/Q12 quantization). Output is the unchanged model's greedy
+//                       output (MTP=0 == MTP == DFlash-2), bit for bit.
+//   balanced          : Q8_0 KV (block-32) + ESIMD XMX hc_up prefill + block-scaled TP prefill
+//                       allreduce (Q16_64 D2H+H2D by default, ~0.2 % faster prefill at 766 tok).
+//                       Near-lossless, not bit-exact.
 //   speed             : balanced + MoE expert pruning (top-k < expert_used_count) + relaxed
 //                       speculative acceptance (accept a draft whose target logit is within
-//                       `delta` nats of the target argmax). Lossy by design; never a default.
+//                       `delta` nats of the target argmax) + Q12_64 prefill allreduce. Lossy by
+//                       design; never a default.
 //
 // The KV format is fixed when the cache is allocated; the other levers switch at runtime
 // (`--serve` commands `O mode`, `O speed_topk`, `O speed_delta_milli`, `O esimd_hc_up`).
@@ -181,6 +186,16 @@ enum class QualityMode : int { Lossless = 0, Balanced = 1, Speed = 2 };
 inline constexpr int   kSpeedTopKDefault  = 6;      // active MoE experts in speed mode
 inline constexpr float kSpeedDeltaDefault = 1.50f;  // relaxed-acceptance logit margin (nats) in speed mode
 inline constexpr int   kSpeedDeltaMilliMax = 3000;  // `O speed_delta_milli` upper bound (3.0 nats)
+
+// Wave-8F TP prefill allreduce transport (B70_TP_PREFILL_Q16, Qwen4Graph).
+//   -1 auto: lossless 0 (FP32), balanced 1 (Q16_64 D2H+H2D), speed 3 (Q12_64 D2H+FP32 H2D)
+//   explicit 0..3: honoured in balanced/speed only. Lossless always resolves to 0 (exact FP32),
+//   so an explicit non-zero env fails closed to precision instead of making the mode lossy.
+inline constexpr int prefill_q16_mode_for(int req_q16_mode, QualityMode mode) noexcept {
+    if (mode == QualityMode::Lossless) return 0;
+    if (req_q16_mode >= 0) return req_q16_mode;
+    return (mode == QualityMode::Speed) ? 3 : 1;
+}
 
 inline const char* quality_mode_name(QualityMode m) noexcept {
     switch (m) {
