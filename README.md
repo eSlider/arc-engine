@@ -83,8 +83,12 @@ exact medians in [docs/benches.md](docs/benches.md)).
   Sampling disables speculative (MTP/DFlash) decode so every token is sampled
   independently.
 - **Qwen4 vision.** `--vision <mmproj.gguf>` (`qwen3vl_merger` tower, e.g.
-  `mmproj-F16.gguf`) attaches the native Qwen4 ViT on card 0 (~1 GiB VRAM) and
-  3D M-RoPE for picture rows. In `--serve`, `I <key> <w> <h> <rgb file>` encodes
+  `mmproj-F16.gguf`) attaches the native Qwen4 ViT on the first main card
+  (~1 GiB VRAM + 256 MiB slab) and 3D M-RoPE for picture rows. `--vision-card`
+  (engine index `0,1,2`, host DRM node `card3`/`renderD131`, or PCI BDF
+  `0d:00.0`) moves the encoder, scratch, slab and ViT ops to another card while
+  the Qwen4 graph stays on `--cards 0,1`; picture rows cross via host memory.
+  Default (no flag) is the old card-0 behavior. In `--serve`, `I <key> <w> <h> <rgb file>` encodes
   an 8-bit RGB picture and answers `@@IMG <key> <rows> <first id> <seconds>`;
   the prompt uses the contiguous ids `first .. first + rows - 1` between
   `<|vision_start|>` and `<|vision_end|>`. Text-only prompts without `--vision`

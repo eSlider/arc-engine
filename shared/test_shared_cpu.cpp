@@ -18,6 +18,7 @@
 #include "dispatch_m.hpp"
 #include "hc_plan.hpp"
 #include "checkpoint.hpp"
+#include "vision_card.hpp"
 #include "../b70-engine/src/models/qwen4_dflash2_host.hpp"
 #include "../b70-engine/src/sampler.hpp"
 
@@ -5677,6 +5678,34 @@ static void test_sampler_seeded_contract() {
     std::printf("[PASS] seeded sampler: greedy ties, top_k, top_p, temperature, position-determinism, masks\n");
 }
 
+static void test_vision_card_selector() {
+    using b70::VisionCardKind;
+    b70::VisionCardSelector sel;
+    std::string err = "unset";
+    assert(b70::parse_vision_card_selector("0", sel, err) && sel.kind == VisionCardKind::Index && sel.index == 0);
+    assert(b70::parse_vision_card_selector("2", sel, err) && sel.kind == VisionCardKind::Index && sel.index == 2);
+    assert(!b70::parse_vision_card_selector("999999999999999999999", sel, err) && !err.empty());
+    assert(b70::parse_vision_card_selector("card3", sel, err) && sel.kind == VisionCardKind::DrmNode &&
+           sel.value == "card3");
+    assert(b70::parse_vision_card_selector("renderD131", sel, err) && sel.kind == VisionCardKind::DrmNode &&
+           sel.value == "renderD131");
+    assert(b70::parse_vision_card_selector("0d:00.0", sel, err) && sel.kind == VisionCardKind::PciBdf &&
+           sel.value == "0000:0d:00.0");
+    assert(b70::parse_vision_card_selector("0000:0D:00.0", sel, err) && sel.kind == VisionCardKind::PciBdf &&
+           sel.value == "0000:0d:00.0");
+    for (const char* bad : {"", "-1", "card", "cardx", "renderD", "0d:00", "0d:00.00", "zz:00.0", "1,2", " 1"}) {
+        assert(!b70::parse_vision_card_selector(bad, sel, err));
+        assert(!err.empty());
+    }
+    assert(b70::normalize_pci_bdf("0d:00.0") == "0000:0d:00.0");
+    assert(b70::normalize_pci_bdf("0000:0D:00.0") == "0000:0d:00.0");
+    assert(b70::normalize_pci_bdf("0d:00") == "");
+    const std::vector<std::string> bdfs = {"0000:03:00.0", "0000:07:00.0", "0000:0d:00.0"};
+    assert(b70::find_vision_card_by_bdf(bdfs, b70::normalize_pci_bdf("0d:00.0")) == 2);
+    assert(b70::find_vision_card_by_bdf(bdfs, b70::normalize_pci_bdf("0000:01:00.0")) == -1);
+    std::printf("[PASS] --vision-card selector: index, host DRM alias, PCI BDF normalization and lookup\n");
+}
+
 int main() {
     test_sampler_seeded_contract();
     test_bf16_split3();
@@ -5729,6 +5758,7 @@ int main() {
     test_live_gguf_headers_readonly();
     test_ple_sharded_bf16_mapping();
     test_tiktoken_model_loader();
+    test_vision_card_selector();
     std::printf("ALL SHARED CPU UNIT TESTS PASSED!\n");
     return 0;
 }

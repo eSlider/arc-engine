@@ -8,6 +8,7 @@
 #include "../src/engine.hpp"
 #include "../src/inkling2_backend.hpp"
 #include "../../shared/tokenizer.hpp"
+#include "../../shared/vision_card.hpp"
 
 #include <cerrno>
 #include <chrono>
@@ -802,9 +803,12 @@ int main(int argc, char** argv) {
     // Level Zero VMM KV (B70_VMM_KV) needs the free-VRAM aspect, which only exists
     // when the sysman environment variable is set before the SYCL runtime initializes.
     ::setenv("ZES_ENABLE_SYSMAN", "1", /*overwrite=*/0);
+    std::string vision_card_env;
+    if (const char* vc = std::getenv("B70_QWEN4_VISION_CARD"); vc && *vc) vision_card_env = vc;
 #if defined(__linux__)
     // Private CLI-to-factory handoff: an inherited path must never attach an encoder.
     unsetenv("B70_QWEN4_VISION_PATH");
+    unsetenv("B70_QWEN4_VISION_CARD");
 #endif
     // 1) Drop-in compatibility dispatch when invoked via ink_run / ink_run_multi symlink
     const std::string prog_name = path_basename(argc > 0 ? argv[0] : nullptr);
@@ -841,6 +845,8 @@ int main(int argc, char** argv) {
     std::string ple_path;
     std::string draft_path;
     std::string vision_path;
+    std::string vision_card = vision_card_env;
+    bool vision_card_cli = false;
     std::string dflash_dir;   // Wave-8B: native Qwen4 DFlash-2 drafter (safetensors dir); --spec = max drafts
     int spec_k = -1;
     bool force_wide = false;
@@ -915,6 +921,11 @@ int main(int argc, char** argv) {
         else if (a == "--ple" && i + 1 < argc) ple_path = argv[++i];
         else if (a == "--draft" && i + 1 < argc) draft_path = argv[++i];
         else if (a == "--vision" && i + 1 < argc) vision_path = argv[++i];
+        else if (a == "--vision-card" && i + 1 < argc) { vision_card = argv[++i]; vision_card_cli = true; }
+        else if (a == "--vision-card") {
+            std::fprintf(stderr, "ERROR: --vision-card requires a value (index, cardN, renderD node or PCI BDF)\n");
+            return 2;
+        }
         else if (a == "--dflash" && i + 1 < argc) dflash_dir = argv[++i];
         else if (a == "--spec" && i + 1 < argc) spec_k = std::atoi(argv[++i]);
         else if (a == "--wide") force_wide = true;
@@ -1109,9 +1120,11 @@ int main(int argc, char** argv) {
                 "  Architectures: inkling2 / inkling2_loop (Mega-Win #62 single/TP/DFlash2 & wide),\n"
                 "                 qwen4exp, gemma4, qwen35, qwen35moe, qwen3, qwen3moe, qwen2, llama, phi3\n"
                 "Usage: b70_engine --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
-                "                  --vision <mmproj.gguf>: Qwen4 (qwen4exp) image encoder (qwen3vl_merger mmproj).\n"
-                "                    The image encoder runs on the first card. In serve mode,\n"
-                "                    I <key> <w> <h> <rgb file> registers a picture and F prompts take its ids.\n"
+                "                  --vision <mmproj.gguf> [--vision-card <card>]: Qwen4 (qwen4exp) image encoder\n"
+                "                    (qwen3vl_merger mmproj). --vision-card selects the encoder card: engine index\n"
+                "                    (0,1,2), host DRM node (card3 / renderD131) or PCI BDF (0d:00.0); default is\n"
+                "                    the first main card. In serve mode, I <key> <w> <h> <rgb file> registers a\n"
+                "                    picture and F prompts take its ids.\n"
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1, no --mtp > 0)\n"
                 "                  [--mtp 0..7] [--mtp-adaptive] [--mtp-min-nd <n>] [--mtp-tau <f>] [--mtp-tau-cum <f>]\n"
                 "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64] [--wide] [--kv f16|q8_0]\n"
@@ -1359,6 +1372,19 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERROR: --vision runs one sequence (--slots 1, no --wide-bench)\n");
             return 2;
         }
+        if (!vision_card.empty()) {
+            b70::VisionCardSelector parsed;
+            std::string err;
+            if (!b70::parse_vision_card_selector(vision_card, parsed, err)) {
+                std::fprintf(stderr, "ERROR: --vision-card %s: %s\n", vision_card.c_str(), err.c_str());
+                return 2;
+            }
+        }
+    } else if (vision_card_cli) {
+        std::fprintf(stderr, "ERROR: --vision-card requires --vision <mmproj.gguf>\n");
+        return 2;
+    } else {
+        vision_card.clear();   // an inherited B70_QWEN4_VISION_CARD must not affect text-only runs
     }
 
     // Wave-8G: the BF16 decode wire rounds the TP partial sums; it never runs lossless (fail closed, no relabel).
@@ -1410,12 +1436,19 @@ int main(int argc, char** argv) {
 #if defined(__linux__)
         struct VisionPathHandoff {
             bool armed = false;
-            ~VisionPathHandoff() { if (armed) ::unsetenv("B70_QWEN4_VISION_PATH"); }
+            ~VisionPathHandoff() {
+                if (!armed) return;
+                ::unsetenv("B70_QWEN4_VISION_PATH");
+                ::unsetenv("B70_QWEN4_VISION_CARD");
+            }
         } vision_handoff;
         if (!vision_path.empty()) {
             if (::setenv("B70_QWEN4_VISION_PATH", vision_path.c_str(), 1) != 0)
                 throw std::runtime_error("failed to pass --vision path to model factory");
             vision_handoff.armed = true;
+            if (!vision_card.empty() &&
+                ::setenv("B70_QWEN4_VISION_CARD", vision_card.c_str(), 1) != 0)
+                throw std::runtime_error("failed to pass --vision-card to model factory");
         }
 #endif
         std::unique_ptr<b70::GGUFTokenizer> tok;

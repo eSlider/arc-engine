@@ -26,6 +26,7 @@
 #include "../../../shared/xe2_q8p_dpas_m8.hpp"
 #include "../../../shared/xe2_ops.hpp"
 #include "../../../shared/checkpoint.hpp"
+#include "../../../shared/vision_card.hpp"
 #include "../../../shared/vmm_kv.hpp"
 
 #include <algorithm>
@@ -3787,6 +3788,9 @@ public:
         for (auto& d : devs) {
             try { d.q.wait(); } catch (...) {}
         }
+        if (vision_card_dev_) {
+            try { vision_card_dev_->q.wait(); } catch (...) {}
+        }
 #if defined(B70_HAS_L0_BCS_INTEROP)
         bcs_pipe.release();
 #endif
@@ -3855,14 +3859,16 @@ public:
 
     int current_pos() const override { return cur_pos; }
     size_t total_vram_bytes() const override {
-        size_t s = 0; for (const auto& d : devs) s += d.total_vram_bytes; return s;
+        size_t s = 0; for (const auto& d : devs) s += d.total_vram_bytes;
+        if (vision_card_dev_) s += vision_card_dev_->total_vram_bytes;
+        return s;
     }
     int max_prefill_chunk() const override { return prefill_chunk_cap; }
 
     static constexpr int32_t picture_id0 = int32_t(1) << 30;
     static constexpr uint32_t picture_span = (uint32_t(1) << 30) - 1;
 
-    void attach_vision(const std::string& mmproj) {
+    void attach_vision(const std::string& mmproj, const std::string& vision_card_selector = "") {
         if (vision_) throw std::logic_error("Qwen4Graph: an image encoder is already attached");
         if (wide_slots != 1) throw std::invalid_argument("Qwen4Graph: --vision requires one slot");
         if (idx_pool_fp8)
@@ -3916,37 +3922,133 @@ public:
                 rk.d_mrope_cs_sn = d.alloc_dev<sycl::float2>(trig_count);
                 rk.d_mrope_block_pos = d.alloc_dev<int32_t>(q35_vision::MROPE_AXES * block_count);
             }
-            // The projector waits on individual uploads and keeps a reference to its queue for encoding.
-            // Use an event-producing queue in the very same rank-zero context when compute discards events.
-            if (d0.discard_events)
-                vision_device_ = std::make_unique<DeviceContext>(d0.dev, d0.card_idx, false, &d0.ctx);
-            auto& encoder_dev = vision_device_ ? *vision_device_ : d0;
-            const size_t original = d0.total_vram_bytes;
-            encoder_dev.total_vram_bytes = d0.vram_limit() - available(d0);
-            vision_ = std::make_unique<q35_vision::Encoder>(mmproj, encoder_dev, cfg.n_embd, &d0);
-            if (vision_device_) {
-                d0.allocs.insert(d0.allocs.end(), encoder_dev.allocs.begin(), encoder_dev.allocs.end());
-                encoder_dev.allocs.clear();
-                encoder_dev.total_vram_bytes = 0;
-            }
-            d0.total_vram_bytes = original + vision_->device_bytes();
-            const size_t slab_count = std::min(size_t(device_mb) << 20, available(d0)) / sizeof(float);
-            if (slab_count) {
-                try {
-                    picture_slab_ = sycl::malloc_device<float>(slab_count, d0.q);
-                } catch (const sycl::exception& e) {
-                    if (e.code() != sycl::errc::memory_allocation) throw;
+            bool external = false;
+            int vision_card = d0.card_idx;
+            std::vector<sycl::device> gpus;
+            std::vector<std::string> bdfs;
+            if (!vision_card_selector.empty()) {
+                b70::VisionCardSelector parsed;
+                std::string perr;
+                if (!b70::parse_vision_card_selector(vision_card_selector, parsed, perr))
+                    throw std::invalid_argument("Qwen4Graph: --vision-card '" + vision_card_selector + "': " + perr);
+                gpus = enumerate_intel_gpus();
+                for (const auto& g : gpus) {
+                    std::string bdf;
+                    try { bdf = b70::normalize_pci_bdf(g.get_info<sycl::ext::intel::info::device::pci_address>()); }
+                    catch (...) {}
+                    bdfs.push_back(std::move(bdf));
                 }
-                if (picture_slab_) {
-                    try { d0.allocs.push_back(picture_slab_); }
-                    catch (...) { sycl::free(picture_slab_, d0.ctx); throw; }
+                auto card_list = [&]() {
+                    std::string out;
+                    for (size_t i = 0; i < gpus.size(); ++i)
+                        out += (i ? " " : "") + std::string(std::to_string(i)) + "=" +
+                               (bdfs[i].empty() ? std::string("?") : bdfs[i]);
+                    return out.empty() ? std::string("none") : out;
+                };
+                if (parsed.kind == b70::VisionCardKind::Index) {
+                    if (parsed.index < 0 || parsed.index >= static_cast<int>(gpus.size()))
+                        throw std::runtime_error("Qwen4Graph: --vision-card '" + vision_card_selector +
+                                                 "': card index " + std::to_string(parsed.index) +
+                                                 " out of range (Intel GPUs: " + card_list() + ")");
+                    vision_card = parsed.index;
+                } else {
+                    std::string bdf = parsed.value;
+                    if (parsed.kind == b70::VisionCardKind::DrmNode) {
+#if defined(__linux__)
+                        const std::string link = "/sys/class/drm/" + parsed.value + "/device";
+                        char target[4096];
+                        const ssize_t n = ::readlink(link.c_str(), target, sizeof(target) - 1);
+                        if (n <= 0)
+                            throw std::runtime_error("Qwen4Graph: --vision-card '" + vision_card_selector +
+                                                     "': DRM node " + link + " not found");
+                        target[n] = '\0';
+                        const std::string resolved(target);
+                        const size_t slash = resolved.find_last_of('/');
+                        bdf = b70::normalize_pci_bdf(slash == std::string::npos ? resolved : resolved.substr(slash + 1));
+                        if (bdf.empty())
+                            throw std::runtime_error("Qwen4Graph: --vision-card '" + vision_card_selector +
+                                                     "': cannot resolve DRM node " + link);
+#else
+                        throw std::runtime_error("Qwen4Graph: --vision-card DRM node names are Linux-only; use an index or PCI BDF");
+#endif
+                    }
+                    const int found = b70::find_vision_card_by_bdf(bdfs, bdf);
+                    if (found < 0)
+                        throw std::runtime_error("Qwen4Graph: --vision-card '" + vision_card_selector +
+                                                 "': PCI " + bdf + " not found (Intel GPUs: " + card_list() + ")");
+                    vision_card = found;
+                }
+                if (vision_card != d0.card_idx) {
+                    for (int r = 0; r < tp; ++r) {
+                        if (devs[r].card_idx == vision_card)
+                            throw std::runtime_error("Qwen4Graph: --vision-card '" + vision_card_selector +
+                                                     "': card " + std::to_string(vision_card) +
+                                                     " is already used by the main graph (--cards); choose a free card");
+                    }
+                    external = true;
+                }
+            }
+            if (external) {
+                vision_card_dev_ = std::make_unique<DeviceContext>(gpus[vision_card], vision_card, false, nullptr);
+                if (!vision_card_dev_->q.is_in_order())
+                    throw std::invalid_argument("Qwen4Graph vision requires in-order queues");
+                if (vision_card_dev_->dev.has(sycl::aspect::ext_intel_free_memory)) {
+                    const size_t total = vision_card_dev_->total_mem();
+                    const size_t free = vision_card_dev_->dev.get_info<sycl::ext::intel::info::device::free_memory>();
+                    const size_t margin = std::min(total, size_t(512) << 20);
+                    if (free < total - margin)
+                        throw std::runtime_error("Qwen4Graph: vision card " + std::to_string(vision_card) +
+                                                 " ('" + vision_card_selector + "') is busy: " +
+                                                 std::to_string(free >> 20) + " MiB free of " +
+                                                 std::to_string(total >> 20) +
+                                                 " MiB; stop the process using it or choose another --vision-card");
+                }
+                vision_ = std::make_unique<q35_vision::Encoder>(mmproj, *vision_card_dev_, cfg.n_embd,
+                                                                vision_card_dev_.get());
+                const size_t slab_count =
+                    std::min(size_t(device_mb) << 20, available(*vision_card_dev_)) / sizeof(float);
+                if (slab_count) {
+                    picture_slab_ = vision_card_dev_->alloc_dev<float>(slab_count);
                     picture_slab_count_ = slab_count;
-                    d0.total_vram_bytes += slab_count * sizeof(float);
+                }
+                std::fprintf(stderr, "[Qwen4Graph] vision encoder on card %d ('%s')\n", vision_card,
+                             vision_card_selector.c_str());
+            } else {
+                // The projector waits on individual uploads and keeps a reference to its queue for encoding.
+                // Use an event-producing queue in the very same rank-zero context when compute discards events.
+                if (d0.discard_events)
+                    vision_device_ = std::make_unique<DeviceContext>(d0.dev, d0.card_idx, false, &d0.ctx);
+                auto& encoder_dev = vision_device_ ? *vision_device_ : d0;
+                const size_t original = d0.total_vram_bytes;
+                encoder_dev.total_vram_bytes = d0.vram_limit() - available(d0);
+                vision_ = std::make_unique<q35_vision::Encoder>(mmproj, encoder_dev, cfg.n_embd, &d0);
+                if (vision_device_) {
+                    d0.allocs.insert(d0.allocs.end(), encoder_dev.allocs.begin(), encoder_dev.allocs.end());
+                    encoder_dev.allocs.clear();
+                    encoder_dev.total_vram_bytes = 0;
+                }
+                d0.total_vram_bytes = original + vision_->device_bytes();
+                const size_t slab_count = std::min(size_t(device_mb) << 20, available(d0)) / sizeof(float);
+                if (slab_count) {
+                    try {
+                        picture_slab_ = sycl::malloc_device<float>(slab_count, d0.q);
+                    } catch (const sycl::exception& e) {
+                        if (e.code() != sycl::errc::memory_allocation) throw;
+                    }
+                    if (picture_slab_) {
+                        try { d0.allocs.push_back(picture_slab_); }
+                        catch (...) { sycl::free(picture_slab_, d0.ctx); throw; }
+                        picture_slab_count_ = slab_count;
+                        d0.total_vram_bytes += slab_count * sizeof(float);
+                    }
                 }
             }
+            external_vision_ = external;
         } catch (...) {
             vision_.reset();
             vision_device_.reset();
+            vision_card_dev_.reset();
+            external_vision_ = false;
             picture_slab_ = nullptr;
             picture_slab_count_ = 0;
             for (size_t r = 0; r < devs.size(); ++r) {
@@ -4011,6 +4113,73 @@ public:
         if (!refresh && int64_t(next_picture_id_) + int64_t(pic.count) > int64_t(std::numeric_limits<int32_t>::max()))
             throw std::runtime_error("Qwen4Graph: picture ID space exhausted");
         std::vector<Pic*> victims;
+        if (external_vision_) {
+            // The rows must be in host memory: the main graph's rank-0/rank-1 queues
+            // cannot consume a pointer from the vision card's separate SYCL context.
+            // The slab on the vision card still caches the encoded rows there.
+            for (auto& dv : devs) dv.q.wait_and_throw();
+            if (refresh) {
+                if (vision_->encode(rgb.data(), rgb.size(), w, h, pic.rows, nullptr) != pic.count)
+                    throw std::logic_error("Qwen4Graph: encoder row count changed");
+                if (refresh->rows.size() != elements) {
+                    refresh->rows.resize(elements);
+                    for (int i = 0; i < refresh->count; ++i)
+                        picture_rows.at(refresh->first_id + i).data =
+                            refresh->rows.data() + size_t(i) * size_t(cfg.n_embd);
+                }
+                std::memcpy(refresh->rows.data(), pic.rows.data(), bytes);
+                if (refresh->d_rows) {
+                    vision_card_dev_->q.memcpy(refresh->d_rows, pic.rows.data(), bytes);
+                    vision_card_dev_->q.wait_and_throw();
+                }
+                refresh->projector_id = projector;
+                refresh->used = ++picture_clock_;
+                reply = format_reply(*refresh, false);
+                return;
+            }
+            pic.d_rows = plan_picture_rows(elements, victims);
+            if (pic.d_rows) {
+                if (vision_->encode(rgb.data(), rgb.size(), w, h, pic.rows, pic.d_rows) != pic.count)
+                    throw std::logic_error("Qwen4Graph: encoder row count changed");
+                pic.rows.resize(elements);
+                vision_card_dev_->q.memcpy(pic.rows.data(), pic.d_rows, bytes);
+                vision_card_dev_->q.wait_and_throw();
+            } else {
+                if (vision_->encode(rgb.data(), rgb.size(), w, h, pic.rows, nullptr) != pic.count)
+                    throw std::logic_error("Qwen4Graph: encoder row count changed");
+            }
+            pic.first_id = next_picture_id_;
+            pic.raw_content = raw_content;
+            pic.projector_id = projector;
+            auto result = format_reply(pic, false);
+            const auto entry = pics_.emplace(ukey, std::move(pic)).first;
+            auto& held = entry->second;
+            const int32_t end_id = held.first_id + held.count;
+            const q35_vision::MropePicture grid{held.first_id, 1, held.grid_h, held.grid_w};
+            const float* base = held.rows.data();
+            int32_t id = held.first_id;
+            try {
+                for (; id < end_id; ++id) {
+                    const size_t offset = size_t(id - held.first_id) * size_t(cfg.n_embd);
+                    picture_rows.emplace(id, PictureRow{base + offset, end_id, grid, ukey});
+                }
+                for (Pic* old : victims) {
+                    for (int i = 0; i < old->count; ++i)
+                        picture_rows.at(old->first_id + i).data = old->rows.data() + size_t(i) * cfg.n_embd;
+                    old->d_rows = nullptr;
+                }
+            } catch (...) {
+                while (id > held.first_id) picture_rows.erase(--id);
+                pics_.erase(entry);
+                throw;
+            }
+            held.used = ++picture_clock_;
+            next_picture_id_ = end_id;
+            picture_bytes_ += bytes;
+            trim_picture_host_cache();
+            reply = std::move(result);
+            return;
+        }
         pic.d_rows = refresh ? refresh->d_rows : plan_picture_rows(elements, victims);
         float* encoded = pic.d_rows;
         if ((refresh && pic.d_rows) || !victims.empty())
@@ -4095,7 +4264,9 @@ private:
         const float* peer_data;
     };
     std::unique_ptr<DeviceContext> vision_device_;  // optional event-producing queue in devs[0].ctx
-    std::unique_ptr<q35_vision::Encoder> vision_;   // device buffers belong to devs[0]
+    std::unique_ptr<DeviceContext> vision_card_dev_; // dedicated context when vision runs on another card
+    std::unique_ptr<q35_vision::Encoder> vision_;   // device buffers belong to devs[0] or vision_card_dev_
+    bool external_vision_ = false;
     std::unordered_map<uint32_t, Pic> pics_;
     std::unordered_map<int32_t, PictureRow> picture_rows;
     int32_t next_picture_id_ = picture_id0;
@@ -4113,8 +4284,9 @@ private:
     void materialize_picture(Pic& pic) {
         if (!pic.rows.empty()) return;
         std::vector<float> shadow(size_t(pic.count) * cfg.n_embd);
-        devs[0].q.memcpy(shadow.data(), pic.d_rows, shadow.size() * sizeof(float));
-        devs[0].q.wait_and_throw();
+        sycl::queue& q = external_vision_ ? vision_card_dev_->q : devs[0].q;
+        q.memcpy(shadow.data(), pic.d_rows, shadow.size() * sizeof(float));
+        q.wait_and_throw();
         pic.rows.swap(shadow);
     }
 
@@ -4122,7 +4294,7 @@ private:
         while (picture_bytes_ > picture_host_cap_) {
             auto oldest = pics_.end();
             for (auto it = pics_.begin(); it != pics_.end(); ++it) {
-                if (it->second.d_rows && tp == 1) continue;
+                if (!external_vision_ && it->second.d_rows && tp == 1) continue;
                 if (oldest == pics_.end() || it->second.used < oldest->second.used) oldest = it;
             }
             const auto& old = oldest->second;
