@@ -241,6 +241,14 @@ public:
 
     void reset() override { cur_pos = 0; }
     int current_pos() const override { return cur_pos; }
+    bool copy_last_logits(std::vector<float>& out) override {
+        const size_t vocab = static_cast<size_t>(cfg.vocab_size);
+        if (!d_logits || vocab == 0) return false;
+        out.resize(vocab);
+        dev.q.memcpy(out.data(), d_logits, vocab * sizeof(float));
+        dev.q.wait_and_throw();
+        return true;
+    }
     size_t total_vram_bytes() const override { return dev.total_vram_bytes; }
     bool supports_wide_batch() const override { return true; }
     int max_wide_slots() const override { return wide_slots; }

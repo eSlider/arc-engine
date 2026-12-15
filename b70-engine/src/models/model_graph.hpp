@@ -161,7 +161,8 @@ public:
     virtual int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) = 0;
     virtual int current_pos() const = 0;
     // Optional: full-vocabulary logits row produced by the last forward_chunk(compute_logits=true), gathered
-    // across TP vocab shards. Used by the --ppl quality gate; graphs without a full-vocab head report false.
+    // across TP vocab shards. Used by the --ppl quality gate and the #607 sampler; graphs without a full-vocab
+    // head report false.
     virtual bool copy_last_logits(std::vector<float>& /*out*/) { return false; }
     virtual size_t total_vram_bytes() const = 0;
     virtual int max_prefill_chunk() const { return 256; }

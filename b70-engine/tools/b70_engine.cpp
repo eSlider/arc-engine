@@ -9,6 +9,7 @@
 #include "../src/inkling2_backend.hpp"
 #include "../../shared/tokenizer.hpp"
 
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -16,6 +17,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -76,9 +78,39 @@ static std::vector<int> parse_csv_cards(const std::string& s) {
     return out;
 }
 
+static bool parse_sampling_params(const std::string& st, const std::string& sp,
+                                  const std::string& sk, const std::string& ss,
+                                  b70::SamplingParams& out) {
+    char* end = nullptr;
+    errno = 0;
+    const double temperature = std::strtod(st.c_str(), &end);
+    if (end == st.c_str() || *end != '\0' || errno != 0 || !std::isfinite(temperature) ||
+        temperature < 0.0 || temperature > 1000.0)
+        return false;
+    errno = 0;
+    const double top_p = std::strtod(sp.c_str(), &end);
+    if (end == sp.c_str() || *end != '\0' || errno != 0 || !std::isfinite(top_p) ||
+        !(top_p > 0.0 && top_p <= 1.0))
+        return false;
+    errno = 0;
+    const long long top_k = std::strtoll(sk.c_str(), &end, 10);
+    if (end == sk.c_str() || *end != '\0' || errno != 0 || top_k < 0 ||
+        top_k > std::numeric_limits<int>::max())
+        return false;
+    errno = 0;
+    const unsigned long long seed = std::strtoull(ss.c_str(), &end, 10);
+    if (end == ss.c_str() || *end != '\0' || errno != 0)
+        return false;
+    out.temperature = static_cast<float>(temperature);
+    out.top_p = static_cast<float>(top_p);
+    out.top_k = static_cast<int>(top_k);
+    out.seed = static_cast<uint64_t>(seed);
+    return true;
+}
+
 static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* tok) {
     b70::EngineJson json(*eng.graph, eng.cfg, tok);
-    std::printf("@@CAP g2=1 sampling=0 host_cache=0 vision=%d wide_mask=0 slot_chunk=0 lookup=0 video=0 json_schema=%d ckpt=%d\n",
+    std::printf("@@CAP g2=1 sampling=1 host_cache=0 vision=%d wide_mask=0 slot_chunk=0 lookup=0 video=0 json_schema=%d ckpt=%d\n",
                 eng.graph->supports_vision() ? 1 : 0, json.supported() ? 1 : 0, eng.checkpoint_slots());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
@@ -149,6 +181,19 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                 std::printf("@@OK\n");
             } else {
                 std::printf("@@ERR bad_option\n");
+            }
+            std::fflush(stdout);
+        } else if (cmd == "K") {
+            // K <temperature> <top_p> <top_k> <seed> — per-request sampling (#607).
+            // Temperature 0 is greedy (default) and leaves the engine path unchanged.
+            std::string st, sp, sk, ss, extra;
+            b70::SamplingParams params;
+            if (!(iss >> st >> sp >> sk >> ss) || (iss >> extra) ||
+                !parse_sampling_params(st, sp, sk, ss, params)) {
+                std::printf("@@ERR bad_sampling K <temperature> <top_p> <top_k> <seed>\n");
+            } else {
+                eng.set_sampling(params);
+                std::printf("@@OK\n");
             }
             std::fflush(stdout);
         } else if (cmd == "J") {
@@ -389,7 +434,7 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                     }
                 }
                 while (gen_n < max_gen && cur >= 0 && eng.cur_pos + 1 < eng.max_ctx) {
-                    if (eng.mtp_draft_count() > 0 && !constrained) {
+                    if (eng.mtp_draft_count() > 0 && !constrained && !eng.sampling_enabled()) {
                         int rem = max_gen - gen_n;
                         int dn = 0, an = 0;
                         eng.decode_step_mtp(cur, rem, step_toks, &dn, &an, &stops);
@@ -850,6 +895,7 @@ int main(int argc, char** argv) {
     float speed_delta_cli = 0.0f;
     bool serve = false;
     bool tokenize_only = false;
+    b70::SamplingParams sampling{};   // #607: temperature 0 = greedy (default, unchanged)
     std::string chat_effort = "off";  // Wave-8G: qwen4exp official effort off|low|high|xhigh (--think = high)
     bool has_prompt = false;
     bool has_chat = false;
@@ -988,6 +1034,54 @@ int main(int argc, char** argv) {
         }
         else if (a == "--serve") serve = true;
         else if (a == "--tokenize-only") tokenize_only = true;
+        else if (a == "--temperature" && i + 1 < argc) {
+            const char* sv = argv[++i];
+            char* end = nullptr;
+            errno = 0;
+            const double tv = std::strtod(sv, &end);
+            if (end == sv || *end != '\0' || errno != 0 || !std::isfinite(tv) || tv < 0.0 || tv > 1000.0) {
+                std::fprintf(stderr, "ERROR: --temperature %s: expected a number in [0, 1000]\n", sv);
+                return 2;
+            }
+            sampling.temperature = static_cast<float>(tv);
+        }
+        else if (a == "--top-p" && i + 1 < argc) {
+            const char* sv = argv[++i];
+            char* end = nullptr;
+            errno = 0;
+            const double pv = std::strtod(sv, &end);
+            if (end == sv || *end != '\0' || errno != 0 || !std::isfinite(pv) || !(pv > 0.0 && pv <= 1.0)) {
+                std::fprintf(stderr, "ERROR: --top-p %s: expected a number in (0, 1]\n", sv);
+                return 2;
+            }
+            sampling.top_p = static_cast<float>(pv);
+        }
+        else if (a == "--top-k" && i + 1 < argc) {
+            const char* sv = argv[++i];
+            char* end = nullptr;
+            errno = 0;
+            const long long kv = std::strtoll(sv, &end, 10);
+            if (end == sv || *end != '\0' || errno != 0 || kv < 0 || kv > std::numeric_limits<int>::max()) {
+                std::fprintf(stderr, "ERROR: --top-k %s: expected an integer >= 0\n", sv);
+                return 2;
+            }
+            sampling.top_k = static_cast<int>(kv);
+        }
+        else if (a == "--seed" && i + 1 < argc) {
+            const char* sv = argv[++i];
+            char* end = nullptr;
+            errno = 0;
+            if (sv[0] == '-') {
+                std::fprintf(stderr, "ERROR: --seed %s: expected an unsigned integer\n", sv);
+                return 2;
+            }
+            const unsigned long long uv = std::strtoull(sv, &end, 10);
+            if (end == sv || *end != '\0' || errno != 0) {
+                std::fprintf(stderr, "ERROR: --seed %s: expected an unsigned integer\n", sv);
+                return 2;
+            }
+            sampling.seed = static_cast<uint64_t>(uv);
+        }
         else if ((a == "-p" || a == "--prompt") && i + 1 < argc) { prompt_text = argv[++i]; has_prompt = true; }
         else if (a == "--ppl-file" && i + 1 < argc) ppl_file = argv[++i];
         else if (a == "--ppl-tokens" && i + 1 < argc) ppl_tokens = std::atoi(argv[++i]);
@@ -1043,6 +1137,9 @@ int main(int argc, char** argv) {
                 "                     effort system turn; --think = high, default off) |\n"
                 "                   --tokens/--prompt-ids 1,2,3 --gen 64 |\n"
                 "                   --tokenize-only (--prompt \"...\" | --chat \"...\" | --decode 1,2,3)]\n"
+                "                  [--temperature T (default 0 = greedy, bit-identical argmax path)] [--top-p P (0,1]]\n"
+                "                  [--top-k K (0 = off)] [--seed S (default 0; deterministic per sample position)]\n"
+                "                    sampling with temperature > 0 disables speculative (MTP/DFlash) decode\n"
                 "                  [--ppl-file <text> [--ppl-tokens 8192] [--ppl-prefill 0]]\n"
                 "                    teacher-forced PPL/NLL over a text corpus on the running checkpoint\n"
                 "                    (quality gate: same corpus and chunk for every tier)\n"
@@ -1334,6 +1431,7 @@ int main(int argc, char** argv) {
                                  dflash_dir, dflash_dir.empty() ? -1 : spec_k,
                                  quality, speed_topk_cfg, speed_delta_cfg, decode_wire, ckpt_slots,
                                  ckpt_budget_mb, cvec_opts);
+        eng.set_sampling(sampling);
         if (serve) {
             eng.set_spec_stats(true);  // per-request DFlash-2 AL / acceptance lines on stderr
             run_serve_loop(eng, tok.get());
@@ -1430,7 +1528,7 @@ int main(int argc, char** argv) {
             gen.push_back(cur);
             std::vector<int32_t> step_toks;
             while (static_cast<int>(gen.size()) < gen_n && !is_stop(cur)) {
-                if (eng.mtp_draft_count() > 0) {
+                if (eng.mtp_draft_count() > 0 && !eng.sampling_enabled()) {
                     int rem = gen_n - static_cast<int>(gen.size());
                     int dn = 0, an = 0;
                     eng.decode_step_mtp(cur, rem, step_toks, &dn, &an, &stops);
