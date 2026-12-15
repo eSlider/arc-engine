@@ -149,3 +149,85 @@ All open child issues closed; T10 docs/facts completed. Serving stack on this
 host remains llama.cpp (restored and healthy; A770M only). The DG2 fork stays
 as the native XeBit3 OpenCL C + Level Zero artifact, branch `dg2` @
 `01eb10a`.
+
+
+## T13–T15 prefill optimization series (2026-12-15, `dg2` @ `1fc7db7`)
+
+After the B-series prefill roadmap (indexer XMX, W3A8 opt, attention XMX, HC
+traffic, V2B) was reviewed, three GPU windows on the A770M (pci `0x5690`,
+`renderD129` + `card1`) raised full-res plain prefill from **836–889 t/s** to
+**1,508–1,513 t/s** (+70–81%) while keeping greedy `ndiff=0`, all DG2
+oracles PASS, 31/31 modules, Xe2 strict gates PASS and 0 spill on loaded
+`acm_g10` builds.
+
+### T13 (#101): B70 prefill adaptations — `975b31e`
+
+- Mapped arc-engine B70 commits (attention XMX `571ba54`, W3A8 opt `559c7f3`,
+  HC traffic `1781233`, GDN fusion `9bf5443`, V2B `6f21d59`, upstream rc.4
+  DeepSeek indexer/attention ideas) onto the xe-serve SG8 OpenCL C kernels.
+- DG2 `qwen4_moe_kernels` W3A8 `_r32` tile variants reuse W/U across 32 rows
+  instead of 8 (`XE_MOE_TILE_R32`, default ON); QSA prefill `_qh` hoists Q
+  A-operands out of the tile loop (`XE_QSA_QHOIST`, default ON). HC traffic
+  recompute (`XE_HC_TRAFFIC`) and indexer `kpool` pack (`XE_IDX_KPACK`) stayed
+  opt-in OFF (slower/no net win in A/B). GDN direct B70 fusion has no
+  equivalent split path on SG8 (documented).
+- A/B full-res plain M=512/1024/4096: **889.3/880.4/836.5 → 918.3/913.7/
+  884.8 t/s**; partial/131K M=4096 839.0 → 878.8 t/s (+4.7%). Oracles: MoE
+  0/35, HC diffs=0, QSA bit-diffs=0, indexer 0/14848.
+
+### T14 (#103): dense/HC M-reuse + 128-GRF — `4336b1e`
+
+- Profile showed `qwen4_dense_x4_i8_sg8_t32` ×160 = 159.6 ms (29.0%) per
+  512-token chunk re-reading/unpacking W4 weights every 32 rows, HC down
+  86.7 ms, MoE tile128 54.1 ms.
+- Dense `qwen4_dense_x4_i8_sg8_m32n128` default (32×128 WG tile, G=4 M-blocks
+  × HN=2 N-blocks/SG, 8 KiB SLM, 128-GRF, int32/epilogue bit-exact);
+  `m32n256`/`m64n128` opt-in slower. Added BF16 `t8` and `m64n64` kernels.
+  HC `qwen4_hc_down_w8g32_pre_m32n32` default (32×32 WG, 8 K-splits, packed
+  DPAS A SLM) and rewritten packed-A `hc_up v3`, bit-exact. MoE r32 down moved
+  to 128-GRF 0-spill.
+- A/B full-res plain: base 945.4/941.1/910.6 → **1,293.0/1,284.2/1,230.0
+  t/s** (+35–37%); partial/131K M=4096 892.7 → 1,203.6 (+34.8%). Oracles all
+  PASS; greedy `ndiff=0`.
+
+### T15 (#107): 1.5k target reached — `1fc7db7`
+
+- Stock-resident layer-major prefill (`moe_slots_ == 0`, `XE_RESIDENT_LAYER_MAJOR=1`)
+  merges expert waves across chunks and avoids mid-prompt prefix snapshots
+  (final snapshot preserved).
+- GDN WY sub-range default 256 → 512 on `acm_g10` for `Hv > 16` (doubles prep
+  occupancy; GDN `wyout` −~190 ms @4096).
+- Dense `m64n128_v2` (Local=128, 128-GRF, 0 spill, 16 KiB SLM, 64-row weight
+  reuse, bit-exact). HC down `m32n32_v2` (Local=256, 128-GRF, 0 spill) and up
+  `v3_m16` (16-row tile, 128-GRF, 0 spill), bit-exact.
+- MoE packed-A layer-major path (`XE_MOE_APACK=1`): SLM row→DPAS-A tile
+  packer, fused GU `i512_pk` writing packed-A down layout directly (skips
+  down pack), down `tile128_r32_pk`, bit-exact. Module counts on `acm_g10`:
+  `qwen4_ops*` 164→165, `qwen4_moe_kernels*` 91→94, `qwen4_i8_tiers*`
+  47→49; Xe2 counts unchanged.
+- A/B (3-run medians, greedy gen=32, flags full-res plain `--no-mtp --no-vision
+  --no-kv-unified --vram-reserve-mb 512 --prefill-chunk 512 --max-seq 8192
+  --kv-quant int8 --moe-cache-slots auto --moe-host-gb 14`; partial/131K
+  `--no-mtp --no-vision --max-seq 131072 --kv-quant int8 --moe-cache-slots
+  auto --moe-host-gb 14`):
+
+| config | M=512 | M=1024 | M=4096 |
+|---|---:|---:|---:|
+| full-res T14 | 1,297.2 | 1,284.6 | 1,229.8 |
+| full-res T15 | **1,508.1** | **1,500.4** | **1,513.4** (+23.1%) |
+| partial/131K M=4096 T14 | - | - | 1,202.3 |
+| partial/131K M=4096 T15 | - | - | **1,530.7** (+27.3%) |
+
+- Parity: greedy hashes identical T14 vs T15 at M=29/512/4096 and partial/131K
+  M=4096 (`ndiff=0`); no `DEVICE_LOST`/OOM/Xe errors. Oracles: MoE 0/40, T6
+  dense/BF16 0 failures, HC 0 failures bit-exact/M-invariance, QSA/GDN 0
+  failures. CPU 5/5 suites incl. `test_dg2_t15_layout_cpu.py`; static audit
+  ABI 1026 launches/0 mismatches, 0 warnings.
+- Residual after T15: ~2.71 s per 4096 prefill; remaining cost is int8 DPAS
+  dense/MoE GEMMs near observed ~13–15 TOP/s plus BF16 QSA/GDN-WY/HC. Next
+  possible step if more is wanted: QSA sparse attention and GDN WY
+  occupancy/instruction cost, and gather+pack fusion for MoE A.
+- `arc-xe`, `arc-llama`, `arc-gateway` were left stopped after the GPU
+  windows per user instruction; local 128K serving config remains ready to
+  restart. Detail lives in xe-serve `docs/DG2.md` (T13–T15 sections) and
+  Gitea issues #101/#103/#107.
