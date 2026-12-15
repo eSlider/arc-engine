@@ -145,6 +145,15 @@ inline bool load_cvec_gguf(const CvecOptions& opt, int n_embd, int n_layers,
     }
 }
 
+/// Runtime scale for one layer: `scale_milli` is 0..4000, 1000 = the loaded scale,
+/// 0 = steering off. A layer outside the table or an off vector yields 0.
+inline float cvec_scaled_scale(const CvecTable& t, int layer, int scale_milli) noexcept {
+    if (scale_milli <= 0 || !t.covers(layer)) return 0.0f;
+    const float s = t.scale[static_cast<size_t>(layer)];
+    if (scale_milli == 1000) return s;
+    return s * (static_cast<float>(scale_milli) / 1000.0f);
+}
+
 /// Host reference of the project kernel: h <- h - s (h . v) v for one residual row (double dot).
 inline void cvec_project_ref(float* h, const float* v, float s, int n) {
     double dot = 0.0;
