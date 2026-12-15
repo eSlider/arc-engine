@@ -19,6 +19,7 @@
 #include "hc_plan.hpp"
 #include "checkpoint.hpp"
 #include "../b70-engine/src/models/qwen4_dflash2_host.hpp"
+#include "../b70-engine/src/sampler.hpp"
 
 #include <unistd.h>
 
@@ -5574,7 +5575,98 @@ static void test_tp_p2p_bf16_wire_math() {
     std::printf("[PASS] TP P2P BF16 wire math matches host BF16 wire bit-for-bit (%zu elems incl. edges)\n", N);
 }
 
+static void test_sampler_seeded_contract() {
+    using b70::SamplingParams;
+    using b70::TokenSampler;
+    // Greedy: highest logit, lower id on ties.
+    std::vector<float> ties = {-1.0f, 5.0f, 5.0f, -1.0f};
+    assert(TokenSampler::greedy(ties) == 1);
+    SamplingParams greedy;
+    assert(!greedy.enabled());
+
+    TokenSampler sampler;
+    SamplingParams p;
+    p.temperature = 1.0f;
+    p.top_p = 1.0f;
+    p.top_k = 1;
+    p.seed = 7;
+    assert(sampler.sample(ties, p, 0) == 1); // top_k=1 is the greedy argmax
+
+    std::vector<float> logits(64, 0.0f);
+    logits[7] = 10.0f;
+    logits[3] = 5.0f;
+    logits[11] = 2.0f;
+
+    // top_k=2 only ever returns the two highest tokens.
+    p.top_k = 2;
+    bool saw7 = false, saw3 = false;
+    for (uint64_t c = 0; c < 500; ++c) {
+        const int32_t id = sampler.sample(logits, p, c);
+        assert(id == 7 || id == 3);
+        saw7 |= (id == 7);
+        saw3 |= (id == 3);
+    }
+    assert(saw7 && saw3);
+
+    // top_p nucleus keeps only the first token when its mass exceeds top_p.
+    std::vector<float> uniform_top = {4.0f, 4.0f, 4.0f, 4.0f, 0.0f};
+    p.top_k = 0;
+    p.top_p = 0.24f;
+    p.seed = 1;
+    for (uint64_t c = 0; c < 20; ++c) assert(sampler.sample(uniform_top, p, c) == 0);
+
+    // Same seed + position -> identical token; another seed diverges; no hidden state.
+    std::vector<float> flat(16, 0.0f);
+    for (size_t i = 0; i < 8; ++i) flat[i] = 1.0f;
+    p.top_k = 8;
+    p.top_p = 1.0f;
+    p.seed = 42;
+    std::vector<int32_t> a, b, d;
+    for (uint64_t c = 0; c < 64; ++c) a.push_back(sampler.sample(flat, p, c));
+    for (uint64_t c = 0; c < 64; ++c) b.push_back(sampler.sample(flat, p, c));
+    p.seed = 43;
+    for (uint64_t c = 0; c < 64; ++c) d.push_back(sampler.sample(flat, p, c));
+    assert(a == b);
+    assert(a != d);
+    p.seed = 42;
+    assert(sampler.sample(flat, p, 123) == sampler.sample(flat, p, 123));
+
+    // Lower temperature concentrates mass on the top token.
+    p.top_k = 0;
+    p.top_p = 1.0f;
+    p.seed = 99;
+    SamplingParams cold = p, hot = p;
+    cold.temperature = 0.1f;
+    hot.temperature = 2.0f;
+    int cold_top = 0, hot_top = 0;
+    for (uint64_t c = 0; c < 2000; ++c) {
+        cold_top += sampler.sample(logits, cold, c) == 7;
+        hot_top += sampler.sample(logits, hot, c) == 7;
+    }
+    assert(cold_top > hot_top);
+
+    // Masked (-inf / NaN) logits are ignored; the sole finite token wins.
+    std::vector<float> masked = {-std::numeric_limits<float>::infinity(),
+                                 std::numeric_limits<float>::quiet_NaN(), 2.0f,
+                                 -std::numeric_limits<float>::infinity()};
+    p.temperature = 1.0f;
+    for (uint64_t c = 0; c < 8; ++c) assert(sampler.sample(masked, p, c) == 2);
+
+    // Invalid parameters fail closed.
+    bool threw = false;
+    SamplingParams bad = p;
+    bad.top_p = 0.0f;
+    try {
+        (void)sampler.sample(logits, bad, 0);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    assert(threw);
+    std::printf("[PASS] seeded sampler: greedy ties, top_k, top_p, temperature, position-determinism, masks\n");
+}
+
 int main() {
+    test_sampler_seeded_contract();
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
     test_iq_types_dequant_and_dot();

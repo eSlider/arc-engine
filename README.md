@@ -69,6 +69,13 @@ exact medians in [docs/benches.md](docs/benches.md)).
 - **Serve with memory.** `--serve` keeps Qwen4 running state in host RAM
   (`--ckpt-slots`, `--ckpt-budget-mb`). A session switch restores the state
   instead of replaying the prompt.
+- **Optional sampling.** Greedy is the default and leaves the
+  bit-identical argmax path untouched. `--temperature`, `--top-p`, `--top-k`,
+  `--seed` (or the serve command `K <temperature> <top_p> <top_k> <seed>`,
+  advertised as `@@CAP ... sampling=1`) sample from the full logits row with a
+  deterministic position-keyed seed; same request + seed repeats the text.
+  Sampling disables speculative (MTP/DFlash) decode so every token is sampled
+  independently.
 - **Qwen4 vision.** `--vision <mmproj.gguf>` (`qwen3vl_merger` tower, e.g.
   `mmproj-F16.gguf`) attaches the native Qwen4 ViT on card 0 (~1 GiB VRAM) and
   3D M-RoPE for picture rows. In `--serve`, `I <key> <w> <h> <rgb file>` encodes
