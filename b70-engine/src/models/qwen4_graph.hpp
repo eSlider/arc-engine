@@ -3999,6 +3999,7 @@ private:
 
 public:
     bool set_runtime_option(const std::string& key, int val) override {
+        if (set_adaptive_mtp_tau_milli(mtp_adaptive, key.c_str(), val)) return true;
         if (key == "df2_adaptive") {
             df2_adaptive = (val != 0);
             return true;

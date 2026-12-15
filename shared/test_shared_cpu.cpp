@@ -2775,7 +2775,27 @@ static void test_w4a_argmax_prob_and_adaptive_mtp() {
         assert(!m1.keep_draft && !m1.continue_next && std::fabs(m1.new_cum_prob - 0.62f * 0.62f * 0.75f) < 1e-5f);
     }
 
-    std::printf("[PASS] W4-A Milakov-Gimelshein global TP=1/2/4 p_max + Adaptive MTP stopping policy\n");
+    // 3. Runtime tau options: only when adaptive MTP is enabled, thousandths -> float.
+    {
+        b70::AdaptiveMtpConfig off{};
+        off.enabled = false;
+        assert(!b70::set_adaptive_mtp_tau_milli(off, "mtp_tau_milli", 700));
+        assert(!b70::set_adaptive_mtp_tau_milli(off, "mtp_tau_cum_milli", 100));
+        b70::AdaptiveMtpConfig rt{};
+        rt.enabled = true;
+        assert(b70::set_adaptive_mtp_tau_milli(rt, "mtp_tau_milli", 700));
+        assert(b70::set_adaptive_mtp_tau_milli(rt, "mtp_tau_cum_milli", 150));
+        assert(std::fabs(rt.tau_step - 0.70f) < 1e-6f);
+        assert(std::fabs(rt.tau_cum - 0.15f) < 1e-6f);
+        assert(b70::set_adaptive_mtp_tau_milli(rt, "mtp_tau_milli", 900));
+        assert(std::fabs(rt.tau_step - 0.90f) < 1e-6f);
+        assert(!b70::set_adaptive_mtp_tau_milli(rt, "mtp_tau_milli", -1));
+        assert(!b70::set_adaptive_mtp_tau_milli(rt, "mtp_tau_milli", 1001));
+        assert(std::fabs(rt.tau_step - 0.90f) < 1e-6f);
+        assert(!b70::set_adaptive_mtp_tau_milli(rt, "unknown_key", 500));
+    }
+
+    std::printf("[PASS] W4-A Milakov-Gimelshein global TP=1/2/4 p_max + Adaptive MTP stopping policy + runtime tau\n");
 }
 
 static void test_tp_q12_64_pack_and_reduce() {
