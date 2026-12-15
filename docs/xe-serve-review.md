@@ -161,12 +161,11 @@ decode kernels are 0-spill.
 Still unproven: loading a real XeBit checkpoint and producing a token, plus
 numeric parity. That is the next milestone.
 
-## Final outcome (2026-12-14, corrected)
+## Final outcome (2026-12-15)
 
-The DG2 port builds all 27 modules, loads, and serves. IGC does not emit DPAS
-for the Xe2 SG16 `short`/`short8` overloads on DG2, so an FMA shim for SG16
-DPAS was added (`kernels/dg2_dpas.h`, commit `5cea419`). With it the A770M
-returns coherent tokens: warm prefill 39-40 t/s, decode 15.6 t/s on a 29-token
-prompt. It is still much slower than llama.cpp, and long prompts can lose the
-device. Details, evidence and the numeric oracles:
-`docs/xe-serve-dg2-verdict.md`.
+The DG2 port is complete on the native OpenCL C + Level Zero stack: 31 modules
+with native SG8 DPAS kernels for XeBit3 MoE, HC, QSA/GDN, LMH/PLE/dense,
+DFlash2 and grouped verify. On the A770M, XeBit3 full-resident + DFlash K=3
+reaches **100–121 t/s decode** (29–4096 tokens) and full-resident plain prefill
+**835–889 t/s**; long prompts up to 4096 tokens are stable. PLE is host-RAM
+`ram-pinned, mlock=yes`. llama.cpp remains the serving stack.
