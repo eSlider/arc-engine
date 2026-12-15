@@ -207,6 +207,42 @@ the pageable staging copy alone; the barrier/host-reduce half (~2.8% at 8 rows)
 is untouched — removing it needs the device-side reduce described above, and
 `B70_TP_NOBAR` brackets what it is worth.
 
+### Opt-in direct P2P decode allreduce (`B70_TP_P2P`, default off)
+
+`B70_TP_P2P=1` replaces the host D2H → barrier → AVX-512 sum → H2D round trip on
+the decode BF16 wire with one peer-VRAM kernel per collective (`TP=2` only): each
+rank rounds its FP32 partial to BF16 RNE, pushes it to the peer's local ping-pong
+slot over P2P, publishes a monotonic epoch flag, waits for the peer's flag, sums
+both BF16 partials in rank order in FP32 and writes the unpacked FP32 result back.
+Bytes on PCIe halve (2 B/elem per rank vs 2 B D2H + 2 B H2D) and the 160
+pack/unpack launches per step disappear (80 collectives → 80 kernels). The path
+needs one shared Level Zero context across the cards (`DeviceContext` takes an
+optional shared `sycl::context` when the flag is on), peer access from
+`zeDeviceCanAccessPeer`, `zeContextMakeMemoryResident`, and **uncompressed**
+peer buffers (`zeMemAllocDevice` compression hint `UNCOMPRESSED`): compressed
+device memory is not coherent for cross-device P2P stores. Layer-0 PLE overlap
+keeps its cross-rank barrier after the host PLE dequant so both rank slices are
+complete before either side uploads the shared host buffer. Prefill (`in_prefill_chunk`,
+FP32/Q16/Q12 host wire) is untouched. `B70_TP_P2P=0` (default) is the old path.
+
+2× B580, AOT G21, TP=2, all 16 prod flags, same-binary env 0/1 (unprofiled decode,
+gen 128, 2–3 runs):
+
+| case | flag 0 ms/step | flag 1 ms/step | Δ step | tok/s 0 → 1 | accept |
+|---|---:|---:|---:|---:|---|
+| 4K MTP4 adaptive | 11.36 / 11.30 / 11.38 | **10.96 / 10.97 / 10.97** | **−3.4 %** | 204.9 → **212.2 (+3.6 %)** | 72/96 both |
+| 60K MTP4 adaptive | 13.14 / 13.19 | **12.83 / 12.79** | **−2.7 %** | 186.9 → **192.2 (+2.8 %)** | 75/106 both |
+| 4K MTP0 | 1208.82 ms | **1152.73 ms** | **−4.6 %** | 105.9 → **111.0 (+4.9 %)** | — |
+
+`B70_PROF=1`: 4K `tp_allreduce_attn`+`_moe` 1.744 ms/step sync (plus 0.120
+pack/unpack) → **1.377 ms/step** GPU kernel time, launches 1280 → 1120/step;
+60K 2.337 ms/step sync (+0.128) → **1.764 ms/step**, launches 1308.5 → 1148.5.
+Prefill 4K/60K `gpu_busy` unchanged (306.4 vs 306.3 / 478.5 vs 478.5 ms/step);
+wall within ±0.8 % noise. Quality bit-exact: GPU P2P stress 4320 collectives
+0 mismatches, 128-token greedy md5 4K `8267c347…` / 60K `60b9eebe…` / MTP0
+`867d11d4…`, greedy MTP4 195/195, short md5, needle 60K 3/3 (`16fe2a29…`),
+PPL 1.8041 → 1.8041.
+
 ## Parity
 
 No engine behaviour changed (defaults untouched). Lossless f16 with `--mtp 0` vs

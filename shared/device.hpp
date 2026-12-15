@@ -531,9 +531,11 @@ struct DeviceContext {
     }
 
     DeviceContext() = default;
-    explicit DeviceContext(const sycl::device& d, int idx, bool discard_ev = false)
+    explicit DeviceContext(const sycl::device& d, int idx, bool discard_ev = false,
+                           const sycl::context* shared_ctx = nullptr)
         : card_idx(idx), prof_enabled(b70_prof_enabled()),
-          discard_events(!prof_enabled && discard_ev), dev(d), ctx(d),
+          discard_events(!prof_enabled && discard_ev), dev(d),
+          ctx(shared_ctx ? *shared_ctx : sycl::context(d)),
           q(ctx, d, make_queue_props(prof_enabled, discard_events)),
           caps(detect_device_caps(d)) {
         // Always print which physical GPU a rank landed on: a silent iGPU fallback is the
@@ -2010,6 +2012,11 @@ struct L0FastApi {
                                           ze_command_list_handle_t*);
     using FnDestroyCl   = ze_result_t (*)(ze_command_list_handle_t);
     using FnClSync      = ze_result_t (*)(ze_command_list_handle_t, uint64_t);
+    using FnCanAccessPeer = ze_result_t (*)(ze_device_handle_t, ze_device_handle_t, ze_bool_t*);
+    using FnMakeResident  = ze_result_t (*)(ze_context_handle_t, ze_device_handle_t, void*, size_t);
+    using FnMemAllocDevice = ze_result_t (*)(ze_context_handle_t, const ze_device_mem_alloc_desc_t*,
+                                             size_t, size_t, ze_device_handle_t, void**);
+    using FnMemFree        = ze_result_t (*)(ze_context_handle_t, void*);
 
     FnAppendCopy  append_copy  = nullptr;
     FnAppendBar   append_bar   = nullptr;
@@ -2026,6 +2033,10 @@ struct L0FastApi {
     FnCreateImm   create_imm   = nullptr;
     FnDestroyCl   destroy_cl   = nullptr;
     FnClSync      cl_sync      = nullptr;
+    FnCanAccessPeer can_access_peer = nullptr;
+    FnMakeResident  make_resident   = nullptr;
+    FnMemAllocDevice mem_alloc_device = nullptr;
+    FnMemFree        mem_free         = nullptr;
     bool ok = false;
 
     static const L0FastApi& get() noexcept {
@@ -2049,6 +2060,10 @@ struct L0FastApi {
             a.create_imm   = reinterpret_cast<FnCreateImm>(dlsym(h, "zeCommandListCreateImmediate"));
             a.destroy_cl   = reinterpret_cast<FnDestroyCl>(dlsym(h, "zeCommandListDestroy"));
             a.cl_sync      = reinterpret_cast<FnClSync>(dlsym(h, "zeCommandListHostSynchronize"));
+            a.can_access_peer = reinterpret_cast<FnCanAccessPeer>(dlsym(h, "zeDeviceCanAccessPeer"));
+            a.make_resident   = reinterpret_cast<FnMakeResident>(dlsym(h, "zeContextMakeMemoryResident"));
+            a.mem_alloc_device = reinterpret_cast<FnMemAllocDevice>(dlsym(h, "zeMemAllocDevice"));
+            a.mem_free         = reinterpret_cast<FnMemFree>(dlsym(h, "zeMemFree"));
             a.ok = a.append_copy && a.append_bar && a.append_wait &&
                    a.ev_query && a.ev_reset && a.ev_sync && a.ev_host_sig &&
                    a.pool_create && a.pool_destroy && a.ev_create && a.ev_destroy &&
@@ -2091,6 +2106,32 @@ struct L0FastApi {
         }
     }
 };
+
+// Pairwise Level Zero peer-access probe for the selected cards (B70_TP_P2P).
+inline bool l0_devices_can_access_peer(const std::vector<sycl::device>& devs) {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+    if (devs.size() < 2) return false;
+    const auto& api = L0FastApi::get();
+    if (!api.can_access_peer) return false;
+    try {
+        for (size_t i = 0; i < devs.size(); ++i) {
+            auto zi = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(devs[i]);
+            for (size_t j = 0; j < devs.size(); ++j) {
+                if (i == j) continue;
+                auto zj = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(devs[j]);
+                ze_bool_t can = 0;
+                if (api.can_access_peer(zi, zj, &can) != ZE_RESULT_SUCCESS || !can) return false;
+            }
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+#else
+    (void)devs;
+    return false;
+#endif
+}
 
 inline ze_command_list_handle_t extract_l0_imm_cl(const sycl::queue& q) noexcept {
     try {

@@ -1450,12 +1450,31 @@ public:
         // sycl::event alloc/free + UR mutex contentions/step on 4x decode = -0.5..1.0 ms/step, 100% bit-exact!).
         const bool want_discard_ev = !prof_on && env_flag("B70_DISCARD_EVENTS", true) &&
                                      (tp == 1 || (env_flag("B70_TP_RAW_L0", true) && env_flag("B70_TP_RAW_BCS", true)));
+        std::optional<sycl::context> tp_shared_ctx;
+        if (tp == 2 && env_flag("B70_TP_P2P", false)) {
+            std::vector<sycl::device> sel;
+            bool cards_ok = true;
+            for (int c : cards) {
+                if (c < 0 || c >= static_cast<int>(gpus.size())) { cards_ok = false; break; }
+                sel.push_back(gpus[c]);
+            }
+            if (cards_ok && l0_devices_can_access_peer(sel)) {
+                try {
+                    tp_shared_ctx.emplace(sel);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "[b70_engine] WARN: B70_TP_P2P shared context failed (%s); using host wire\n",
+                                 e.what());
+                }
+            } else if (cards_ok) {
+                std::fprintf(stderr, "[b70_engine] WARN: B70_TP_P2P: cards lack peer access; using host wire\n");
+            }
+        }
         devs.reserve(tp);
         for (int c : cards) {
             if (c < 0 || c >= static_cast<int>(gpus.size())) {
                 throw std::runtime_error("Invalid GPU card index " + std::to_string(c));
             }
-            devs.emplace_back(gpus[c], c, want_discard_ev);
+            devs.emplace_back(gpus[c], c, want_discard_ev, tp_shared_ctx ? &*tp_shared_ctx : nullptr);
         }
         if (tp > 1) {
             // Bind secondary copy queues directly to each card's hardware Blitter Copy Engine (BCS)
@@ -1471,6 +1490,7 @@ public:
             allreduce.init(tp, static_cast<size_t>(prefill_mb_cap) * cfg.n_embd,
                            static_cast<size_t>(MV_MAX) * cfg.n_embd);
             (void)allreduce.init_l0(devs);
+            (void)allreduce.init_p2p(devs, static_cast<size_t>(kDecodeWireMaxRows) * cfg.n_embd);
 #if defined(B70_HAS_L0_BCS_INTEROP)
             if (pipelined_prefill_enabled) {
                 (void)bcs_pipe.init(devs);
@@ -2467,12 +2487,31 @@ public:
         auto gpus = enumerate_intel_gpus();
         const bool want_discard_ev = !prof_on && env_flag("B70_DISCARD_EVENTS", true) &&
                                      (tp == 1 || (env_flag("B70_TP_RAW_L0", true) && env_flag("B70_TP_RAW_BCS", true)));
+        std::optional<sycl::context> tp_shared_ctx;
+        if (tp == 2 && env_flag("B70_TP_P2P", false)) {
+            std::vector<sycl::device> sel;
+            bool cards_ok = true;
+            for (int c : cards) {
+                if (c < 0 || c >= static_cast<int>(gpus.size())) { cards_ok = false; break; }
+                sel.push_back(gpus[c]);
+            }
+            if (cards_ok && l0_devices_can_access_peer(sel)) {
+                try {
+                    tp_shared_ctx.emplace(sel);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "[b70_engine] WARN: B70_TP_P2P shared context failed (%s); using host wire\n",
+                                 e.what());
+                }
+            } else if (cards_ok) {
+                std::fprintf(stderr, "[b70_engine] WARN: B70_TP_P2P: cards lack peer access; using host wire\n");
+            }
+        }
         devs.reserve(tp);
         for (int c : cards) {
             if (c < 0 || c >= static_cast<int>(gpus.size())) {
                 throw std::runtime_error("Invalid GPU card index " + std::to_string(c));
             }
-            devs.emplace_back(gpus[c], c, want_discard_ev);
+            devs.emplace_back(gpus[c], c, want_discard_ev, tp_shared_ctx ? &*tp_shared_ctx : nullptr);
         }
         if (tp > 1) {
             q_copy.reserve(tp);
@@ -2483,6 +2522,7 @@ public:
             allreduce.init(tp, static_cast<size_t>(prefill_mb_cap) * cfg.n_embd,
                            static_cast<size_t>(MV_MAX) * cfg.n_embd);
             (void)allreduce.init_l0(devs);
+            (void)allreduce.init_p2p(devs, static_cast<size_t>(kDecodeWireMaxRows) * cfg.n_embd);
 #if defined(B70_HAS_L0_BCS_INTEROP)
             if (pipelined_prefill_enabled) (void)bcs_pipe.init(devs);
 #endif
@@ -4209,7 +4249,8 @@ private:
 
     template <class PreWaitFn>
     inline void prof_allreduce_rank_overlap(int r, const char* lbl, float* partial_ptr, size_t x_elems,
-                                            PreWaitFn&& while_d2h_inflight) {
+                                            PreWaitFn&& while_d2h_inflight,
+                                            bool sync_after_overlap = false) {
         if (tp <= 1) {
             while_d2h_inflight();
             return;
@@ -4219,6 +4260,27 @@ private:
                                                            : TPAllReduce::DIAG_OTHER;
         ProfAccum* pr = prof_for_rank(r);
         if (use_bf16_wire(r, partial_ptr, x_elems)) {
+            if (allreduce.p2p_ready) {
+                sycl::event ev;
+                const bool want_ev = (pr != nullptr);
+                const double t0 = want_ev ? now_s() : 0.0;
+                if (allreduce.p2p_bf16_rank(r, devs[r].q, partial_ptr, x_elems, want_ev ? &ev : nullptr)) {
+                    while_d2h_inflight();
+                    // Overlap callbacks (Layer-0 PLE dequant / MTP PLE) write the shared host PLE buffer;
+                    // the host wire's barrier after the callback is what orders both rank slices before any
+                    // rank uploads the whole buffer. Replace it here when the callback is non-trivial.
+                    if (sync_after_overlap) {
+                        allreduce.barrier.arrive("Qwen4: peer aborted after P2P overlap work");
+                    }
+                    if (pr) {
+                        pr->add_host(lbl, (now_s() - t0) * 1e3);
+                        pr->add_event(lbl, std::move(ev),
+                                      static_cast<double>(x_elems) * sizeof(uint16_t),
+                                      /*count_in_busy=*/true);
+                    }
+                    return;
+                }
+            }
             allreduce_rank_bf16_wire(r, lbl, partial_ptr, x_elems, dtag, pr, std::forward<PreWaitFn>(while_d2h_inflight));
             return;
         }
@@ -6535,7 +6597,8 @@ private:
                            CurPack::none, nullptr, draft_j);
         if (tp > 1 && !tp_local_mtp) {
             prof_allreduce_rank_overlap(r, "tp_allreduce_attn", rk.d_partial, x_elems,
-                                        std::forward<PreAttnArFn>(pre_attn_ar));
+                                        std::forward<PreAttnArFn>(pre_attn_ar),
+                                        /*sync_after_overlap=*/true);
         }
 
         {
@@ -7180,7 +7243,7 @@ private:
                     double pt0 = pr ? now_s() : 0.0;
                     dequant_ple_slice_rank(r, ple_rows, n_ple_rows, !ple_already_prefetched, ple_row_start);
                     if (pr) ple_host_ms = (now_s() - pt0) * 1e3;
-                });
+                }, /*sync_after_overlap=*/true);
                 // For tp > 1, Layer 0 allreduce's barrier already guaranteed every rank finished its PLE slice!
                 // And Layer 0 FFN's allreduce on this same in-order queue guarantees ple_upload finishes on all ranks
                 // before Layer 0 exits (so ple_ev_valid[r] stays 0 — zero redundant barrier on the next step!).
