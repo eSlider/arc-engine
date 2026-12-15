@@ -657,6 +657,21 @@ struct AdaptiveMtpConfig {
     bool  drop_tail   = true;  // if true and stopping due to cum_prob < tau_cum (d > 0), drop low-conf tail draft d
 };
 
+// Runtime `O mtp_tau_milli <int>` / `O mtp_tau_cum_milli <int>` for serve policy (P4):
+// only when adaptive MTP is enabled; thousandths map to tau_step / tau_cum.
+inline bool set_adaptive_mtp_tau_milli(AdaptiveMtpConfig& cfg, const char* key, int val) {
+    if (!cfg.enabled || val < 0 || val > 1000) return false;
+    if (std::strcmp(key, "mtp_tau_milli") == 0) {
+        cfg.tau_step = static_cast<float>(val) / 1000.0f;
+        return true;
+    }
+    if (std::strcmp(key, "mtp_tau_cum_milli") == 0) {
+        cfg.tau_cum = static_cast<float>(val) / 1000.0f;
+        return true;
+    }
+    return false;
+}
+
 struct AdaptiveMtpStepDecision {
     bool  keep_draft    = true;  // whether to include draft d in the verify batch (cur_nd = d + 1 vs d)
     bool  continue_next = false; // whether to proceed to draft d + 1

@@ -423,6 +423,18 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                              ms / mtp_steps);
                 std::fflush(stderr);
             }
+            if (mtp_steps > 0 && eng.mtp_is_adaptive()) {
+                const double avg_nd = static_cast<double>(total_drafted) / std::max(mtp_steps, 1);
+                const double tok_per_step = static_cast<double>(gen_n) / std::max(mtp_steps, 1);
+                const std::string mode_s = eng.quality_desc(", ") + eng.wire_desc(", ");
+                std::printf("DECODE  %d tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, mtp=%d(adapt), steps=%d, avg_nd=%.2f, tok/step=%.2f, accept=%d/%d (%.1f%%), %s]\n",
+                            gen_n, ms, gen_n * 1000.0 / std::max(ms, 1e-3),
+                            eng.kv_name(), eng.cards.size(), eng.wide_slots,
+                            eng.mtp_draft_count(), mtp_steps, avg_nd, tok_per_step,
+                            total_accepted, total_drafted,
+                            100.0 * total_accepted / std::max(total_drafted, 1), mode_s.c_str());
+                std::fflush(stdout);
+            }
             if (constrained) {
                 std::printf("@@DONE %d %.2f json_complete=%d\n", gen_n, ms, json.complete() ? 1 : 0);
             } else {
