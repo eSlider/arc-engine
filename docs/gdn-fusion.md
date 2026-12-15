@@ -43,6 +43,21 @@ base 4910.4 tok/s median (4892.0/4910.4/4913.2) -> fusion **4953.7 tok/s**
   CPU host mirror (`shared/test_shared_cpu.cpp`) rel < 1e-5.
 - AOT spill gate: 3 pre-existing spills 63488 B, new kernels 0 B, 128 GRF.
 
+## Quality rollback (2026-12-15)
+
+`B70_GDN_FUSION` kept default off and removed from the prod unit.
+
+- Agent-quality gate (18 flags, 2 deterministic rounds): **1/3** with
+  `B70_GDN_FUSION=1` + `B70_GDN_WY_XMX=1` (t3 `ChunkSum(nil,3)=[0]`) vs
+  **2/3** base; disabling either `B70_GDN_FUSION` or `B70_GDN_WY_XMX`
+  restores stable **2/3**.
+- Speed cost of disabling: prefill 60K tok/s **−0.89 %** (wall +0.90 %),
+  4K ~−0.66 %; decode path unchanged (prefill-only flag).
+- Standalone quality numbers above remain valid (PPL −0.12 %, greedy 2/65),
+  but do not override the combined W3A8 regression.
+- Prod unit now has **17 flags** without `B70_GDN_FUSION`; `B70_GDN_WY_XMX=1`
+  stays enabled. Re-enable only after agent-quality revalidation.
+
 ## Rejected: conv1d fused into WY prep
 
 Tried `GdnWyPrepC64XmxKernel<true>` fusing Conv1d+SiLU+L2norm into WY prep
