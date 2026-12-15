@@ -4700,6 +4700,9 @@ inline bool try_launch_gdn_beta_alpha_fused_prefill(
     float* beta_out, float* g_out,
     int hv_local, int K, int M
 ) {
+    // GDN_FUSION kept default off: disabled in prod 2026-12-15 after agent-quality gate —
+    // combined with W3A8 it fails ChunkSum t3 (1/3 vs base 2/3); disabling either GDN_FUSION
+    // or GDN_WY_XMX restores 2/3; prefill loss ~0.9 % 60K. Re-enable only after agent-quality revalidation.
     static const bool use_fusion = env_flag("B70_GDN_FUSION", false);
     if (!use_fusion || wtype != GGML_Q8_0_P || M < 33 || hv_local <= 0 || (hv_local % 16) != 0 ||
         K < 256 || (K % 256) != 0) {
