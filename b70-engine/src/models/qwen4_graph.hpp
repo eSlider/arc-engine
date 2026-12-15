@@ -5689,6 +5689,8 @@ private:
                 bool moe_act_rot = false;
                 bool moe_w8g_grouped = false;  // Wave-8G grouped M = 6..8 gate-up ran; down must use the grouped path
                 const int xb = xebit_bits_of(lw.w_gate_exps.type);
+                static const bool moe_decode_exact = env_flag("B70_MOE_DECODE_EXACT", false);
+                const int x3_mode = (xb == 3 && moe_decode_exact) ? 1 : 0;
                 if (xb > 0 && lw.w_down_exps.type == lw.w_gate_exps.type && lw.fused_moe_gu) {
                     ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
                     // Wave-8G grouped gate-up is 4-bit only; native 3-bit rows run the per-pair kernels.
@@ -5708,7 +5710,7 @@ private:
                         launch_xebit4_moe_gate_up_act_esimd(
                             q, lw.w_gate_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
                             M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi,
-                            /*reuse_rot=*/cur_pack == CurPack::xebit_rotated, xb);
+                            /*reuse_rot=*/cur_pack == CurPack::xebit_rotated, xb, x3_mode);
                     }
                 } else {
                     ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
@@ -5735,7 +5737,7 @@ private:
                     } else if (xb > 0) {
                         launch_xebit4_moe_down_reduce_esimd(
                             q, lw.w_down_exps.ptr, rk.d_moe_act, rk.d_exp_ids, rk.d_exp_wts, p_out,
-                            M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi, /*act_already_rot=*/moe_act_rot, xb);
+                            M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi, /*act_already_rot=*/moe_act_rot, xb, x3_mode);
                     } else {
                         launch_moe_down_reduce(q, lw.w_down_exps.type, lw.w_down_exps.ptr,
                                                rk.d_moe_act, rk.d_exp_ids, rk.d_exp_wts, p_out,

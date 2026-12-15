@@ -2963,6 +2963,53 @@ SYCL_ESIMD_FUNCTION inline sycl::ext::intel::esimd::simd<float, NT> xebit3_dot16
     return acc;
 }
 
+// Bit-exact restructured XeBit3 dot: the caller loads each 3-row (lo0, lo1, hi) 32-K block once
+// and reuses the shared hi row for sub=0/1 instead of loading it twice per block (same code values,
+// same t=0..15 accumulation order as xebit3_dot16).
+template <int NT>
+SYCL_ESIMD_FUNCTION inline sycl::ext::intel::esimd::simd<float, NT> xebit3_dot16_loaded(
+    const sycl::ext::intel::esimd::simd<uint32_t, NT>& lo,
+    const sycl::ext::intel::esimd::simd<uint32_t, NT>& hi,
+    int sub,
+    const sycl::ext::intel::esimd::simd<float, 16>& xv
+) {
+    namespace es = sycl::ext::intel::esimd;
+    es::simd<float, NT> acc = 0.0f;
+    #pragma unroll
+    for (int t = 0; t < 16; ++t) {
+        const es::simd<uint32_t, NT> code =
+            ((lo >> (2 * t)) & 3u) | (((hi >> (16 * sub + t)) & 1u) << 2);
+        acc += es::simd<float, NT>(code) * static_cast<float>(xv[t]);
+    }
+    return acc;
+}
+
+// Down-kernel variant of xebit3_dot16_loaded: the legacy down kernel rounds the t=15 product
+// separately before adding it (mul + add, not FMA). Scaling the separately rounded product by a
+// runtime-1.0 factor keeps that split from being contracted back into a fused mad.
+template <int NT>
+SYCL_ESIMD_FUNCTION inline sycl::ext::intel::esimd::simd<float, NT> xebit3_dot16_loaded_splitlast(
+    const sycl::ext::intel::esimd::simd<uint32_t, NT>& lo,
+    const sycl::ext::intel::esimd::simd<uint32_t, NT>& hi,
+    int sub,
+    const sycl::ext::intel::esimd::simd<float, 16>& xv,
+    const sycl::ext::intel::esimd::simd<float, NT>& scale_one
+) {
+    namespace es = sycl::ext::intel::esimd;
+    es::simd<float, NT> acc = 0.0f;
+    #pragma unroll
+    for (int t = 0; t < 15; ++t) {
+        const es::simd<uint32_t, NT> code =
+            ((lo >> (2 * t)) & 3u) | (((hi >> (16 * sub + t)) & 1u) << 2);
+        acc += es::simd<float, NT>(code) * static_cast<float>(xv[t]);
+    }
+    const es::simd<uint32_t, NT> code15 =
+        ((lo >> 30u) & 3u) | (((hi >> (16 * sub + 15)) & 1u) << 2);
+    const es::simd<float, NT> prod = es::simd<float, NT>(code15) * static_cast<float>(xv[15]);
+    acc = acc + prod * scale_one;
+    return acc;
+}
+
 // Packed FP16 MatB (16 K values x 16 N columns) for one XeBit3 group: half2 magic 0x6400 gives
 // (1024 + code), the +(-1028) bias turns it into code - 4, then * ug (u_pack group scale + 1).
 inline void unpack_xebit3_matb(
@@ -3001,7 +3048,7 @@ inline void unpack_xebit3_matb(
 //    (b) MoeDownReduceXeBit4EsimdKernel<NT, KS_DOWN>: NT=32 (128B bursts), KS_DOWN=4, deterministic SLM reduce
 //    (c) ShexpGateUpSwigluXeBit4EsimdKernel<M_CONST, NT, KS>: Fused Gate+Up+SwiGLU reusing X_rot!
 // -----------------------------------------------------------------------------
-template <int NT, int KS>
+template <int NT, int KS, int X3_MODE = 0>
 struct MoeGateUpSwigluXeBit4EsimdKernel {
     const uint8_t* W_gu;      // [n_exp_loc, expert_bytes] (N_full = 2 * FF_exp, K = E)
     const float* X_rot;       // [M, K]
@@ -3047,6 +3094,69 @@ struct MoeGateUpSwigluXeBit4EsimdKernel {
 
         es::simd<float, NT> acc_g = 0.0f;
         es::simd<float, NT> acc_u = 0.0f;
+
+        if constexpr (X3_MODE > 0) {
+            const size_t N_sz = static_cast<size_t>(N_gu);
+            for (int ur = tid; ur < n_urows; ur += KS) {
+                const size_t u_row_base = static_cast<size_t>(ur) * N_sz + n0;
+                const es::simd<uint16_t, NT> uw_g = es::block_load<uint16_t, NT>(up + u_row_base);
+                const es::simd<uint16_t, NT> uw_u = es::block_load<uint16_t, NT>(up + u_row_base + FF_exp);
+                #pragma unroll
+                for (int b32 = 0; b32 < 2; ++b32) {
+                    const int g0 = b32 * 2;
+                    const int k0 = ur * 64 + g0 * 16;
+                    const es::simd<float, 16> xv0 = es::block_load<float, 16>(xm + k0);
+                    const es::simd<float, 16> xv1 = es::block_load<float, 16>(xm + k0 + 16);
+                    const float sx0 = es::reduce<float>(xv0, std::plus<>{});
+                    const float sx1 = es::reduce<float>(xv1, std::plus<>{});
+                    const es::simd<float, NT> ug_g0 =
+                        es::simd<float, NT>((uw_g >> static_cast<uint16_t>(4 * g0)) & static_cast<uint16_t>(0xFu)) + 1.0f;
+                    const es::simd<float, NT> ug_g1 =
+                        es::simd<float, NT>((uw_g >> static_cast<uint16_t>(4 * (g0 + 1))) & static_cast<uint16_t>(0xFu)) + 1.0f;
+                    const es::simd<float, NT> ug_u0 =
+                        es::simd<float, NT>((uw_u >> static_cast<uint16_t>(4 * g0)) & static_cast<uint16_t>(0xFu)) + 1.0f;
+                    const es::simd<float, NT> ug_u1 =
+                        es::simd<float, NT>((uw_u >> static_cast<uint16_t>(4 * (g0 + 1))) & static_cast<uint16_t>(0xFu)) + 1.0f;
+                    const int j = ur * 2 + b32;
+                    const size_t qb = static_cast<size_t>(3 * j) * N_sz + n0;
+                    {
+                        const es::simd<uint32_t, NT> lo0 = es::block_load<uint32_t, NT>(qp + qb);
+                        const es::simd<uint32_t, NT> lo1 = es::block_load<uint32_t, NT>(qp + qb + N_sz);
+                        const es::simd<uint32_t, NT> hi  = es::block_load<uint32_t, NT>(qp + qb + 2 * N_sz);
+                        acc_g += (detail::xebit3_dot16_loaded<NT>(lo0, hi, 0, xv0) - 4.0f * sx0) * ug_g0;
+                        acc_g += (detail::xebit3_dot16_loaded<NT>(lo1, hi, 1, xv1) - 4.0f * sx1) * ug_g1;
+                    }
+                    {
+                        const es::simd<uint32_t, NT> lo0 = es::block_load<uint32_t, NT>(qp + qb + FF_exp);
+                        const es::simd<uint32_t, NT> lo1 = es::block_load<uint32_t, NT>(qp + qb + FF_exp + N_sz);
+                        const es::simd<uint32_t, NT> hi  = es::block_load<uint32_t, NT>(qp + qb + FF_exp + 2 * N_sz);
+                        acc_u += (detail::xebit3_dot16_loaded<NT>(lo0, hi, 0, xv0) - 4.0f * sx0) * ug_u0;
+                        acc_u += (detail::xebit3_dot16_loaded<NT>(lo1, hi, 1, xv1) - 4.0f * sx1) * ug_u1;
+                    }
+                }
+            }
+            if constexpr (KS > 1) {
+                constexpr uint32_t SLM_BYTES = static_cast<uint32_t>(KS * 2 * NT * sizeof(float));
+                es::slm_init(SLM_BYTES);
+                const uint32_t off = static_cast<uint32_t>(tid * 2 * NT * sizeof(float));
+                es::slm_block_store<float, NT>(off, acc_g);
+                es::slm_block_store<float, NT>(off + NT * sizeof(float), acc_u);
+                es::barrier();
+                if (tid != 0) return;
+                for (int t = 1; t < KS; ++t) {
+                    const uint32_t to = static_cast<uint32_t>(t * 2 * NT * sizeof(float));
+                    acc_g += es::slm_block_load<float, NT>(to);
+                    acc_u += es::slm_block_load<float, NT>(to + NT * sizeof(float));
+                }
+            }
+            const es::simd<float, NT> dg = es::block_load<float, NT>(dr + n0);
+            const es::simd<float, NT> du = es::block_load<float, NT>(dr + FF_exp + n0);
+            const es::simd<float, NT> gv = acc_g * dg;
+            const es::simd<float, NT> uv = acc_u * du;
+            const es::simd<float, NT> sig = 1.0f / (1.0f + es::exp(-gv));
+            es::block_store<float, NT>(act_out + static_cast<size_t>(pair) * FF_exp + n0, gv * sig * uv);
+            return;
+        }
 
         for (int ur = tid; ur < n_urows; ur += KS) {
             const size_t u_row_base = static_cast<size_t>(ur) * static_cast<size_t>(N_gu) + n0;
@@ -3136,7 +3246,7 @@ struct MoeGateUpSwigluXeBit4EsimdKernel {
     }
 };
 
-template <int NT, int KS_DOWN>
+template <int NT, int KS_DOWN, int X3_MODE = 0>
 struct MoeDownReduceXeBit4EsimdKernel {
     const uint8_t* W_down;    // [n_exp_loc, expert_bytes] (N = E, K = FF_exp)
     const float* act_rot;     // [M * top_k, FF_exp]
@@ -3149,6 +3259,7 @@ struct MoeDownReduceXeBit4EsimdKernel {
     int M, top_k, E, FF_exp, n_urows, exp_lo, exp_hi;
     bool add_to_out;
     int bits = 4;             // 4 = XeBit4 nibbles, 3 = native XeBit3 (q_pack rows = 3K/32)
+    int zero_guard = 0;       // runtime zero: keeps the split-last product opaque to FMA contraction
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -3186,6 +3297,35 @@ struct MoeDownReduceXeBit4EsimdKernel {
             const float*    xp = act_rot + static_cast<size_t>(pair) * static_cast<size_t>(FF_exp);
             const size_t E_sz  = static_cast<size_t>(E);
 
+            if constexpr (X3_MODE > 0) {
+                const es::simd<float, NT> scale_one =
+                    es::simd<float, NT>(1.0f) + es::simd<float, NT>(static_cast<float>(zero_guard));
+                for (int ur = ks; ur < n_urows; ur += KS_DOWN) {
+                    const es::simd<uint16_t, NT> uw = es::block_load<uint16_t, NT>(
+                        up + static_cast<size_t>(ur) * E_sz + n0);
+                    #pragma unroll
+                    for (int b32 = 0; b32 < 2; ++b32) {
+                        const int g0 = b32 * 2;
+                        const es::simd<float, 16> xv0 =
+                            es::block_load<float, 16>(xp + ur * 64 + g0 * 16);
+                        const es::simd<float, 16> xv1 =
+                            es::block_load<float, 16>(xp + ur * 64 + g0 * 16 + 16);
+                        const float sx0 = es::reduce<float>(xv0, std::plus<>{});
+                        const float sx1 = es::reduce<float>(xv1, std::plus<>{});
+                        const es::simd<float, NT> ug0 =
+                            es::simd<float, NT>((uw >> static_cast<uint16_t>(4 * g0)) & static_cast<uint16_t>(0xFu)) + 1.0f;
+                        const es::simd<float, NT> ug1 =
+                            es::simd<float, NT>((uw >> static_cast<uint16_t>(4 * (g0 + 1))) & static_cast<uint16_t>(0xFu)) + 1.0f;
+                        const int j = ur * 2 + b32;
+                        const size_t qb = static_cast<size_t>(3 * j) * E_sz + n0;
+                        const es::simd<uint32_t, NT> lo0 = es::block_load<uint32_t, NT>(qp + qb);
+                        const es::simd<uint32_t, NT> lo1 = es::block_load<uint32_t, NT>(qp + qb + E_sz);
+                        const es::simd<uint32_t, NT> hi  = es::block_load<uint32_t, NT>(qp + qb + 2 * E_sz);
+                        acc += (detail::xebit3_dot16_loaded_splitlast<NT>(lo0, hi, 0, xv0, scale_one) - 4.0f * sx0) * ug0;
+                        acc += (detail::xebit3_dot16_loaded_splitlast<NT>(lo1, hi, 1, xv1, scale_one) - 4.0f * sx1) * ug1;
+                    }
+                }
+            } else {
             for (int ur = ks; ur < n_urows; ur += KS_DOWN) {
                 const es::simd<uint16_t, NT> uw = es::block_load<uint16_t, NT>(
                     up + static_cast<size_t>(ur) * E_sz + n0);
@@ -3240,6 +3380,7 @@ struct MoeDownReduceXeBit4EsimdKernel {
                     acc += (gacc - 8.0f * sx) * ug;
                     if (g < 3) { qw0 = qw0_n; qw1 = qw1_n; }
                 }
+            }
             }
         }
 
@@ -3496,7 +3637,8 @@ inline void launch_xebit4_shexp_gate_up_swiglu(
 
 inline void launch_xebit4_moe_gate_up_act_esimd(
     sycl::queue& q, const uint8_t* W_gu, const float* X, const int32_t* exp_ids, float* act_out,
-    int M, int top_k, int FF_exp, int K, int exp_lo, int exp_hi, bool reuse_rot = false, int bits = 4
+    int M, int top_k, int FF_exp, int K, int exp_lo, int exp_hi, bool reuse_rot = false, int bits = 4,
+    int x3_mode = 0
 ) {
     const XeBit4PtrMeta meta = XeBit4MetaRegistry::instance().get(W_gu, K);
     float* X_rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(K));
@@ -3509,26 +3651,34 @@ inline void launch_xebit4_moe_gate_up_act_esimd(
     const size_t d_off = xebit_d_offset(N_gu, K, bits);
     const int n_urows = K / 64;
 
-    if (!xebit4_is_multi_gpu() && (FF_exp % 32) == 0 && n_urows >= 16) {
-        const int n_wgs = M * top_k * (FF_exp / 32);
-        prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs) * 16u, 16u),
-            MoeGateUpSwigluXeBit4EsimdKernel<32, 16>{W_gu, X_rot, exp_ids, act_out, exp_b, u_off, d_off,
-                                                     M, top_k, FF_exp, K, n_urows, exp_lo, exp_hi, bits}));
-    } else if ((FF_exp % 32) == 0 && n_urows >= 8) {
-        const int n_wgs = M * top_k * (FF_exp / 32);
-        prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs) * 8u, 8u),
-            MoeGateUpSwigluXeBit4EsimdKernel<32, 8>{W_gu, X_rot, exp_ids, act_out, exp_b, u_off, d_off,
-                                                    M, top_k, FF_exp, K, n_urows, exp_lo, exp_hi, bits}));
-    } else if (n_urows >= 4) {
-        const int n_wgs = M * top_k * (FF_exp / 16);
-        prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs) * 4u, 4u),
-            MoeGateUpSwigluXeBit4EsimdKernel<16, 4>{W_gu, X_rot, exp_ids, act_out, exp_b, u_off, d_off,
-                                                    M, top_k, FF_exp, K, n_urows, exp_lo, exp_hi, bits}));
+    auto launch_mode = [&](auto mode_tag) {
+        constexpr int XM = decltype(mode_tag)::value;
+        if (!xebit4_is_multi_gpu() && (FF_exp % 32) == 0 && n_urows >= 16) {
+            const int n_wgs = M * top_k * (FF_exp / 32);
+            prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs) * 16u, 16u),
+                MoeGateUpSwigluXeBit4EsimdKernel<32, 16, XM>{W_gu, X_rot, exp_ids, act_out, exp_b, u_off, d_off,
+                                                             M, top_k, FF_exp, K, n_urows, exp_lo, exp_hi, bits}));
+        } else if ((FF_exp % 32) == 0 && n_urows >= 8) {
+            const int n_wgs = M * top_k * (FF_exp / 32);
+            prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs) * 8u, 8u),
+                MoeGateUpSwigluXeBit4EsimdKernel<32, 8, XM>{W_gu, X_rot, exp_ids, act_out, exp_b, u_off, d_off,
+                                                            M, top_k, FF_exp, K, n_urows, exp_lo, exp_hi, bits}));
+        } else if (n_urows >= 4) {
+            const int n_wgs = M * top_k * (FF_exp / 16);
+            prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs) * 4u, 4u),
+                MoeGateUpSwigluXeBit4EsimdKernel<16, 4, XM>{W_gu, X_rot, exp_ids, act_out, exp_b, u_off, d_off,
+                                                            M, top_k, FF_exp, K, n_urows, exp_lo, exp_hi, bits}));
+        } else {
+            const int n_wgs = M * top_k * (FF_exp / 16);
+            prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs), 1u),
+                MoeGateUpSwigluXeBit4EsimdKernel<16, 1, XM>{W_gu, X_rot, exp_ids, act_out, exp_b, u_off, d_off,
+                                                            M, top_k, FF_exp, K, n_urows, exp_lo, exp_hi, bits}));
+        }
+    };
+    if (bits == 3 && x3_mode != 0) {
+        launch_mode(std::integral_constant<int, 1>{});
     } else {
-        const int n_wgs = M * top_k * (FF_exp / 16);
-        prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs), 1u),
-            MoeGateUpSwigluXeBit4EsimdKernel<16, 1>{W_gu, X_rot, exp_ids, act_out, exp_b, u_off, d_off,
-                                                    M, top_k, FF_exp, K, n_urows, exp_lo, exp_hi, bits}));
+        launch_mode(std::integral_constant<int, 0>{});
     }
 }
 
@@ -3536,7 +3686,7 @@ inline void launch_xebit4_moe_down_reduce_esimd(
     sycl::queue& q, const uint8_t* W_down, const float* act_in,
     const int32_t* exp_ids, const float* exp_wts, float* out,
     int M, int top_k, int E, int FF_exp, bool add_to_out, int exp_lo, int exp_hi,
-    bool act_already_rot = false, int bits = 4
+    bool act_already_rot = false, int bits = 4, int x3_mode = 0
 ) {
     const float* act_rot = act_in;
     if (!act_already_rot) {
@@ -3554,24 +3704,32 @@ inline void launch_xebit4_moe_down_reduce_esimd(
 
     // TP=1: KS_DOWN=4 (534 GB/s peak BW, zero multi-GPU skew).
     // TP>1: KS_DOWN=1 (WG = top_k = 8, 1 barrier only -> 481 GB/s + minimum Intel NEO IOH rwlock skew!).
-    if (!xebit4_is_multi_gpu() && (E % 32) == 0 && top_k <= 8 && n_urows >= 4) {
-        const int n_wgs = M * (E / 32);
-        const size_t wg = static_cast<size_t>(top_k) * 4u;
-        prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs) * wg, wg),
-            MoeDownReduceXeBit4EsimdKernel<32, 4>{W_down, act_rot, exp_ids, exp_wts, out, exp_b, u_off, d_off,
-                                                  M, top_k, E, FF_exp, n_urows, exp_lo, exp_hi, add_to_out, bits}));
-    } else if ((E % 32) == 0) {
-        const int n_wgs = M * (E / 32);
-        const size_t wg = static_cast<size_t>(top_k);
-        prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs) * wg, wg),
-            MoeDownReduceXeBit4EsimdKernel<32, 1>{W_down, act_rot, exp_ids, exp_wts, out, exp_b, u_off, d_off,
-                                                  M, top_k, E, FF_exp, n_urows, exp_lo, exp_hi, add_to_out, bits}));
+    auto launch_mode = [&](auto mode_tag) {
+        constexpr int XM = decltype(mode_tag)::value;
+        if (!xebit4_is_multi_gpu() && (E % 32) == 0 && top_k <= 8 && n_urows >= 4) {
+            const int n_wgs = M * (E / 32);
+            const size_t wg = static_cast<size_t>(top_k) * 4u;
+            prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs) * wg, wg),
+                MoeDownReduceXeBit4EsimdKernel<32, 4, XM>{W_down, act_rot, exp_ids, exp_wts, out, exp_b, u_off, d_off,
+                                                          M, top_k, E, FF_exp, n_urows, exp_lo, exp_hi, add_to_out, bits}));
+        } else if ((E % 32) == 0) {
+            const int n_wgs = M * (E / 32);
+            const size_t wg = static_cast<size_t>(top_k);
+            prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs) * wg, wg),
+                MoeDownReduceXeBit4EsimdKernel<32, 1, XM>{W_down, act_rot, exp_ids, exp_wts, out, exp_b, u_off, d_off,
+                                                          M, top_k, E, FF_exp, n_urows, exp_lo, exp_hi, add_to_out, bits}));
+        } else {
+            const int n_wgs = M * (E / 16);
+            const size_t wg = static_cast<size_t>(top_k);
+            prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs) * wg, wg),
+                MoeDownReduceXeBit4EsimdKernel<16, 1, XM>{W_down, act_rot, exp_ids, exp_wts, out, exp_b, u_off, d_off,
+                                                          M, top_k, E, FF_exp, n_urows, exp_lo, exp_hi, add_to_out, bits}));
+        }
+    };
+    if (bits == 3 && x3_mode != 0) {
+        launch_mode(std::integral_constant<int, 1>{});
     } else {
-        const int n_wgs = M * (E / 16);
-        const size_t wg = static_cast<size_t>(top_k);
-        prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs) * wg, wg),
-            MoeDownReduceXeBit4EsimdKernel<16, 1>{W_down, act_rot, exp_ids, exp_wts, out, exp_b, u_off, d_off,
-                                                  M, top_k, E, FF_exp, n_urows, exp_lo, exp_hi, add_to_out, bits}));
+        launch_mode(std::integral_constant<int, 0>{});
     }
 }
 
