@@ -3203,6 +3203,30 @@ static void test_xebit3_and_lm4_ple() {
             assert(sign == 0 && exp == 25 && man == code); // 2^10 * (1 + code/1024) = 1024 + code
             assert(static_cast<float>(1024 + code) - 1028.0f == static_cast<float>(code - 4));
         }
+        // Host mirror of the exact decode path's split-last down term: the legacy down kernel
+        // rounds the t=15 product before adding, while t0..14 are fused; the new helper keeps that
+        // split with a runtime-1.0 scale. Verify the equivalent operation sequence is bit-identical
+        // (including signed-zero products).
+        std::mt19937 xrng(77);
+        std::uniform_real_distribution<float> xd(-2.0f, 2.0f);
+        for (int trial = 0; trial < 8000; ++trial) {
+            const uint32_t lo = xrng(), hi = xrng();
+            const int sub = trial & 1;
+            float xv[16];
+            for (int t = 0; t < 16; ++t) xv[t] = (t == 15 && (trial % 97 == 0)) ? -0.0f : xd(xrng);
+            float acc = 0.0f;
+            for (int t = 0; t < 15; ++t) {
+                const uint32_t code = ((lo >> (2 * t)) & 3u) | (((hi >> (16 * sub + t)) & 1u) << 2);
+                acc = std::fma(static_cast<float>(code), xv[t], acc);
+            }
+            const uint32_t c15 = ((lo >> 30u) & 3u) | (((hi >> (16 * sub + 15)) & 1u) << 2);
+            volatile float old_prod = static_cast<float>(c15) * xv[15];
+            const float old_sum = acc + old_prod;
+            const float new_prod = std::fma(static_cast<float>(c15), xv[15], -0.0f);
+            const float new_sum = std::fma(new_prod, 1.0f, acc);
+            assert(std::bit_cast<uint32_t>(old_prod) == std::bit_cast<uint32_t>(new_prod));
+            assert(std::bit_cast<uint32_t>(old_sum) == std::bit_cast<uint32_t>(new_sum));
+        }
     }
 
     // 2. XE4NGR1 format 3 (LM4_GLOBAL_ROW128): header parse + 16-entry codebook row decode.
