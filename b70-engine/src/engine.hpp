@@ -14,6 +14,7 @@
 #include "models/prefill_backend.hpp"
 #include "models/qwen35_graph.hpp"
 #include "models/qwen4_graph.hpp"
+#include "sampler.hpp"
 #include "json_engine.hpp"
 
 #include <algorithm>
@@ -79,6 +80,10 @@ public:
 
     std::unique_ptr<ModelGraph> graph;
     std::unique_ptr<PrefillBackend> prefill_backend;
+    // #607 sampler: temperature <= 0 keeps the graph argmax path untouched.
+    SamplingParams sampling_;
+    std::vector<float> sample_logits_;
+    TokenSampler sampler_;
 
     // dflash_dir (Wave-8B): native Qwen4 DFlash-2 drafter directory; spec_k = max drafts 1..7 (-1 -> 7).
     // Only qwen4exp supports it; any other architecture throws.
@@ -323,9 +328,18 @@ public:
         prefill_total_hint = -1;
     }
 
+    void set_sampling(const SamplingParams& params) { sampling_ = params; }
+    const SamplingParams& sampling() const noexcept { return sampling_; }
+    bool sampling_enabled() const noexcept { return sampling_.enabled(); }
+
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) {
         int32_t tok = graph->forward_chunk(tokens, M, compute_logits);
         cur_pos = graph->current_pos();
+        if (compute_logits && sampling_.enabled()) {
+            if (!graph->copy_last_logits(sample_logits_))
+                throw std::runtime_error("sampling requires full logits, but this graph has no logits row");
+            tok = sampler_.sample(sample_logits_, sampling_, static_cast<uint64_t>(cur_pos));
+        }
         return tok;
     }
 

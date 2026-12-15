@@ -328,6 +328,16 @@ public:
 
     void reset() override { cur_pos = 0; }
     int current_pos() const override { return cur_pos; }
+    bool copy_last_logits(std::vector<float>& out) override {
+        const size_t vocab = static_cast<size_t>(cfg.vocab_size);
+        if (!ranks.empty() && ranks[0].d_logits && vocab > 0) {
+            out.resize(vocab);
+            devs[0].q.memcpy(out.data(), ranks[0].d_logits, vocab * sizeof(float));
+            devs[0].q.wait_and_throw();
+            return true;
+        }
+        return false;
+    }
     size_t total_vram_bytes() const override {
         size_t s = 0; for (const auto& d : devs) s += d.total_vram_bytes; return s;
     }
