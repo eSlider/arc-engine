@@ -15,6 +15,11 @@ kernels as before, so greedy `TOKENS` are bit-identical.
 | `--cvec <file.gguf>[:<coef>]` | control-vector GGUF; `coef` defaults to `1.0` |
 | `--cvec-layers <a> <b>` | 0-based trunk layers, inclusive; default `1 .. n_trunk-1` |
 
+Runtime `O cvec_scale_milli <int>` sets the steering strength between requests:
+`0` disables it (the direction pointer is `nullptr` on every layer, identical to
+no `--cvec`), `1000` (the default) is the loaded scale, up to `4000` scales the
+current `s_l` linearly. Without `--cvec` the option is accepted as a no-op.
+
 Example (the published package’s vector on our model):
 
 ```sh
