@@ -7444,12 +7444,10 @@ private:
             // Optional block-scaled prefill AllReduce D2H transport:
             //   B70_TP_PREFILL_Q16: -1=auto (by quality mode, below; the D2H quantization rounds partials),
             //                        0=FP32, 1=Q16 D2H+H2D, 2=Q16 D2H+FP32 H2D, 3=Q12_64 D2H+FP32 H2D (39.1% D2H)
-            //   Wave-8F auto (4x P2048): lossless 2 (7,345 tok/s), balanced 1 (7,969), speed 3 (8,142).
+            //   Wave-8F auto (4x P2048): lossless 0 exact FP32 (no quantization), balanced 1 (Q16_64 D2H+H2D),
+            //   speed 3. Lossless forces 0 regardless of an explicit non-zero env (#579, strict lossless).
             static const int req_q16_mode = env_int("B70_TP_PREFILL_Q16", -1);
-            const int q16_mode = (req_q16_mode >= 0) ? req_q16_mode
-                               : (quality_mode == QualityMode::Speed)    ? 3
-                               : (quality_mode == QualityMode::Balanced) ? 1
-                                                                         : 2;
+            const int q16_mode = prefill_q16_mode_for(req_q16_mode, quality_mode);
             const bool use_q12 = (q16_mode == 3) && (rk.d_partial_q16 != nullptr)
                               && ((cfg.n_embd % static_cast<int>(TP_Q12_BLK)) == 0);
             const bool use_q16 = (q16_mode == 1 || q16_mode == 2) && (rk.d_partial_q16 != nullptr)

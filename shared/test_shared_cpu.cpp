@@ -4090,6 +4090,18 @@ static void test_wave8e_quality_mode_and_spec_accept() {
         assert(std::strcmp(b70::quality_mode_name(b70::QualityMode::Balanced), "balanced") == 0);
         assert(std::strcmp(b70::quality_mode_name(b70::QualityMode::Speed), "speed") == 0);
     }
+    // 1b. Wave-8F TP prefill allreduce transport: lossless always exact FP32, even with an explicit
+    //     non-zero B70_TP_PREFILL_Q16; balanced/speed keep their auto defaults and explicit overrides.
+    {
+        for (int req : {-1, 0, 1, 2, 3}) {
+            assert(b70::prefill_q16_mode_for(req, b70::QualityMode::Lossless) == 0);
+        }
+        assert(b70::prefill_q16_mode_for(-1, b70::QualityMode::Balanced) == 1);
+        assert(b70::prefill_q16_mode_for(-1, b70::QualityMode::Speed) == 3);
+        assert(b70::prefill_q16_mode_for(0, b70::QualityMode::Balanced) == 0);
+        assert(b70::prefill_q16_mode_for(2, b70::QualityMode::Balanced) == 2);
+        assert(b70::prefill_q16_mode_for(1, b70::QualityMode::Speed) == 1);
+    }
     // 2. Runtime B70_ESIMD_HC_UP toggle: lossless keeps the env default, balanced/speed switch it on
     //    unless the environment pins it.
     {
