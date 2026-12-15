@@ -39,6 +39,7 @@
 
 #include "platform.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -270,6 +271,64 @@ inline void set_esimd_hc_up_enabled(bool on) noexcept {
 inline bool esimd_hc_up_for_mode(QualityMode m) noexcept {
     if (m == QualityMode::Lossless || esimd_hc_up_env_explicit()) return esimd_hc_up_env_default();
     return true;
+}
+
+// Wave-16U B70_VIT_FAST_FP16: 1-pass BF16/FP16 ViT XMX GEMM (vit_xe2::Gemm<WT, true>) for 16-bit ViT
+// weights. The exact path rounds each FP32 activation tile to hi + lo 16-bit halves; the fast path rounds
+// once (RNE) and runs one DPAS, so it can change picture rows (never lossless).
+//   unset / "" / auto      -> runtime switch (off until a mode turns it on)
+//   1 / true / on / yes    -> always on        0 / false / off / no -> always off
+inline constexpr int kVitFastFp16Auto = -1;
+
+inline int vit_fast_fp16_env_override() noexcept {
+    static const int v = [] {
+        const char* s = std::getenv("B70_VIT_FAST_FP16");
+        if (!s || !*s) return kVitFastFp16Auto;
+        char low[8] = {};
+        size_t i = 0;
+        for (; s[i] && i + 1 < sizeof(low); ++i) {
+            const char c = s[i];
+            low[i] = (c >= 'A' && c <= 'Z') ? char(c - 'A' + 'a') : c;
+        }
+        if (s[i]) return 0;
+        if (std::strcmp(low, "auto") == 0) return kVitFastFp16Auto;
+        if (std::strcmp(low, "1") == 0 || std::strcmp(low, "true") == 0 || std::strcmp(low, "on") == 0 ||
+            std::strcmp(low, "yes") == 0)
+            return 1;
+        return 0;
+    }();
+    return v;
+}
+
+namespace detail {
+inline std::atomic<bool>& vit_fast_fp16_storage() noexcept {
+    static std::atomic<bool> v{false};
+    return v;
+}
+} // namespace detail
+
+inline void set_vit_fast_fp16(bool on) noexcept {
+    detail::vit_fast_fp16_storage().store(on, std::memory_order_relaxed);
+}
+
+inline bool vit_fast_fp16_enabled() noexcept {
+    const int forced = vit_fast_fp16_env_override();
+    if (forced != kVitFastFp16Auto) return forced != 0;
+    return detail::vit_fast_fp16_storage().load(std::memory_order_relaxed);
+}
+
+inline constexpr uint64_t kVitFastFp16IdentityTag = 0x5649545f46503136ull;
+
+inline constexpr uint64_t vit_fast_fp16_identity(uint64_t base) noexcept {
+    return base ^ kVitFastFp16IdentityTag;
+}
+
+template <size_t N>
+inline std::array<uint8_t, N> vit_fast_fp16_identity(const std::array<uint8_t, N>& base) noexcept {
+    static_assert(N >= 8, "identity digest shorter than the tag");
+    std::array<uint8_t, N> out = base;
+    for (size_t i = 0; i < 8; ++i) out[i] = uint8_t(out[i] ^ uint8_t(kVitFastFp16IdentityTag >> (8 * i)));
+    return out;
 }
 
 // Speculative acceptance shared by MTP and DFlash-2 verify (identical inputs on every TP rank give

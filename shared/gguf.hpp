@@ -1094,6 +1094,11 @@ public:
     uint64_t data_offset = 0;
     uint64_t alignment = 32;
 
+    struct SingleFileOnly {};
+    GGUFFile(const std::string& path, SingleFileOnly) : file(path) {
+        parse_file(file, true);
+    }
+
     explicit GGUFFile(const std::string& path, const std::string& extra_ple_path = "")
         : file(path) {
         parse_file(file, true);
