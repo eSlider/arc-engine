@@ -124,6 +124,7 @@ void run_shape(b70::DeviceContext& d, const Shape& s, std::mt19937& rng) {
     auto* dOutRef = sycl::malloc_device<float>(Q.size(), d.q);
     auto* dOutXmx = sycl::malloc_device<float>(Q.size(), d.q);
     auto* dOutXmx2 = sycl::malloc_device<float>(Q.size(), d.q);
+    auto* dOutV2 = sycl::malloc_device<float>(Q.size(), d.q);
 
     d.q.memcpy(dQ, Q.data(), Q.size() * sizeof(float));
     d.q.memcpy(dK, K.data(), K.size());
@@ -144,12 +145,19 @@ void run_shape(b70::DeviceContext& d, const Shape& s, std::mt19937& rng) {
     b70::launch_qsa_sparse_attn_256_xmx_q8(
         d.q, dQ, dK, dKs, dV, dVs, dTb, dUg, dUm, dUc, union_cap, dOutXmx2,
         s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale);
+    if (s.M >= 32) {
+        // V2 prefill path (B70_QSA_ATTN_XMX_V2): precision-safe BK16 double-V, bit-exact to V1.
+        b70::launch_qsa_sparse_attn_256_xmx_q8_v2_grf<256>(
+            d.q, dQ, dK, dKs, dV, dVs, dUg, dUm, dUc, union_cap, dOutV2,
+            s.M, s.pos0, n_heads, n_kv_heads, scale);
+    }
     d.q.wait();
 
-    std::vector<float> ref(Q.size()), got(Q.size()), got2(Q.size());
+    std::vector<float> ref(Q.size()), got(Q.size()), got2(Q.size()), got_v2(Q.size());
     d.q.memcpy(ref.data(), dOutRef, ref.size() * sizeof(float));
     d.q.memcpy(got.data(), dOutXmx, got.size() * sizeof(float));
     d.q.memcpy(got2.data(), dOutXmx2, got2.size() * sizeof(float));
+    if (s.M >= 32) d.q.memcpy(got_v2.data(), dOutV2, got_v2.size() * sizeof(float));
     d.q.wait();
 
     const CompareStats st = compare_out(ref, got);
@@ -162,6 +170,10 @@ void run_shape(b70::DeviceContext& d, const Shape& s, std::mt19937& rng) {
     check(st.bad == 0, "all outputs within 2e-2 of the FP32 scalar reference");
     check(st.rel_l2 < 2e-2, "relative L2 drift below 2e-2");
     check(deterministic, "two XMX launches are bit-identical");
+    if (s.M >= 32) {
+        check(std::memcmp(got.data(), got_v2.data(), got.size() * sizeof(float)) == 0,
+              "V2 (B70_QSA_ATTN_XMX_V2) is bit-identical to V1 XMX");
+    }
 
     if (s.M <= 8) {
         const int max_splits = 32;
@@ -226,6 +238,7 @@ void run_shape(b70::DeviceContext& d, const Shape& s, std::mt19937& rng) {
     sycl::free(dKs, d.q); sycl::free(dVs, d.q); sycl::free(dTb, d.q);
     sycl::free(dUg, d.q); sycl::free(dUm, d.q); sycl::free(dUc, d.q);
     sycl::free(dOutRef, d.q); sycl::free(dOutXmx, d.q); sycl::free(dOutXmx2, d.q);
+    sycl::free(dOutV2, d.q);
 }
 
 } // namespace

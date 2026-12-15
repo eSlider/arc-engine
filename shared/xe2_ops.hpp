@@ -22,6 +22,7 @@
   #include <sycl/ext/intel/esimd.hpp>
   #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
   #include <sycl/ext/oneapi/matrix/matrix.hpp>
+  #include "xe2_qsa_v2_kernels.hpp"
 #endif
 
 namespace b70 {
@@ -9700,6 +9701,13 @@ inline void launch_qsa_sparse_attn_256_xmx_q8(
     launch_qsa_tile8_union(q, top_blocks, union_g, union_mask, union_cnt,
                            M, pos0, kpool, n_top_pool, union_cap);
     static const int grf = env_int("B70_QSA_ATTN_XMX_GRF", 256);
+    static const bool attn_xmx_v2 = env_flag("B70_QSA_ATTN_XMX_V2", false);
+    if (attn_xmx_v2 && grf == 256) {
+        launch_qsa_sparse_attn_256_xmx_q8_v2_grf<256>(
+            q, Q, k_q8, k_sc, v_q8, v_sc, union_g, union_mask, union_cnt,
+            union_cap, out, M, pos0, n_heads, n_kv_heads, scale);
+        return;
+    }
     if (grf == 128) {
         launch_qsa_sparse_attn_256_xmx_q8_grf<128>(
             q, Q, k_q8, k_sc, v_q8, v_sc, top_blocks, union_g, union_mask, union_cnt,
@@ -9798,12 +9806,13 @@ inline void launch_qsa_sparse_attn_256(
         // identical on q8_0 and f16. B70_QSA_TILED=0 restores the split-K path.
         static const bool tiled_q8 = env_flag("B70_QSA_TILED", true);
         static const bool attn_xmx_q8 = env_flag("B70_QSA_ATTN_XMX", false);
+        static const bool attn_xmx_q8_v2 = env_flag("B70_QSA_ATTN_XMX_V2", false);
         static const bool attn_decode_xmx_q8 = env_flag("B70_QSA_ATTN_DECODE_XMX", false);
         if constexpr (B70_HAS_XMX) {
             const bool xmx_ok = tiled_q8 && kpool == 4 && n_heads == n_kv_heads * 8 &&
                 union_g && union_mask && union_cnt &&
                 union_cap >= qsa_tile8_union_cap(n_top_pool);
-            if (xmx_ok && attn_xmx_q8 && M >= 32) {
+            if (xmx_ok && (attn_xmx_q8 || attn_xmx_q8_v2) && M >= 32) {
                 launch_qsa_sparse_attn_256_xmx_q8(
                     q, Q, k_q8, k_sc, v_q8, v_sc, top_blocks,
                     union_g, union_mask, union_cnt, union_cap, out,
