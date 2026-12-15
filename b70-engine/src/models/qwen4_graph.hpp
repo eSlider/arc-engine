@@ -5283,6 +5283,9 @@ private:
                                           beta_buf, g_buf, hv_local, cfg.n_embd, M, /*reuse_p=*/false);
             } else {
                 bool fused_ba_done = false;
+                // GDN_FUSION kept default off: disabled in prod 2026-12-15 after agent-quality gate —
+                // combined with W3A8 it fails ChunkSum t3 (1/3 vs base 2/3); disabling either GDN_FUSION
+                // or GDN_WY_XMX restores 2/3; prefill loss ~0.9 % 60K. Re-enable only after agent-quality revalidation.
                 if (!wide && Md >= 33 && lw.w_ba.type == GGML_Q8_0_P && env_flag("B70_GDN_FUSION", false)) {
                     ScopedProfSink _(pr, "gdn_beta_alpha", static_cast<double>(lw.w_ba.nbytes) + static_cast<double>(M) * hv_local * 16.0);
                     fused_ba_done = try_launch_gdn_beta_alpha_fused_prefill(
