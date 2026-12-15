@@ -636,6 +636,21 @@ static void test_cvec_loader_and_project() {
         bad.path = good; bad.coef = 0.0f;
         assert(!b70::load_cvec_gguf(bad, N, L, "qwen4exp", t, err));
     }
+    // runtime scale: 0 disables, 1000 is bit-identical to the loaded scale, 500 halves,
+    // uncovered layers and a missing table stay 0.
+    {
+        b70::CvecOptions so;
+        so.path = good;
+        b70::CvecTable st;
+        assert(b70::load_cvec_gguf(so, N, L, "qwen4exp", st, err));
+        assert(b70::cvec_scaled_scale(st, 3, 0) == 0.0f);
+        assert(b70::cvec_scaled_scale(st, 3, 1000) == st.scale[3]);
+        assert(std::fabs(b70::cvec_scaled_scale(st, 3, 500) - 1.0f) < 1e-6f);
+        assert(std::fabs(b70::cvec_scaled_scale(st, 3, 4000) - 8.0f) < 1e-6f);
+        assert(b70::cvec_scaled_scale(st, 0, 1000) == 0.0f);
+        b70::CvecTable empty;
+        assert(b70::cvec_scaled_scale(empty, 3, 1000) == 0.0f);
+    }
     std::filesystem::remove(good);
     std::filesystem::remove(bad_arch);
     std::filesystem::remove(one_layer);
