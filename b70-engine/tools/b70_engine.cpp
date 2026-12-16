@@ -435,7 +435,7 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                     }
                 }
                 while (gen_n < max_gen && cur >= 0 && eng.cur_pos + 1 < eng.max_ctx) {
-                    if (eng.mtp_draft_count() > 0 && !constrained && !eng.sampling_enabled()) {
+                    if (eng.mtp_draft_count() > 0 && !constrained && eng.speculative_allowed()) {
                         int rem = max_gen - gen_n;
                         int dn = 0, an = 0;
                         eng.decode_step_mtp(cur, rem, step_toks, &dn, &an, &stops);
@@ -1153,7 +1153,8 @@ int main(int argc, char** argv) {
                 "                   --tokenize-only (--prompt \"...\" | --chat \"...\" | --decode 1,2,3)]\n"
                 "                  [--temperature T (default 0 = greedy, bit-identical argmax path)] [--top-p P (0,1]]\n"
                 "                  [--top-k K (0 = off)] [--seed S (default 0; deterministic per sample position)]\n"
-                "                    sampling with temperature > 0 disables speculative (MTP/DFlash) decode\n"
+                "                    sampling with temperature > 0 uses deterministic sampled speculative verify\n"
+                "                    (MTP/DFlash, #749); B70_SPEC_SAMPLING=0 restores sampled single-step decode\n"
                 "                  [--ppl-file <text> [--ppl-tokens 8192] [--ppl-prefill 0]]\n"
                 "                    teacher-forced PPL/NLL over a text corpus on the running checkpoint\n"
                 "                    (quality gate: same corpus and chunk for every tier)\n"
@@ -1562,7 +1563,7 @@ int main(int argc, char** argv) {
             gen.push_back(cur);
             std::vector<int32_t> step_toks;
             while (static_cast<int>(gen.size()) < gen_n && !is_stop(cur)) {
-                if (eng.mtp_draft_count() > 0 && !eng.sampling_enabled()) {
+                if (eng.mtp_draft_count() > 0 && eng.speculative_allowed()) {
                     int rem = gen_n - static_cast<int>(gen.size());
                     int dn = 0, an = 0;
                     eng.decode_step_mtp(cur, rem, step_toks, &dn, &an, &stops);

@@ -73,16 +73,21 @@ public:
     }
 
     int32_t sample(const std::vector<float>& logits, const SamplingParams& p, uint64_t counter) {
+        return sample(logits.data(), logits.size(), p, counter);
+    }
+
+    int32_t sample(const float* logits, size_t n, const SamplingParams& p, uint64_t counter) {
         if (!(p.temperature > 0.0f) || !std::isfinite(p.temperature))
             throw std::invalid_argument("sampler: temperature must be > 0");
         if (!(p.top_p > 0.0f && p.top_p <= 1.0f) || !std::isfinite(p.top_p))
             throw std::invalid_argument("sampler: top_p must be in (0, 1]");
         if (p.top_k < 0) throw std::invalid_argument("sampler: top_k must be >= 0");
-        if (logits.empty()) throw std::invalid_argument("sampler: empty logits");
-        if (p.top_k == 1) return greedy(logits);
+        if (n == 0) throw std::invalid_argument("sampler: empty logits");
+        if (p.top_k == 1) return greedy(std::vector<float>(logits, logits + n));
 
         float max_logit = -std::numeric_limits<float>::infinity();
-        for (float v : logits) {
+        for (size_t i = 0; i < n; ++i) {
+            const float v = logits[i];
             if (std::isfinite(v) && v > max_logit) max_logit = v;
         }
         if (!std::isfinite(max_logit)) throw std::runtime_error("sampler: no finite logits");
@@ -93,7 +98,8 @@ public:
         const bool need_candidates = (p.top_k > 0) || (p.top_p < 1.0f);
         if (!need_candidates) {
             double sum = 0.0;
-            for (float v : logits) {
+            for (size_t i = 0; i < n; ++i) {
+                const float v = logits[i];
                 if (!std::isfinite(v)) continue;
                 sum += std::exp((static_cast<double>(v) - max_logit) * inv_t);
             }
@@ -101,7 +107,7 @@ public:
             const double r = u * sum;
             double acc = 0.0;
             int32_t last = -1;
-            for (size_t i = 0; i < logits.size(); ++i) {
+            for (size_t i = 0; i < n; ++i) {
                 const float v = logits[i];
                 if (!std::isfinite(v)) continue;
                 last = static_cast<int32_t>(i);
@@ -112,7 +118,7 @@ public:
         }
 
         cand_.clear();
-        for (size_t i = 0; i < logits.size(); ++i) {
+        for (size_t i = 0; i < n; ++i) {
             const float v = logits[i];
             if (!std::isfinite(v)) continue;
             cand_.push_back(Cand{v, static_cast<int32_t>(i)});
@@ -175,5 +181,31 @@ private:
     std::vector<Cand> cand_;
     std::vector<double> weights_;
 };
+
+// Deterministic Gumbel-max speculative acceptance (#749).
+// sampled[0..nd] are the target sampler's tokens for verify rows 0..nd, each drawn
+// from that row's target logits with the same counter (pos, seed) that serial
+// sampling would use for that position. Draft ver_toks[j + 1] is accepted iff it
+// equals sampled[j] and is not a stop token; on the first mismatch emit sampled[j]
+// as the bonus/correction token and stop. Every emitted token is therefore the
+// exact serial target sample for its position: with the same seed the output is
+// bit-identical to non-speculative sampling, independent of draft quality.
+//   ver_toks[0..nd] : anchor + drafted tokens fed to the verify pass
+//   sampled[0..nd]  : target samples of verify rows 0..nd
+//   emit[0..k-1]    : accepted drafts followed by sampled[k - 1]
+template <class StopFn>
+inline int spec_accept_sampled(const int32_t* ver_toks, const int32_t* sampled, int nd, int max_new,
+                               StopFn&& is_stop, int32_t* emit) noexcept {
+    int k = 1;
+    for (int j = 0; j < nd; ++j) {
+        if (is_stop(sampled[j]) || k >= max_new) break;
+        const int32_t d = ver_toks[j + 1];
+        if (sampled[j] != d) break;
+        emit[j] = d;
+        ++k;
+    }
+    emit[k - 1] = sampled[k - 1];
+    return k;
+}
 
 } // namespace b70
