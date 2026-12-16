@@ -4494,6 +4494,17 @@ public:
     }
     int checkpoint_slots() const override { return supports_checkpoints() ? ckpt_slots_req : 0; }
 
+    size_t checkpoint_bytes() override {
+        if (!supports_checkpoints()) return 0;
+        try {
+            init_checkpoints();
+        } catch (const std::exception&) {
+            ckpts.reset();
+            return 0;
+        }
+        return ckpts ? ckpts->layout_bytes() : 0;
+    }
+
     bool checkpoint_save(int id, int* pos, size_t* bytes, std::vector<int>* evicted) override {
         if (!supports_checkpoints() || cur_pos <= 0) return false;
         try {
