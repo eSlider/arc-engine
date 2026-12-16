@@ -1356,6 +1356,138 @@ static void test_qwen4_qsa_score_chunk_select() {
     std::printf("[PASS] E28 QSA score-matrix chunking: planner algebra + top-k identical to single-shot\n");
 }
 
+static void test_qwen4_qsa_prefill_launch_guard() {
+    // QSA indexer score launch: one 16-lane SG per (row, block) pair, 16 SGs per WG ->
+    // work-items = ceil(M * scan_w / 16) * 16 * 16, equal to M*scan_w*16 on aligned rows.
+    // Default SYCL id-query range is int (max INT_MAX); a range > INT_MAX aborts the launch
+    // (-fsycl-id-queries-range=int, llama.cpp #34326). The guard must be overflow-safe.
+    const int kpool = 4;
+    const int int_max = std::numeric_limits<int>::max();
+    assert(static_cast<uint64_t>(int_max) == 2147483647ull);
+    assert(b70::qsa_score_launch_plan(0, 100).work_items == 0);
+    assert(b70::qsa_score_launch_plan(100, 0).work_items == 0);
+    assert(b70::qsa_score_launch_plan(-1, 100).work_items == 0);
+
+    auto rejects = [&](int ctx, int rows, int chunk_cap, const char* needle = nullptr) {
+        bool threw = false;
+        try {
+            b70::qsa_score_validate_prefill(ctx, kpool, rows, chunk_cap);
+        } catch (const std::length_error& e) {
+            threw = true;
+            assert(std::string(e.what()).find("fsycl-id-queries-range=int") != std::string::npos);
+            if (needle) assert(std::string(e.what()).find(needle) != std::string::npos);
+        }
+        return threw;
+    };
+    auto accepts = [&](int ctx, int rows, int chunk_cap) {
+        b70::qsa_score_validate_prefill(ctx, kpool, rows, chunk_cap);
+        return true;
+    };
+
+    // ctx 262144 -> max_blocks = 65537: TP2 default 512 rows (~4x), TP1 1024 (~2x),
+    // chunk override 2048 crosses 2^31.
+    {
+        const int blocks = 262144 / kpool + 1;
+        assert(blocks == 65537);
+        auto p2 = b70::qsa_score_launch_plan(512, blocks);
+        assert(!p2.exceeds_int && p2.work_items == 536879104ull);
+        auto p1 = b70::qsa_score_launch_plan(1024, blocks);
+        assert(!p1.exceeds_int && p1.work_items == 1073758208ull);
+        auto po = b70::qsa_score_launch_plan(2048, blocks);
+        assert(po.exceeds_int && po.work_items == static_cast<uint64_t>(int_max) + 1ull);
+        assert(accepts(262144, 512, 0));
+        assert(accepts(262144, 1024, 0));
+        assert(accepts(262144, 2048, 32768));
+        assert(rejects(262144, 2048, 65536, "ctx=262144")); // 2048 * 65536 * 16 = 2^31
+        assert(rejects(262144, 2048, 0, "ctx=262144"));
+    }
+    // ctx 393216 -> max_blocks = 98305: TP2 512 / TP1 1024 fit; 2048 rows or chunk=0
+    // with 2048 rows cross; B70_QSA_SCORE_CHUNK=65536 keeps all of them in range.
+    {
+        const int blocks = 393216 / kpool + 1;
+        assert(blocks == 98305);
+        assert(b70::qsa_score_launch_plan(512, blocks).work_items == 805314560ull);
+        assert(b70::qsa_score_launch_plan(1024, blocks).work_items == 1610629120ull);
+        assert(accepts(393216, 512, 0));
+        assert(accepts(393216, 1024, 0));
+        assert(accepts(393216, 1024, 65536));
+        assert(accepts(393216, 2048, 32768));
+        assert(rejects(393216, 2048, 0, "ctx=393216"));
+        assert(rejects(393216, 2048, 65536, "ctx=393216")); // 2048 * 65536 * 16 = 2^31
+    }
+    // ctx 524288 -> max_blocks = 131073: TP2 default 512 fits, TP1 default 1024 is
+    // exactly over the int wall (2^31 work-items); 65536-column chunking fits again.
+    {
+        const int blocks = 524288 / kpool + 1;
+        assert(blocks == 131073);
+        assert(b70::qsa_score_launch_plan(512, blocks).work_items == 1073750016ull);
+        auto p1 = b70::qsa_score_launch_plan(1024, blocks);
+        assert(p1.exceeds_int);
+        assert(accepts(524288, 512, 0));
+        assert(accepts(524288, 1024, 65536));
+        assert(rejects(524288, 1024, 0, "ctx=524288"));
+    }
+    // Exact INT_MAX bracket: work-items are multiples of 256.
+    // 8,388,607 WGs * 256 = 2,147,483,392 <= INT_MAX (allowed);
+    // 8,388,608 WGs * 256 = 2,147,483,648 (2^31, rejected).
+    {
+        auto ok = b70::qsa_score_launch_plan(1, 134217712);
+        assert(!ok.exceeds_int && ok.num_wgs == 8388607ull && ok.work_items == 2147483392ull);
+        auto bad = b70::qsa_score_launch_plan(1, 134217713);
+        assert(bad.exceeds_int && bad.num_wgs == 8388608ull && bad.work_items == 2147483648ull);
+        b70::qsa_score_check_launch(1, 134217712);
+        bool threw = false;
+        try { b70::qsa_score_check_launch(1, 134217713); }
+        catch (const std::length_error& e) {
+            threw = true;
+            assert(std::string(e.what()).find("2147483647") != std::string::npos);
+        }
+        assert(threw);
+        // INT_MAX inputs must not overflow uint64 or int in the plan.
+        auto maxp = b70::qsa_score_launch_plan(int_max, int_max);
+        assert(maxp.exceeds_int && maxp.work_items == static_cast<uint64_t>(int_max) + 1ull);
+        threw = false;
+        try { b70::qsa_score_check_launch(int_max, int_max); } catch (const std::length_error&) { threw = true; }
+        assert(threw);
+    }
+    // Prefill chunk-cap resolution for TP1/TP2 and env overrides matches Qwen4Graph:
+    // B70_TP_PREFILL_CHUNK clamps 256..2048 and bounds TP MB cap; B70_TP_PIPE_MB_CAP
+    // defaults to 512 and clamps to 1024; TP1 B70_PREFILL_CHUNK defaults to 1024
+    // for ctx > 16384.
+    {
+        auto tp2 = b70::qsa_prefill_chunk_caps(2, 1, 393216, true, 2048, 512, 1024);
+        assert(tp2.chunk_cap == 2048 && tp2.mb_cap == 512);
+        assert(accepts(393216, tp2.mb_cap, 0));
+
+        auto tp2_big_mb = b70::qsa_prefill_chunk_caps(2, 1, 524288, true, 2048, 1024, 1024);
+        assert(tp2_big_mb.chunk_cap == 2048 && tp2_big_mb.mb_cap == 1024);
+        assert(rejects(524288, tp2_big_mb.mb_cap, 0, "ctx=524288"));
+
+        auto tp2_small_chunk = b70::qsa_prefill_chunk_caps(2, 1, 524288, true, 1024, 512, 1024);
+        assert(tp2_small_chunk.chunk_cap == 1024 && tp2_small_chunk.mb_cap == 512);
+        assert(accepts(524288, tp2_small_chunk.mb_cap, 0));
+
+        auto tp2_min_chunk = b70::qsa_prefill_chunk_caps(2, 1, 524288, true, 64, 1024, 1024);
+        assert(tp2_min_chunk.chunk_cap == 256 && tp2_min_chunk.mb_cap == 256);
+
+        auto tp1 = b70::qsa_prefill_chunk_caps(1, 1, 393216, false, 2048, 512, 1024);
+        assert(tp1.chunk_cap == 1024 && tp1.mb_cap == 1024);
+        assert(accepts(393216, tp1.mb_cap, 0));
+
+        auto tp1_524 = b70::qsa_prefill_chunk_caps(1, 1, 524288, false, 2048, 512, 1024);
+        assert(tp1_524.mb_cap == 1024);
+        assert(rejects(524288, tp1_524.mb_cap, 0, "ctx=524288"));
+
+        auto tp1_override = b70::qsa_prefill_chunk_caps(1, 1, 262144, false, 2048, 512, 2048);
+        assert(tp1_override.chunk_cap == 2048 && tp1_override.mb_cap == 2048);
+        assert(rejects(262144, tp1_override.mb_cap, 0, "ctx=262144"));
+
+        auto flat_tp2 = b70::qsa_prefill_chunk_caps(2, 1, 524288, false, 2048, 1024, 1024);
+        assert(flat_tp2.chunk_cap == 256 && flat_tp2.mb_cap == 256);
+    }
+    std::printf("[PASS] QSA prefill launch guard: TP1/TP2 ctx 262K/393K/524K, chunk override, INT_MAX overflow-safe\n");
+}
+
 static void test_qsa_score_128_xmx_mask_and_index() {
     // Host mirror of the XMX QSA score kernel grid/mask: only columns g in [0, scan_w) with
     // b_lo + g < (pos0 + m + 1) / kpool (and visible blocks > n_top_pool) are written; every
@@ -7003,6 +7135,7 @@ int main() {
     test_qsa_tile8_union_semantics();
     test_qsa_tile8_union_small_m();
     test_qwen4_qsa_score_chunk_select();
+    test_qwen4_qsa_prefill_launch_guard();
     test_qsa_score_128_xmx_mask_and_index();
     test_qsa_score_128_decode_scalar_mask_m1_m5();
     test_gdn_wy_prep_recur_host_ref();
