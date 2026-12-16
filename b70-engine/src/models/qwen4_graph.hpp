@@ -1208,6 +1208,9 @@ public:
     // Allocated lazily on the main thread only when sampled spec decode is used.
     std::vector<float> spec_logits_host_;
     std::array<int32_t, MAX_LOGIT_BATCH> spec_sampled_host_{};
+    // #755 opt-in sampled verify fast path: LM-head logits only (skip unused GPU argmax
+    // and argmax D2H/barrier) + copy/sample verify rows lazily until the first rejection.
+    bool spec_verify_fast_ = env_flag("B70_SPEC_VERIFY_FAST", false);
     TPAllReduce allreduce;
     PLEUringReader ple_uring;
     PLEAsyncPool ple_pool;
@@ -6831,6 +6834,30 @@ private:
 
     static bool best_id_dead(int32_t id) noexcept { return id < 0 || id == 0x7FFFFFFF; }
 
+    // #755: LM-head GEMM only (no GPU argmax, no argmax D2H/barrier). Sampled verify reads
+    // the logits rows itself and samples only the rows the accepted chain actually needs.
+    void run_lm_head_logits_rank(int r, bool use_mtp_res, int row_offset, int B_out, bool wide = false) {
+        auto& q = devs[r].q;
+        auto& rk = ranks[r];
+        ProfAccum* pr = prof_for_rank(r);
+        const char* l_lm = use_mtp_res ? "mtp_lm_head" : "lm_head";
+        const char* l_hc = use_mtp_res ? "mtp_lm_head" : nullptr;
+        const bool use_short = use_mtp_res && use_mtp_shortlist && (rk.mtp_v_count > 0);
+        const DevWeight& lm_w = use_short ? rk.mtp_lm_head_short : rk.lm_head;
+        const int v_cnt = use_short ? rk.mtp_v_count : rk.v_count;
+        const float* src_hc = (use_mtp_res ? rk.d_mtp_res_hc : rk.d_res_hc) + static_cast<size_t>(row_offset) * hc_dim;
+        const HCWeights& hw = use_mtp_res ? rk.layers[n_trunk].mtp_hc_head : rk.hc_head;
+        const CurPack lm_rot_ready = run_hc_mix_rank(r, src_hc, hw, B_out, false, l_hc, false, false,
+                                                  (!wide && lm_w.type == GGML_XEBIT4), nullptr, nullptr, wide);
+        ScopedProfSink _(pr, l_lm, static_cast<double>(lm_w.nbytes));
+        if (lm_w.type == GGML_XEBIT4) {
+            launch_xebit4_gemm(q, lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, B_out, nullptr, false,
+                               lm_rot_ready == CurPack::xebit_rotated);
+        } else {
+            launch_gemm(q, lm_w.type, lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, B_out);
+        }
+    }
+
     void run_lm_head_argmax_rank(int r, bool use_mtp_res, int row_offset, int B_out, int32_t* out_ids, bool wide = false,
                                  const int32_t* draft_toks = nullptr, int n_draft = 0,
                                  float* out_best_vals = nullptr, float* out_draft_vals = nullptr,
@@ -8806,19 +8833,26 @@ public:
             float best_vals[MAX_MTP_DRAFT + 1]{};
             float draft_vals[MAX_MTP_DRAFT + 1]{};
             const bool relax = (delta > 0.0f) && (cur_nd > 0) && !spec_sample;
-            if (relax) {
+            const bool verify_fast = spec_sample && spec_verify_fast_;
+            if (verify_fast) {
+                run_lm_head_logits_rank(0, /*use_mtp_res=*/false, 0, M_ver_cur);
+            } else if (relax) {
                 run_lm_head_argmax_rank(0, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks, /*wide=*/false,
                                         ver_toks + 1, cur_nd, best_vals, draft_vals);
             } else {
                 run_lm_head_argmax_rank(0, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks);
             }
-            ple_ev_valid[0] = 0; // In-order queue synced at argmax -> Layer-0 PLE upload is guaranteed complete!
+            if (!verify_fast) ple_ev_valid[0] = 0; // In-order queue synced at argmax -> Layer-0 PLE upload is guaranteed complete!
             if (pr) pr->add_host("mtp_verify", (now_s() - ver_t0) * 1e3);
 
             // 3. Deterministic target verification (delta == 0: exact greedy, 100% lossless bit-exact vs MTP=0!)
             int32_t emit[MAX_MTP_DRAFT + 1]{};
             int k_accept = 1;
-            if (spec_sample) {
+            if (verify_fast) {
+                k_accept = sample_verify_chain_rank(0, M_ver_cur, pos0, ver_toks, cur_nd, max_new,
+                                                    is_stop_tok, *sp, *sampler, emit);
+                ple_ev_valid[0] = 0; // queue synced at the first logits read-back
+            } else if (spec_sample) {
                 int32_t sampled_toks[MAX_MTP_DRAFT + 1]{};
                 sample_verify_rows_rank(0, M_ver_cur, pos0, nullptr, *sp, *sampler, sampled_toks);
                 k_accept = spec_accept_sampled(ver_toks, sampled_toks, cur_nd, max_new, is_stop_tok, emit);
@@ -8956,7 +8990,10 @@ public:
                 float best_vals[MAX_MTP_DRAFT + 1]{};
                 float draft_vals[MAX_MTP_DRAFT + 1]{};
                 const bool relax = (delta > 0.0f) && (cur_nd > 0) && !spec_sample;
-                if (relax) {
+                const bool verify_fast = spec_sample && spec_verify_fast_;
+                if (verify_fast) {
+                    run_lm_head_logits_rank(r, /*use_mtp_res=*/false, 0, M_ver_cur);
+                } else if (relax) {
                     run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks, /*wide=*/false,
                                             ver_toks + 1, cur_nd, best_vals, draft_vals);
                 } else {
@@ -8969,7 +9006,10 @@ public:
                 int32_t emit[MAX_MTP_DRAFT + 1]{};
                 int n_relaxed = 0;
                 int k_accept = 1;
-                if (spec_sample) {
+                if (verify_fast) {
+                    k_accept = sample_verify_chain_rank(r, M_ver_cur, pos0, ver_toks, cur_nd, max_new,
+                                                        is_stop_tok, *sp, *sampler, emit);
+                } else if (spec_sample) {
                     int32_t sampled_toks[MAX_MTP_DRAFT + 1]{};
                     sample_verify_rows_rank(r, M_ver_cur, pos0, nullptr, *sp, *sampler, sampled_toks);
                     k_accept = spec_accept_sampled(ver_toks, sampled_toks, cur_nd, max_new, is_stop_tok, emit);
@@ -9078,6 +9118,55 @@ private:
             if (tp > 1) spec_sampled_host_[static_cast<size_t>(row)] = tok;
         }
         if (tp > 1) allreduce.barrier.arrive("Qwen4: peer aborted at sampled verify sample");
+    }
+
+    // #755: sampled chain verify with early stop. Copies and samples verify rows lazily:
+    // row 0 is always sampled; row j + 1 only when draft j + 1 is about to be checked,
+    // so rows after the first mismatch are neither copied nor sampled. Emitted tokens
+    // are bit-identical to sample_verify_rows_rank + spec_accept_sampled.
+    template <class StopFn>
+    int sample_verify_chain_rank(int r, int M, int pos0, const int32_t* ver_toks, int nd,
+                                 int max_new, StopFn&& is_stop,
+                                 const SamplingParams& sp, TokenSampler& sampler, int32_t* emit) {
+        const int vocab = cfg.vocab_size;
+        auto& q = devs[r].q;
+        auto& rk = ranks[r];
+        const int v_off = rk.v_start;
+        const int v_cnt = rk.v_count;
+        if (!rk.d_logits || v_cnt <= 0 || v_off < 0 || v_off + v_cnt > vocab ||
+            spec_logits_host_.size() < static_cast<size_t>(M) * static_cast<size_t>(vocab))
+            throw std::runtime_error("Qwen4: sampled speculative verify logits unavailable");
+        auto sample_row = [&](int row) -> int32_t {
+            q.memcpy(spec_logits_host_.data() + static_cast<size_t>(row) * vocab + v_off,
+                     rk.d_logits + static_cast<size_t>(row) * v_cnt,
+                     static_cast<size_t>(v_cnt) * sizeof(float));
+            q.wait_and_throw();
+            if (tp > 1) allreduce.barrier.arrive("Qwen4: peer aborted at sampled verify logits");
+            if (tp > 1 && r != 0) {
+                allreduce.barrier.arrive("Qwen4: peer aborted at sampled verify sample");
+                return spec_sampled_host_[static_cast<size_t>(row)];
+            }
+            const uint64_t counter = static_cast<uint64_t>(pos0) + static_cast<uint64_t>(row) + 1u;
+            const int32_t tok = sampler.sample(
+                spec_logits_host_.data() + static_cast<size_t>(row) * vocab,
+                static_cast<size_t>(vocab), sp, counter);
+            if (tp > 1) spec_sampled_host_[static_cast<size_t>(row)] = tok;
+            if (tp > 1) allreduce.barrier.arrive("Qwen4: peer aborted at sampled verify sample");
+            return tok;
+        };
+        int32_t sampled[MAX_MTP_DRAFT + 1]{};
+        int k = 1;
+        sampled[0] = sample_row(0);
+        emit[0] = sampled[0];
+        for (int j = 0; j < nd; ++j) {
+            if (is_stop(sampled[j]) || k >= max_new) break;
+            if (sampled[j] != ver_toks[j + 1]) break;
+            emit[j] = ver_toks[j + 1];
+            ++k;
+            sampled[j + 1] = sample_row(j + 1);
+            emit[k - 1] = sampled[j + 1];
+        }
+        return k;
     }
 
     // [phase][draft row][rank][TOPK] host record of every rank's top-16 (TP > 1 merge).
@@ -9464,14 +9553,17 @@ private:
                     run_trunk_layers_rank(r, ver_toks, M, pos0, /*save_snaps=*/(nd > 0), ple_ptr,
                                           /*ple_already_prefetched=*/false, /*async_ple_inflight=*/false);
                 }
-                if (delta > 0.0f && nd > 0 && !spec_sample) {
+                const bool verify_fast = spec_sample && spec_verify_fast_;
+                if (verify_fast) {
+                    run_lm_head_logits_rank(r, /*use_mtp_res=*/false, 0, M);
+                } else if (delta > 0.0f && nd > 0 && !spec_sample) {
                     run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M, pred, /*wide=*/false,
                                             ver_toks + 1, nd, best_vals, draft_vals, is_tree ? &tplan : nullptr);
                 } else {
                     run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M, pred);
                 }
             }
-            if (has_ple && tp == 1) ple_ev_valid[0] = 0;  // as the MTP TP=1 path: queue synced at the argmax read-back
+            if (has_ple && tp == 1 && !(spec_sample && spec_verify_fast_)) ple_ev_valid[0] = 0;  // as the MTP TP=1 path: queue synced at the argmax read-back
             if (pr) pr->add_host("df2_verify", (now_s() - ver_t0) * 1e3);
 
             // 3. Acceptance (identical inputs on every rank -> identical k). delta == 0: exact greedy, emit == pred.
@@ -9479,13 +9571,18 @@ private:
             int32_t path[MV_MAX]{};
             int n_relaxed = 0;
             int k = 1;
-            if (spec_sample) {
+            if (spec_sample && spec_verify_fast_ && !is_tree) {
+                k = sample_verify_chain_rank(r, M, pos0, ver_toks, nd, max_new, is_stop_tok, *sp, *sampler, emit);
+                for (int j = 0; j < k; ++j) path[j] = j;
+                if (has_ple && tp == 1) ple_ev_valid[0] = 0; // queue synced at the first logits read-back
+            } else if (spec_sample) {
                 int32_t sampled[MV_MAX]{};
                 int depth_buf[MV_MAX]{};
                 if (is_tree) {
                     for (int j = 0; j < M; ++j) depth_buf[j] = static_cast<int>(tmeta.depth[j]);
                 }
                 sample_verify_rows_rank(r, M, pos0, is_tree ? depth_buf : nullptr, *sp, *sampler, sampled);
+                if (has_ple && tp == 1 && spec_verify_fast_) ple_ev_valid[0] = 0; // queue synced at logits read-back
                 if (is_tree) {
                     k = qdf2::tree_sample_accept(ver_toks, sampled, tmeta, M, max_new, is_stop_tok, emit, path);
                 } else {
