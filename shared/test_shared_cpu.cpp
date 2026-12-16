@@ -5385,6 +5385,113 @@ static void test_wave8k_df2_depth_policy() {
     wave8k::test_depth_policy_report();
 }
 
+// Wave-8L: marginal per-slot adaptive depth. The policy keeps an EWMA of the survival probability of every
+// draft slot (P(the first s+1 drafts are all accepted)) and drafts a slot only while its survival probability
+// clears the per-slot verify cost threshold. Legacy/window modes must stay bit-identical when marginal is off.
+namespace wave8l {
+namespace q = b70::qdf2;
+
+static void test_marginal_depth_contract() {
+    // 1. Off by default: configure_marginal(false, ...) leaves every legacy/window result untouched.
+    {
+        q::Df2DepthPolicy p;
+        p.configure(0, q::kDepthHystDefault);
+        p.configure_marginal(false, 0.5f);
+        p.reset();
+        assert(!p.marginal_active());
+        for (int i = 0; i < 50; ++i) p.observe_slots(7, i % 4);
+        q::Df2DepthPolicy ref;
+        ref.configure(0, q::kDepthHystDefault);
+        ref.reset();
+        for (int i = 0; i < 50; ++i) {
+            p.observe(i % 4);
+            ref.observe(i % 4);
+            assert(p.depth(7) == ref.depth(7));
+        }
+    }
+
+    // 2. Survival probabilities fall only per observed failure and the depth follows the leading passing slots.
+    {
+        q::Df2DepthPolicy p;
+        p.configure(0, 0.0f);
+        p.configure_marginal(true, 0.5f);
+        p.reset();
+        assert(p.marginal_active());
+        assert(p.depth(7) == 7 && p.depth(3) == 3);   // prior = full depth, like the legacy EWMA start
+        for (int i = 0; i < 4; ++i) p.observe_slots(7, 2);   // slots 1..2 accepted, 3..7 failed
+        assert(p.slot_prob(0) == 1.0f && p.slot_prob(1) == 1.0f);
+        assert(std::fabs(p.slot_prob(2) - 0.2401f) < 1e-5f);
+        assert(p.depth(7) == 2);                             // slot 3 no longer pays its verify row
+        for (int s = 1; s < 7; ++s) assert(p.slot_prob(s) <= p.slot_prob(s - 1));
+    }
+
+    // 3. A slot that is not drafted recovers slowly from its old failure once the shallower slots succeed,
+    //    so a natural->repetitive prompt switch can widen again without oscillating every step.
+    {
+        q::Df2DepthPolicy p;
+        p.configure(0, 0.0f);
+        p.configure_marginal(true, 0.5f);
+        p.reset();
+        for (int i = 0; i < 4; ++i) p.observe_slots(7, 0);
+        assert(p.depth(7) == 1);
+        bool widened = false;
+        for (int i = 0; i < 60; ++i) {
+            const int d = p.depth(7);
+            p.observe_slots(d, d);
+            if (p.depth(7) >= 2) { widened = true; break; }
+        }
+        assert(widened);
+    }
+
+    // 4. Full acceptance raises back to the top; spec_max / MAX_DRAFT clamps both ends; monotonic survival.
+    {
+        q::Df2DepthPolicy p;
+        p.configure(0, 0.0f);
+        p.configure_marginal(true, 0.35f);
+        p.reset();
+        for (int i = 0; i < 5; ++i) p.observe_slots(7, 0);
+        assert(p.depth(7) == 1);
+        for (int i = 0; i < 6; ++i) p.observe_slots(7, 7);
+        assert(p.depth(7) == 7 && p.depth(5) == 5 && p.depth(1) == 1);
+        for (int s = 1; s < 7; ++s) assert(p.slot_prob(s) <= p.slot_prob(s - 1));
+    }
+
+    // 5. Window mode wins over marginal when both are configured (attach_dflash disables marginal if window > 0).
+    {
+        q::Df2DepthPolicy p;
+        p.configure(4, 0.0f);
+        p.configure_marginal(true, 0.5f);
+        p.reset();
+        assert(!p.marginal_active());
+    }
+
+    // 6. Fail closed on a bad threshold.
+    auto throws_inv = [](auto&& fn) {
+        try { fn(); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    {
+        q::Df2DepthPolicy p;
+        assert(throws_inv([&] { p.configure_marginal(true, -0.01f); }));
+        assert(throws_inv([&] { p.configure_marginal(true, 1.01f); }));
+        assert(throws_inv([&] { p.configure_marginal(true, std::numeric_limits<float>::quiet_NaN()); }));
+        p.configure_marginal(true, 0.0f);
+        p.configure_marginal(true, 1.0f);
+    }
+}
+
+static void test_marginal_depth_report() {
+    std::printf("[PASS] Wave-8L marginal per-slot depth: legacy/window bit-identical when off, per-slot survival EWMA "
+                "with monotonic clamp, depth follows leading slots above the verify-cost threshold, slow recovery of "
+                "undrafted slots, full-acceptance top / spec_max clamp, window precedence, fail-closed threshold\n");
+}
+} // namespace wave8l
+
+static void test_wave8l_df2_marginal_depth() {
+    wave8l::test_marginal_depth_contract();
+    wave8l::test_marginal_depth_report();
+}
+
 static void test_gdn_wy_prep_recur_host_ref() {
     auto run_case = [](int M, int H_k, int H_v, int hv_offset, int hf_v_per_k, uint32_t seed) {
         const int n_chunks = (M + 63) / 64;
@@ -5754,6 +5861,7 @@ int main() {
     test_wave8i_ddtree();
     test_wave8j_speed_topk();
     test_wave8k_df2_depth_policy();
+    test_wave8l_df2_marginal_depth();
     test_cvec_loader_and_project();
     test_live_gguf_headers_readonly();
     test_ple_sharded_bf16_mapping();

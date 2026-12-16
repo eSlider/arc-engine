@@ -1,0 +1,50 @@
+The industrial revolution did not begin with a single invention, nor with a single
+country. It began as a slow accumulation of small changes in how people worked,
+how they moved goods, and how they organized capital. Historians still argue about
+which change mattered most, but the broad outline is clear enough. Before the
+eighteenth century, most production happened in households and small workshops.
+A farmer spun wool in the winter and sold the cloth at a market a few miles away.
+The energy available to a worker was limited by muscle, wood, and water, and the
+scale of any enterprise was bounded by how far a horse could carry its product
+before the profit disappeared into transport costs.
+
+Then came a series of improvements that reinforced one another. Better furnaces
+made cheaper iron. Cheaper iron made better machines. Better machines made more
+textiles, and more textiles paid for more machines. The steam engine, at first a
+clumsy device for pumping water out of mines, became a general source of power
+once the separate condenser and the rotary motion were worked out. Railways
+shrank distances in a way that no previous technology had managed. A town that
+had been a week from the capital became a day away, then an afternoon.
+
+What is easy to forget is how uneven the experience was. For the owners of the
+new mills, the century was an age of opportunity on an almost unbelievable scale.
+For the children who worked twelve hours a day in those mills, it was something
+else entirely. The same period that produced the factory system also produced the
+first serious investigations of public health, the first factory acts, and the
+first organized labor movements. Reform did not arrive because progress was
+automatic. It arrived because people counted the cost and demanded that it be
+paid differently.
+
+The economic historians who study this period have a useful habit. They refuse
+to treat growth as a single number. They ask instead where the growth came from:
+was it more capital, more labor, better technology, or simply a reallocation of
+people from low-productivity work to high-productivity work? Each answer implies
+a different story about who benefited and who paid. A country can grow quickly
+for a decade by moving peasants into factories and then stall for a generation
+once that reservoir is exhausted. Another country can grow slowly for much longer
+because it keeps improving the productivity of the work people already do.
+
+There is a lesson here for anyone who studies technology today. The interesting
+question is rarely whether a new tool is powerful. It is almost always whether
+the institutions around the tool can absorb it without breaking. Railways were
+extraordinarily powerful, but they also required standardized time, standardized
+gauges, safety regulation, and a financial system capable of funding projects
+that would not pay back for decades. The technology was necessary but never
+sufficient. The same is true of electrification, of container shipping, and of
+the general-purpose computing that now runs the world's logistics.
+
+So the story of industrialization is not a story about machines alone. It is a
+story about coordination. It is about the slow, unglamorous work of building the
+institutions that let strangers trust one another enough to trade, to invest, and
+to plan beyond the next harvest. That work is still going on, and it is still the
+hardest part.

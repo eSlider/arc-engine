@@ -8,7 +8,9 @@
 #   window8:B70_DF2_DEPTH_WINDOW=8,B70_DF2_DEPTH_HYST=0.5
 #
 # The policies only change speed, so every run of a prompt must print the same TOKENS line; the script fails
-# otherwise, and also when a config is internally nondeterministic.
+# otherwise, and also when a config is internally nondeterministic. Cross-policy TOKENS parity is checked only
+# in lossless f16: under q8_0 KV the verify is not batch-invariant across M trajectories, so only per-config
+# determinism is checked there.
 #
 # usage: b70-engine/scripts/bench-df2-depth.sh [options]
 #   --bin PATH       b70_engine binary           (default: <repo>/build/b70_engine)
@@ -128,7 +130,14 @@ for spec_cfg in ${CONFIGS//;/ }; do
 done
 
 # Cross-policy parity: one TOKENS digest per (prompt, run); a different digest is a parity break.
-if ! awk -F'\t' '{ key = $2 "\t" $3
+# Only meaningful in lossless f16: under q8_0 KV the verify is not batch-invariant across M trajectories
+# (E16 prose diverged at generated token 63), so there we check internal determinism per policy only.
+cross_parity=1
+if [ "$MODE" != "lossless" ] || [ "$KV" != "f16" ]; then
+  cross_parity=0
+  echo "bench-df2-depth: cross-policy TOKENS parity skipped (mode=$MODE kv=$KV is not lossless f16; per-policy determinism above)"
+fi
+if [ "$cross_parity" = 1 ] && ! awk -F'\t' '{ key = $2 "\t" $3
     if (!(key in first)) first[key] = $8
     else if (first[key] != $8) bad[key] = 1 }
     END { for (k in bad) print "PARITY FAIL " k " -> " first[k] " vs another digest"
