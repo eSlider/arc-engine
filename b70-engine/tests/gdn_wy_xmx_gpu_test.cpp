@@ -4,7 +4,7 @@
 // head mapping) and compares each against the host WY mirror and the exact
 // sequential FP32 recurrence.
 // Build (AOT):
-//   eval "$(OCLOC_DIR=/root/projects/arc-engine/.ocloc bash scripts/bootstrap-ocloc.sh)"
+//   eval "$(OCLOC_DIR=./.ocloc bash scripts/bootstrap-ocloc.sh)"
 //   icpx -fsycl -fsycl-targets=intel_gpu_bmg_g21 -O2 -std=c++20 -w -I shared \
 //        b70-engine/tests/gdn_wy_xmx_gpu_test.cpp -o /tmp/gdn_wy_gpu_test
 // JIT: replace -fsycl-targets with spir64.

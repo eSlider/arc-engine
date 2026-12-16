@@ -1,7 +1,6 @@
 # Upstream provenance
 
 Public home: [`eSlider/arc-engine`](https://github.com/eSlider/arc-engine).
-Work mirror: `vado/arc-engine` on `git.produktor.io`.
 
 This repository vendors the `b70_engine` sources from
 [`steveseguin/b70-optimization-lab`](https://github.com/steveseguin/b70-optimization-lab)

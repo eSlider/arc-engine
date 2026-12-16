@@ -662,7 +662,7 @@ static void test_cvec_loader_and_project() {
     std::filesystem::remove(truncated);
 
     // the published file, when present: 39 unit directions for a 40-layer trunk
-    const std::string real = "/mnt/2TB/projects/models/qwen4-gsq/qwen4-35b-a3b-cvec-nht.gguf";
+    const std::string real = "/models/projects/models/qwen4-gsq/qwen4-35b-a3b-cvec-nht.gguf";
     if (std::filesystem::exists(real)) {
         b70::CvecOptions ro;
         ro.path = real;
@@ -3285,9 +3285,9 @@ static void test_xebit3_and_lm4_ple() {
 
     // 3. Live XeBit3 checkpoint (read-only): 1702 tensors, MoE routed experts 3-bit, everything else 4-bit,
     //    and the on-disk LM4 PLE table (format 3) is accepted through --ple.
-    const std::string live_dir = "/mnt/2TB/xe-serve/Qwen4-35B-A3B-XeBit3";
+    const std::string live_dir = "/models/xe-serve/Qwen4-35B-A3B-XeBit3";
     if (b70::is_safetensors_dir(live_dir)) {
-        const std::string ple = "/mnt/2TB/xe-serve/Qwen4-35B-A3B-PLE/ngram_lm4_row128.bin";
+        const std::string ple = "/models/xe-serve/Qwen4-35B-A3B-PLE/ngram_lm4_row128.bin";
         b70::SafetensorsSet sf(live_dir, std::filesystem::is_regular_file(ple) ? ple : std::string());
         assert(sf.tensors.size() == 1702u);
         assert(sf.cfg.is_xebit4_hf);
@@ -4055,7 +4055,7 @@ static void test_xedraft_glimpse_loader_and_host() {
 
     // Live Glimpse checkpoint (optional; absent in CI): exact validation + 65536-entry vocab map + budget.
     const char* env_live = std::getenv("B70_XEDRAFT_LIVE_DIR");
-    const std::string live = (env_live && *env_live) ? std::string(env_live) : std::string("/tmp/opencode/xedraft-754/model");
+    const std::string live = (env_live && *env_live) ? std::string(env_live) : std::string("/tmp/xedraft-754/model");
     bool live_ok = false;
     if (b70::is_xedraft_dir(live) && fs::is_regular_file(fs::path(live) / "model.safetensors")) {
         b70::SafetensorsSet st(live, b70::RawTensorsOnly{});

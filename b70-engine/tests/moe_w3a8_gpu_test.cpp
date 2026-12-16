@@ -5,7 +5,7 @@
 // against a host reference that mirrors the A8 FWHT/quant + BF16 rounding math.
 // Optional argv[1] == "128" selects the 32-row tile geometry (default 64-row).
 // Build (AOT):
-//   eval "$(OCLOC_DIR=/root/projects/arc-engine/.ocloc bash scripts/bootstrap-ocloc.sh)"
+//   eval "$(OCLOC_DIR=./.ocloc bash scripts/bootstrap-ocloc.sh)"
 //   icpx -fsycl -fsycl-targets=intel_gpu_bmg_g21 -O2 -std=c++20 -w -I shared \
 //        b70-engine/tests/moe_w3a8_gpu_test.cpp -o /tmp/w3a8_gpu_test
 // JIT: replace -fsycl-targets with spir64.
@@ -131,7 +131,7 @@ int main(int argc, char** argv) {
     const bool grf128 = (argc > 1 && std::string(argv[1]) == "128");
     if (grf128) setenv("B70_MOE_W3A8_GRF128", "1", 1);
     try {
-        b70::SafetensorsSet sf("/mnt/2TB/xe-serve/Qwen4-35B-A3B-XeBit3", "/mnt/2TB/xe-serve/Qwen4-35B-A3B-XeBit4/ngram_int8_row128.bin");
+        b70::SafetensorsSet sf("/models/xe-serve/Qwen4-35B-A3B-XeBit3", "/models/xe-serve/Qwen4-35B-A3B-XeBit4/ngram_int8_row128.bin");
         sycl::device dev = b70::enumerate_intel_gpus().at(0);
         sycl::queue q(dev, sycl::property::queue::in_order{});
         std::printf("dev=%s grf128=%d\n", dev.get_info<sycl::info::device::name>().c_str(), (int)grf128);

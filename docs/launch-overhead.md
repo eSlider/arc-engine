@@ -1,4 +1,4 @@
-# Decode launch overhead — where it is and what it costs (E29 / #621)
+# Decode launch overhead — where it is and what it costs (E29)
 
 Measured 2026-12-09 on 2× Arc B580, Qwen4-35B-A3B `GSQ IQ3_XXS`, AOT
 `intel_gpu_bmg_g21`, prod flags:
@@ -25,7 +25,7 @@ kernels; the same loop inside *one* kernel costs 0.42 µs per iteration:
 `B70_PROF` counts **1109.9 launches/step** on a prose prompt (1.68 tok/step) and
 **1214.3** on an echo-continuation prompt (3.19 tok/step). At 1.75 µs that is
 **1.9–2.1 ms/step, 10–12 % of a decode step** (15.85 / 21.15 ms). This is the
-"~1.05 ms/token of gaps" from #603 — real, and it scales with launch count.
+"~1.05 ms/token of gaps" from — real, and it scales with launch count.
 
 Two consequences for the E29 acceptance:
 
@@ -137,7 +137,7 @@ remaining blocks are one kernel per device-wide dependency.
   the one place where the same "persistent kernel" idea pays: a device-to-device
   (or persistent peer) reduce would remove the host round trip, not a launch.
 
-## The TP collective, measured end to end (E33 / #632)
+## The TP collective, measured end to end (E33)
 
 The 14% above is the *whole* collective call, which on a pageable buffer also
 contains the driver's queue drain. Two timing-only builds bounded what is

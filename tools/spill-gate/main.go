@@ -21,7 +21,7 @@ import (
 	"sort"
 	"strings"
 
-	"git.produktor.io/vado/arc-engine/tools/internal/zebin"
+	"github.com/eSlider/arc-engine/tools/internal/zebin"
 )
 
 type entry struct {

@@ -168,5 +168,4 @@ with native SG8 DPAS kernels for XeBit3 MoE, HC, QSA/GDN, LMH/PLE/dense,
 DFlash2 and grouped verify. On the A770M, XeBit3 full-resident + DFlash K=3
 reaches **100–121 t/s decode** (29–4096 tokens) and full-resident plain prefill
 **835–889 t/s**; long prompts up to 4096 tokens are stable. PLE is host-RAM
-`ram-pinned, mlock=yes`. Details and tables: `docs/xe-serve-dg2-progress.md`;
-history: `docs/xe-serve-dg2-verdict.md`. llama.cpp remains the serving stack.
+`ram-pinned, mlock=yes`. llama.cpp remains the serving stack.

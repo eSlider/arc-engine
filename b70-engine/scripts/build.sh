@@ -28,7 +28,7 @@ if [ -z "${TMPDIR:-}" ] && [ -d /mnt/fast-ai/inkling-cache ]; then
   export TMPDIR=/mnt/fast-ai/inkling-cache/tmp
 fi
 
-# Local fork (vado/arc-engine): G21 is the default AOT target for Arc B580;
+# Local fork (arc-engine): G21 is the default AOT target for Arc B580;
 # B70_SYCL_TARGETS=spir64 selects the JIT fallback (no ocloc needed).
 SYCL_TARGETS="${B70_SYCL_TARGETS:-intel_gpu_bmg_g21}"
 COMMON_FLAGS=(

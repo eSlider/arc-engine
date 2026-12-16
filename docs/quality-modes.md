@@ -43,10 +43,10 @@ even with FP32 allreduce. Compare exactness against the exact-FP32 reference
 (`parity-lossless.sh`); use `--strict-flat` if a specific fixture must also
 match the non-pipelined 256-row path.
 
-## Cost (#579)
+## Cost
 
 Exact FP32 TP prefill allreduce replaces the Q16_64 D2H+H2D transport that
-`lossless` auto-selected before #579 (`balanced` still uses Q16_64). E11
+`lossless` auto-selected before (`balanced` still uses Q16_64). E11
 measured 883 vs 888 tok/s prefill at 766 prompt tokens (2 cards, ctx 4096,
 `UD-IQ4_XS`), about **0.2 %**. Decode is unchanged (the decode wire was already
 `f32` in lossless).

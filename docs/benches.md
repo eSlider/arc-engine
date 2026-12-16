@@ -145,7 +145,7 @@ answers do not drop. Parity: `rep/nat/short` 128-token lossless parity is green
 vs plain and at depths 7 and 3 under `B70_DF2_MARGINAL=1`; under q8_0 only
 per-policy determinism holds (cross-policy comparison is not meaningful).
 
-## Serve vs `--prompt` — same engine, same step (E26 / #618)
+## Serve vs `--prompt` — same engine, same step (E26)
 
 `arc-engine-serve` is not a slower path. It runs the same
 `decode_step_mtp` on the same binary. Compare like with like: the wrapper
@@ -154,7 +154,7 @@ templated the prose prompt and served it at **185 tok/s** (256 tok, 36 steps,
 README text gives 153 (63 steps, 4.05 tok/step, 74.4%).
 
 The same conversation text driven through both paths costs the same per step:
-echo-continuation (prose + own 16-tok echo + "Продолжи развёрнуто.") is
+echo-continuation (prose + own 16-tok echo + "Continue in detail.") is
 **108 tok/s via serve** (108 steps, 2.37 tok/step, 47.4% accept, 21.6 ms/step)
 and **103 tok/s via `--prompt`** (111 steps, 2.30 tok/step, 46.8%). The 153 vs
 108 gap that read as a serve regression was the prompt's MTP acceptance, not

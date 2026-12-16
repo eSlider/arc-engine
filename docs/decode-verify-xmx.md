@@ -10,8 +10,7 @@ SIMT kernels on MTP verify steps that reach `M_ver = 5` (1 anchor + 4 drafts):
 - `launch_gemv_kpar` and `launch_shexp_gate_up_swiglu` Q8_0_P branches.
 
 The rows are per-row bit-identical to M = 1 (the same reduction order the
-Q8_0_P ESIMD family already uses under VerifyScope and in `hc_down` after
-#626), so MTP0 decode md5, greedy output, acceptance counts and PPL are
+Q8_0_P ESIMD family already uses under VerifyScope and in `hc_down` after), so MTP0 decode md5, greedy output, acceptance counts and PPL are
 unchanged. M = 1..4 and VerifyScope paths are untouched.
 
 Measured on 2x Arc B580 (Qwen4-35B-A3B-XeBit3, balanced, TP=2, ctx 262144,

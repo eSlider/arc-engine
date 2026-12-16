@@ -51,7 +51,7 @@ The kernels are bit-identical to the scalar path, so lossless stays exact.
 --mtp-adaptive --mtp-depth-decay 0.95 --mtp-tau-cum 0.10 --mtp-tau 0.8` plus
 the cvec pair `--cvec ...:1.0 --cvec-layers 1 39`, `--gen 256`, prompt 1 695
 tokens of natural prose; continuation adds the model's own 16-token echo and
-`Продолжи развёрнуто.`. Two interleaved runs per config on one binary; the env
+`Continue in detail.`. Two interleaved runs per config on one binary; the env
 flag is the only delta.
 
 | profile | `=0` | `=1` | delta |
@@ -63,7 +63,7 @@ flag is the only delta.
 | prefill 11 871 tok/s | 761.8 | 762.0 | 0 |
 | `moe_ffn_xmx` ms/step, fixed `--mtp 7` (B70_PROF, 36/37 steps) | 16.31 | 14.49 | **-11.2 %** |
 
-Acceptance for #622 asked for +5-6 % on prose and continuation. The measured
+Acceptance for asked for +5-6 % on prose and continuation. The measured
 +2.8-4.1 % is the ceiling of this mechanism on the prod shape: the kernel is not
 at 19 % of HBM once the two rows are in flight; it reaches 226 GB/s of the
 ~456 GB/s peak and then flattens (four output rows are already slower), which

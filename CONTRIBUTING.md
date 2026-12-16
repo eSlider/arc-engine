@@ -71,22 +71,19 @@ Conventional commits drive the auto-release bump:
 
 ## CI
 
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) (Gitea copy under `.gitea/`):
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml):
 
 - **static** — shell syntax, vendored-tree integrity, deterministic changelog
   self-check, AOT-verifier self-test, host-only CPU tests
-  (`shared/test_shared_cpu.cpp`). Gitea runners use the `ubuntu-latest`
-  container (needs C++20 `std::bit_cast`).
+  (`shared/test_shared_cpu.cpp`). The runner image provides C++20 `std::bit_cast`.
 - **build (GitHub)** — always installs oneAPI DPC++ on `ubuntu-26.04`, builds
   AOT G21 with the pinned ocloc + `libigc2`, and fails unless
   `scripts/verify-aot.sh` passes. A green CI badge means the binary compiled.
-- **build (Gitea)** — full G21 AOT only when the self-hosted runner already has
-  `icpx`; otherwise **skipped**.
 
 ## Release / CD (GitHub only)
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml) runs on `main`
-for `eSlider/arc-engine` only (the Gitea mirror must not publish):
+for `eSlider/arc-engine` only:
 
 1. `scripts/next-version.sh` → next `vX.Y.Z` (or skip).
 2. `scripts/changelog.sh` → **deterministic** notes (no dates/authors; same

@@ -26,8 +26,8 @@
 
 namespace {
 
-const char* kModelDir = "/mnt/2TB/xe-serve/Qwen4-35B-A3B-XeBit3";
-const char* kPlePath  = "/mnt/2TB/xe-serve/Qwen4-35B-A3B-PLE/ngram_lm4_row128.bin";
+const char* kModelDir = "/models/xe-serve/Qwen4-35B-A3B-XeBit3";
+const char* kPlePath  = "/models/xe-serve/Qwen4-35B-A3B-PLE/ngram_lm4_row128.bin";
 
 // Threshold for 3-bit vs 4-bit parity. Both paths produce the same real-valued dot product; only the
 // accumulation order of the unpacked values differs, so the gap is pure FP32 rounding noise.

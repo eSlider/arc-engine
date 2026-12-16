@@ -363,7 +363,7 @@ func gateTools() []toolSpec {
 					"include": map[string]any{"type": "string"},
 				},
 			},
-			prompt: "Call the grep tool for the Levenshtein function under /root/projects. Reply with one JSON object only: " +
+			prompt: "Call the grep tool for the Levenshtein function under /workspace. Reply with one JSON object only: " +
 				`{"name":"grep","arguments":{"pattern":"...","path":"...","include":"..."}}.`,
 		},
 		{

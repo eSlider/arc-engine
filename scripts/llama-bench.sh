@@ -50,7 +50,7 @@ docker run --rm "${DEV[@]}" \
   bash -lc "source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1; export LD_LIBRARY_PATH=/llama/bin:\$LD_LIBRARY_PATH; /llama/bin/llama-bench ${DEVARG} $*" || status=$?
 
 if [ "$RESTORE" = 1 ]; then
-  "$ROOT/scripts/llama-serve.sh" > /tmp/opencode/serve-restore.log 2>&1 &
+  "$ROOT/scripts/llama-serve.sh" > /tmp/serve-restore.log 2>&1 &
   for _ in $(seq 1 90); do
     curl -s --max-time 2 http://127.0.0.1:18080/health 2>/dev/null | grep -q '"status":"ok"' && break
     sleep 2

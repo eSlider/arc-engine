@@ -1,6 +1,6 @@
 # Shared Xe2 Runtime Header Layer (`experiments/own-xpu-runtime/shared/`)
 
-Bottom-up shared source-of-truth for **both** `b70-engine` (already migrated) and `inkling2` (adopt incrementally after Mega-Win #59/#60 closes — **zero edits to `inkling2/src/*`** until promoted).
+Bottom-up shared source-of-truth for **both** `b70-engine` (already migrated) and `inkling2` (adopt incrementally after Mega-Win closes — **zero edits to `inkling2/src/*`** until promoted).
 
 ## Design Principles (Zero ABI / Numerics Drift)
 1. **Strict Hardware Safety Contract** (matched 1:1 to `inkling2/src/device.hpp` & `tp_sync_opt.hpp`):
@@ -30,5 +30,5 @@ Bottom-up shared source-of-truth for **both** `b70-engine` (already migrated) an
 
 ## Migration Path for `inkling2` (Zero-Risk, Incremental)
 1. **Phase A (now):** `b70-engine` includes `../../shared/*.hpp` directly; `inkling2/src/*` is 100% untouched.
-2. **Phase B (after Inkling Mega-Win #60 closes):** `inkling2/src/gguf.hpp`, `formats.hpp`, `bfsplit.hpp`, and `tp_sync_opt.hpp` can delegate scalar/type definitions to `../../shared/` via thin `using` aliases in `namespace ink`, gated by Inkling's existing bit-exact `test_formats` and `test_plain_r24` suites.
+2. **Phase B (after Inkling Mega-Win closes):** `inkling2/src/gguf.hpp`, `formats.hpp`, `bfsplit.hpp`, and `tp_sync_opt.hpp` can delegate scalar/type definitions to `../../shared/` via thin `using` aliases in `namespace ink`, gated by Inkling's existing bit-exact `test_formats` and `test_plain_r24` suites.
 3. **Phase C:** Unify `Device` / `DeviceContext` and release both graphs under one shared driver/allocator layer.

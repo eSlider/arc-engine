@@ -89,7 +89,7 @@ not a mode toggle.
 
 ### F2 — decode MoE is the scalar IQ path, and it is issue-bound
 
-**Live path correction (2026-12-09, #639).** The shipped checkpoint carries
+**Live path correction (2026-12-09).** The shipped checkpoint carries
 `IQ2_XXS`/`IQ3_S` expert tensors, and the engine never re-packs on upload
 (`shared/device.hpp:671-674` keeps `ti.type`). So decode takes
 `launch_moe_gate_up_act` → scalar branch (`shared/xe2_gemv.hpp:13933-13953`,

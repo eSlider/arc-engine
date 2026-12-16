@@ -79,16 +79,16 @@ exact medians in [docs/benches.md](docs/benches.md)).
   (`--ckpt-slots`, `--ckpt-budget-mb`). A session switch restores the state
   instead of replaying the prompt. Opt-in system-prefix bases
   (`--base-slots N --base-budget-mb M`, default 0/off; protocol `BS`/`BL`/`BU`,
-  plus `BP`/`BR` for the opt-in AEB1 NVMe tier #761) snapshot
+  plus `BP`/`BR` for the opt-in AEB1 NVMe tier) snapshot
   KV+indexer+running state of the leading system block so A→B→A restores
-  without a cold prefill (#760) and survives a restart from an AEB1 file
-  (header/fingerprint CRC32C, atomic write, O_DIRECT/fallback read, #761).
-- **Optional sampling (#607).** Greedy is the default and leaves the
+  without a cold prefill and survives a restart from an AEB1 file
+  (header/fingerprint CRC32C, atomic write, O_DIRECT/fallback read).
+- **Optional sampling.** Greedy is the default and leaves the
   bit-identical argmax path untouched. `--temperature`, `--top-p`, `--top-k`,
   `--seed` (or the serve command `K <temperature> <top_p> <top_k> <seed>`,
   advertised as `@@CAP ... sampling=1`) sample from the full logits row with a
   deterministic position-keyed seed; same request + seed repeats the text.
-  Sampled decode keeps MTP/DFlash speculative decoding (#749): every verify row
+  Sampled decode keeps MTP/DFlash speculative decoding: every verify row
   is sampled with the same position counter as serial sampling and a draft is
   accepted only when it equals the target sample, so seed/pos determinism and
   tokens match the serial sampled path (bit-exact in lossless). Set
@@ -193,13 +193,11 @@ GGUF only. `*.gguf` is gitignored.
 [perf summary](docs/llama-perf-summary.md) ·
 [IQ-MMQ patch](docs/llama-vulkan-iq-mmq-patch.md) ·
 [coopmat patch](docs/llama-vulkan-coop-alchemist.md) ·
-[runtime image / deploy](docs/llama-runtime-image.md) ·
 [xe-serve review](docs/xe-serve-review.md) ·
 [control vectors](docs/control-vector.md) ·
 [contributing](CONTRIBUTING.md) ·
 [upstream](UPSTREAM.md)
 
-Work mirror: [vado/arc-engine](https://git.produktor.io/vado/arc-engine).
 
 ## License
 

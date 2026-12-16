@@ -25,13 +25,13 @@ anchor plus the speculative window, `M <= 8` — has a single-launch SIMD/ESIMD
 family, so the fold width is a property of the plan, not of each call site.
 
 `shared/hc_plan.hpp` owns that decision (`hc_stage_plan`) and both call sites
-consume it. Before #617 the decision was split: the graph gate stopped the fused
+consume it. Before the decision was split: the graph gate stopped the fused
 family at `Md <= 7` while the launcher's own chunk loop already served 8 rows,
 so the widest verify step (7 drafts) fell back to the three-kernel XMX family on
 every HC mix of the step. On a decode workload that reaches the widest fold on
 about a quarter of its steps that is ~46 launches per step, ~11 launches per
 token (328 → 317), and well under 1 % of decode time — the chain is 18 % of all
-launches but only 6 % of the step's GPU time, and after the TP overlap of #615
+launches but only 6 % of the step's GPU time, and after the TP overlap of
 the launch-gap budget itself is no longer 11 % of a token.
 
 
@@ -64,7 +64,7 @@ from `res_hc` keeps PPL/greedy/short/verify/needle md5 bit-identical (~+3 % pref
 Tests: `b70-engine/tests/hc_traffic_fwht_gpu_test.cpp` checks `XN_MODE=1` matches
 `XN_MODE=0` within 2 ULP and the host FWHT reference on ragged M=35 and M=64 shapes.
 
-The fold is on by default since #626: the Q8_0_P 8-row block runs the same ESIMD
+The fold is on by default since: the Q8_0_P 8-row block runs the same ESIMD
 family as 1..4 rows and is per-row identical to M = 1, so `--mode lossless` stays
 bit-exact against plain greedy.
 
@@ -75,22 +75,22 @@ Measured on the prod spec config (`--mtp 7 --mtp-adaptive --mtp-depth-decay 0.95
 |---|---:|---:|---:|---:|
 | `hc_down_inject` launches/step (B70_PROF) | 109.4 | 108.0 | 81.0 | −25 % |
 | all launches/step | 1266.6 | 1262.2 | 1223.8 | −3.0 % |
-| decode tok/s, prose 256 (direct, #626) | — | 132.6 | 139.0 | +4.8 % |
-| decode tok/s, continuation 256 (direct, #626) | — | 141.7 | 149.5 | +5.5 % |
-| decode tok/s, prose 256 (serve, #626) | — | 144.9 | 144.2 | −0.5 % |
-| decode tok/s, continuation 256 (serve, #626) | — | 146.5 | 151.6 | +3.5 % |
+| decode tok/s, prose 256 (direct) | — | 132.6 | 139.0 | +4.8 % |
+| decode tok/s, continuation 256 (direct) | — | 141.7 | 149.5 | +5.5 % |
+| decode tok/s, prose 256 (serve) | — | 144.9 | 144.2 | −0.5 % |
+| decode tok/s, continuation 256 (serve) | — | 146.5 | 151.6 | +3.5 % |
 | prefill 11501 tok/s | 758.6 | 758.7 | 758.5 | 0 |
 
 The two `=0` columns are the same code path as the base, so their 0.3 % spread is
-the window's noise floor; every row above it is the fold. The #626 rows are two
+the window's noise floor; every row above it is the fold. The rows are two
 interleaved runs per config on one binary (the env flag is the only delta) and
-three serve reps per request; the earlier #617 row (`continuation 256 serve,
+three serve reps per request; the earlier row (`continuation 256 serve,
 +8.1 %`) was measured before the 8-row path was exact and is superseded.
 
-### Lossless parity (#626)
+### Lossless parity
 
 `--kv f16 --mode lossless`, raw `--prompt`, continuation prompt = mtp0 seed turn
-+ echo, gen 128 (`/tmp/opencode/e32/parity.sh`):
++ echo, gen 128 (`/tmp/e32/parity.sh`):
 
 | config | continuation `TOKENS` md5 | prose `TOKENS` md5 |
 |---|---|---|
@@ -99,8 +99,7 @@ three serve reps per request; the earlier #617 row (`continuation 256 serve,
 | `B70_HC_CHAIN_M8=1` | `d9572f6a` | `8ef407b6` |
 | prod binary, mtp7 | `d9572f6a` | — |
 
-So the widest fold is per-row identical to M = 1 in both profiles, and the
-#617 finding (`78d7c5e2` on continuation) is closed.
+So the widest fold is per-row identical to M = 1 in both profiles, and the finding (`78d7c5e2` on continuation) is closed.
 
 Two kernel facts made that work (both in `shared/`):
 

@@ -3,7 +3,7 @@
 // (malloc_host) to measure streaming bandwidth, small-copy latency at QD=1 and
 // QD=8 (separate in-order queues), and a QSA cold-KV scatter burst (512 blocks x
 // 2176 B/layer/rank). Build (JIT):
-//   icpx -fsycl -fsycl-targets=spir64 -O2 -std=c++20 -fsycl b70-engine/tests/gate0_h2d_bench.cpp -o /tmp/opencode/gate0_h2d_bench
+//   icpx -fsycl -fsycl-targets=spir64 -O2 -std=c++20 -fsycl b70-engine/tests/gate0_h2d_bench.cpp -o /tmp/gate0_h2d_bench
 #include <sycl/sycl.hpp>
 
 #include <algorithm>

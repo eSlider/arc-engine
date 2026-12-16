@@ -1,4 +1,4 @@
-# CI for eSlider/arc-engine (GitHub Actions). Gitea mirror: .gitea/workflows/ci.yml
+# CI for eSlider/arc-engine (GitHub Actions).
 # (detect-and-skip build when the self-hosted runner has no oneAPI).
 #
 # Two independent gates:

@@ -32,7 +32,7 @@ env:
 jobs:
   decide:
     name: next version
-    # GitHub public home only (Gitea mirror also reads .github/ and must not publish).
+    # GitHub public home only.
     if: github.repository == 'eSlider/arc-engine'
     runs-on: ubuntu-latest
     outputs:

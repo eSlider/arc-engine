@@ -41,5 +41,5 @@ Unprofiled end-to-end A/B (3 interleaved runs, medians, same binary env 0/1):
 60K MTP4 adaptive 644.16 -> 642.29 ms (+0.29 %), 4K 591.17 -> 590.15 ms
 (+0.17 %). Greedy TOKENS md5 and lossless f16 fixtures (`rep`, `nat`, `short`,
 60K) are identical; dense/short-context paths are untouched. The end-to-end
-gain is below the +1..3 % expectation of #750 because the prior QSA decode XMX
+gain is below the +1..3 % expectation of because the prior QSA decode XMX
 switch already reduced `qsa_attn` to 2.8..4.4 % of wall; default stays off.
