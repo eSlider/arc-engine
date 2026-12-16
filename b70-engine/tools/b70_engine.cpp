@@ -115,11 +115,12 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                 eng.graph->supports_vision() ? 1 : 0, json.supported() ? 1 : 0, eng.checkpoint_slots());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
-    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s json_schema=%d ckpt=%d ckpt_bytes=%zu %s%s\n",
+    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s json_schema=%d ckpt=%d ckpt_bytes=%zu base=%d %s%s\n",
                 eng.cfg.arch.c_str(), eng.max_ctx, eng.kv_name(),
                 eng.cfg.vocab_size, eng.cfg.eos_id, eng.cards.size(), eng.wide_slots,
                 eng.mtp_draft_count(), eng.mtp_is_adaptive() ? 1 : 0, tok ? 1 : 0, eng.spec_kind(),
                 json.supported() ? 1 : 0, eng.checkpoint_slots(), eng.checkpoint_bytes(),
+                eng.base_snapshot_slots(),
                 eng.quality_desc(" ").c_str(), eng.wire_desc(" ").c_str());
     std::fflush(stdout);
 
@@ -333,6 +334,68 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
             } else {
                 eng.checkpoint_drop(cid);   // idempotent: an already-gone id is not an error
                 std::printf("@@OK\n");
+            }
+            std::fflush(stdout);
+        } else if (cmd == "BS" || cmd == "BL" || cmd == "BU") {
+            // #760: host-RAM system-prefix base snapshots: BS <id> save, BL <id> restore, BU <id> drop.
+            int32_t bid = -1;
+            if (!(iss >> bid) || bid < 0) {
+                std::printf("@@ERR bad_base_id\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if (cmd == "BU") {
+                eng.base_snapshot_drop(bid);   // idempotent
+                std::printf("@@OK\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if (eng.base_snapshot_slots() <= 0) {
+                std::printf("@@ERR base_unsupported\n");
+                std::fflush(stdout);
+                continue;
+            }
+            auto t0 = std::chrono::steady_clock::now();
+            int32_t pos = 0;
+            size_t bytes = 0;
+            bool ok = false;
+            std::vector<int> evicted;
+            if (cmd == "BS") {
+                try {
+                    ok = eng.base_snapshot_save(bid, &pos, &bytes, &evicted);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "[b70_engine] base save %d failed: %s\n", bid, e.what());
+                    ok = false;
+                }
+            } else {
+                try {
+                    ok = eng.base_snapshot_restore(bid, &pos, &bytes);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "[b70_engine] base restore %d failed: %s\n", bid, e.what());
+                    ok = false;
+                }
+            }
+            auto t1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            if (cmd == "BS") {
+                if (ok) {
+                    std::string ev;
+                    for (size_t i = 0; i < evicted.size(); ++i) {
+                        if (i) ev += ",";
+                        ev += std::to_string(evicted[i]);
+                    }
+                    if (!ev.empty())
+                        std::printf("@@BSAVED %d %d %zu %.2f evicted=%s\n", bid, pos, bytes, ms, ev.c_str());
+                    else
+                        std::printf("@@BSAVED %d %d %zu %.2f evicted=-\n", bid, pos, bytes, ms);
+                } else {
+                    std::printf("@@ERR base_failed\n");
+                }
+            } else if (ok) {
+                pending_tok = -1;   // restored point has no pending token: the next F produces one
+                std::printf("@@BLOADED %d %d %zu %.2f\n", bid, pos, bytes, ms);
+            } else {
+                std::printf("@@ERR base_unknown\n");
             }
             std::fflush(stdout);
         } else if (cmd == "F") {
@@ -877,6 +940,8 @@ int main(int argc, char** argv) {
     bool kv_explicit = false;
     int ckpt_slots = 4;          // #582: --serve running-state checkpoints in host RAM (0 = off)
     int ckpt_budget_mb = 1536;   // #582: byte budget for those checkpoints (0 = only the slot count)
+    int base_slots = 0;          // #760: --serve system-prefix base snapshots in host RAM (0 = off)
+    int base_budget_mb = 1536;   // #760: byte budget for those base snapshots (0 = only the slot count)
     // E19: --cvec <file>[:coef] residual-stream control vector (opt-in, default off; qwen4exp only).
     b70::CvecOptions cvec_opts;
     // Wave-8E quality/speed mode: --mode/--quality (default lossless, or B70_MODE), --speed-topk, --speed-delta.
@@ -959,6 +1024,21 @@ int main(int argc, char** argv) {
             if (ckpt_budget_mb < 0) {
                 std::fprintf(stderr, "ERROR: --ckpt-budget-mb %d: expected >= 0 (0 = no byte cap)\n",
                              ckpt_budget_mb);
+                return 2;
+            }
+        }
+        else if (a == "--base-slots" && i + 1 < argc) {
+            base_slots = std::atoi(argv[++i]);
+            if (base_slots < 0 || base_slots > 16) {
+                std::fprintf(stderr, "ERROR: --base-slots %d: expected 0..16\n", base_slots);
+                return 2;
+            }
+        }
+        else if (a == "--base-budget-mb" && i + 1 < argc) {
+            base_budget_mb = std::atoi(argv[++i]);
+            if (base_budget_mb < 0) {
+                std::fprintf(stderr, "ERROR: --base-budget-mb %d: expected >= 0 (0 = no byte cap)\n",
+                             base_budget_mb);
                 return 2;
             }
         }
@@ -1134,6 +1214,9 @@ int main(int argc, char** argv) {
                 "                  [--ckpt-slots 0..16]  --serve: Qwen4 running-state checkpoints kept in host RAM\n"
                 "                                        (default 4, 0 off; the KV stays positional and is not copied)\n"
                 "                  [--ckpt-budget-mb N]  --serve: host RAM cap for those checkpoints (default 1536, 0 off)\n"
+                "                  [--base-slots 0..16]  --serve: Qwen4 system-prefix base snapshots (KV+indexer+state) kept in host RAM\n"
+                "                                        (default 0 off; opt-in #760; host RAM only, no disk)\n"
+                "                  [--base-budget-mb N]  --serve: host RAM cap for those base snapshots (default 1536, 0 off)\n"
                 "                  [--cvec <cvec.gguf>[:coef]] [--cvec-layers a b]  qwen4exp residual-stream control\n"
                 "                    vector (project mode, opt-in, default off; layers default 1..n_trunk-1)\n"
                 "                  [--mode|--quality lossless|balanced|speed] [--speed-topk <n>] [--speed-delta <nats>]\n"
@@ -1492,7 +1575,7 @@ int main(int argc, char** argv) {
         b70::UniversalEngine eng(model_path, cards, max_ctx, q8_kv, slots, ple_path, mtp_draft, mtp_adaptive,
                                  dflash_dir, dflash_dir.empty() ? -1 : spec_k,
                                  quality, speed_topk_cfg, speed_delta_cfg, decode_wire, ckpt_slots,
-                                 ckpt_budget_mb, cvec_opts);
+                                 ckpt_budget_mb, cvec_opts, base_slots, base_budget_mb);
         eng.set_sampling(sampling);
         if (serve) {
             eng.set_spec_stats(true);  // per-request DFlash-2 AL / acceptance lines on stderr
