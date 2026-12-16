@@ -31,13 +31,19 @@
 #include <unistd.h>
 #include <vector>
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <nmmintrin.h>
+#define B70_CRC32C_SSE42 1
+#endif
+
 namespace b70 {
 
 namespace base_detail {
-// Castagnoli polynomial 0x1EDC6F41 reflected -> 0x82F63B78. Slicing-by-8 keeps the payload CRC on a
-// 300 MiB base snapshot in the low milliseconds (the bitwise form took ~0.85 s and dominated restore).
+// Castagnoli polynomial 0x1EDC6F41 reflected -> 0x82F63B78. The software fallback is slicing-by-16;
+// on x86_64 with SSE4.2 the CRC32Q/CRC32B instructions process the payload (~13 GB/s on the host vs
+// ~3 GB/s for slicing-by-8), selected at runtime. Both paths produce the same CRC bit for bit.
 struct Crc32cTables {
-    uint32_t t[8][256];
+    uint32_t t[16][256];
     Crc32cTables() {
         for (uint32_t i = 0; i < 256; ++i) {
             uint32_t c = i;
@@ -45,7 +51,7 @@ struct Crc32cTables {
                 c = (c >> 1) ^ (0x82F63B78u & (0u - (c & 1u)));
             t[0][i] = c;
         }
-        for (int k = 1; k < 8; ++k) {
+        for (int k = 1; k < 16; ++k) {
             for (uint32_t i = 0; i < 256; ++i) {
                 const uint32_t prev = t[k - 1][i];
                 t[k][i] = (prev >> 8) ^ t[0][prev & 0xffu];
@@ -59,10 +65,28 @@ inline const Crc32cTables& crc32c_tables() {
     return tables;
 }
 
-inline uint32_t crc32c_update(uint32_t crc, const void* data, std::size_t n) {
+inline uint32_t crc32c_update_software(uint32_t crc, const void* data, std::size_t n) {
     const auto* p = static_cast<const uint8_t*>(data);
     const auto& t = crc32c_tables().t;
     uint32_t c = ~crc;
+    while (n >= 16) {
+        uint32_t lo = 0, hi = 0, lo2 = 0, hi2 = 0;
+        std::memcpy(&lo, p, 4);
+        std::memcpy(&hi, p + 4, 4);
+        std::memcpy(&lo2, p + 8, 4);
+        std::memcpy(&hi2, p + 12, 4);
+        lo ^= c;
+        c = t[15][lo & 0xffu] ^ t[14][(lo >> 8) & 0xffu] ^
+            t[13][(lo >> 16) & 0xffu] ^ t[12][lo >> 24] ^
+            t[11][hi & 0xffu] ^ t[10][(hi >> 8) & 0xffu] ^
+            t[9][(hi >> 16) & 0xffu] ^ t[8][hi >> 24] ^
+            t[7][lo2 & 0xffu] ^ t[6][(lo2 >> 8) & 0xffu] ^
+            t[5][(lo2 >> 16) & 0xffu] ^ t[4][lo2 >> 24] ^
+            t[3][hi2 & 0xffu] ^ t[2][(hi2 >> 8) & 0xffu] ^
+            t[1][(hi2 >> 16) & 0xffu] ^ t[0][hi2 >> 24];
+        p += 16;
+        n -= 16;
+    }
     while (n >= 8) {
         uint32_t lo = 0, hi = 0;
         std::memcpy(&lo, p, 4);
@@ -77,6 +101,36 @@ inline uint32_t crc32c_update(uint32_t crc, const void* data, std::size_t n) {
     }
     while (n--) c = t[0][(c ^ *p++) & 0xffu] ^ (c >> 8);
     return ~c;
+}
+
+#if defined(B70_CRC32C_SSE42)
+inline bool crc32c_sse42_available() {
+    static const bool available = __builtin_cpu_supports("sse4.2") != 0;
+    return available;
+}
+
+__attribute__((target("sse4.2")))
+inline uint32_t crc32c_update_sse42(uint32_t crc, const void* data, std::size_t n) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    uint32_t c = ~crc;
+    while (n >= 8) {
+        uint64_t v = 0;
+        std::memcpy(&v, p, 8);
+        c = static_cast<uint32_t>(_mm_crc32_u64(c, v));
+        p += 8;
+        n -= 8;
+    }
+    while (n--) c = static_cast<uint32_t>(_mm_crc32_u8(c, *p++));
+    return ~c;
+}
+#endif
+
+inline uint32_t crc32c_update(uint32_t crc, const void* data, std::size_t n) {
+    if (n == 0) return crc;
+#if defined(B70_CRC32C_SSE42)
+    if (crc32c_sse42_available()) return crc32c_update_sse42(crc, data, n);
+#endif
+    return crc32c_update_software(crc, data, n);
 }
 inline void put_u32(uint8_t* d, uint32_t v) {
     d[0] = static_cast<uint8_t>(v);

@@ -4415,6 +4415,87 @@ static void test_checkpoint_store_and_layout() {
                 L.total() / (1024u * 1024u));
 }
 
+// CRC32C runtime dispatch: Castagnoli vector, random/unaligned inputs, non-zero init state and
+// incremental segments must match the bitwise reference, slice-by-16 fallback and SSE4.2 path.
+static void test_base_snapshot_crc32c() {
+    auto ref = [](uint32_t crc, const uint8_t* p, std::size_t n) {
+        uint32_t c = ~crc;
+        for (std::size_t i = 0; i < n; ++i) {
+            c ^= p[i];
+            for (int b = 0; b < 8; ++b) c = (c >> 1) ^ (0x82F63B78u & (0u - (c & 1u)));
+        }
+        return ~c;
+    };
+    const auto* vec = reinterpret_cast<const uint8_t*>("123456789");
+    assert(ref(0, vec, 9) == 0xE3069283u);
+    assert(b70::base_detail::crc32c_update(0, vec, 9) == 0xE3069283u);
+    assert(b70::base_detail::crc32c_update_software(0, vec, 9) == 0xE3069283u);
+    bool hw = false;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    assert(b70::base_detail::crc32c_update_sse42(0, vec, 9) == 0xE3069283u);
+    hw = b70::base_detail::crc32c_sse42_available();
+#endif
+    assert(b70::base_detail::crc32c_update(0, nullptr, 0) == 0);
+    assert(b70::base_detail::crc32c_update(0x12345678u, nullptr, 0) == 0x12345678u);
+
+    std::mt19937 rng(793);
+    std::vector<uint8_t> buf(8192 + 32);
+    for (uint8_t& b : buf) b = static_cast<uint8_t>(rng());
+    const std::size_t lens[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 33,
+                                47, 48, 63, 64, 65, 127, 128, 129, 255, 256, 257, 1023, 1024,
+                                1025, 4097};
+    const uint32_t inits[] = {0u, 0xffffffffu, 0x12345678u};
+    for (std::size_t off = 0; off < 17; ++off) {
+        for (std::size_t len : lens) {
+            const uint8_t* p = buf.data() + off;
+            for (uint32_t init : inits) {
+                const uint32_t want = ref(init, p, len);
+                const uint32_t sw = b70::base_detail::crc32c_update_software(init, p, len);
+                const uint32_t got = b70::base_detail::crc32c_update(init, p, len);
+                assert(sw == want && got == want);
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (hw) assert(b70::base_detail::crc32c_update_sse42(init, p, len) == want);
+#endif
+            }
+        }
+    }
+
+    const std::size_t cuts[] = {0, 1, 7, 8, 15, 16, 17, 63, 64, 65, 1000, 2048, 4097};
+    for (std::size_t off = 0; off < 9; ++off) {
+        for (uint32_t init : inits) {
+            uint32_t inc = init;
+            uint32_t inc_sw = init;
+            std::size_t pos = 0;
+            for (std::size_t cut : cuts) {
+                inc = b70::base_detail::crc32c_update(inc, buf.data() + off + pos, cut - pos);
+                inc_sw = b70::base_detail::crc32c_update_software(inc_sw, buf.data() + off + pos, cut - pos);
+                pos = cut;
+            }
+            const uint32_t want = ref(init, buf.data() + off, 4097);
+            assert(inc == want && inc_sw == want);
+        }
+    }
+
+    // AEB1 payload CRC is computed incrementally over history/running/kv/pooled segments.
+    b70::BaseSnapshot snap;
+    snap.history = {1, 2, 3, 4, 5};
+    snap.running.assign(123, 0x11);
+    snap.kv.resize(4097, 0x5a);
+    snap.pooled.assign(31, 0x77);
+    std::vector<uint8_t> flat;
+    auto append = [&](const void* p, std::size_t n) {
+        const auto* b = static_cast<const uint8_t*>(p);
+        flat.insert(flat.end(), b, b + n);
+    };
+    append(snap.history.data(), snap.history.size() * sizeof(int32_t));
+    append(snap.running.data(), snap.running.size());
+    append(snap.kv.data(), snap.kv.size());
+    append(snap.pooled.data(), snap.pooled.size());
+    assert(b70::base_snapshot_payload_crc(snap) == ref(0, flat.data(), flat.size()));
+    std::printf("[PASS] CRC32C Castagnoli vector/random/unaligned/init/incremental (SSE4.2=%s, slice-by-16 fallback, AEB1 payload)\n",
+                hw ? "active" : "unavailable");
+}
+
 // #760: base snapshot metadata/header CRC, payload integrity and the host-RAM store's LRU/budget.
 static void test_base_snapshot_store_and_integrity() {
     auto make_snap = [](int pos, uint8_t seed) {
@@ -6894,6 +6975,7 @@ static void test_vision_card_selector() {
 }
 
 int main() {
+    test_base_snapshot_crc32c();
     test_sampler_seeded_contract();
     test_spec_sampled_contract();
     test_bf16_split3();
