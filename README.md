@@ -88,6 +88,10 @@ exact medians in [docs/benches.md](docs/benches.md)).
   accepted only when it equals the target sample, so seed/pos determinism and
   tokens match the serial sampled path (bit-exact in lossless). Set
   `B70_SPEC_SAMPLING=0` for the previous sampled single-step path.
+  `B70_SPEC_VERIFY_FAST=1` (opt-in, default off) skips the unused GPU argmax on
+  the sampled verify path and copies/samples verify rows lazily until the first
+  rejection; tokens stay bit-identical, MTP4 sampled A/B median +10.6% (144.3 ->
+  159.5 tok/s, XeBit3 q8_0 TP2).
 - **Qwen4 vision.** `--vision <mmproj.gguf>` (`qwen3vl_merger` tower, e.g.
   `mmproj-F16.gguf`) attaches the native Qwen4 ViT on the first main card
   (~1 GiB VRAM + 256 MiB slab) and 3D M-RoPE for picture rows. `--vision-card`
