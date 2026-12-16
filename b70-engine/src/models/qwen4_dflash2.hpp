@@ -22,6 +22,7 @@
 // compile-time-unrolled loops only), per-row scratch in SLM.
 
 #include "qwen4_dflash2_host.hpp"
+#include "qwen4_xedraft_ar32.hpp"
 #include "../../../shared/device.hpp"
 #include "../../../shared/safetensors.hpp"
 #include "../../../shared/xe2_gemv.hpp"
@@ -241,6 +242,36 @@ struct ConvK {
             acc = (tap == 0) ? term : (acc + term);
         }
         out[idx] = add ? (out[idx] + acc) : acc;
+    }
+};
+
+struct CopyFloatK {
+    static constexpr int WG = 256;
+    const float* src;
+    float* dst;
+    size_t n;
+    QDF2_KERNEL_PROPS
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t idx = it.get_global_id(0);
+        if (idx < n) dst[idx] = src[idx];
+    }
+};
+
+// XeDraft v2 elementwise injection after a residual conv add: row p >= 1 adds gate[c] * hin[p - 1][c].
+struct XeInjAddK {
+    static constexpr int WG = 256;
+    const float* hin;   // [rows][E] layer input (before attention norm)
+    const float* gate;  // [E] inj_gate
+    float* x;           // [rows][E] residual stream, already carrying the conv add
+    int rows;
+    QDF2_KERNEL_PROPS
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t idx = it.get_global_id(0);
+        if (idx >= static_cast<size_t>(rows) * E) return;
+        const int p = static_cast<int>(idx / E);
+        if (p == 0) return;
+        const int c = static_cast<int>(idx % E);
+        x[idx] += gate[c] * hin[static_cast<size_t>(p - 1) * E + static_cast<size_t>(c)];
     }
 };
 
@@ -789,6 +820,7 @@ public:
         ::b70::DevWeight wo;                 // [E][QD]
         ::b70::DevWeight wgu;                // [GU][E] (gate rows, then up rows)
         ::b70::DevWeight wdown;              // [E][F]
+        float* inj_gate = nullptr;           // XeDraft v2: [E] FP32 inj_gate
         sycl::half* ring_k = nullptr;        // [RING][KVD]
         sycl::half* ring_v = nullptr;
     };
@@ -806,6 +838,8 @@ public:
         float* hfc = nullptr;                // [fcat_rows][E]
         float* kvc = nullptr;                // [fcat_rows][KVS]
         float* x = nullptr;                  // [B][E]
+        float* hin = nullptr;                // XeDraft: layer input copy for inj_gate
+        float* xproj = nullptr;              // XeDraft rank0: [MAX_DRAFT][3*ar_dim] hidden_proj output
         float* hh = nullptr;
         float* xc = nullptr;
         float* ao = nullptr;
@@ -839,6 +873,15 @@ public:
     int tap_rows_cap = 0;   // upper bound requested by the graph (one prefill chunk)
     std::vector<RankBufs> rb;
     size_t vram_bytes = 0;
+    // XeDraft v2 / Glimpse v1 host state (opt-in --xedraft; DFlash-2 leaves all of this empty/unused).
+    bool xedraft_ = false;
+    ::b70::XeDraftConfig xcfg_{};
+    std::vector<float> xe_mask_rows_f32_;   // [B*E] rows 1..B-1 = bf16-rounded mask_embed + slot_pos_embed
+    std::unique_ptr<::b70::xedraft::XeDraftAR32Weights> ar32_;
+    ::b70::xedraft::XeDraftAR32Workspace ar32_ws_{};
+    ::b70::xedraft::XeDraftHashSuffixRing xring_{16384u};
+    int xhist_pos_ = 0;
+    std::vector<float> h_xproj_;            // rank0: [MAX_DRAFT][3*ar_dim] host hidden_proj rows
 
     // Loads, validates (fail-closed) and uploads the drafter. Trunk weights are replicated on every rank; codebooks and
     // the selector projection live on rank 0 only. lm_rows[r] = the rank's target LM-head slice width.
@@ -852,8 +895,9 @@ public:
         if (target_vocab <= MASK_ID || target_vocab > VOCAB)
             throw std::runtime_error("qdf2: target vocab " + std::to_string(target_vocab) + " out of supported range (" +
                                      std::to_string(MASK_ID + 1) + ".." + std::to_string(VOCAB) + ")");
-        if (!::b70::is_dflash2_dir(model_dir))
-            throw std::runtime_error("qdf2: not a DFlash-2 drafter directory (architectures != DFlash2DraftModel): " + model_dir);
+        xedraft_ = ::b70::is_xedraft_dir(model_dir);
+        if (!xedraft_ && !::b70::is_dflash2_dir(model_dir))
+            throw std::runtime_error("qdf2: not a DFlash-2 or XeDraft drafter directory: " + model_dir);
 
         const char* wt = std::getenv("B70_DF2_WEIGHTS");
         if (!wt || !*wt) wt = std::getenv("B70_DF2_WTYPE");  // legacy q8/bf16 control
@@ -864,7 +908,53 @@ public:
         else throw std::runtime_error("qdf2: B70_DF2_WEIGHTS must be q4, q8 or bf16 (got '" + wts + "')");
 
         ::b70::SafetensorsSet st(model_dir, ::b70::RawTensorsOnly{});
-        cfg = ::b70::validate_dflash2_set(st);
+        if (xedraft_) {
+            xcfg_ = ::b70::validate_xedraft_set(st);
+            cfg = DFlash2Config{};
+            cfg.hidden = xcfg_.hidden;
+            cfg.intermediate = xcfg_.intermediate;
+            cfg.n_layers = xcfg_.n_layers;
+            cfg.n_heads = xcfg_.n_heads;
+            cfg.n_kv_heads = xcfg_.n_kv_heads;
+            cfg.head_dim = xcfg_.head_dim;
+            cfg.vocab = xcfg_.vocab;
+            cfg.block_size = xcfg_.block_size;
+            cfg.mask_token_id = MASK_ID;
+            cfg.sliding_window = xcfg_.context_window;
+            cfg.conv_k = 2;
+            cfg.conv_g = xcfg_.conv_group_size;
+            cfg.sel_rank = 256;
+            cfg.sel_topk = xcfg_.selector_top_k;
+            cfg.rms_eps = xcfg_.rms_eps;
+            cfg.rope_theta = xcfg_.rope_theta;
+            cfg.target_layer_ids = xcfg_.target_layer_ids;
+            cfg.n_tensors = xcfg_.n_tensors;
+            cfg.n_params = xcfg_.n_params;
+            // Host slot rows for the default causal-open, anchor-only path: rows 1..B-1 are
+            // bf16(mask_embed + slot_pos_embed[i]) converted to float, row 0 comes from target embed_tokens.
+            const auto& mask_t = st.require("slot_embed.mask_embed");
+            const auto& pos_t = st.require("slot_embed.slot_pos_embed");
+            auto bf16_at = [](const ::b70::SFTensorInfo& ti, size_t idx) -> uint16_t {
+                uint16_t v = 0;
+                std::memcpy(&v, ti.host_ptr + idx * 2u, 2);
+                return v;
+            };
+            xe_mask_rows_f32_.assign(static_cast<size_t>(B) * E, 0.0f);
+            for (int i = 1; i < B; ++i) {
+                for (int c = 0; c < E; ++c) {
+                    const float v = ::b70::xedraft::bf16_to_f32(bf16_at(mask_t, static_cast<size_t>(c))) +
+                                    ::b70::xedraft::bf16_to_f32(bf16_at(pos_t, static_cast<size_t>(i) * E + static_cast<size_t>(c)));
+                    xe_mask_rows_f32_[static_cast<size_t>(i) * E + static_cast<size_t>(c)] =
+                        ::b70::xedraft::bf16_to_f32(::b70::xedraft::f32_to_bf16_bits(v));
+                }
+            }
+            xring_.init(static_cast<uint32_t>(xcfg_.suffix_ring_cap));
+            h_xproj_.resize(static_cast<size_t>(MAX_DRAFT) * 3u * static_cast<size_t>(xcfg_.ar_dim));
+            ar32_ = std::make_unique<::b70::xedraft::XeDraftAR32Weights>();
+            ::b70::xedraft::load_xedraft_ar32_weights(st, xcfg_, *ar32_, /*pack_i8=*/true, /*release_vout_bf16=*/true);
+        } else {
+            cfg = ::b70::validate_dflash2_set(st);
+        }
 
         std::array<float, HD / 2> inv{};
         for (int j = 0; j < HD / 2; ++j) {
@@ -923,6 +1013,7 @@ public:
                 L.wo = up2d_big(p + "self_attn.o_proj.weight");
                 L.wgu = up2cat_big(p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight");
                 L.wdown = up2d_big(p + "mlp.down_proj.weight");
+                if (xedraft_) L.inj_gate = upf(p + "inj_gate");
                 L.ring_k = d.alloc_dev<sycl::half>(static_cast<size_t>(RING) * KVD);
                 L.ring_v = d.alloc_dev<sycl::half>(static_cast<size_t>(RING) * KVD);
                 d.q.memset(L.ring_k, 0, sizeof(sycl::half) * static_cast<size_t>(RING) * KVD);
@@ -940,6 +1031,7 @@ public:
             b.hfc = nullptr;
             b.kvc = nullptr;
             b.x = zalloc(static_cast<size_t>(B) * E);
+            if (xedraft_) b.hin = zalloc(static_cast<size_t>(B) * E);
             b.hh = zalloc(static_cast<size_t>(B) * E);
             b.xc = zalloc(static_cast<size_t>(B) * E);
             b.ao = zalloc(static_cast<size_t>(B) * E);
@@ -960,24 +1052,42 @@ public:
             b.cand_ids = d.alloc_dev<int32_t>(static_cast<size_t>(MAX_DRAFT) * TOPK);
             b.unary = zalloc(static_cast<size_t>(MAX_DRAFT) * TOPK);
             if (r == 0) {
-                b.sel_hidden = up2d("candidate_selector.hidden_projection.weight");
-                b.cb_prev = upload_codebook_q8(d, st.require("candidate_selector.predecessor_codebook"));
-                b.cb_next = upload_codebook_q8(d, st.require("candidate_selector.successor_codebook"));
-                b.gate = zalloc(static_cast<size_t>(MAX_DRAFT) * R);
-                b.scores = zalloc(static_cast<size_t>(MAX_DRAFT) * TOPK * TOPK);
+                if (xedraft_) {
+                    const auto& ti = st.require("ar_decoder.hidden_proj.weight");
+                    b.sel_hidden = d.upload_sf_2d_bf16_or_q8p(ti, /*to_q8p=*/false, 0, 0, stage, mf(ti));
+                    b.xproj = zalloc(static_cast<size_t>(MAX_DRAFT) * 3u * static_cast<size_t>(xcfg_.ar_dim));
+                } else {
+                    b.sel_hidden = up2d("candidate_selector.hidden_projection.weight");
+                    b.cb_prev = upload_codebook_q8(d, st.require("candidate_selector.predecessor_codebook"));
+                    b.cb_next = upload_codebook_q8(d, st.require("candidate_selector.successor_codebook"));
+                    b.gate = zalloc(static_cast<size_t>(MAX_DRAFT) * R);
+                    b.scores = zalloc(static_cast<size_t>(MAX_DRAFT) * TOPK * TOPK);
+                }
             }
             d.q.wait_and_throw();
             vram_bytes += d.total_vram_bytes - vram0;
         }
         std::vector<uint8_t>().swap(stage);
-        std::fprintf(stderr,
-                     "[b70_engine] DFlash-2 drafter %s: %zu tensors, %llu params, weights=%s, codebooks=q8_0 (rank 0), "
-                     "taps=[%d,%d,%d,%d,%d]+1, tap rows cap=%d, VRAM=%.2f GiB over %d rank(s)\n",
-                     model_dir.c_str(), cfg.n_tensors, static_cast<unsigned long long>(cfg.n_params),
-                     weight_mode == WeightMode::Q4 ? "q4_0_p" : (weight_mode == WeightMode::Q8 ? "q8_0_p" : "bf16"),
-                     cfg.target_layer_ids[0], cfg.target_layer_ids[1], cfg.target_layer_ids[2],
-                     cfg.target_layer_ids[3], cfg.target_layer_ids[4], tap_rows_cap,
-                     static_cast<double>(vram_bytes) / (1024.0 * 1024.0 * 1024.0), tp);
+        if (xedraft_) {
+            std::fprintf(stderr,
+                         "[b70_engine] XeDraft drafter %s: %zu tensors, %llu params, weights=%s, AR32 host=%s (%zu/%zu bytes), "
+                         "taps=[%d,%d,%d,%d,%d]+1, tap rows cap=%d, VRAM=%.2f GiB over %d rank(s)\n",
+                         model_dir.c_str(), cfg.n_tensors, static_cast<unsigned long long>(cfg.n_params),
+                         weight_mode == WeightMode::Q4 ? "q4_0_p" : (weight_mode == WeightMode::Q8 ? "q8_0_p" : "bf16"),
+                         "i8", ar32_->v_in_bf16.size() * 2u, ar32_->v_out_i8.size() + ar32_->v_out_scale.size() * 4u,
+                         cfg.target_layer_ids[0], cfg.target_layer_ids[1], cfg.target_layer_ids[2],
+                         cfg.target_layer_ids[3], cfg.target_layer_ids[4], tap_rows_cap,
+                         static_cast<double>(vram_bytes) / (1024.0 * 1024.0 * 1024.0), tp);
+        } else {
+            std::fprintf(stderr,
+                         "[b70_engine] DFlash-2 drafter %s: %zu tensors, %llu params, weights=%s, codebooks=q8_0 (rank 0), "
+                         "taps=[%d,%d,%d,%d,%d]+1, tap rows cap=%d, VRAM=%.2f GiB over %d rank(s)\n",
+                         model_dir.c_str(), cfg.n_tensors, static_cast<unsigned long long>(cfg.n_params),
+                         weight_mode == WeightMode::Q4 ? "q4_0_p" : (weight_mode == WeightMode::Q8 ? "q8_0_p" : "bf16"),
+                         cfg.target_layer_ids[0], cfg.target_layer_ids[1], cfg.target_layer_ids[2],
+                         cfg.target_layer_ids[3], cfg.target_layer_ids[4], tap_rows_cap,
+                         static_cast<double>(vram_bytes) / (1024.0 * 1024.0 * 1024.0), tp);
+        }
     }
 
     // Size the tap staging to hold `rows` prompt rows per rank (<= tap_rows_cap). Called once by the graph after
@@ -1002,6 +1112,27 @@ public:
     }
 
     int tap_rows() const noexcept { return fcat_rows; }
+
+    bool is_xedraft() const noexcept { return xedraft_; }
+    void xedraft_reset_history() {
+        if (!xedraft_) return;
+        xring_.reset();
+        xhist_pos_ = 0;
+    }
+    // Keep the 16K suffix-copy ring aligned with the graph's committed token history [0..pos).
+    void xedraft_sync_history(const int32_t* hist, int pos) {
+        if (!xedraft_) return;
+        if (!hist || pos <= 0) { xedraft_reset_history(); return; }
+        if (pos < xhist_pos_) { xedraft_reset_history(); }
+        if (pos > xhist_pos_) {
+            if (xhist_pos_ == 0 && pos > static_cast<int>(xring_.capacity())) {
+                xring_.assign(hist, static_cast<size_t>(pos));
+            } else {
+                xring_.append(hist + xhist_pos_, pos - xhist_pos_);
+            }
+            xhist_pos_ = pos;
+        }
+    }
 
     Qwen4DFlash2(const Qwen4DFlash2&) = delete;
     Qwen4DFlash2& operator=(const Qwen4DFlash2&) = delete;
@@ -1124,7 +1255,14 @@ public:
         ::b70::InlineTokens8 it8;
         it8.ids[0] = anchor;
         for (int s = 1; s < B; ++s) it8.ids[s] = MASK_ID;
-        ::b70::launch_embed_lookup(q, tok_embd.type, tok_embd.ptr, nullptr, b.x, Mb, E, 1.0f, it8);
+        if (!xedraft_) {
+            ::b70::launch_embed_lookup(q, tok_embd.type, tok_embd.ptr, nullptr, b.x, Mb, E, 1.0f, it8);
+        } else {
+            // Row 0: target embed_tokens[anchor]; rows 1..Mb-1: drafter mask_embed + slot_pos_embed (host rows).
+            ::b70::launch_embed_lookup(q, tok_embd.type, tok_embd.ptr, nullptr, b.x, 1, E, 1.0f, it8);
+            q.memcpy(b.x + E, xe_mask_rows_f32_.data() + E,
+                     sizeof(float) * static_cast<size_t>(Mb - 1) * static_cast<size_t>(E));
+        }
 
         const SpanPlan base_plan = plan_spans(P0);
         const int nctx = base_plan.nctx;
@@ -1138,6 +1276,19 @@ public:
 
         for (int l = 0; l < NL; ++l) {
             auto& L = b.L[static_cast<size_t>(l)];
+            const auto inj_add = [&]() {
+                if (!xedraft_) return;
+                const size_t total = static_cast<size_t>(Mb) * E;
+                const size_t nwg = (total + XeInjAddK::WG - 1) / XeInjAddK::WG;
+                ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(nwg * XeInjAddK::WG, XeInjAddK::WG),
+                                                XeInjAddK{b.hin, L.inj_gate, b.x, Mb}));
+            };
+            if (xedraft_) {
+                const size_t ncopy = static_cast<size_t>(Mb) * E;
+                const size_t nwg = (ncopy + CopyFloatK::WG - 1) / CopyFloatK::WG;
+                ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(nwg * CopyFloatK::WG, CopyFloatK::WG),
+                                                CopyFloatK{b.x, b.hin, ncopy}));
+            }
             // Attention half: norm -> dynamic conv kernel -> conv(side 0) -> Q, K|V -> norm/RoPE -> attention -> O ->
             // conv(side 1) + residual.
             ::b70::launch_rmsnorm(q, b.x, L.attn_norm, b.hh, Mb, E, eps);
@@ -1178,6 +1329,7 @@ public:
             }
             ::b70::launch_gemm(q, L.wo.type, L.wo.ptr, b.ah, b.ao, E, QD, Mb);
             conv(q, b.ao, b.dyn, L.attn_base, b.x, Mb, 1, true);
+            inj_add();
 
             // MLP half: norm -> dynamic conv kernel -> conv(side 0) -> gate|up -> SiLU*up -> down -> conv(side 1) + residual.
             ::b70::launch_rmsnorm(q, b.x, L.mlp_norm, b.hh, Mb, E, eps);
@@ -1191,12 +1343,18 @@ public:
             }
             ::b70::launch_gemm(q, L.wdown.type, L.wdown.ptr, b.act, b.ao, E, F, Mb);
             conv(q, b.ao, b.dyn, L.mlp_base, b.x, Mb, 1, true);
+            inj_add();
         }
 
         // Final norm on the mask rows, target LM head (this rank's slice, or the Wave-8H prefix+tail shortlist of
         // it) and per-row top-16.
         float* y1 = b.y + E;
         ::b70::launch_rmsnorm(q, b.x + E, b.final_norm, y1, n, E, eps);
+        if (xedraft_ && r == 0) {
+            const int D3 = 3 * xcfg_.ar_dim;
+            ::b70::launch_gemm(q, b.sel_hidden.type, b.sel_hidden.ptr, y1, b.xproj, D3, E, n);
+            q.memcpy(h_xproj_.data(), b.xproj, sizeof(float) * static_cast<size_t>(n) * static_cast<size_t>(D3));
+        }
 
         // Shortlist: prefix rows land at b.logits + lay.pre_off (ld lay.pre_ld), tail rows at b.logits + lay.tail_off
         // (ld lay.tail_ld), all inside the [MAX_DRAFT][lm_cap] buffer. Anything that does not fit (never expected:
@@ -1272,6 +1430,7 @@ public:
     // pr (B70_PROF=1): the selector GEMM, score kernel and copies land in the "df2_select" bucket.
     WalkResult select_rank0(sycl::queue& q, int n, int32_t anchor, const Cand* merged, const WalkParams& wp,
                             ::b70::ProfAccum* pr = nullptr) {
+        if (xedraft_) return xedraft_select_rank0(q, n, anchor, merged, pr);
         auto& b = rb[0];
         ::b70::ScopedProfSink sel_sink(pr, "df2_select");
         if (merged) {
@@ -1304,6 +1463,49 @@ public:
     }
 
 private:
+    // Home in the 16K hash suffix-copy ring is the last committed token history, synced by the graph.
+    WalkResult xedraft_select_rank0(sycl::queue& q, int n, int32_t anchor, const Cand* merged, ::b70::ProfAccum* pr) {
+        ::b70::ScopedProfSink sel_sink(pr, "xedraft_ar32");
+        if (!ar32_) throw std::runtime_error("xedraft: AR32 weights not loaded");
+        auto& b = rb[0];
+        q.wait_and_throw(); // xproj + topk D2H (forward_topk_rank)
+        std::array<int32_t, MAX_DRAFT * TOPK> ids{};
+        std::array<float, MAX_DRAFT * TOPK> vals{};
+        if (merged) {
+            for (int i = 0; i < n * TOPK; ++i) { ids[static_cast<size_t>(i)] = merged[i].id; vals[static_cast<size_t>(i)] = merged[i].val; }
+        } else {
+            q.memcpy(ids.data(), b.cand_ids, static_cast<size_t>(n) * TOPK * sizeof(int32_t));
+            q.memcpy(vals.data(), b.unary, static_cast<size_t>(n) * TOPK * sizeof(float));
+            q.wait_and_throw();
+        }
+        if (h_xproj_.size() < static_cast<size_t>(n) * 3u * static_cast<size_t>(xcfg_.ar_dim))
+            throw std::runtime_error("xedraft: hidden_proj host buffer too small");
+        const int D3 = 3 * xcfg_.ar_dim;
+        std::vector<uint16_t> z(static_cast<size_t>(n) * static_cast<size_t>(D3));
+        for (size_t i = 0; i < z.size(); ++i) z[i] = ::b70::xedraft::f32_to_bf16_bits(h_xproj_[i]);
+        std::vector<int32_t> cids(ids.begin(), ids.end());
+        std::vector<float> unary(vals.begin(), vals.end());
+        std::vector<int32_t> draft(static_cast<size_t>(n), -1);
+        std::vector<float> conf(static_cast<size_t>(n), 0.0f);
+        ::b70::xedraft::xedraft_propose_chain(
+            *ar32_, ar32_ws_, xring_, anchor, n, z.data(), cids.data(), unary.data(), TOPK,
+            xcfg_.min_hint_match, xcfg_.copy_inject_min_len, draft.data(), conf.data(),
+            [](int, const float* s, int k) {
+                int best = 0;
+                for (int c = 1; c < k; ++c) if (s[c] > s[best]) best = c;
+                return best;
+            });
+        WalkResult res{};
+        res.n_out = n;
+        for (int s = 0; s < n; ++s) {
+            res.draft[s] = draft[static_cast<size_t>(s)];
+            res.probs[s] = conf[static_cast<size_t>(s)];
+            res.chosen_k[s] = 0;
+        }
+        set_chain_meta(res, 1 + n);
+        return res;
+    }
+
     std::array<int32_t, MAX_DRAFT * TOPK> h_ids_{};
     std::array<float, MAX_DRAFT * TOPK> h_vals_{};
     std::array<float, MAX_DRAFT * TOPK * TOPK> h_scores_{};
