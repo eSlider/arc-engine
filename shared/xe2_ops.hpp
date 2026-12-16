@@ -9749,31 +9749,37 @@ inline void launch_qsa_sparse_attn_256_decode_xmx_q8(
     float* part_o, float* part_ms,
     float* out,
     int M, int pos0, int kpool, int n_top_pool,
-    int n_heads, int n_kv_heads, float scale, int n_splits
+    int n_heads, int n_kv_heads, float scale, int n_splits, bool pipe = false
 ) {
     if (n_splits < 1 || n_splits > 32) throw std::invalid_argument("qsa decode split count");
     launch_qsa_tile8_union(q, top_blocks, union_g, union_mask, union_cnt,
                            M, pos0, kpool, n_top_pool, union_cap);
-    using KType = QsaSparseAttn256XmxQ8Kernel<256, true>;
-    const int n_q_tiles = (M + KType::BQ - 1) / KType::BQ;
-    const size_t total_wg = static_cast<size_t>(n_q_tiles) * static_cast<size_t>(n_kv_heads)
-                          * static_cast<size_t>(n_splits);
-    prof_emit(q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<sycl::half, 1> q_stage(KType::NSG * KType::BQ * 16, h);
-        sycl::local_accessor<sycl::half, 1> k_slm(KType::BK * KType::KV_STRIDE, h);
-        sycl::local_accessor<sycl::half, 1> v_slm(KType::BK * KType::KV_STRIDE, h);
-        sycl::local_accessor<float, 1> s_slm(KType::NSG * KType::BQ * KType::BK, h);
-        sycl::local_accessor<sycl::half, 1> p_slm(KType::GQA * KType::BQ * KType::BK, h);
-        sycl::local_accessor<float, 1> alpha_slm(KType::GQA * KType::BQ, h);
-        sycl::local_accessor<float, 1> inv_slm(KType::GQA * KType::BQ, h);
-        h.parallel_for(
-            sycl::nd_range<1>(total_wg * KType::NSG * KType::SG, KType::NSG * KType::SG),
-            KType{Q, k_q8, k_sc, v_q8, v_sc, union_g, union_mask, union_cnt, out,
-                  M, pos0, n_heads, n_kv_heads, union_cap, scale,
-                  part_o, part_ms, n_splits,
-                  q_stage, k_slm, v_slm, s_slm, p_slm, alpha_slm, inv_slm}
-        );
-    }));
+    if (pipe) {
+        launch_qsa_sparse_attn_256_xmx_q8_decode_pipe_grf<256>(
+            q, Q, k_q8, k_sc, v_q8, v_sc, union_g, union_mask, union_cnt, union_cap,
+            part_o, part_ms, M, pos0, n_heads, n_kv_heads, scale, n_splits);
+    } else {
+        using KType = QsaSparseAttn256XmxQ8Kernel<256, true>;
+        const int n_q_tiles = (M + KType::BQ - 1) / KType::BQ;
+        const size_t total_wg = static_cast<size_t>(n_q_tiles) * static_cast<size_t>(n_kv_heads)
+                              * static_cast<size_t>(n_splits);
+        prof_emit(q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<sycl::half, 1> q_stage(KType::NSG * KType::BQ * 16, h);
+            sycl::local_accessor<sycl::half, 1> k_slm(KType::BK * KType::KV_STRIDE, h);
+            sycl::local_accessor<sycl::half, 1> v_slm(KType::BK * KType::KV_STRIDE, h);
+            sycl::local_accessor<float, 1> s_slm(KType::NSG * KType::BQ * KType::BK, h);
+            sycl::local_accessor<sycl::half, 1> p_slm(KType::GQA * KType::BQ * KType::BK, h);
+            sycl::local_accessor<float, 1> alpha_slm(KType::GQA * KType::BQ, h);
+            sycl::local_accessor<float, 1> inv_slm(KType::GQA * KType::BQ, h);
+            h.parallel_for(
+                sycl::nd_range<1>(total_wg * KType::NSG * KType::SG, KType::NSG * KType::SG),
+                KType{Q, k_q8, k_sc, v_q8, v_sc, union_g, union_mask, union_cnt, out,
+                      M, pos0, n_heads, n_kv_heads, union_cap, scale,
+                      part_o, part_ms, n_splits,
+                      q_stage, k_slm, v_slm, s_slm, p_slm, alpha_slm, inv_slm}
+            );
+        }));
+    }
     const size_t red_wgs = static_cast<size_t>(M) * static_cast<size_t>(n_heads);
     if (n_splits <= 16) {
         prof_emit(q.parallel_for(
@@ -9823,6 +9829,7 @@ inline void launch_qsa_sparse_attn_256(
         static const bool attn_xmx_q8 = env_flag("B70_QSA_ATTN_XMX", false);
         static const bool attn_xmx_q8_v2 = env_flag("B70_QSA_ATTN_XMX_V2", false);
         static const bool attn_decode_xmx_q8 = env_flag("B70_QSA_ATTN_DECODE_XMX", false);
+        static const bool attn_decode_pipe_q8 = env_flag("B70_QSA_ATTN_DECODE_PIPE", false);
         if constexpr (B70_HAS_XMX) {
             const bool xmx_ok = tiled_q8 && kpool == 4 && n_heads == n_kv_heads * 8 &&
                 union_g && union_mask && union_cnt &&
@@ -9836,7 +9843,7 @@ inline void launch_qsa_sparse_attn_256(
             }
             // M=1 draft/MTP0 stays on the old path: its XMX gain (~0.2 ms/step) is offset by a
             // 4K accept drop (78.5->74.0 %), and keeping M=1 exact preserves PPL/MTP0 md5.
-            if (xmx_ok && attn_decode_xmx_q8 && M >= 2 && M <= 8 &&
+            if (xmx_ok && (attn_decode_xmx_q8 || attn_decode_pipe_q8) && M >= 2 && M <= 8 &&
                 split_scratch && split_scratch_floats > 0) {
                 static const int req_splits = env_int("B70_QSA_ATTN_DECODE_SPLIT", 32);
                 int n_splits = std::max(1, std::min(req_splits, 32));
@@ -9855,7 +9862,8 @@ inline void launch_qsa_sparse_attn_256(
                         q, Q, k_q8, k_sc, v_q8, v_sc, top_blocks,
                         union_g, union_mask, union_cnt, union_cap,
                         split_scratch, split_scratch + part_o_floats, out,
-                        M, pos0, kpool, n_top_pool, n_heads, n_kv_heads, scale, n_splits);
+                        M, pos0, kpool, n_top_pool, n_heads, n_kv_heads, scale, n_splits,
+                        attn_decode_pipe_q8);
                     return;
                 }
             }

@@ -182,6 +182,7 @@ void run_shape(b70::DeviceContext& d, const Shape& s, std::mt19937& rng) {
         float* dOutSplit = sycl::malloc_device<float>(Q.size(), d.q);
         float* dOutSplit2 = sycl::malloc_device<float>(Q.size(), d.q);
         float* dOutDisp = sycl::malloc_device<float>(Q.size(), d.q);
+        float* dOutPipe = sycl::malloc_device<float>(Q.size(), d.q);
         for (int n_splits : {32, 7}) {
             const size_t o_floats = static_cast<size_t>(s.M) * n_heads * n_splits * 256u;
             float* part_o = dPart;
@@ -210,8 +211,27 @@ void run_shape(b70::DeviceContext& d, const Shape& s, std::mt19937& rng) {
             check(sst.bad == 0, "split-K XMX outputs within 2e-2 of the FP32 reference");
             check(sst.rel_l2 < 2e-2, "split-K relative L2 drift below 2e-2");
             check(sdet, "two split-K XMX launches are bit-identical");
+            b70::launch_qsa_sparse_attn_256_decode_xmx_q8(
+                d.q, dQ, dK, dKs, dV, dVs, dTb, dUg, dUm, dUc, union_cap,
+                part_o, part_ms, dOutPipe,
+                s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale, n_splits, true);
+            d.q.wait();
+            std::vector<float> pipe_got(Q.size());
+            d.q.memcpy(pipe_got.data(), dOutPipe, pipe_got.size() * sizeof(float));
+            d.q.wait();
+            const CompareStats pst = compare_out(ref, pipe_got);
+            const bool pexact = (std::memcmp(split_got.data(), pipe_got.data(),
+                                             split_got.size() * sizeof(float)) == 0);
+            std::snprintf(buf, sizeof buf,
+                          "pipe M=%d pos0=%d n_top_pool=%d splits=%d: max_abs=%.3e mean_abs=%.3e rel_l2=%.3e bad(>2e-2)=%d nan=%d",
+                          s.M, s.pos0, s.n_top_pool, n_splits, pst.max_abs, pst.mean_abs,
+                          pst.rel_l2, pst.bad, pst.nan_n);
+            check(pst.nan_n == 0, buf);
+            check(pst.bad == 0, "pipe split-K XMX outputs within 2e-2 of the FP32 reference");
+            check(pst.rel_l2 < 2e-2, "pipe split-K relative L2 drift below 2e-2");
+            check(pexact, "pipe split-K XMX is bit-identical to the V1 split-K XMX kernel");
         }
-        if (s.M >= 2 && env_on("B70_QSA_ATTN_DECODE_XMX")) {
+        if (s.M >= 2 && (env_on("B70_QSA_ATTN_DECODE_XMX") || env_on("B70_QSA_ATTN_DECODE_PIPE"))) {
             // Exercise the env dispatcher path with the graph's argument shape (verify M=2..8).
             b70::launch_qsa_sparse_attn_256<true>(
                 d.q, dQ, nullptr, nullptr, dK, dKs, dV, dVs, dTb, dOutDisp,
@@ -227,11 +247,17 @@ void run_shape(b70::DeviceContext& d, const Shape& s, std::mt19937& rng) {
                           s.M, s.pos0, dst.max_abs, dst.rel_l2, dst.bad, dst.nan_n);
             check(dst.nan_n == 0, buf);
             check(dst.bad == 0, "env-dispatched decode XMX within 2e-2 of the FP32 reference");
+            if (env_on("B70_QSA_ATTN_DECODE_PIPE")) {
+                const CompareStats pst = compare_out(ref, disp);
+                check(pst.nan_n == 0 && pst.bad == 0,
+                      "env-dispatched decode pipe XMX within 2e-2 of the FP32 reference");
+            }
         }
         sycl::free(dPart, d.q);
         sycl::free(dOutSplit, d.q);
         sycl::free(dOutSplit2, d.q);
         sycl::free(dOutDisp, d.q);
+        sycl::free(dOutPipe, d.q);
     }
 
     sycl::free(dQ, d.q); sycl::free(dK, d.q); sycl::free(dV, d.q);
