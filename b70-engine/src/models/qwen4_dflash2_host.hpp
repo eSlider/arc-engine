@@ -532,6 +532,33 @@ inline int tree_accept(const int32_t* ver_toks, const int32_t* pred, const DdTre
     return k;
 }
 
+// Sampled-DDTree acceptance (#749), the tree form of b70::spec_accept_sampled on a chain.
+// sampled[i] is the target sampler's token for row/tree node i (counter pos0 + depth[i] + 1).
+// Starting at the root, accept the child whose token equals sampled[cur] (never a stop token,
+// never past max_new) and continue; on no match emit sampled[cur] as the bonus token.
+// path[0..k-1] receives the accepted node indices (root included), emit[0..k-1] the tokens.
+template <class StopFn>
+inline int tree_sample_accept(const int32_t* ver_toks, const int32_t* sampled, const DdTreeMeta& tm, int n_nodes,
+                              int max_new, StopFn&& is_stop, int32_t* emit, int32_t* path) noexcept {
+    int cur = 0;
+    int k = 1;
+    path[0] = 0;
+    for (;;) {
+        if (is_stop(sampled[cur]) || k >= max_new) break;
+        int pick = -1;
+        for (int c = cur + 1; c < n_nodes; ++c) {
+            if (tm.parent[c] == cur && ver_toks[c] == sampled[cur]) { pick = c; break; }
+        }
+        if (pick < 0) break;
+        emit[k - 1] = ver_toks[pick];
+        cur = pick;
+        path[k] = pick;
+        ++k;
+    }
+    emit[k - 1] = sampled[cur];
+    return k;
+}
+
 // Wave-8I B70_DDTREE_TEMP / B70_DDTREE_CUT parsing: non-finite or out-of-range values fall back to the default.
 inline float parse_ddtree_temp(const char* s) noexcept {
     if (s == nullptr || *s == '\0') return 1.0f;

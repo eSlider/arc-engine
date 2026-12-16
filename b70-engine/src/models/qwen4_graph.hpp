@@ -1203,6 +1203,10 @@ public:
     PageAlignedBuffer<int32_t> h_draft_stage;
     PageAlignedBuffer<uint32_t> h_draft_prob;     // [2][tp][DRAFT_PROB_STRIDE]: per-rank (best_id, max_logit, sum_exp)
     PageAlignedBuffer<uint32_t> argmax_pair_host; // [2][tp][ARGMAX_STRIDE]: per-rank [ids, vals] in 1 contiguous D2H!
+    // #749 sampled speculative verify: [MAX_LOGIT_BATCH][vocab] host rows assembled from TP shards.
+    // Allocated lazily on the main thread only when sampled spec decode is used.
+    std::vector<float> spec_logits_host_;
+    std::array<int32_t, MAX_LOGIT_BATCH> spec_sampled_host_{};
     TPAllReduce allreduce;
     PLEUringReader ple_uring;
     PLEAsyncPool ple_pool;
@@ -4596,6 +4600,13 @@ public:
 
     // DFlash-2 drives the same speculative decode entry point (decode_step_mtp dispatches to decode_step_dflash).
     bool supports_mtp() const override { return mtp_draft > 0 || spec_max > 0; }
+    bool supports_spec_sampling() const override { return supports_mtp(); }
+    void decode_step_mtp_sampled(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
+                                 int* out_drafted, int* out_accepted, const std::vector<int32_t>* stop_ids,
+                                 const SamplingParams& params, TokenSampler& sampler) override {
+        decode_step_mtp_impl(cur_tok, max_new, out_tokens, out_drafted, out_accepted, stop_ids,
+                             &params, &sampler);
+    }
     bool supports_json_schema() const override { return true; }
     int mtp_draft_count() const override { return (spec_max > 0) ? spec_max : mtp_draft; }
     void set_spec_stats(bool on) override { df2_stats = df2_stats || on; }
@@ -8494,6 +8505,13 @@ public:
     void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
                          int* out_drafted = nullptr, int* out_accepted = nullptr,
                          const std::vector<int32_t>* stop_ids = nullptr) override {
+        decode_step_mtp_impl(cur_tok, max_new, out_tokens, out_drafted, out_accepted, stop_ids, nullptr, nullptr);
+    }
+
+    void decode_step_mtp_impl(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
+                              int* out_drafted, int* out_accepted, const std::vector<int32_t>* stop_ids,
+                              const SamplingParams* sp, TokenSampler* sampler) {
+        const bool spec_sample = (sp != nullptr && sampler != nullptr);
         if (max_new <= 0) {
             if (out_drafted) *out_drafted = 0;
             if (out_accepted) *out_accepted = 0;
@@ -8511,13 +8529,15 @@ public:
         }
         validate_token_ids(&cur_tok, 1, cfg.vocab_size);
         if (df2) {
-            decode_step_dflash(cur_tok, max_new, out_tokens, out_drafted, out_accepted, stop_ids);
+            decode_step_dflash(cur_tok, max_new, out_tokens, out_drafted, out_accepted, stop_ids, sp, sampler);
             return;
         }
+        if (spec_sample) ensure_spec_logits_host();
         if (mtp_draft <= 0 || cur_pos <= 0) {
             if (out_drafted) *out_drafted = 0;
             if (out_accepted) *out_accepted = 0;
-            out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
+            if (spec_sample) out_tokens.assign(1, sample_single_step(cur_tok, *sp, *sampler));
+            else out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
             return;
         }
         // Keep dense verify rows off the sparse QSA path: the span uses the attention path of its
@@ -8528,7 +8548,8 @@ public:
         if (nd <= 0) {
             if (out_drafted) *out_drafted = 0;
             if (out_accepted) *out_accepted = 0;
-            out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
+            if (spec_sample) out_tokens.assign(1, sample_single_step(cur_tok, *sp, *sampler));
+            else out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
             return;
         }
 
@@ -8770,7 +8791,7 @@ public:
             int32_t pred_toks[MAX_MTP_DRAFT + 1]{};
             float best_vals[MAX_MTP_DRAFT + 1]{};
             float draft_vals[MAX_MTP_DRAFT + 1]{};
-            const bool relax = (delta > 0.0f) && (cur_nd > 0);
+            const bool relax = (delta > 0.0f) && (cur_nd > 0) && !spec_sample;
             if (relax) {
                 run_lm_head_argmax_rank(0, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks, /*wide=*/false,
                                         ver_toks + 1, cur_nd, best_vals, draft_vals);
@@ -8782,9 +8803,16 @@ public:
 
             // 3. Deterministic target verification (delta == 0: exact greedy, 100% lossless bit-exact vs MTP=0!)
             int32_t emit[MAX_MTP_DRAFT + 1]{};
-            const int k_accept = spec_accept(ver_toks, pred_toks, cur_nd, max_new, delta,
-                                             relax ? best_vals : nullptr, relax ? draft_vals : nullptr,
-                                             is_stop_tok, emit, &final_relaxed);
+            int k_accept = 1;
+            if (spec_sample) {
+                int32_t sampled_toks[MAX_MTP_DRAFT + 1]{};
+                sample_verify_rows_rank(0, M_ver_cur, pos0, nullptr, *sp, *sampler, sampled_toks);
+                k_accept = spec_accept_sampled(ver_toks, sampled_toks, cur_nd, max_new, is_stop_tok, emit);
+            } else {
+                k_accept = spec_accept(ver_toks, pred_toks, cur_nd, max_new, delta,
+                                       relax ? best_vals : nullptr, relax ? draft_vals : nullptr,
+                                       is_stop_tok, emit, &final_relaxed);
+            }
             out_tokens.assign(emit, emit + k_accept);
             if (out_drafted) *out_drafted = cur_nd;
             if (out_accepted) *out_accepted = k_accept - 1;
@@ -8913,7 +8941,7 @@ public:
                 int32_t pred_toks[MAX_MTP_DRAFT + 1]{};
                 float best_vals[MAX_MTP_DRAFT + 1]{};
                 float draft_vals[MAX_MTP_DRAFT + 1]{};
-                const bool relax = (delta > 0.0f) && (cur_nd > 0);
+                const bool relax = (delta > 0.0f) && (cur_nd > 0) && !spec_sample;
                 if (relax) {
                     run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks, /*wide=*/false,
                                             ver_toks + 1, cur_nd, best_vals, draft_vals);
@@ -8926,9 +8954,16 @@ public:
                 // identical k, 0 extra barrier!). delta == 0: exact greedy, emit == pred_toks.
                 int32_t emit[MAX_MTP_DRAFT + 1]{};
                 int n_relaxed = 0;
-                const int k_accept = spec_accept(ver_toks, pred_toks, cur_nd, max_new, delta,
-                                                 relax ? best_vals : nullptr, relax ? draft_vals : nullptr,
-                                                 is_stop_tok, emit, &n_relaxed);
+                int k_accept = 1;
+                if (spec_sample) {
+                    int32_t sampled_toks[MAX_MTP_DRAFT + 1]{};
+                    sample_verify_rows_rank(r, M_ver_cur, pos0, nullptr, *sp, *sampler, sampled_toks);
+                    k_accept = spec_accept_sampled(ver_toks, sampled_toks, cur_nd, max_new, is_stop_tok, emit);
+                } else {
+                    k_accept = spec_accept(ver_toks, pred_toks, cur_nd, max_new, delta,
+                                           relax ? best_vals : nullptr, relax ? draft_vals : nullptr,
+                                           is_stop_tok, emit, &n_relaxed);
+                }
                 if (r == 0) {
                     out_tokens.assign(emit, emit + k_accept);
                     if (out_drafted) *out_drafted = cur_nd;
@@ -8979,6 +9014,58 @@ public:
     }
 
 private:
+    void ensure_spec_logits_host() {
+        const size_t need = static_cast<size_t>(MAX_LOGIT_BATCH) * static_cast<size_t>(cfg.vocab_size);
+        if (spec_logits_host_.size() < need) spec_logits_host_.assign(need, 0.0f);
+    }
+
+    int32_t sample_single_step(int32_t tok, const SamplingParams& sp, TokenSampler& sampler) {
+        (void)forward_chunk(&tok, 1, true);
+        std::vector<float> logits;
+        if (!copy_last_logits(logits))
+            throw std::runtime_error("Qwen4: sampled speculative fallback logits unavailable");
+        return sampler.sample(logits, sp, static_cast<uint64_t>(cur_pos));
+    }
+
+    // #749: assemble full-vocabulary target logits rows from every TP shard on the host and
+    // sample each verify row with the serial position counter pos0 + depth[row] + 1.
+    // Must be called concurrently by all `tp` ranks inside allreduce.run_parallel() (tp > 1);
+    // the barrier orders all shard copies before any rank reads the full rows.
+    void sample_verify_rows_rank(int r, int M, int pos0, const int32_t* depths,
+                                 const SamplingParams& sp, TokenSampler& sampler,
+                                 int32_t* out_sampled) {
+        const int vocab = cfg.vocab_size;
+        auto& q = devs[r].q;
+        auto& rk = ranks[r];
+        const int v_off = rk.v_start;
+        const int v_cnt = rk.v_count;
+        if (!rk.d_logits || v_cnt <= 0 || v_off < 0 || v_off + v_cnt > vocab ||
+            spec_logits_host_.size() < static_cast<size_t>(M) * static_cast<size_t>(vocab))
+            throw std::runtime_error("Qwen4: sampled speculative verify logits unavailable");
+        for (int row = 0; row < M; ++row) {
+            q.memcpy(spec_logits_host_.data() + static_cast<size_t>(row) * vocab + v_off,
+                     rk.d_logits + static_cast<size_t>(row) * v_cnt,
+                     static_cast<size_t>(v_cnt) * sizeof(float));
+        }
+        q.wait_and_throw();
+        if (tp > 1) allreduce.barrier.arrive("Qwen4: peer aborted at sampled verify logits");
+        if (tp > 1 && r != 0) {
+            allreduce.barrier.arrive("Qwen4: peer aborted at sampled verify sample");
+            for (int row = 0; row < M; ++row) out_sampled[row] = spec_sampled_host_[static_cast<size_t>(row)];
+            return;
+        }
+        for (int row = 0; row < M; ++row) {
+            const int depth = depths ? depths[row] : row;
+            const uint64_t counter = static_cast<uint64_t>(pos0) + static_cast<uint64_t>(depth) + 1u;
+            const int32_t tok = sampler.sample(
+                spec_logits_host_.data() + static_cast<size_t>(row) * vocab,
+                static_cast<size_t>(vocab), sp, counter);
+            out_sampled[row] = tok;
+            if (tp > 1) spec_sampled_host_[static_cast<size_t>(row)] = tok;
+        }
+        if (tp > 1) allreduce.barrier.arrive("Qwen4: peer aborted at sampled verify sample");
+    }
+
     // [phase][draft row][rank][TOPK] host record of every rank's top-16 (TP > 1 merge).
     size_t df2_cand_index(unsigned ph, int row, int r) const noexcept {
         return ((static_cast<size_t>(ph) * qdf2::MAX_DRAFT + static_cast<size_t>(row)) * static_cast<size_t>(tp) +
@@ -9110,7 +9197,10 @@ private:
     // is replaced by those host tokens (no drafter pass, no top-16 merge, no walk); steps 2-4 are unchanged, and
     // the inject still runs so the drafter's K/V ring stays continuous for the next DFlash-2 step.
     void decode_step_dflash(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
-                            int* out_drafted, int* out_accepted, const std::vector<int32_t>* stop_ids) {
+                            int* out_drafted, int* out_accepted, const std::vector<int32_t>* stop_ids,
+                            const SamplingParams* sp = nullptr, TokenSampler* sampler = nullptr) {
+        const bool spec_sample = (sp != nullptr && sampler != nullptr);
+        if (spec_sample) ensure_spec_logits_host();
         int n_req = std::min(spec_max, std::min(max_new - 1, max_ctx - cur_pos - 1));
         if (kpool > 0 && top_k > 0) {
             n_req = qsa_cap_verify_draft(cur_pos, n_req, kpool, top_k);
@@ -9122,7 +9212,8 @@ private:
         if (n_req <= 0 || cur_pos <= 0) {
             if (out_drafted) *out_drafted = 0;
             if (out_accepted) *out_accepted = 0;
-            out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
+            if (spec_sample) out_tokens.assign(1, sample_single_step(cur_tok, *sp, *sampler));
+            else out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
             df2_count_step(0, 1);
             // Wave-8G: keep a pending shadow proposal aligned with the committed stream.
             const int shadow_score = lk_shadow.feed(out_tokens.data(), 1);
@@ -9355,7 +9446,7 @@ private:
                     run_trunk_layers_rank(r, ver_toks, M, pos0, /*save_snaps=*/(nd > 0), ple_ptr,
                                           /*ple_already_prefetched=*/false, /*async_ple_inflight=*/false);
                 }
-                if (delta > 0.0f && nd > 0) {
+                if (delta > 0.0f && nd > 0 && !spec_sample) {
                     run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M, pred, /*wide=*/false,
                                             ver_toks + 1, nd, best_vals, draft_vals, is_tree ? &tplan : nullptr);
                 } else {
@@ -9370,7 +9461,20 @@ private:
             int32_t path[MV_MAX]{};
             int n_relaxed = 0;
             int k = 1;
-            if (is_tree) {
+            if (spec_sample) {
+                int32_t sampled[MV_MAX]{};
+                int depth_buf[MV_MAX]{};
+                if (is_tree) {
+                    for (int j = 0; j < M; ++j) depth_buf[j] = static_cast<int>(tmeta.depth[j]);
+                }
+                sample_verify_rows_rank(r, M, pos0, is_tree ? depth_buf : nullptr, *sp, *sampler, sampled);
+                if (is_tree) {
+                    k = qdf2::tree_sample_accept(ver_toks, sampled, tmeta, M, max_new, is_stop_tok, emit, path);
+                } else {
+                    k = spec_accept_sampled(ver_toks, sampled, nd, max_new, is_stop_tok, emit);
+                    for (int j = 0; j < k; ++j) path[j] = j;
+                }
+            } else if (is_tree) {
                 // Wave-8I tree walk: from the root, follow the child whose token is the target argmax of its parent
                 // (speed mode: the relaxed child with the best draft logit); path = the accepted nodes.
                 k = qdf2::tree_accept(ver_toks, pred, tmeta, M, max_new, delta,

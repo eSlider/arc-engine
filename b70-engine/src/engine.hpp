@@ -94,6 +94,9 @@ public:
     SamplingParams sampling_;
     std::vector<float> sample_logits_;
     TokenSampler sampler_;
+    // #749: sampled speculative decode (B70_SPEC_SAMPLING, default on; 0 restores the #607
+    // sampled single-step path). Greedy never reads it.
+    bool spec_sampling_ = true;
 
     // dflash_dir (Wave-8B): native Qwen4 DFlash-2 drafter directory; spec_k = max drafts 1..7 (-1 -> 7).
     // Only qwen4exp supports it; any other architecture throws.
@@ -109,6 +112,7 @@ public:
         : cards(card_list.empty() ? std::vector<int>{0} : card_list),
           wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))),
           q8_kv(use_q8_kv) {
+        spec_sampling_ = env_flag("B70_SPEC_SAMPLING", true);
         prefill_backend = make_prefill_backend_from_env();
         auto t0 = std::chrono::steady_clock::now();
         const int df2_spec = dflash_dir.empty() ? -1 : spec_k;
@@ -354,6 +358,14 @@ public:
     void set_sampling(const SamplingParams& params) { sampling_ = params; }
     const SamplingParams& sampling() const noexcept { return sampling_; }
     bool sampling_enabled() const noexcept { return sampling_.enabled(); }
+    bool spec_sampling_enabled() const noexcept {
+        return spec_sampling_ && graph && graph->supports_spec_sampling();
+    }
+    // True when the decode loop may take the speculative step: greedy is always allowed,
+    // sampled decode unless B70_SPEC_SAMPLING=0 and only on graphs that implement sampled verify.
+    bool speculative_allowed() const noexcept {
+        return !sampling_.enabled() || spec_sampling_enabled();
+    }
 
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) {
         int32_t tok = graph->forward_chunk(tokens, M, compute_logits);
@@ -389,7 +401,11 @@ public:
     void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
                          int* out_drafted = nullptr, int* out_accepted = nullptr,
                          const std::vector<int32_t>* stop_ids = nullptr) {
-        graph->decode_step_mtp(cur_tok, max_new, out_tokens, out_drafted, out_accepted, stop_ids);
+        if (sampling_.enabled() && spec_sampling_enabled())
+            graph->decode_step_mtp_sampled(cur_tok, max_new, out_tokens, out_drafted, out_accepted, stop_ids,
+                                           sampling_, sampler_);
+        else
+            graph->decode_step_mtp(cur_tok, max_new, out_tokens, out_drafted, out_accepted, stop_ids);
         cur_pos = graph->current_pos();
     }
 
