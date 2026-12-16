@@ -72,6 +72,9 @@ exact medians in [docs/benches.md](docs/benches.md)).
 - **Speculation when it pays.** `--mtp 1` is the default on natural English.
   DFlash2 (`--dflash`, `--spec`) is optional. Draft depth adapts; the default
   EWMA beat the windowed alternative on long answers, so it stays the default.
+  Marginal per-slot depth (`B70_DF2_MARGINAL=1`, `B70_DF2_MARGINAL_MIN=0.50`)
+  is opt-in: it cuts depth on prose (+7.5% lossless, +2% q8_0) but gains only
+  ~4.5% on `nat`, below the 5% default gate.
 - **Serve with memory.** `--serve` keeps Qwen4 running state in host RAM
   (`--ckpt-slots`, `--ckpt-budget-mb`). A session switch restores the state
   instead of replaying the prompt.
