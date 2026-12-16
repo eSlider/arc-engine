@@ -619,6 +619,7 @@ public:
     int n_ssm_slabs = 1;        // SSM slabs used by save_snaps verify (2 with DC-GDN, else n_state_slabs)
     bool dcgdn_on = false;      // Deferred-Commit GDN for M = 2..MV_MAX (DFlash only; B70_DCGDN=0 -> legacy ring)
     std::string dflash_dir;
+    bool xedraft_mode = false;  // --xedraft <Glimpse dir>: opt-in XeDraft v2 path, full target LM head
     std::unique_ptr<qdf2::Qwen4DFlash2> df2;
     std::vector<int> df2_tap_of_layer;   // per trunk layer: tap slot 0..4 or -1
     bool df2_stats = false;
@@ -1307,7 +1308,7 @@ public:
         configure_state_slabs();
         router_bf16_enabled = env_flag("B70_ROUTER_BF16", true);
         const int mtp_shortlist_req = env_int("B70_MTP_SHORTLIST", 81920);
-        use_mtp_shortlist = (((mtp_draft > 0 && has_mtp) || spec_max > 0) &&
+        use_mtp_shortlist = (!xedraft_mode && ((mtp_draft > 0 && has_mtp) || spec_max > 0) &&
                              mtp_shortlist_req > 0 && mtp_shortlist_req < cfg.vocab_size);
         mtp_shortlist_size = use_mtp_shortlist ? mtp_shortlist_req : 0;
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
@@ -2380,7 +2381,7 @@ public:
 
         const bool has_draft_lmh = is_xe && sf.has_xebit4("lm_head_draft");
         const int mtp_shortlist_req = env_int("B70_MTP_SHORTLIST", 81920);
-        const bool want_draft_head = (mtp_draft > 0 && has_mtp) || (spec_max > 0);
+        const bool want_draft_head = !xedraft_mode && ((mtp_draft > 0 && has_mtp) || (spec_max > 0));
         const bool want_shortlist_ids = (want_draft_head && mtp_shortlist_req > 0 && mtp_shortlist_req < cfg.vocab_size);
         use_mtp_shortlist = (want_draft_head && (want_shortlist_ids || has_draft_lmh));
         mtp_shortlist_size = want_shortlist_ids ? mtp_shortlist_req : 0;
@@ -3372,8 +3373,10 @@ private:
         if (req_mtp_draft > 0) throw std::runtime_error("Qwen4Graph: --dflash and --mtp > 0 are mutually exclusive");
         const int k = (req_spec_k < 0) ? qdf2::MAX_DRAFT : req_spec_k;
         if (k < 1 || k > qdf2::MAX_DRAFT) throw std::runtime_error("Qwen4Graph: --spec must be 1..7 (got " + std::to_string(k) + ")");
-        if (!is_dflash2_dir(req_dflash_dir))
-            throw std::runtime_error("Qwen4Graph: --dflash is not a DFlash-2 drafter directory: " + req_dflash_dir);
+        const bool is_xe = is_xedraft_dir(req_dflash_dir);
+        if (!is_dflash2_dir(req_dflash_dir) && !is_xe)
+            throw std::runtime_error("Qwen4Graph: --dflash/--xedraft is not a DFlash-2 or XeDraft drafter directory: " + req_dflash_dir);
+        xedraft_mode = is_xe;
         dflash_dir = req_dflash_dir;
         spec_max = k;
         mtp_draft = 0;
@@ -3429,6 +3432,12 @@ private:
     qdf2::Qwen4DFlash2::LmSlice df2_lm_slice(int r) const {
         const auto& rk = ranks[r];
         qdf2::Qwen4DFlash2::LmSlice s;
+        if (xedraft_mode) {
+            s.w = &rk.lm_head;
+            s.v_cnt = rk.v_count;
+            s.v_off = rk.v_start;
+            return s;
+        }
         // Wave-8I: a widened request drafts on the full target head (rk.lm_head, this rank's vocab slice).
         const bool use_short = use_mtp_shortlist && (rk.mtp_v_count > 0) &&
                                !(df2_mtp_widenable() && df2_shortlist_widened);
@@ -3558,12 +3567,12 @@ private:
             df2_depth.configure_marginal(marginal_on, marginal_min);
         }
         df2_prefill_pipe = env_flag("B70_DF2_PREFILL_PIPE", true);
-        lookup.configure(env_int("B70_LOOKUP_N", 4));
+        lookup.configure(xedraft_mode ? 0 : env_int("B70_LOOKUP_N", 4));
         spec_max_attached = spec_max;
         // Wave-8I DDTree: needs DC-GDN (deferred SSM commit + replay), the conv / PLE state rings (1 + spec slabs),
         // the fused head_dim 256 / rope 64 QSA prep and the flash-decode family serial decode runs. Scratch: 4 GDN
         // state slots per rank (<= 8 MiB at hv_local 32, S 128) + 8 pooled indexer rows.
-        const char* tree_why = ddtree_geometry_problem();
+        const char* tree_why = xedraft_mode ? "xedraft" : ddtree_geometry_problem();
         ddtree_supported = (tree_why == nullptr);
         ddtree_temp = qdf2::parse_ddtree_temp(std::getenv("B70_DDTREE_TEMP"));
         ddtree_cut = qdf2::parse_ddtree_cut(std::getenv("B70_DDTREE_CUT"));
@@ -3582,12 +3591,14 @@ private:
         // explicit B70_DF2_SHORTLIST value is a configuration error (throws); an unsupported setup stays full vocab.
         char sl_desc[64];
         {
-            const qdf2::Df2Shortlist plan =
-                qdf2::plan_df2_shortlist(qdf2::parse_df2_shortlist_env(std::getenv("B70_DF2_SHORTLIST")), cfg.vocab_size);
+            const qdf2::Df2Shortlist plan = xedraft_mode
+                ? qdf2::Df2Shortlist{}
+                : qdf2::plan_df2_shortlist(qdf2::parse_df2_shortlist_env(std::getenv("B70_DF2_SHORTLIST")), cfg.vocab_size);
             df2_sl = qdf2::Df2Shortlist{};
             const qdf2::Qwen4DFlash2::LmSlice base = df2_lm_slice(0);   // full slice: df2_sl is still off here
             const char* why = nullptr;
-            if (!plan.on()) why = "off";
+            if (xedraft_mode) why = "xedraft";
+            else if (!plan.on()) why = "off";
             else if (tp != 1) why = "tp>1";
             else if (base.id_map != nullptr || base.w != &ranks[0].lm_head) why = "mtp-shortlist";
             else if (base.v_off != 0 || base.v_cnt != cfg.vocab_size) why = "head-slice";
@@ -3604,9 +3615,10 @@ private:
         if (df2_depth.marginal_active())
             std::snprintf(marg_desc, sizeof(marg_desc), " marginal=on(min=%.2f)", static_cast<double>(df2_depth.marginal_min()));
         std::fprintf(stderr,
-                     "[b70_engine] DFlash-2 attached: spec=%d dcgdn=%d ssm_slabs=%d state_slabs=%d lm_head=%s(%d/rank0) "
+                     "[b70_engine] %s attached: spec=%d dcgdn=%d ssm_slabs=%d state_slabs=%d lm_head=%s(%d/rank0) "
                      "verify_chunk=%d p_min=%.3f adaptive=%d depth_window=%d depth_hyst=%.2f lookup_n=%d shortlist=%s "
                      "ddtree=%s%s\n",
+                     xedraft_mode ? "XeDraft" : "DFlash-2",
                      spec_max, dcgdn_on ? 1 : 0, n_ssm_slabs, n_state_slabs,
                      (use_mtp_shortlist && ranks[0].mtp_v_count > 0)
                          ? (df2_mtp_widenable() ? "shortlist+widen" : "shortlist") : "full",
@@ -3856,6 +3868,7 @@ public:
             speed_topk_pending = false;
         }
         df2_depth.reset();    // Wave-8C/8K: every request starts at full draft depth
+        if (df2) df2->xedraft_reset_history();
         df2_ctx_lo = -1;      // E9: no prefill-total hint until the next prefill() call
         lookup.clear();       // Wave-8G: the n-gram index follows slot_token_history[0]
         lk_shadow.reset();
@@ -4579,6 +4592,7 @@ public:
         mtp_pos = st->pos;
         slot_token_history[0] = st->history;
         for (size_t s = 1; s < slot_token_history.size(); ++s) slot_token_history[s].clear();
+        if (df2) df2->xedraft_reset_history();
         // Everything derived from "what the sequence has seen so far" is rebuilt from the restored history;
         // the drafter's proposals stay verified exactly, so this changes speed, never the emitted tokens.
         lookup.clear();
@@ -4853,7 +4867,7 @@ public:
     int moe_top_k() const noexcept {
         return (speed_topk > 0 && speed_topk < cfg.expert_used_count) ? speed_topk : cfg.expert_used_count;
     }
-    const char* spec_kind() const override { return (spec_max > 0) ? "dflash2" : ((mtp_draft > 0) ? "mtp" : "none"); }
+    const char* spec_kind() const override { return (spec_max > 0) ? (xedraft_mode ? "xedraft" : "dflash2") : ((mtp_draft > 0) ? "mtp" : "none"); }
     bool mtp_is_adaptive() const override { return mtp_adaptive.enabled; }
     float mtp_tau_step() const override { return mtp_adaptive.tau_step; }
     float mtp_tau_cum() const override { return mtp_adaptive.tau_cum; }
@@ -9231,6 +9245,10 @@ private:
         const int pos0 = cur_pos;
         const unsigned ph = df2_phase & 1u;
         df2_phase ^= 1u;
+        if (df2 && df2->is_xedraft()) {
+            const int avail = static_cast<int>(slot_token_history[0].size());
+            df2->xedraft_sync_history(slot_token_history[0].data(), std::min(pos0, avail));
+        }
         qdf2::WalkParams wp{n_req, 0, df2_pmin, 1.0f, cfg.vocab_size};
 
         auto is_stop_tok = [&](int32_t id) -> bool {

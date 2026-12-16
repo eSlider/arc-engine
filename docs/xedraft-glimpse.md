@@ -102,6 +102,56 @@ Still no CLI flag: the GPU producer path (W4/Q4 trunk, `causal_open`/hints atten
 `inj_gate`, compact LM head gather under TP=2) and `Qwen4Graph` commit integration are the remaining
 runtime work; default MTP4/DFlash-2 untouched.
 
+## Session 3: opt-in `--xedraft` GPU runtime + A/B (gate not passed)
+
+Implemented the opt-in runtime path (default MTP4/DFlash-2 untouched):
+
+- **CLI:** `--xedraft <Glimpse dir> [--spec 1..7]`; fail-closed against `--dflash`, `--mtp > 0`,
+  `--slots > 1`, `--wide-bench`; `@@READY` reports `spec=xedraft`.
+- **Loader/producer** (`Qwen4DFlash2`, selected by `is_xedraft_dir`): validates the 116-tensor v2
+  checkpoint; loads the Q4/Q8/BF16 trunk (+ `layers.*.inj_gate` F32), precomputes
+  `mask_embed + slot_pos_embed` rows on the host (known anchor row copied from target
+  `embed_tokens`), loads `ar_decoder.hidden_proj.weight` BF16 on rank 0 and all 27 AR32 tensors to
+  host RAM (i8-packed `v_out`, 190.7 MiB). The trunk forward adds `XeInjAddK` (`inj_gate *
+  h_in[p-1]`) after both residual conv adds; `causal_open` with the anchor-only slot layout equals
+  the existing causal block attention (suffix hints are disabled; AR32 host suffix-copy injection
+  is still active). `hidden_proj` rows feed `xedraft_propose_chain` on rank 0; the result is a
+  chain-shaped `WalkResult`, so the existing verify/commit/inject path is reused. The suffix ring
+  is synced from the graph's committed `slot_token_history` (reset on `reset()`/checkpoint restore).
+- **Prototype scope / known gaps:** candidate pool is the existing `qdf2::TOPK = 16` top-16 (model
+  config is 64), draft/verify uses the full target `lm_head` slices (TP=2, 124,160 rows/rank) rather
+  than the compact 65K map (whose gather plan is CPU-tested only), and `other_head` /
+  `confidence.temperature` are validated/loaded but not used by the AR32 path (same as the
+  reference). Lookup and DDTree are disabled for `--xedraft`.
+- **AOT G21:** `scripts/build.sh` → rc=0, `verify-aot` OK (`intel_gpu_bmg_g21`); spill-gate
+  `18 images, 1874 kernels, 3 spilling, total 63488 B` — same 3 pre-existing spills, **0 new**
+  (2 new kernels: `CopyFloatK`, `XeInjAddK`; 1874 vs 1872).
+- **Tests:** `ALL SHARED CPU UNIT TESTS PASSED!` (1.6 s, live model).
+
+### GPU A/B (XeBit3, ctx 262144, q8_0, balanced, cvec, TP=2; one `arc-window.sh` window)
+
+Sampled (`T=1.0/top_p=0.95/top_k=20`, seeds 1..3, gen 512, medians over nat+prose, repeat excluded):
+
+| arm | nat tok/s | prose tok/s | all tok/s | Δ vs base | accept med |
+|---|---:|---:|---:|---:|---:|
+| base no-spec (`B70_SPEC_SAMPLING=0`) | 109.95 | 113.10 | 110.45 | — | — |
+| **MTP4 adaptive (default)** | 143.61 | 146.32 | **144.97** | **+31.3%** | 56.1% |
+| DFlash-2 `--spec 7` | 134.44 | 117.16 | 119.61 | +8.3% | 33.7% |
+| **XeDraft/Glimpse `--xedraft --spec 7`** | 132.50 | 113.34 | **116.13** | +5.1% | 33.9% |
+
+- **Gate:** FAIL — xedraft is **−19.9 % vs MTP4** and **−2.9 % vs DFlash-2** (gate requires ≥5 %
+  over MTP4/DFlash-2). Default stays MTP4; `--xedraft` remains opt-in research only.
+- **Parity:** lossless f16 greedy `TOKENS` = base/MTP **4/4 ndiff=0**; lossless f16 sampled
+  (`jobs_diag`, seed 1/repeat/seed 2) bit-exact `TOKENS` vs base **3/3**; same-seed repeat
+  deterministic in all four sampled arms. q8_0 greedy matches base on 3/4 fixtures (`g_nat` differs
+  from prefix 27, the known pre-existing q8_0 M-batch behavior also seen with DFlash-2 in #749).
+- **VRAM** (same XeBit3 ctx 262144 q8_0 cvec, no vision): xedraft **18.26 GiB** (drafter 0.37 GiB
+  over 2 ranks) vs DFlash-2 18.48 GiB vs MTP4 18.99 GiB; no overflow. AR32 host RAM 127.1 MB
+  `v_in` + 64.6 MB i8 `v_out` (+scales/b_out) per process.
+- External claim +8.7 % vs DFlash-2 was not reproduced under this prototype (top-16 pool/full head).
+  A faithful top-64 + compact-head/hint pass is the remaining research option; the current numbers
+  do not justify changing the default.
+
 ## Next phases (runtime + A/B, 3–5 sessions total)
 
 1. **Loader/upload (opt-in)**: `Qwen4XeDraft` modelled on `Qwen4DFlash2` for the shared trunk in
