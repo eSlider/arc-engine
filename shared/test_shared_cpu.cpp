@@ -21,6 +21,7 @@
 #include "vision_card.hpp"
 #include "../b70-engine/src/models/qwen4_dflash2_host.hpp"
 #include "../b70-engine/src/models/qwen4_xedraft_host.hpp"
+#include "../b70-engine/src/models/qwen4_xedraft_ar32.hpp"
 #include "../b70-engine/src/sampler.hpp"
 
 #include <unistd.h>
@@ -3824,6 +3825,23 @@ static void test_xedraft_glimpse_loader_and_host() {
         assert(cfg.n_tensors == good_spec.size() && cfg.n_tensors == 9u + 16u + 27u);
         const std::vector<int32_t> ids = b70::load_xedraft_vocab_map((tmp / "ok" / cfg.vocab_map_file).string(), cfg, tiny.target_vocab_size);
         assert(ids.size() == 16u && ids[0] == 0 && ids[15] == 15);
+        // Loader mapping on the synthetic model: all 27 AR32 tensors -> host weights + i8 pack + step.
+        xd::XeDraftAR32Weights ar;
+        xd::load_xedraft_ar32_weights(st, cfg, ar, /*pack_i8=*/true, /*release_vout_bf16=*/false);
+        assert(ar.vocab_size == tiny.vocab && ar.ar_dim == 64 && ar.n_heads == 2 && ar.use_i8_core);
+        assert(ar.v_in_bf16.size() == static_cast<size_t>(tiny.vocab) * 64u);
+        xd::XeDraftAR32Workspace ws;
+        xd::xedraft_ar32_warm_start(ar, ws, 7, 0, 1);
+        std::vector<uint16_t> z(7u * 3u * 64u, xd::f32_to_bf16_bits(0.01f));
+        int cids[8];
+        float unary[8], scores[8];
+        for (int c = 0; c < 8; ++c) { cids[c] = c; unary[c] = 1.0f - 0.1f * c; }
+        const auto ar_out = xd::xedraft_ar32_step(ar, ws, 0, 1, z.data(), cids, unary, 8,
+                                                  15, 3, 3, scores);
+        assert(cids[7] == 15 && ar_out.alpha >= 0.4f && ar_out.alpha <= 2.2f &&
+               ar_out.beta >= 0.4f && ar_out.beta <= 2.2f && ar_out.p_acc_hat > 0.0f && ar_out.p_acc_hat < 1.0f);
+        for (int c = 0; c < 8; ++c) assert(std::isfinite(scores[c]));
+        assert(xd::top_prob_t1(scores, 8) > 0.0f && xd::top_prob_t1(scores, 8) <= 1.0f);
     }
 
     // Config mutations fail closed.
@@ -4049,6 +4067,59 @@ static void test_xedraft_glimpse_loader_and_host() {
         assert(cfg.block_attention == "causal_open" && cfg.injection_transfer == "elementwise_gate");
         const std::vector<int32_t> ids = b70::load_xedraft_vocab_map((fs::path(live) / cfg.vocab_map_file).string(), cfg, cfg.vocab);
         assert(ids.size() == 65536u && ids[0] == 0 && ids[65535] == 248079);
+        // AR32 host loader (live model weights) + one step + compact 65K head plan for TP=2.
+        xd::XeDraftAR32Weights ar;
+        xd::load_xedraft_ar32_weights(st, cfg, ar, /*pack_i8=*/true, /*release_vout_bf16=*/true);
+        assert(ar.vocab_size == 248320 && ar.ar_dim == 256 && ar.n_heads == 4 && ar.ffn_dim == 384 &&
+               ar.cal_hidden == 64 && ar.max_k == 7 && ar.use_i8_core && ar.v_out_i8.size() == 248320u * 256u);
+        xd::XeDraftAR32Workspace ws;
+        xd::xedraft_ar32_warm_start(ar, ws, 7, 100, 101);
+        std::vector<uint16_t> z(7u * 3u * 256u, xd::f32_to_bf16_bits(0.01f));
+        int cids[64];
+        float unary[64], scores[64];
+        for (int c = 0; c < 64; ++c) { cids[c] = ids[static_cast<size_t>(c)]; unary[c] = 10.0f - 0.25f * c; }
+        const auto ar_out = xd::xedraft_ar32_step(ar, ws, 0, 101, z.data(), cids, unary, 64,
+                                                  -1, 0, 3, scores);
+        assert(ar_out.alpha >= 0.4f && ar_out.alpha <= 2.2f && ar_out.beta >= 0.4f && ar_out.beta <= 2.2f &&
+               ar_out.p_acc_hat > 0.0f && ar_out.p_acc_hat < 1.0f);
+        for (int c = 0; c < 64; ++c) assert(std::isfinite(scores[c]));
+        // Full K=7 host proposal chain over synthetic top-k rows (greedy choose callback).
+        {
+            std::vector<int32_t> cand(7u * 64u);
+            std::vector<float> raw(7u * 64u);
+            for (int s = 0; s < 7; ++s) {
+                for (int c = 0; c < 64; ++c) {
+                    cand[static_cast<size_t>(s) * 64u + static_cast<size_t>(c)] = ids[static_cast<size_t>((s * 7 + c) % 65536)];
+                    raw[static_cast<size_t>(s) * 64u + static_cast<size_t>(c)] = 10.0f - 0.2f * c - 0.1f * s;
+                }
+            }
+            std::vector<uint16_t> zr(7u * 3u * 256u, xd::f32_to_bf16_bits(0.01f));
+            std::vector<int32_t> draft(7);
+            std::vector<float> conf(7);
+            xd::XeDraftHashSuffixRing ring(16384u);
+            ring.assign(ids.data(), 64u);
+            xd::xedraft_propose_chain(ar, ws, ring, ids[0], 7, zr.data(), cand.data(), raw.data(), 64, 3, 3,
+                                      draft.data(), conf.data(),
+                                      [](int, const float* s, int k) {
+                                          int best = 0;
+                                          for (int c = 1; c < k; ++c) if (s[c] > s[best]) best = c;
+                                          return best;
+                                      });
+            for (int s = 0; s < 7; ++s) {
+                assert(draft[s] >= 0 && draft[s] < cfg.vocab);
+                assert(conf[s] > 0.0f && conf[s] <= 1.0f);
+            }
+        }
+        // TP=2 target vocab shard split matches qwen4_graph: [0,124160) and [124160,248320).
+        const int split = (cfg.vocab * 1) / 2;
+        const auto h0 = xd::plan_in_place_head(cfg, ids, cfg.vocab, 0, split, cfg.hidden, 1, 0);
+        const auto h1 = xd::plan_in_place_head(cfg, ids, cfg.vocab, split, cfg.vocab, cfg.hidden, 1, 0);
+        assert(h0.remap_exact(ids) && h1.remap_exact(ids));
+        assert(h0.owned.size() + h1.owned.size() == ids.size());
+        std::printf("[PASS] XeDraft AR32 live: v_out_i8=%.1f MiB, step scores finite, compact head TP2 owned=%zu/%zu "
+                    "read_amp=%.2fx/%.2fx\n",
+                    static_cast<double>(ar.v_out_i8.size() + ar.v_out_scale.size() * sizeof(float)) / (1024.0 * 1024.0),
+                    h0.owned.size(), h1.owned.size(), h0.read_amplification, h1.read_amplification);
         const xd::MemoryBudget q4 = xd::memory_budget(cfg, xd::WeightMode::Q4, 2, 0);
         const xd::MemoryBudget q8 = xd::memory_budget(cfg, xd::WeightMode::Q8, 2, 0);
         const xd::MemoryBudget bf = xd::memory_budget(cfg, xd::WeightMode::BF16, 2, 0);
@@ -4069,6 +4140,174 @@ static void test_xedraft_glimpse_loader_and_host() {
     std::printf("[PASS] XeDraft v2/Glimpse loader contract: 116-tensor manifest, config/vocab-map fail-closed mutations, "
                 "slot/open-key/suffix host math, VRAM+host-RAM budget (%s)\n",
                 live_ok ? "live Glimpse model validated" : "SKIPPED live model: directory absent");
+}
+
+// Host AR32 contract: 16K hash suffix ring parity, FP32 vs INT8 core 7-step drift, copy injection,
+// confidence bounds, and fail-closed head planning.
+static void test_xedraft_ar32_contract() {
+    namespace xd = b70::xedraft;
+    // 1. Hash suffix ring vs brute-force reference across wraparound.
+    {
+        xd::XeDraftHashSuffixRing ring(256u);
+        std::mt19937 rng(42);
+        std::vector<int32_t> committed;
+        for (int i = 0; i < 600; ++i) {
+            const int32_t tok = (i % 40 < 12) ? (1000 + (i % 12)) : static_cast<int32_t>(rng() % 50);
+            committed.push_back(tok);
+            ring.append_one(tok);
+            if (i >= 10 && (i % 7 == 0)) {
+                const std::vector<int32_t> pend = {committed[static_cast<size_t>(i - 3)],
+                                                   committed[static_cast<size_t>(i - 2)],
+                                                   committed[static_cast<size_t>(i - 1)]};
+                // Brute force over the last <=256 committed tokens + pending (matches ring cap=256).
+                const size_t start = committed.size() > 256u ? committed.size() - 256u : 0u;
+                std::vector<int32_t> virt(committed.begin() + static_cast<ptrdiff_t>(start), committed.end());
+                const size_t c_len = virt.size();
+                virt.insert(virt.end(), pend.begin(), pend.end());
+                int want_ml = 0;
+                int32_t want_next = -1;
+                int hits = 0;
+                for (int pos = static_cast<int>(c_len) - 2; pos >= 2 && hits < xd::XeDraftHashSuffixRing::kMaxChainWalk; --pos) {
+                    if (virt[static_cast<size_t>(pos)] == virt[virt.size() - 1] &&
+                        virt[static_cast<size_t>(pos - 1)] == virt[virt.size() - 2] &&
+                        virt[static_cast<size_t>(pos - 2)] == virt[virt.size() - 3]) {
+                        ++hits;
+                        int ml = 3;
+                        while (ml < xd::XeDraftHashSuffixRing::kMaxMatchLen && pos - ml >= 0 &&
+                               virt.size() > static_cast<size_t>(ml) &&
+                               virt[static_cast<size_t>(pos - ml)] == virt[virt.size() - 1 - static_cast<size_t>(ml)]) {
+                            ++ml;
+                        }
+                        if (ml > want_ml) {
+                            want_ml = ml;
+                            want_next = virt[static_cast<size_t>(pos + 1)];
+                            if (want_ml >= xd::XeDraftHashSuffixRing::kMaxMatchLen) break;
+                        }
+                    }
+                }
+                int got_ml = 0;
+                const int32_t got_next = ring.match_next(pend.data(), static_cast<int>(pend.size()), 3, got_ml);
+                if (got_next != want_next || got_ml != want_ml) {
+                    std::fprintf(stderr, "AR32 hash ring mismatch at i=%d: got(%d,%d) want(%d,%d)\n",
+                                 i, got_next, got_ml, want_next, want_ml);
+                    assert(false);
+                }
+            }
+        }
+        xd::XeDraftHashSuffixRing rebuilt(256u);
+        rebuilt.assign(committed.data(), committed.size());
+        const int32_t q[4] = {1000, 1001, 1002, 1003};
+        int m1 = 0, m2 = 0;
+        assert(ring.match_next(q, 4, 3, m1) == 1004 && m1 == 4);
+        assert(rebuilt.match_next(q, 4, 3, m2) == 1004 && m2 == 4);
+    }
+
+    // 2. Random small AR32 weights: FP32 vs INT8 7-step drift, copy injection, bounds.
+    {
+        constexpr int D = 64, F = 64, V = 256, HA = 4, C = 16, MAXK = 7;
+        std::mt19937 rng(7);
+        std::normal_distribution<float> nd(0.0f, 0.05f);
+        auto make_weights = [&]() {
+            xd::XeDraftAR32Weights w;
+            w.ar_dim = D; w.n_heads = HA; w.ffn_dim = F; w.cal_hidden = C; w.max_k = MAXK; w.vocab_size = V;
+            auto f32 = [&](std::vector<float>& v, size_t n, float constant, bool use_constant) {
+                v.resize(n);
+                for (size_t i = 0; i < n; ++i) v[i] = use_constant ? constant : nd(rng);
+            };
+            auto bf = [&](std::vector<uint16_t>& v, size_t n) {
+                v.resize(n);
+                for (size_t i = 0; i < n; ++i) v[i] = xd::f32_to_bf16_bits(nd(rng));
+            };
+            bf(w.v_in_bf16, static_cast<size_t>(V) * D);
+            bf(w.v_out_bf16, static_cast<size_t>(V) * D);
+            f32(w.b_out_f32, V, 0.0f, false);
+            f32(w.w_hist, static_cast<size_t>(D) * 2 * D, 0.0f, false);
+            f32(w.rms_hist, D, 1.0f, true);
+            f32(w.e_depth, static_cast<size_t>(MAXK) * D, 0.0f, false);
+            f32(w.rms_in, D, 1.0f, true);
+            f32(w.w_rg, static_cast<size_t>(2 * D) * 2 * D, 0.0f, false);
+            f32(w.b_rg, 2 * D, 0.0f, false);
+            f32(w.w_h, static_cast<size_t>(D) * 2 * D, 0.0f, false);
+            f32(w.b_h, D, 0.0f, false);
+            f32(w.w_q, static_cast<size_t>(D) * D, 0.0f, false);
+            f32(w.w_k, static_cast<size_t>(D) * D, 0.0f, false);
+            f32(w.w_v, static_cast<size_t>(D) * D, 0.0f, false);
+            f32(w.w_o, static_cast<size_t>(D) * D, 0.0f, false);
+            f32(w.w_gate, static_cast<size_t>(F) * 2 * D, 0.0f, false);
+            f32(w.w_up, static_cast<size_t>(F) * 2 * D, 0.0f, false);
+            f32(w.w_down, static_cast<size_t>(D) * F, 0.0f, false);
+            f32(w.rms_out, D, 1.0f, true);
+            f32(w.w_sel, static_cast<size_t>(D) * D, 0.0f, false);
+            f32(w.w_gamma, static_cast<size_t>(HA) * D, 0.0f, false);
+            f32(w.b_gamma, HA, 0.0f, false);
+            f32(w.w_cal1, static_cast<size_t>(C) * (D + 5), 0.0f, false);
+            f32(w.b_cal1, C, 0.0f, false);
+            f32(w.w_cal2, 4u * C, 0.0f, false);
+            f32(w.b_cal2, 4, 0.0f, false);
+            w.validate();
+            return w;
+        };
+        xd::XeDraftAR32Weights wf = make_weights();
+        bool caught = false;
+        try { auto bad = wf; bad.w_rg.pop_back(); bad.validate(); } catch (const std::exception&) { caught = true; }
+        assert(caught);
+        std::vector<uint16_t> z(static_cast<size_t>(MAXK) * 3 * D);
+        for (size_t i = 0; i < z.size(); ++i) z[i] = xd::f32_to_bf16_bits(0.05f * static_cast<float>(i % 7));
+        int cid[32];
+        float unary[32], sc_f32[32], sc_i8[32];
+        for (int c = 0; c < 32; ++c) { cid[c] = (c * 37) % V; unary[c] = 10.0f - 0.2f * c; }
+        xd::XeDraftAR32Workspace ws_f, ws_i;
+        xd::xedraft_ar32_warm_start(wf, ws_f, MAXK, 1, 2);
+        for (int step = 0; step < MAXK; ++step) {
+            const auto o = xd::xedraft_ar32_step(wf, ws_f, step, 3 + step, z.data() + static_cast<size_t>(step) * 3 * D,
+                                                 cid, unary, 32, -1, 0, 3, sc_f32);
+            assert(o.alpha >= 0.4f && o.alpha <= 2.2f && o.beta >= 0.4f && o.beta <= 2.2f &&
+                   o.p_acc_hat > 0.0f && o.p_acc_hat < 1.0f);
+        }
+        // Copy injection case on a fresh warm start.
+        {
+            xd::XeDraftAR32Workspace ws;
+            xd::xedraft_ar32_warm_start(wf, ws, MAXK, 1, 2);
+            int ids2[32];
+            float u2[32], sc2[32];
+            for (int c = 0; c < 32; ++c) { ids2[c] = c + 1; u2[c] = 10.0f - 0.25f * c; }
+            const auto o = xd::xedraft_ar32_step(wf, ws, 0, 30, z.data(), ids2, u2, 32, 200, 5, 3, sc2);
+            assert(ids2[31] == 200 && o.p_acc_hat > 0.0f && o.p_acc_hat < 1.0f);
+            for (int c = 0; c < 32; ++c) assert(std::isfinite(sc2[c]));
+            assert(xd::top_prob_t1(sc2, 32) > 0.0f && xd::top_prob_t1(sc2, 32) <= 1.0f);
+        }
+        xd::XeDraftAR32Weights wi = wf;
+        wi.prepare_i8(/*release_vout_bf16=*/false);
+        xd::xedraft_ar32_warm_start(wi, ws_i, MAXK, 1, 2);
+        for (int step = 0; step < MAXK; ++step) {
+            (void)xd::xedraft_ar32_step(wi, ws_i, step, 3 + step, z.data() + static_cast<size_t>(step) * 3 * D,
+                                        cid, unary, 32, -1, 0, 3, sc_i8);
+        }
+        float max_diff = 0.0f;
+        for (int c = 0; c < 32; ++c) max_diff = std::max(max_diff, std::fabs(sc_f32[c] - sc_i8[c]));
+        assert(max_diff < 0.15f);
+        std::printf("[PASS] XeDraft AR32 host contract: hash ring parity, 7-step FP32 vs INT8 drift %.5f, copy injection, bounds\n",
+                    max_diff);
+    }
+
+    // 3. Head plan negatives.
+    {
+        b70::XeDraftConfig c{};
+        c.in_place_lm_head = true;
+        c.compact_vocab_size = 4;
+        std::vector<int32_t> map = {0, 2, 4, 6};
+        const auto p = xd::plan_in_place_head(c, map, 8, 0, 4, 16, 1, 0);
+        assert(p.remap_exact(map) && p.owned.size() == 2u && p.owned[0] == 0 && p.owned[1] == 1 &&
+               p.local_row[2] == -1 && p.read_amplification == 8.0);
+        bool bad_dup = false, bad_oob = false, bad_amp = false;
+        try { (void)xd::plan_in_place_head(c, std::vector<int32_t>{0, 2, 2, 6}, 8, 0, 4, 16, 1, 0); }
+        catch (const std::exception&) { bad_dup = true; }
+        try { (void)xd::plan_in_place_head(c, std::vector<int32_t>{0, 2, 4, 9}, 8, 0, 4, 16, 1, 0); }
+        catch (const std::exception&) { bad_oob = true; }
+        try { (void)xd::plan_in_place_head(c, map, 8, 0, 4, 16, 1, 0, 0.1); }
+        catch (const std::exception&) { bad_amp = true; }
+        assert(bad_dup && bad_oob && bad_amp);
+    }
 }
 
 // Wave-8E: quality/speed mode plumbing (parse, hc_up toggle), the shared speculative acceptance rule
@@ -6488,6 +6727,7 @@ int main() {
     test_xebit3_and_lm4_ple();
     test_dflash2_and_verify_scope();
     test_xedraft_glimpse_loader_and_host();
+    test_xedraft_ar32_contract();
     test_wave8e_quality_mode_and_spec_accept();
     test_wave8g_prompt_lookup();
     test_wave8g_bf16_decode_wire();
