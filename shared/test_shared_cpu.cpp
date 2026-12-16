@@ -20,6 +20,7 @@
 #include "checkpoint.hpp"
 #include "vision_card.hpp"
 #include "../b70-engine/src/models/qwen4_dflash2_host.hpp"
+#include "../b70-engine/src/models/qwen4_xedraft_host.hpp"
 #include "../b70-engine/src/sampler.hpp"
 
 #include <unistd.h>
@@ -3614,6 +3615,462 @@ static void test_dflash2_and_verify_scope() {
                 live ? "live drafter + 12 config mutations" : "SKIPPED live drafter: directory absent");
 }
 
+// XeDraft v2 / Glimpse v1: fail-closed config/tensor manifest validation, vocab-map SHA/bounds, host slot/
+// open-key/suffix contract and the VRAM/host-RAM budget estimate.
+static void test_xedraft_glimpse_loader_and_host() {
+    namespace fs = std::filesystem;
+    namespace xd = b70::xedraft;
+    const fs::path tmp = fs::temp_directory_path() / ("b70_xd_test_" + std::to_string(::getpid()));
+    fs::remove_all(tmp);
+    fs::create_directories(tmp / "ok");
+
+    b70::XeDraftExpect tiny;
+    tiny.hidden = 128;
+    tiny.intermediate = 256;
+    tiny.n_layers = 1;
+    tiny.n_heads = 2;
+    tiny.n_kv_heads = 1;
+    tiny.head_dim = 128;
+    tiny.vocab = 32;
+    tiny.block_size = 8;
+    tiny.conv_group_size = 16;
+    tiny.hint_max_len = 4;
+    tiny.compact_vocab_size = 16;
+    tiny.target_vocab_size = 32;
+    tiny.num_target_layers = 4;
+    tiny.context_window = 2048;
+    tiny.selector_top_k = 64;
+    tiny.selector_n_prev = 1;
+    tiny.proposal_top_p = 0.95f;
+    tiny.min_hint_match = 3;
+    tiny.copy_inject_min_len = 3;
+    tiny.ar_dim = 64;
+    tiny.ar_ffn_dim = 64;
+    tiny.ar_heads = 2;
+    tiny.ar_cal_hidden = 16;
+    tiny.suffix_ring_cap = 64;
+    tiny.target_layer_ids = {1, 2};
+    tiny.n_tensors = 0;
+    tiny.n_params = 0;
+
+    // Build the exact same manifest as validate_xedraft_set (tiny geometry).
+    struct TSpec { std::string name; std::string dtype; std::vector<int64_t> shape; };
+    auto tiny_spec = [&]() {
+        std::vector<TSpec> s;
+        const int64_t E = tiny.hidden, I = tiny.intermediate, HD = tiny.head_dim;
+        const int64_t QD = int64_t(tiny.n_heads) * HD, KVD = int64_t(tiny.n_kv_heads) * HD;
+        const int64_t n_taps = int64_t(tiny.target_layer_ids.size());
+        const int64_t conv_n = 4 * (E / tiny.conv_group_size);
+        s.push_back({"fc.weight", "BF16", {E, n_taps * E}});
+        s.push_back({"hidden_norm.weight", "BF16", {E}});
+        s.push_back({"norm.weight", "BF16", {E}});
+        s.push_back({"slot_embed.hint_gate", "BF16", {E}});
+        s.push_back({"slot_embed.hint_len_embed", "BF16", {tiny.hint_max_len, E}});
+        s.push_back({"slot_embed.mask_embed", "BF16", {E}});
+        s.push_back({"slot_embed.slot_pos_embed", "BF16", {tiny.block_size, E}});
+        s.push_back({"other_head.weight", "BF16", {1, E}});
+        s.push_back({"confidence.temperature", "F32", {tiny.block_size}});
+        for (int l = 0; l < tiny.n_layers; ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            s.push_back({p + "input_layernorm.weight", "BF16", {E}});
+            s.push_back({p + "post_attention_layernorm.weight", "BF16", {E}});
+            s.push_back({p + "attention_conv.base_kernel", "BF16", {2, 2, E}});
+            s.push_back({p + "attention_conv.kernel_projection.weight", "BF16", {conv_n, E}});
+            s.push_back({p + "mlp_conv.base_kernel", "BF16", {2, 2, E}});
+            s.push_back({p + "mlp_conv.kernel_projection.weight", "BF16", {conv_n, E}});
+            s.push_back({p + "self_attn.q_proj.weight", "BF16", {QD, E}});
+            s.push_back({p + "self_attn.k_proj.weight", "BF16", {KVD, E}});
+            s.push_back({p + "self_attn.v_proj.weight", "BF16", {KVD, E}});
+            s.push_back({p + "self_attn.o_proj.weight", "BF16", {E, QD}});
+            s.push_back({p + "self_attn.q_norm.weight", "BF16", {HD}});
+            s.push_back({p + "self_attn.k_norm.weight", "BF16", {HD}});
+            s.push_back({p + "mlp.gate_proj.weight", "BF16", {I, E}});
+            s.push_back({p + "mlp.up_proj.weight", "BF16", {I, E}});
+            s.push_back({p + "mlp.down_proj.weight", "BF16", {E, I}});
+            s.push_back({p + "inj_gate", "BF16", {E}});
+        }
+        const int64_t D = tiny.ar_dim, F = tiny.ar_ffn_dim, HA = tiny.ar_heads, C = tiny.ar_cal_hidden;
+        const int64_t max_k = tiny.block_size - 1;
+        s.push_back({"ar_decoder.hidden_proj.weight", "BF16", {3 * D, E}});
+        s.push_back({"ar_decoder.v_in", "BF16", {tiny.vocab, D}});
+        s.push_back({"ar_decoder.v_out", "BF16", {tiny.vocab, D}});
+        s.push_back({"ar_decoder.b_out", "F32", {tiny.vocab}});
+        s.push_back({"ar_decoder.w_hist", "F32", {D, 2 * D}});
+        s.push_back({"ar_decoder.rms_hist", "F32", {D}});
+        s.push_back({"ar_decoder.e_depth", "F32", {max_k, D}});
+        s.push_back({"ar_decoder.rms_in", "F32", {D}});
+        s.push_back({"ar_decoder.w_rg", "F32", {2 * D, 2 * D}});
+        s.push_back({"ar_decoder.b_rg", "F32", {2 * D}});
+        s.push_back({"ar_decoder.w_h", "F32", {D, 2 * D}});
+        s.push_back({"ar_decoder.b_h", "F32", {D}});
+        s.push_back({"ar_decoder.w_q", "F32", {D, D}});
+        s.push_back({"ar_decoder.w_k", "F32", {D, D}});
+        s.push_back({"ar_decoder.w_v", "F32", {D, D}});
+        s.push_back({"ar_decoder.w_o", "F32", {D, D}});
+        s.push_back({"ar_decoder.w_gate", "F32", {F, 2 * D}});
+        s.push_back({"ar_decoder.w_up", "F32", {F, 2 * D}});
+        s.push_back({"ar_decoder.w_down", "F32", {D, F}});
+        s.push_back({"ar_decoder.rms_out", "F32", {D}});
+        s.push_back({"ar_decoder.w_sel", "F32", {D, D}});
+        s.push_back({"ar_decoder.w_gamma", "F32", {HA, D}});
+        s.push_back({"ar_decoder.b_gamma", "F32", {HA}});
+        s.push_back({"ar_decoder.w_cal1", "F32", {C, D + 5}});
+        s.push_back({"ar_decoder.b_cal1", "F32", {C}});
+        s.push_back({"ar_decoder.w_cal2", "F32", {4, C}});
+        s.push_back({"ar_decoder.b_cal2", "F32", {4}});
+        return s;
+    };
+    auto write_st = [&](const fs::path& dir, const std::vector<TSpec>& spec, const std::string& tag) {
+        std::string hdr = "{";
+        uint64_t off = 0;
+        for (size_t i = 0; i < spec.size(); ++i) {
+            uint64_t n = 1;
+            for (int64_t d : spec[i].shape) n *= static_cast<uint64_t>(d);
+            const uint64_t nb = n * (spec[i].dtype == "BF16" ? 2u : 4u);
+            if (i) hdr += ",";
+            hdr += "\"" + spec[i].name + "\":{\"dtype\":\"" + spec[i].dtype + "\",\"shape\":[";
+            for (size_t j = 0; j < spec[i].shape.size(); ++j) {
+                if (j) hdr += ",";
+                hdr += std::to_string(spec[i].shape[j]);
+            }
+            hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + nb) + "]}";
+            off += nb;
+        }
+        hdr += "}";
+        std::string blob(8, '\0');
+        const uint64_t hl = hdr.size();
+        std::memcpy(blob.data(), &hl, 8);
+        blob += hdr;
+        blob.append(static_cast<size_t>(off), '\0');
+        fs::create_directories(dir);
+        write_text_file(dir / "model.safetensors", blob);
+        (void)tag;
+    };
+    auto map_ids = [&]() {
+        std::vector<int32_t> ids(tiny.compact_vocab_size);
+        for (int i = 0; i < tiny.compact_vocab_size; ++i) ids[static_cast<size_t>(i)] = i;
+        return ids;
+    };
+    auto write_map = [&](const fs::path& path, const std::vector<int32_t>& ids) {
+        std::string raw(ids.size() * 4, '\0');
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const uint32_t u = static_cast<uint32_t>(ids[i]);
+            raw[i * 4 + 0] = static_cast<char>(u & 0xFFu);
+            raw[i * 4 + 1] = static_cast<char>((u >> 8) & 0xFFu);
+            raw[i * 4 + 2] = static_cast<char>((u >> 16) & 0xFFu);
+            raw[i * 4 + 3] = static_cast<char>((u >> 24) & 0xFFu);
+        }
+        write_text_file(path, raw);
+        return b70::sha256_hex(raw.data(), raw.size());
+    };
+    const std::string map_sha = write_map(tmp / "ok" / "dflash_vocab_map.i32", map_ids());
+    auto config_text = [&](const std::string& sha) {
+        return std::string(R"({
+            "architectures": ["XeDraftModel"],
+            "model_type": "xedraft",
+            "torch_dtype": "bfloat16",
+            "hidden_size": )") + std::to_string(tiny.hidden) + R"(,
+            "intermediate_size": )" + std::to_string(tiny.intermediate) + R"(,
+            "num_hidden_layers": )" + std::to_string(tiny.n_layers) + R"(,
+            "num_attention_heads": )" + std::to_string(tiny.n_heads) + R"(,
+            "num_key_value_heads": )" + std::to_string(tiny.n_kv_heads) + R"(,
+            "head_dim": 128,
+            "rms_norm_eps": 1e-06,
+            "rope_theta": 10000000.0,
+            "vocab_size": )" + std::to_string(tiny.vocab) + R"(,
+            "xedraft_config": {
+                "format_version": 2,
+                "block_size": 8,
+                "conv_group_size": 16,
+                "injection_transfer": "elementwise_gate",
+                "compact_vocab_size": 16,
+                "target_vocab_size": 32,
+                "num_target_layers": 4,
+                "target_layer_ids": [1, 2],
+                "hint_max_len": 4,
+                "in_place_lm_head": true,
+                "other_bucket": true,
+                "context_window": 2048,
+                "confidence_temperature": "per_depth",
+                "block_attention": "causal_open",
+                "vocab_map_file": "dflash_vocab_map.i32",
+                "vocab_map_sha256": ")" + sha + R"(",
+                "selector_top_k": 64,
+                "ar_decoder": "gru_attn_v1",
+                "ar_dim": 64,
+                "ar_ffn_dim": 64,
+                "ar_heads": 2,
+                "ar_cal_hidden": 16,
+                "suffix_ring_cap": 64,
+                "default_proj": "w4a16",
+                "proposal_top_p": 0.95,
+                "min_hint_match": 3,
+                "copy_inject_min_len": 3
+            }
+        })";
+    };
+    const std::vector<TSpec> good_spec = tiny_spec();
+    write_st(tmp / "ok", good_spec, "ok");
+    const std::string good_cfg = config_text(map_sha);
+    write_text_file(tmp / "ok" / "config.json", good_cfg);
+
+    assert(b70::is_xedraft_dir((tmp / "ok").string()));
+    assert(!b70::is_dflash2_dir((tmp / "ok").string()));
+    {
+        b70::SafetensorsSet st((tmp / "ok").string(), b70::RawTensorsOnly{});
+        const b70::XeDraftConfig cfg = b70::validate_xedraft_set(st, tiny);
+        assert(cfg.format_version == 2 && cfg.block_size == 8 && cfg.conv_group_size == 16);
+        assert(cfg.ar_decoder == "gru_attn_v1" && cfg.ar_dim == 64 && cfg.ar_heads == 2);
+        assert(cfg.n_tensors == good_spec.size() && cfg.n_tensors == 9u + 16u + 27u);
+        const std::vector<int32_t> ids = b70::load_xedraft_vocab_map((tmp / "ok" / cfg.vocab_map_file).string(), cfg, tiny.target_vocab_size);
+        assert(ids.size() == 16u && ids[0] == 0 && ids[15] == 15);
+    }
+
+    // Config mutations fail closed.
+    const std::vector<std::pair<std::string, std::string>> cfg_mutations = {
+        {"\"architectures\": [\"XeDraftModel\"]", "\"architectures\": [\"DFlash2DraftModel\"]"},
+        {"\"model_type\": \"xedraft\"", "\"model_type\": \"dflash2\""},
+        {"\"torch_dtype\": \"bfloat16\"", "\"torch_dtype\": \"float16\""},
+        {"\"format_version\": 2", "\"format_version\": 1"},
+        {"\"block_size\": 8", "\"block_size\": 16"},
+        {"\"conv_group_size\": 16", "\"conv_group_size\": 8"},
+        {"\"injection_transfer\": \"elementwise_gate\"", "\"injection_transfer\": \"low_rank\""},
+        {"\"compact_vocab_size\": 16", "\"compact_vocab_size\": 8"},
+        {"\"hint_max_len\": 4", "\"hint_max_len\": 8"},
+        {"\"in_place_lm_head\": true", "\"in_place_lm_head\": false"},
+        {"\"target_layer_ids\": [1, 2]", "\"target_layer_ids\": [1, 3]"},
+        {"\"block_attention\": \"causal_open\"", "\"block_attention\": \"bidirectional\""},
+        {"\"confidence_temperature\": \"per_depth\"", "\"confidence_temperature\": \"global\""},
+        {"\"ar_decoder\": \"gru_attn_v1\"", "\"ar_decoder\": \"none\""},
+        {"\"ar_dim\": 64", "\"ar_dim\": 96"},
+        {"\"ar_heads\": 2", "\"ar_heads\": 3"},
+        {"\"suffix_ring_cap\": 64", "\"suffix_ring_cap\": 128"},
+        {"\"vocab_map_file\": \"dflash_vocab_map.i32\"", "\"vocab_map_file\": \"../map.i32\""},
+        {"\"vocab_map_sha256\": \"" + map_sha + "\"", "\"vocab_map_sha256\": \"zz\""},
+        {"\"selector_top_k\": 64", "\"selector_top_k\": 16"},
+        {"\"default_proj\": \"w4a16\"", "\"default_proj\": \"q4\""},
+        {"\"ar_decoder\": \"gru_attn_v1\"", "\"ar_decoder\": \"gru_attn_v1\", \"bogus_key\": 1"},
+        {"\"in_place_lm_head\": true,", ""},
+    };
+    for (const auto& [from, to] : cfg_mutations) {
+        const fs::path mut = tmp / "mut";
+        fs::create_directories(mut);
+        fs::create_symlink(tmp / "ok" / "model.safetensors", mut / "model.safetensors");
+        fs::create_symlink(tmp / "ok" / "dflash_vocab_map.i32", mut / "dflash_vocab_map.i32");
+        const std::string bad_cfg = replace_once(good_cfg, from, to);
+        write_text_file(mut / "config.json", bad_cfg);
+        b70::SafetensorsSet st(mut.string(), b70::RawTensorsOnly{});
+        if (!throws_runtime([&] { (void)b70::validate_xedraft_set(st, tiny); })) {
+            std::fprintf(stderr, "XeDraft validator accepted mutation: %s -> %s\n", from.c_str(), to.c_str());
+            assert(false);
+        }
+        fs::remove_all(mut);
+    }
+
+    // Tensor manifest mutations fail closed: missing, extra, wrong dtype, wrong shape.
+    {
+        auto bad = good_spec;
+        bad.erase(bad.begin() + 20); // drop a tensor
+        write_st(tmp / "missing", bad, "missing");
+        write_text_file(tmp / "missing" / "config.json", good_cfg);
+        b70::SafetensorsSet st((tmp / "missing").string(), b70::RawTensorsOnly{});
+        assert(throws_runtime([&] { (void)b70::validate_xedraft_set(st, tiny); }));
+    }
+    {
+        auto bad = good_spec;
+        bad.push_back({"extra.weight", "BF16", {4}});
+        write_st(tmp / "extra", bad, "extra");
+        write_text_file(tmp / "extra" / "config.json", good_cfg);
+        b70::SafetensorsSet st((tmp / "extra").string(), b70::RawTensorsOnly{});
+        assert(throws_runtime([&] { (void)b70::validate_xedraft_set(st, tiny); }));
+    }
+    {
+        auto bad = good_spec;
+        bad[8].dtype = "BF16"; // confidence.temperature must stay F32
+        write_st(tmp / "dtype", bad, "dtype");
+        write_text_file(tmp / "dtype" / "config.json", good_cfg);
+        b70::SafetensorsSet st((tmp / "dtype").string(), b70::RawTensorsOnly{});
+        assert(throws_runtime([&] { (void)b70::validate_xedraft_set(st, tiny); }));
+    }
+    {
+        auto bad = good_spec;
+        for (auto& t : bad) if (t.name == "ar_decoder.v_in") t.shape = {16, 64};
+        write_st(tmp / "shape", bad, "shape");
+        write_text_file(tmp / "shape" / "config.json", good_cfg);
+        b70::SafetensorsSet st((tmp / "shape").string(), b70::RawTensorsOnly{});
+        assert(throws_runtime([&] { (void)b70::validate_xedraft_set(st, tiny); }));
+    }
+
+    // Vocab map validation: valid, uppercase hex, tampered sha, wrong count, duplicate, OOB, missing.
+    {
+        b70::SafetensorsSet st((tmp / "ok").string(), b70::RawTensorsOnly{});
+        b70::XeDraftConfig cfg = b70::validate_xedraft_set(st, tiny);
+        b70::XeDraftConfig upper = cfg;
+        for (char& c : upper.vocab_map_sha256) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        assert(b70::load_xedraft_vocab_map((tmp / "ok" / cfg.vocab_map_file).string(), upper, tiny.target_vocab_size).size() == 16u);
+        b70::XeDraftConfig bad = cfg;
+        bad.vocab_map_sha256[0] = (bad.vocab_map_sha256[0] == '0') ? '1' : '0';
+        assert(throws_runtime([&] { (void)b70::load_xedraft_vocab_map((tmp / "ok" / cfg.vocab_map_file).string(), bad, tiny.target_vocab_size); }));
+        auto short_ids = map_ids();
+        short_ids.pop_back();
+        const fs::path short_p = tmp / "short.i32";
+        bad = cfg;
+        bad.vocab_map_sha256 = write_map(short_p, short_ids);
+        assert(throws_runtime([&] { (void)b70::load_xedraft_vocab_map(short_p.string(), bad, tiny.target_vocab_size); }));
+        auto dup_ids = map_ids(); dup_ids[1] = dup_ids[0];
+        const fs::path dup_p = tmp / "dup.i32";
+        bad.vocab_map_sha256 = write_map(dup_p, dup_ids);
+        assert(throws_runtime([&] { (void)b70::load_xedraft_vocab_map(dup_p.string(), bad, tiny.target_vocab_size); }));
+        auto oob_ids = map_ids(); oob_ids[0] = 32;
+        const fs::path oob_p = tmp / "oob.i32";
+        bad.vocab_map_sha256 = write_map(oob_p, oob_ids);
+        assert(throws_runtime([&] { (void)b70::load_xedraft_vocab_map(oob_p.string(), bad, tiny.target_vocab_size); }));
+        assert(throws_runtime([&] { (void)b70::load_xedraft_vocab_map((tmp / "nope.i32").string(), cfg, tiny.target_vocab_size); }));
+    }
+
+    // Host contract: slots + open-key causal mask + v2 slot_pos_embed (known never gets slot_pos).
+    {
+        constexpr int V = 32, H = 16, B = 6, HMax = 4;
+        std::mt19937 rng(42);
+        std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+        auto rand_bf16 = [&](size_t n) {
+            std::vector<uint16_t> v(n);
+            for (auto& x : v) x = xd::f32_to_bf16_bits(dist(rng));
+            return v;
+        };
+        const auto embed = rand_bf16(size_t(V) * H);
+        const auto hgate = rand_bf16(H);
+        const auto hlen = rand_bf16(size_t(HMax) * H);
+        const auto mask = rand_bf16(H);
+        const auto pos = rand_bf16(size_t(B) * H);
+        b70::XeDraftConfig cfg{};
+        cfg.block_size = B;
+        cfg.hint_max_len = HMax;
+        const int32_t forced[] = {7};
+        const int32_t hints[] = {11, 15};
+        const xd::Slots slots = xd::build_slots(cfg, V, 3, forced, hints, 10);
+        std::vector<uint16_t> out(size_t(B) * H, 0u);
+        const uint32_t om = xd::fill_slot_embeddings(slots, B, embed.data(), hgate.data(), hlen.data(), mask.data(),
+                                                     H, V, HMax, out.data(), pos.data());
+        assert(om == 0xFu);
+        for (int c = 0; c < H; ++c) {
+            assert(out[0 * H + c] == embed[3 * H + c]);
+            assert(out[1 * H + c] == embed[7 * H + c]);
+        }
+        for (int row : {4, 5}) {
+            for (int c = 0; c < H; ++c) {
+                const uint16_t want = xd::f32_to_bf16_bits(xd::bf16_to_f32(mask[c]) + xd::bf16_to_f32(pos[row * H + c]));
+                assert(out[static_cast<size_t>(row) * H + c] == want);
+            }
+        }
+        assert(throws_runtime([&] {
+            xd::Slots bad = xd::build_slots(cfg, V, 3, {}, {}, 0);
+            bad.slot[1].known_tok = 2;
+            bad.slot[1].hint_tok = 3;
+            (void)xd::fill_slot_embeddings(bad, B, embed.data(), hgate.data(), hlen.data(), mask.data(),
+                                           H, V, HMax, out.data());
+        }));
+        // Anchor-only open mask equals pure causal for B=2..16.
+        for (int BB = 2; BB <= 16; ++BB) {
+            const int n_ctx = 10, n_tot = n_ctx + BB;
+            const uint32_t all_rows = (BB == 16) ? 0xFFFFu : ((1u << BB) - 1u);
+            for (int u = 0; u < n_tot; ++u) {
+                const uint32_t got = xd::open_key_mask(u, n_ctx, n_tot, BB, 1u);
+                uint32_t want = all_rows;
+                if (u >= n_ctx) {
+                    want = 0u;
+                    for (int r = u - n_ctx; r < BB; ++r) want |= (1u << r);
+                }
+                assert(got == want);
+            }
+        }
+    }
+
+    // Suffix matcher: tie-break to most recent, max_n=32, virtual pending hints.
+    {
+        xd::SuffixHistory h;
+        const int32_t seq[] = {1, 2, 3, 99, 100, 101, 1, 2, 3, 50, 51, 52, 53, 54, 55, 56, 1, 2, 3};
+        h.push(seq, static_cast<int>(sizeof(seq) / sizeof(seq[0])));
+        const xd::SuffixMatch m = h.match_latest();
+        assert(m.match_len == 3 && m.end_idx == 8);
+        std::vector<int32_t> hints;
+        int mlen = 0;
+        h.collect_hints(15, 1, xd::kMaxHints, hints, mlen);
+        assert(mlen == 3 && hints == std::vector<int32_t>({50, 51, 52, 53, 54, 55}));
+        const int32_t pending_anchor[] = {20};
+        h.clear();
+        const int32_t seq2[] = {10, 20, 30, 40, 50, 10};
+        h.push(seq2, 6);
+        h.collect_hints_with_suffix(pending_anchor, 7, 1, xd::kMaxHints, hints, mlen, 2);
+        assert(mlen == 2 && hints.size() >= 3 && hints[0] == 30 && hints[1] == 40 && hints[2] == 50);
+    }
+
+    // Budget math: default Qwen4 Glimpse geometry. Q4 < Q8 < BF16 VRAM; i8 host packing < bf16 host.
+    {
+        b70::XeDraftConfig c{};
+        c.format_version = 2;
+        c.hidden = 2048; c.intermediate = 6144; c.n_layers = 5;
+        c.n_heads = 16; c.n_kv_heads = 2; c.head_dim = 128; c.vocab = 248320;
+        c.block_size = 8; c.conv_group_size = 16; c.hint_max_len = 8; c.compact_vocab_size = 65536;
+        c.context_window = 2048; c.ar_dim = 256; c.ar_ffn_dim = 384; c.ar_heads = 4; c.ar_cal_hidden = 64;
+        c.target_layer_ids = {19, 23, 27, 31, 35};
+        const xd::MemoryBudget q4 = xd::memory_budget(c, xd::WeightMode::Q4, 2, 0);
+        const xd::MemoryBudget q8 = xd::memory_budget(c, xd::WeightMode::Q8, 2, 0);
+        const xd::MemoryBudget bf = xd::memory_budget(c, xd::WeightMode::BF16, 2, 0);
+        assert(q4.vram_total < q8.vram_total && q8.vram_total < bf.vram_total);
+        assert(q4.host_ar32_i8 < q4.host_ar32_bf16);
+        assert(q4.vram_kv_rings_per_rank == uint64_t(5) * 2 * xd::kKvRing * 256 * 2);
+        const xd::MemoryBudget t512 = xd::memory_budget(c, xd::WeightMode::Q4, 2, 512);
+        assert(t512.vram_tap_staging_per_rank == uint64_t(512) * (5 * 2048 + 2048 + 512) * 4);
+        const double mib = 1024.0 * 1024.0;
+        std::printf("[XeDraft budget] Glimpse Q4: VRAM/rank weights=%.1f MiB rings=%.1f MiB total(TP2)=%.2f GiB; "
+                    "host AR32 bf16=%.1f MiB i8=%.1f MiB; Q8 total=%.2f GiB; BF16 total=%.2f GiB\n",
+                    static_cast<double>(q4.vram_weights_per_rank) / mib,
+                    static_cast<double>(q4.vram_kv_rings_per_rank) / mib,
+                    static_cast<double>(q4.vram_total) / (1024.0 * mib),
+                    static_cast<double>(q4.host_ar32_bf16) / mib,
+                    static_cast<double>(q4.host_ar32_i8) / mib,
+                    static_cast<double>(q8.vram_total) / (1024.0 * mib),
+                    static_cast<double>(bf.vram_total) / (1024.0 * mib));
+    }
+
+    // Live Glimpse checkpoint (optional; absent in CI): exact validation + 65536-entry vocab map + budget.
+    const char* env_live = std::getenv("B70_XEDRAFT_LIVE_DIR");
+    const std::string live = (env_live && *env_live) ? std::string(env_live) : std::string("/tmp/xedraft-754/model");
+    bool live_ok = false;
+    if (b70::is_xedraft_dir(live) && fs::is_regular_file(fs::path(live) / "model.safetensors")) {
+        b70::SafetensorsSet st(live, b70::RawTensorsOnly{});
+        const b70::XeDraftConfig cfg = b70::validate_xedraft_set(st);
+        assert(cfg.n_tensors == 116u && cfg.n_params == 397869712ull);
+        assert(cfg.hidden == 2048 && cfg.intermediate == 6144 && cfg.n_layers == 5 && cfg.block_size == 8);
+        assert(cfg.ar_decoder == "gru_attn_v1" && cfg.ar_dim == 256 && cfg.ar_ffn_dim == 384 &&
+               cfg.ar_heads == 4 && cfg.ar_cal_hidden == 64);
+        assert((cfg.target_layer_ids == std::vector<int>{19, 23, 27, 31, 35}));
+        assert(cfg.block_attention == "causal_open" && cfg.injection_transfer == "elementwise_gate");
+        const std::vector<int32_t> ids = b70::load_xedraft_vocab_map((fs::path(live) / cfg.vocab_map_file).string(), cfg, cfg.vocab);
+        assert(ids.size() == 65536u && ids[0] == 0 && ids[65535] == 248079);
+        const xd::MemoryBudget q4 = xd::memory_budget(cfg, xd::WeightMode::Q4, 2, 0);
+        const xd::MemoryBudget q8 = xd::memory_budget(cfg, xd::WeightMode::Q8, 2, 0);
+        const xd::MemoryBudget bf = xd::memory_budget(cfg, xd::WeightMode::BF16, 2, 0);
+        live_ok = true;
+        std::printf("[PASS] XeDraft live Glimpse validated: 116 tensors, %llu params, vocab_map=65536 (sha ok), "
+                    "Q4 VRAM=%.2f GiB (weights %.1f MiB/rank, rings %.1f MiB/rank), host AR32 %.1f/%.1f MiB, "
+                    "Q8=%.2f GiB, BF16=%.2f GiB\n",
+                    static_cast<unsigned long long>(cfg.n_params),
+                    static_cast<double>(q4.vram_total) / (1024.0 * 1024.0 * 1024.0),
+                    static_cast<double>(q4.vram_weights_per_rank) / (1024.0 * 1024.0),
+                    static_cast<double>(q4.vram_kv_rings_per_rank) / (1024.0 * 1024.0),
+                    static_cast<double>(q4.host_ar32_bf16) / (1024.0 * 1024.0),
+                    static_cast<double>(q4.host_ar32_i8) / (1024.0 * 1024.0),
+                    static_cast<double>(q8.vram_total) / (1024.0 * 1024.0 * 1024.0),
+                    static_cast<double>(bf.vram_total) / (1024.0 * 1024.0 * 1024.0));
+    }
+    fs::remove_all(tmp);
+    std::printf("[PASS] XeDraft v2/Glimpse loader contract: 116-tensor manifest, config/vocab-map fail-closed mutations, "
+                "slot/open-key/suffix host math, VRAM+host-RAM budget (%s)\n",
+                live_ok ? "live Glimpse model validated" : "SKIPPED live model: directory absent");
+}
+
 // Wave-8E: quality/speed mode plumbing (parse, hc_up toggle), the shared speculative acceptance rule
 // (exact greedy == pre-8E loop when delta == 0; relaxed rule emits the committed drafts), and the Q8_0
 // index math shared by launch_kv_write_q8, the fused QSA Q8 prep (lane layout) and the Q8 FA tile stager.
@@ -6030,6 +6487,7 @@ int main() {
     test_xebit4_format_and_safetensors();
     test_xebit3_and_lm4_ple();
     test_dflash2_and_verify_scope();
+    test_xedraft_glimpse_loader_and_host();
     test_wave8e_quality_mode_and_spec_accept();
     test_wave8g_prompt_lookup();
     test_wave8g_bf16_decode_wire();
