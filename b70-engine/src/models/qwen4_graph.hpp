@@ -4999,6 +4999,66 @@ public:
 
     bool base_snapshot_drop(int id) override { return bases && bases->drop(id); }
 
+    bool base_snapshot_write_file(int id, const std::string& path,
+                                  const std::array<uint8_t, 32>& key,
+                                  const std::array<uint8_t, 32>& fp, size_t* bytes) override {
+        if (!supports_base_snapshots() || id < 0) return false;
+        const BaseSnapshot* snap = bases ? bases->peek(id) : nullptr;
+        if (!snap) return false;
+        if (!write_base_snapshot_aeb1(path, *snap, key, fp, nullptr)) return false;
+        if (bytes) *bytes = snap->ram_bytes();
+        return true;
+    }
+
+    bool base_snapshot_load_file(int id, const std::string& path, int* pos, size_t* bytes,
+                                 std::vector<int>* evicted, std::string* err) override {
+        if (!supports_base_snapshots() || id < 0) {
+            if (err) *err = "base_unsupported";
+            return false;
+        }
+        init_state_layout();
+        if (!bases) {
+            bases = std::make_unique<BaseSnapshotStore>(base_slots_req, base_budget_bytes);
+            std::fprintf(stderr,
+                         "[b70_engine] base snapshots: slots=%d budget=%.0f MiB running=%.1f MiB/base\n",
+                         base_slots_req, static_cast<double>(base_budget_bytes) / 1048576.0,
+                         static_cast<double>(state_layout_.total()) / 1048576.0);
+        }
+        BaseSnapshot snap;
+        Aeb1Header ah;
+        std::string why;
+        if (!read_base_snapshot_aeb1(path, &snap, &ah, &why)) {
+            std::fprintf(stderr, "[b70_engine] base load %d rejected: %s\n", id, why.c_str());
+            if (err) *err = "base_bad_file";
+            return false;
+        }
+        BaseSnapshotHeader h;
+        if (!validate_base_snapshot(snap, &h, &why)) {
+            if (err) *err = "base_bad_file";
+            return false;
+        }
+        if (h.pos <= 0 || h.pos > max_ctx || h.max_ctx != max_ctx || h.tp != tp ||
+            h.kv_q8 != (q8_kv ? 1 : 0) || h.kpool != kpool ||
+            h.idx_pool_fp8 != (idx_pool_fp8 ? 1 : 0) ||
+            h.kv_layers != base_kv_layers() || h.idx_layers != base_idx_layers() ||
+            h.running_bytes != state_layout_.total() ||
+            h.kv_bytes != base_kv_bytes(h.pos) || h.pooled_bytes != base_pooled_bytes(h.pos)) {
+            std::fprintf(stderr, "[b70_engine] base load %d rejected: incompatible geometry\n", id);
+            if (err) *err = "base_bad_file";
+            return false;
+        }
+        const size_t need = snap.ram_bytes();
+        BaseSnapshot* slot = bases->put(id, need, evicted);
+        if (!slot) {
+            if (err) *err = "base_budget";
+            return false;
+        }
+        *slot = std::move(snap);
+        if (pos) *pos = h.pos;
+        if (bytes) *bytes = need;
+        return true;
+    }
+
     // DFlash-2 drives the same speculative decode entry point (decode_step_mtp dispatches to decode_step_dflash).
     bool supports_mtp() const override { return mtp_draft > 0 || spec_max > 0; }
     bool supports_spec_sampling() const override { return supports_mtp(); }

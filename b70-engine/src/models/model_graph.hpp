@@ -6,6 +6,7 @@
 #include "../sampler.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -208,6 +209,14 @@ public:
     virtual bool base_snapshot_save(int /*id*/, int* /*pos*/, size_t* /*bytes*/, std::vector<int>* /*evicted*/) { return false; }
     virtual bool base_snapshot_restore(int /*id*/, int* /*pos*/, size_t* /*bytes*/) { return false; }
     virtual bool base_snapshot_drop(int /*id*/) { return false; }
+    // #761: NVMe/SSD tier. Persist a RAM base id as AEB1 at path; load an AEB1 file into a RAM id.
+    virtual bool base_snapshot_write_file(int /*id*/, const std::string& /*path*/,
+                                          const std::array<uint8_t, 32>& /*key*/,
+                                          const std::array<uint8_t, 32>& /*fp*/,
+                                          size_t* /*bytes*/) { return false; }
+    virtual bool base_snapshot_load_file(int /*id*/, const std::string& /*path*/, int* /*pos*/,
+                                         size_t* /*bytes*/, std::vector<int>* /*evicted*/,
+                                         std::string* /*err*/) { return false; }
     virtual void decode_step_mtp(
         int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
         int* out_drafted = nullptr, int* out_accepted = nullptr,
