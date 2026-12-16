@@ -226,8 +226,8 @@ public:
             card_s += std::to_string(cards[i]);
         }
         std::string mtp_s = std::to_string(graph->mtp_draft_count());
-        if (std::string(graph->spec_kind()) == "dflash2") {
-            mtp_s = "0 spec=dflash2(k=" + std::to_string(graph->mtp_draft_count()) + ")";
+        if (std::string(graph->spec_kind()) == "dflash2" || std::string(graph->spec_kind()) == "xedraft") {
+            mtp_s = "0 spec=" + std::string(graph->spec_kind()) + "(k=" + std::to_string(graph->mtp_draft_count()) + ")";
         } else if (graph->mtp_is_adaptive()) {
             char mbuf[96];
             std::snprintf(mbuf, sizeof(mbuf), "%d(adapt tau=%.2f,cum=%.2f)",

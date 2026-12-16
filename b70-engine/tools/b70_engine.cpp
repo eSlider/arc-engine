@@ -848,6 +848,7 @@ int main(int argc, char** argv) {
     std::string vision_card = vision_card_env;
     bool vision_card_cli = false;
     std::string dflash_dir;   // Wave-8B: native Qwen4 DFlash-2 drafter (safetensors dir); --spec = max drafts
+    std::string xedraft_dir;  // #754: opt-in XeDraft v2/Glimpse drafter (mutually exclusive with --dflash)
     int spec_k = -1;
     bool force_wide = false;
     bool print_dispatch = false;
@@ -927,6 +928,7 @@ int main(int argc, char** argv) {
             return 2;
         }
         else if (a == "--dflash" && i + 1 < argc) dflash_dir = argv[++i];
+        else if (a == "--xedraft" && i + 1 < argc) xedraft_dir = argv[++i];
         else if (a == "--spec" && i + 1 < argc) spec_k = std::atoi(argv[++i]);
         else if (a == "--wide") force_wide = true;
         else if (a == "--print-dispatch") print_dispatch = true;
@@ -1126,6 +1128,7 @@ int main(int argc, char** argv) {
                 "                    the first main card. In serve mode, I <key> <w> <h> <rgb file> registers a\n"
                 "                    picture and F prompts take its ids.\n"
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1, no --mtp > 0)\n"
+                "                  [--xedraft <Qwen4-XeDraft dir> [--spec 1..7]]  (qwen4exp only; --slots 1, no --mtp > 0, exclusive with --dflash)\n"
                 "                  [--mtp 0..7] [--mtp-adaptive] [--mtp-min-nd <n>] [--mtp-tau <f>] [--mtp-tau-cum <f>]\n"
                 "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64] [--wide] [--kv f16|q8_0]\n"
                 "                  [--ckpt-slots 0..16]  --serve: Qwen4 running-state checkpoints kept in host RAM\n"
@@ -1189,6 +1192,30 @@ int main(int argc, char** argv) {
     if (quality != b70::QualityMode::Speed && (speed_topk_cli >= 0 || speed_delta_set)) {
         std::fprintf(stderr, "[b70_engine] WARN: --speed-topk/--speed-delta take effect only with --mode speed "
                              "(stored for `O mode 2`)\n");
+    }
+    if (!xedraft_dir.empty()) {
+        if (!dflash_dir.empty()) {
+            std::fprintf(stderr, "ERROR: --xedraft and --dflash are mutually exclusive\n");
+            return 2;
+        }
+        if (mtp_draft > 0) {
+            std::fprintf(stderr, "ERROR: --xedraft and --mtp %d are mutually exclusive (XeDraft replaces blk.40 MTP)\n", mtp_draft);
+            return 2;
+        }
+        if (slots > 1) {
+            std::fprintf(stderr, "ERROR: --xedraft requires --slots 1 (got %d)\n", slots);
+            return 2;
+        }
+        if (wide_bench > 0) {
+            std::fprintf(stderr, "ERROR: --xedraft cannot be combined with --wide-bench\n");
+            return 2;
+        }
+        if (spec_k == 0 || spec_k < -1 || spec_k > 7) {
+            std::fprintf(stderr, "ERROR: --spec must be 1..7 with --xedraft (got %d)\n", spec_k);
+            return 2;
+        }
+        if (spec_k < 0) spec_k = 7;
+        dflash_dir = xedraft_dir;
     }
     if (!dflash_dir.empty()) {
         // Wave-8B DFlash-2 is single-sequence greedy speculative decoding replacing blk.40 MTP.
@@ -1604,10 +1631,11 @@ int main(int argc, char** argv) {
                 const double tok_per_step = static_cast<double>(dec_steps) / std::max(mtp_steps, 1);
                 // spec label: "mtp" (blk.40) or "dflash2" (Wave-8B native drafter; the value is --spec)
                 const bool is_df2 = std::string(eng.spec_kind()) == "dflash2";
+                const bool is_xe = std::string(eng.spec_kind()) == "xedraft";
                 std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, %s=%d, steps=%d, tok/step=%.2f, accept=%d/%d (%.1f%%), %s]\n",
                             gen.size(), dec_ms, dec_steps * 1000.0 / std::max(dec_ms, 1e-3),
                             eng.kv_name(), cards.size(), slots,
-                            is_df2 ? "dflash2" : "mtp", eng.mtp_draft_count(), mtp_steps, tok_per_step,
+                            is_xe ? "xedraft" : (is_df2 ? "dflash2" : "mtp"), eng.mtp_draft_count(), mtp_steps, tok_per_step,
                             total_accepted, total_drafted,
                             100.0 * total_accepted / std::max(total_drafted, 1), mode_s.c_str());
             }
