@@ -23,9 +23,9 @@ avail=$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)
 min_free="${B70_MIN_FREE_GIB:-5}"
 [ "$avail" -ge "$min_free" ] || { echo "build: only $avail GiB host memory available (need >=$min_free; override with B70_MIN_FREE_GIB)" >&2; exit 3; }
 
-if [ -z "${TMPDIR:-}" ] && [ -d /mnt/fast-ai/inkling-cache ]; then
-  mkdir -p /mnt/fast-ai/inkling-cache/tmp
-  export TMPDIR=/mnt/fast-ai/inkling-cache/tmp
+if [ -z "${TMPDIR:-}" ] && [ -d /tmp/inkling-cache ]; then
+  mkdir -p /tmp/inkling-cache/tmp
+  export TMPDIR=/tmp/inkling-cache/tmp
 fi
 
 # Local fork (arc-engine): G21 is the default AOT target for Arc B580;

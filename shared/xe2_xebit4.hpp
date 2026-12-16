@@ -463,7 +463,7 @@ inline void launch_xebit4_fwht_f16(
 
 // -----------------------------------------------------------------------------
 // 2b. Wave-8G XeBit4 M = 6..8 paired-row decode kernels (Kimi K3.1 Pro, ported verbatim from
-//     /mnt/fast-ai/qwen4-work/ai/bench_w8g_xebit4.cpp; report kimi_w8g_xebit4.md: Card 4, 128-GRF,
+//     bench_w8g_xebit4.cpp; report kimi_w8g_xebit4.md: Card 4, 128-GRF,
 //     0 B spill / private / scratch, 0-ULP memcmp against the live M = 1 kernels).
 //     Each kernel splits the rows into two independent 128-GRF halves (3+3 at M = 6, 4+(M-4) at 7..8) that keep
 //     the M = 1 kernel's ur -> g -> sub -> b -> row arithmetic, (NT, KS) K-split and ascending / two-stage SLM

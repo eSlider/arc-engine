@@ -134,7 +134,7 @@ python3 scripts/bench-serve.py --sweep 2000,8000
 
 Vulkan exposes the iGPU first: the A770M is `Vulkan1`. `ARC_DEVICE` overrides it.
 
-opencode2 uses the `arc` provider in `~/.config/opencode/opencode.jsonc`
+opencode2 uses the `arc` provider in `opencode.jsonc`
 (`http://127.0.0.1:18080/v1`, model `qwen4-35b-a3b`).
 
 ## Knobs

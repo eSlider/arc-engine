@@ -677,7 +677,7 @@ static void test_cvec_loader_and_project() {
 }
 
 static void test_live_gguf_headers_readonly() {
-    const std::string gemma26 = "/mnt/fast-ai/llm-models/gemma4-26b-a4b-it-q8-gguf/gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf";
+    const std::string gemma26 = "/models/gemma4-26b-a4b-it-q8-gguf/gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf";
     if (std::filesystem::exists(gemma26)) {
         b70::GGUFFile f(gemma26);
         assert(f.cfg.arch == "gemma4");
@@ -693,7 +693,7 @@ static void test_live_gguf_headers_readonly() {
         assert(dn.ne[0] == 704 && dn.ne[1] == 2816 && dn.ne[2] == 128);
         std::printf("[PASS] Real GGUF header parse: Gemma-4-26B-A4B-it MoE (L=30, 128x8, FF_exp=704)\n");
     }
-    const std::string qwen27 = "/mnt/fast-ai/llm-models/qwen3.8-27b-gguf/Qwen3.8-27B-Q4_K_M.gguf";
+    const std::string qwen27 = "/models/qwen3.8-27b-gguf/Qwen3.8-27B-Q4_K_M.gguf";
     if (std::filesystem::exists(qwen27)) {
         b70::GGUFFile f(qwen27);
         assert(f.cfg.arch == "qwen35");
@@ -701,7 +701,7 @@ static void test_live_gguf_headers_readonly() {
         assert(f.cfg.expert_count == 0);
         std::printf("[PASS] Real GGUF header parse: Qwen3.8-27B-Q4_K_M (L=64, GDN+Attn)\n");
     }
-    const std::string qwen4 = "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf";
+    const std::string qwen4 = "/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf";
     if (std::filesystem::exists(qwen4)) {
         b70::GGUFFile f(qwen4);
         assert(f.cfg.arch == "qwen4exp");
@@ -2139,7 +2139,7 @@ static void test_qwen4_chat_template_effort() {
 
 static void test_qwen4_native_tokenizer() {
     const std::string q4_path =
-        "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf";
+        "/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf";
     if (!std::filesystem::exists(q4_path)) {
         std::printf("[SKIP] Qwen4 native tokenizer live test (GGUF not found)\n");
         return;
@@ -2945,7 +2945,7 @@ static void test_ple_sharded_bf16_mapping() {
 static void test_tiktoken_model_loader() {
     namespace fs = std::filesystem;
     const std::string bf16_dir = "/media/steve/extended-ssd/llm-models/Qwen4-35B-A3B-OBLITERATED";
-    const std::string gguf_path = "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf";
+    const std::string gguf_path = "/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf";
     std::error_code ec;
     if (!fs::is_regular_file(fs::path(bf16_dir) / "tiktoken.model", ec)) {
         std::printf("[SKIP] tiktoken.model live test (checkpoint not mounted)\n");
