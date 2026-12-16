@@ -3,6 +3,7 @@
 // (single-sequence prefill/decode + optional wide-batch B<=32 multi-sequence decode).
 
 #include "../json_schema_mask.hpp"
+#include "../sampler.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -212,6 +213,18 @@ public:
             return;
         }
         out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
+    }
+    // #749: sampled speculative decode (temperature > 0, B70_SPEC_SAMPLING default on;
+    // B70_SPEC_SAMPLING=0 restores the sampled single-step path). Graphs that implement
+    // it use the deterministic target sample of every verify row and accept a draft iff
+    // it matches that sample (bit-identical to serial sampling).
+    virtual bool supports_spec_sampling() const { return false; }
+    virtual void decode_step_mtp_sampled(
+        int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
+        int* out_drafted, int* out_accepted, const std::vector<int32_t>* stop_ids,
+        const SamplingParams& /*params*/, TokenSampler& /*sampler*/
+    ) {
+        decode_step_mtp(cur_tok, max_new, out_tokens, out_drafted, out_accepted, stop_ids);
     }
 
     // Wide-batch concurrent multi-sequence decode (B <= 32 sequences with independent KV slots & positions).

@@ -83,8 +83,11 @@ exact medians in [docs/benches.md](docs/benches.md)).
   `--seed` (or the serve command `K <temperature> <top_p> <top_k> <seed>`,
   advertised as `@@CAP ... sampling=1`) sample from the full logits row with a
   deterministic position-keyed seed; same request + seed repeats the text.
-  Sampling disables speculative (MTP/DFlash) decode so every token is sampled
-  independently.
+  Sampled decode keeps MTP/DFlash speculative decoding: every verify row
+  is sampled with the same position counter as serial sampling and a draft is
+  accepted only when it equals the target sample, so seed/pos determinism and
+  tokens match the serial sampled path (bit-exact in lossless). Set
+  `B70_SPEC_SAMPLING=0` for the previous sampled single-step path.
 - **Qwen4 vision.** `--vision <mmproj.gguf>` (`qwen3vl_merger` tower, e.g.
   `mmproj-F16.gguf`) attaches the native Qwen4 ViT on the first main card
   (~1 GiB VRAM + 256 MiB slab) and 3D M-RoPE for picture rows. `--vision-card`

@@ -5765,6 +5765,11 @@ static void test_sampler_seeded_contract() {
     }
     assert(cold_top > hot_top);
 
+    // The pointer overload (used by the speculative verify path) matches the vector form.
+    p.seed = 42;
+    for (uint64_t c = 0; c < 64; ++c)
+        assert(sampler.sample(logits.data(), logits.size(), p, c) == sampler.sample(logits, p, c));
+
     // Masked (-inf / NaN) logits are ignored; the sole finite token wins.
     std::vector<float> masked = {-std::numeric_limits<float>::infinity(),
                                  std::numeric_limits<float>::quiet_NaN(), 2.0f,
@@ -5783,6 +5788,176 @@ static void test_sampler_seeded_contract() {
     }
     assert(threw);
     std::printf("[PASS] seeded sampler: greedy ties, top_k, top_p, temperature, position-determinism, masks\n");
+}
+
+static void test_spec_sampled_contract() {
+    using b70::SamplingParams;
+    using b70::TokenSampler;
+    TokenSampler sampler;
+    SamplingParams p;
+    p.temperature = 1.0f;
+    p.top_p = 0.95f;
+    p.top_k = 20;
+    p.seed = 1234;
+
+    constexpr int V = 32;
+    constexpr int ROWS = 6;
+    std::vector<std::vector<float>> rows(ROWS, std::vector<float>(V, -4.0f));
+    for (int r = 0; r < ROWS; ++r) {
+        rows[r][(r * 7 + 3) % V] = 4.0f - 0.25f * static_cast<float>(r);
+        rows[r][(r * 7 + 11) % V] = 2.4f;
+        rows[r][(r * 7 + 17) % V] = 0.9f;
+    }
+    auto is_stop = [](int32_t id) { return id == 31; };
+    auto sample_rows = [&](const SamplingParams& sp, uint64_t pos0, int nd, std::vector<int32_t>& sampled) {
+        sampled.resize(static_cast<size_t>(nd + 1));
+        for (int r = 0; r <= nd; ++r)
+            sampled[static_cast<size_t>(r)] = sampler.sample(rows[static_cast<size_t>(r)], sp, pos0 + static_cast<uint64_t>(r) + 1u);
+    };
+
+    // 1. Rejection/Gumbel-max contract: emit[0] is always the serial target sample of row 0;
+    //    an accepted draft is exactly the serial target sample of the next position. This is
+    //    bit-identical to non-speculative sampling for the same seed/pos.
+    int accepted_total = 0, runs = 0, partial_runs = 0;
+    for (uint64_t seed = 1; seed <= 128; ++seed) {
+        p.seed = seed;
+        const uint64_t pos0 = 50 + (seed % 17);
+        const int nd = 4;
+        std::vector<int32_t> sampled;
+        sample_rows(p, pos0, nd, sampled);
+        // Mix matching drafts (row peaks) with a deliberate mismatch on odd seeds.
+        std::vector<int32_t> drafts(nd);
+        for (int j = 0; j < nd; ++j) {
+            drafts[j] = (seed & 1u) ? ((j * 7 + 3) % V) : sampled[j];
+            if (j == 2 && (seed % 5) == 0) drafts[j] = (drafts[j] + 1) % V;
+        }
+        std::vector<int32_t> ver(static_cast<size_t>(nd + 1));
+        ver[0] = 0;
+        for (int j = 0; j < nd; ++j) ver[static_cast<size_t>(j + 1)] = drafts[static_cast<size_t>(j)];
+        int32_t emit[ROWS]{};
+        const int k = b70::spec_accept_sampled(ver.data(), sampled.data(), nd, 10, is_stop, emit);
+        ++runs;
+        accepted_total += k - 1;
+        if (k < nd + 1) ++partial_runs;
+        assert(k >= 1 && k <= nd + 1);
+        assert(emit[0] == sampled[0]);
+        assert(emit[0] == sampler.sample(rows[0], p, pos0 + 1u));
+        for (int j = 0; j + 1 < k; ++j) {
+            assert(emit[j] == drafts[static_cast<size_t>(j)]);
+            assert(emit[j] == sampled[j]);
+        }
+        assert(emit[k - 1] == sampled[k - 1]);
+        // Determinism: same seed/pos repeats exactly.
+        int32_t emit2[ROWS]{};
+        assert(b70::spec_accept_sampled(ver.data(), sampled.data(), nd, 10, is_stop, emit2) == k);
+        for (int j = 0; j < k; ++j) assert(emit2[j] == emit[j]);
+    }
+    if (!(accepted_total > 0 && accepted_total <= runs * 4 && partial_runs > 0)) {
+        std::fprintf(stderr, "spec test: accepted_total=%d runs=%d partial=%d\n", accepted_total, runs, partial_runs);
+    }
+    assert(accepted_total > 0 && accepted_total <= runs * 4 && partial_runs > 0);
+
+    // 2. First-token distribution over counters is exactly the target sampler distribution;
+    //    acceptance frequency equals P(target sample == draft) (the rejection formula).
+    p.seed = 77;
+    const int32_t draft_peak = 3;
+    std::vector<int> hist_sampler(V, 0), hist_spec(V, 0);
+    int accepted = 0, expect_accept = 0;
+    const uint64_t base_pos = 1000;
+    for (uint64_t c = 0; c < 4000; ++c) {
+        const uint64_t pos0 = base_pos + c;
+        const int32_t s0 = sampler.sample(rows[0], p, pos0 + 1u);
+        const int32_t s1 = sampler.sample(rows[1], p, pos0 + 2u);
+        hist_sampler[static_cast<size_t>(s0)]++;
+        expect_accept += (s0 == draft_peak) ? 1 : 0;
+        const int32_t ver[2] = {0, draft_peak};
+        const int32_t sampled[2] = {s0, s1};
+        int32_t emit[2]{};
+        const int k = b70::spec_accept_sampled(ver, sampled, 1, 8, is_stop, emit);
+        accepted += (k == 2) ? 1 : 0;
+        hist_spec[static_cast<size_t>(emit[0])]++;
+    }
+    assert(hist_sampler == hist_spec);
+    assert(accepted == expect_accept);
+    std::printf("[PASS] sampled speculative acceptance: serial bit-exact tokens, distribution, rejection formula\n");
+
+    // 3. Greedy parity: with sampled == greedy argmax, spec_accept_sampled is exactly the
+    //    existing greedy spec_accept (delta=0) on random cases including stops and max_new.
+    std::mt19937 rng(749);
+    for (int t = 0; t < 5000; ++t) {
+        const int nd = static_cast<int>(rng() % 7);
+        const int max_new = 1 + static_cast<int>(rng() % 8);
+        int32_t ver[8]{}, pred[8]{}, emit_a[8]{}, emit_b[8]{};
+        for (int j = 0; j <= nd; ++j) {
+            ver[j] = static_cast<int32_t>(rng() % 5);
+            pred[j] = static_cast<int32_t>(rng() % 5);
+            if ((rng() % 4) == 0) pred[j] = ver[j + 1 < 8 ? j + 1 : j];
+        }
+        for (int j = 0; j < nd; ++j) ver[j + 1] = static_cast<int32_t>(rng() % 5);
+        auto stop = [](int32_t id) { return id == 4; };
+        int relaxed = 0;
+        const int ka = b70::spec_accept(ver, pred, nd, max_new, 0.0f, nullptr, nullptr, stop, emit_a, &relaxed);
+        const int kb = b70::spec_accept_sampled(ver, pred, nd, max_new, stop, emit_b);
+        assert(ka == kb);
+        for (int j = 0; j < ka; ++j) assert(emit_a[j] == emit_b[j]);
+        assert(relaxed == 0);
+    }
+    // max_new and stop handling: stop sampled token stops before accepting more drafts.
+    {
+        const int32_t ver[4] = {1, 2, 3, 4};
+        const int32_t sampled[4] = {2, 3, 4, 0};
+        int32_t emit[4]{};
+        const int k = b70::spec_accept_sampled(ver, sampled, 3, 8, [](int32_t id) { return id == 4; }, emit);
+        assert(k == 3 && emit[0] == 2 && emit[1] == 3 && emit[2] == 4);
+        const int km = b70::spec_accept_sampled(ver, sampled, 3, 2, [](int32_t id) { return id == 4; }, emit);
+        assert(km == 2 && emit[0] == 2 && emit[1] == 3);
+    }
+    std::printf("[PASS] sampled speculative greedy/stop/max_new parity\n");
+
+    // 4. DDTree sampled acceptance: chain equals spec_accept_sampled; branching follows sampled child.
+    {
+        b70::qdf2::DdTreeMeta chain{};
+        b70::qdf2::set_chain_meta(chain, 4);
+        const int32_t ver[4] = {10, 20, 30, 40};
+        const int32_t sampled[4] = {20, 30, 99, 0};
+        int32_t emit_c[4]{}, emit_t[4]{}, path_c[4]{}, path_t[4]{};
+        const int kc = b70::spec_accept_sampled(ver, sampled, 3, 8, is_stop, emit_c);
+        const int kt = b70::qdf2::tree_sample_accept(ver, sampled, chain, 4, 8, is_stop, emit_t, path_t);
+        assert(kc == kt);
+        for (int j = 0; j < kc; ++j) assert(emit_c[j] == emit_t[j]);
+        for (int j = 0; j < kc; ++j) path_c[j] = j;
+        for (int j = 0; j < kc; ++j) assert(path_t[j] == path_c[j]);
+
+        b70::qdf2::DdTreeMeta tree{};
+        tree.parent[0] = -1;
+        tree.parent[1] = 0;
+        tree.parent[2] = 1;
+        tree.parent[3] = 0;
+        b70::qdf2::finalize_ddtree_meta(tree, 4);
+        assert(tree.is_tree);
+        // Root children are node 1 (token 20) and node 3 (token 40); node 2 (token 30) is child of 1.
+        const int32_t sampled_branch[4] = {40, 0, 0, 77};
+        int32_t emit_br[4]{}, path_br[4]{};
+        const int kb = b70::qdf2::tree_sample_accept(ver, sampled_branch, tree, 4, 8, is_stop, emit_br, path_br);
+        assert(kb == 2 && path_br[0] == 0 && path_br[1] == 3 && emit_br[0] == 40 && emit_br[1] == 77);
+        const int32_t sampled_deep[4] = {20, 30, 88, 0};
+        int32_t emit_dp[4]{}, path_dp[4]{};
+        const int kd = b70::qdf2::tree_sample_accept(ver, sampled_deep, tree, 4, 8, is_stop, emit_dp, path_dp);
+        assert(kd == 3 && path_dp[0] == 0 && path_dp[1] == 1 && path_dp[2] == 2);
+        assert(emit_dp[0] == 20 && emit_dp[1] == 30 && emit_dp[2] == 88);
+        const int32_t sampled_miss[4] = {99, 0, 0, 0};
+        int32_t emit_ms[4]{}, path_ms[4]{};
+        const int km = b70::qdf2::tree_sample_accept(ver, sampled_miss, tree, 4, 8, is_stop, emit_ms, path_ms);
+        assert(km == 1 && path_ms[0] == 0 && emit_ms[0] == 99);
+        // Deterministic repeat.
+        int32_t emit_r[4]{}, path_r[4]{};
+        const int kd_r = b70::qdf2::tree_sample_accept(ver, sampled_deep, tree, 4, 8, is_stop, emit_r, path_r);
+        assert(kd_r == kd);
+        for (int j = 0; j < kd; ++j) {
+            assert(emit_r[j] == emit_dp[j] && path_r[j] == path_dp[j]);
+        }
+    }
+    std::printf("[PASS] sampled speculative DDTree acceptance (chain + branching) and determinism\n");
 }
 
 static void test_vision_card_selector() {
@@ -5815,6 +5990,7 @@ static void test_vision_card_selector() {
 
 int main() {
     test_sampler_seeded_contract();
+    test_spec_sampled_contract();
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
     test_iq_types_dequant_and_dot();
