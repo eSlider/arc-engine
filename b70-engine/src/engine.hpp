@@ -258,6 +258,7 @@ public:
     void set_spec_stats(bool on) { if (graph) graph->set_spec_stats(on); }
     // #582: running-state checkpoints (Qwen4 single-sequence). 0 slots = unsupported/off.
     int checkpoint_slots() const { return graph ? graph->checkpoint_slots() : 0; }
+    size_t checkpoint_bytes() { return graph ? graph->checkpoint_bytes() : 0; }
     bool checkpoint_save(int id, int* pos, size_t* bytes, std::vector<int>* evicted) {
         return graph && graph->checkpoint_save(id, pos, bytes, evicted);
     }
