@@ -283,6 +283,14 @@ public:
         return true;
     }
     bool base_snapshot_drop(int id) { return graph && graph->base_snapshot_drop(id); }
+    bool base_snapshot_write_file(int id, const std::string& path, const std::array<uint8_t, 32>& key,
+                                  const std::array<uint8_t, 32>& fp, size_t* bytes) {
+        return graph && graph->base_snapshot_write_file(id, path, key, fp, bytes);
+    }
+    bool base_snapshot_load_file(int id, const std::string& path, int* pos, size_t* bytes,
+                                 std::vector<int>* evicted, std::string* err) {
+        return graph && graph->base_snapshot_load_file(id, path, pos, bytes, evicted, err);
+    }
     // Server hint: the absolute prompt end of the F sequence now starting. The drafter's tap window is
     // masked from it; chunked prefill (checkpoints split F) must not look like a short prompt.
     void set_prefill_total_hint(int total) { prefill_total_hint = total; }
