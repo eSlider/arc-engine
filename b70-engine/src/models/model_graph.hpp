@@ -202,6 +202,12 @@ public:
     virtual bool checkpoint_save(int /*id*/, int* /*pos*/, size_t* /*bytes*/, std::vector<int>* /*evicted*/) { return false; }
     virtual bool checkpoint_restore(int /*id*/, int* /*pos*/, size_t* /*bytes*/) { return false; }
     virtual bool checkpoint_drop(int /*id*/) { return false; }
+    // #760: host-RAM system-prefix snapshots (KV + pooled indexer + running state). 0 slots = off.
+    virtual bool supports_base_snapshots() const { return false; }
+    virtual int base_snapshot_slots() const { return 0; }
+    virtual bool base_snapshot_save(int /*id*/, int* /*pos*/, size_t* /*bytes*/, std::vector<int>* /*evicted*/) { return false; }
+    virtual bool base_snapshot_restore(int /*id*/, int* /*pos*/, size_t* /*bytes*/) { return false; }
+    virtual bool base_snapshot_drop(int /*id*/) { return false; }
     virtual void decode_step_mtp(
         int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
         int* out_drafted = nullptr, int* out_accepted = nullptr,

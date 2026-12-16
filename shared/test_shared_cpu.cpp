@@ -18,6 +18,7 @@
 #include "dispatch_m.hpp"
 #include "hc_plan.hpp"
 #include "checkpoint.hpp"
+#include "base_snapshot.hpp"
 #include "vision_card.hpp"
 #include "../b70-engine/src/models/qwen4_dflash2_host.hpp"
 #include "../b70-engine/src/models/qwen4_xedraft_host.hpp"
@@ -4414,6 +4415,121 @@ static void test_checkpoint_store_and_layout() {
                 L.total() / (1024u * 1024u));
 }
 
+// #760: base snapshot metadata/header CRC, payload integrity and the host-RAM store's LRU/budget.
+static void test_base_snapshot_store_and_integrity() {
+    auto make_snap = [](int pos, uint8_t seed) {
+        b70::BaseSnapshot s;
+        s.history.resize(static_cast<std::size_t>(pos));
+        for (int i = 0; i < pos; ++i) s.history[static_cast<std::size_t>(i)] = 1000 + i;
+        s.running.assign(64, 1);
+        s.kv.assign(128, seed);
+        s.pooled.assign(32, static_cast<uint8_t>(seed + 1));
+        b70::BaseSnapshotHeader h;
+        h.pos = pos;
+        h.max_ctx = 4096;
+        h.tp = 2;
+        h.kv_q8 = 1;
+        h.kv_layers = 11;
+        h.idx_layers = 11;
+        h.idx_pool_fp8 = 0;
+        h.kpool = 4;
+        h.running_bytes = s.running.size();
+        h.kv_bytes = s.kv.size();
+        h.pooled_bytes = s.pooled.size();
+        h.payload_crc32c = b70::base_snapshot_payload_crc(s);
+        const auto enc = b70::encode_base_snapshot_header(h);
+        s.header.assign(enc.begin(), enc.end());
+        return s;
+    };
+    auto s = make_snap(128, 0x41);
+    b70::BaseSnapshotHeader hdr;
+    std::string why;
+    assert(b70::validate_base_snapshot(s, &hdr, &why));
+    assert(hdr.pos == 128 && hdr.kv_bytes == 128 && hdr.running_bytes == 64);
+    // Header encode/decode round-trip and CRC rejection.
+    const auto enc = b70::encode_base_snapshot_header(hdr);
+    b70::BaseSnapshotHeader decoded;
+    assert(b70::decode_base_snapshot_header(enc.data(), enc.size(), &decoded));
+    assert(decoded.pos == 128 && decoded.payload_crc32c == hdr.payload_crc32c);
+    auto bad_header = enc;
+    bad_header[10] ^= 0x01;
+    assert(!b70::decode_base_snapshot_header(bad_header.data(), bad_header.size(), &decoded));
+    assert(!b70::decode_base_snapshot_header(enc.data(), enc.size() - 1, &decoded));
+    // Payload corruption is rejected by the checksum; header size mismatch too.
+    auto corrupt = s;
+    corrupt.kv[7] ^= 0x80;
+    assert(!b70::validate_base_snapshot(corrupt, nullptr, &why));
+    auto trunc = s;
+    trunc.kv.pop_back();
+    assert(!b70::validate_base_snapshot(trunc, nullptr, &why));
+
+    // Store: LRU rotation (no pinned root), slot cap, byte budget and refusal when a single snapshot
+    // cannot fit. Touching an entry makes it the newest.
+    b70::BaseSnapshotStore st(3, 0);
+    std::vector<int> ev;
+    for (int id = 0; id < 3; ++id) assert(st.put(id, 100, &ev) != nullptr && ev.empty());
+    assert(st.find(0) != nullptr);   // 0 becomes newest; 1 is the LRU victim
+    assert(st.put(3, 100, &ev) != nullptr && ev.size() == 1 && ev[0] == 1);
+    ev.clear();
+    assert(st.size() == 3 && st.bytes() == 300);
+    // Replacing an existing id keeps the count and updates the accounting.
+    assert(st.put(2, 250, &ev) != nullptr && ev.empty() && st.size() == 3 && st.bytes() == 450);
+    assert(st.find(4) == nullptr);
+    // Byte budget: 300 bytes holds three 100-byte snapshots or one 250; adding another 250 evicts
+    // the 100-byte entries first. A single snapshot over budget is refused without touching the
+    // existing ones.
+    b70::BaseSnapshotStore bs(8, 300);
+    ev.clear();
+    assert(bs.put(10, 100, &ev) != nullptr);
+    assert(bs.put(11, 100, &ev) != nullptr);
+    assert(bs.put(12, 100, &ev) != nullptr);
+    assert(bs.put(13, 100, &ev) != nullptr && ev.size() == 1 && ev[0] == 10 && bs.bytes() == 300);
+    ev.clear();
+    assert(bs.put(14, 250, &ev) != nullptr && ev.size() == 3 && bs.size() == 1 && bs.bytes() == 250);
+    ev.clear();
+    assert(bs.put(15, 301, &ev) == nullptr && ev.empty() && bs.size() == 1 && bs.bytes() == 250);
+    b70::BaseSnapshotStore tight(8, 200);
+    ev.clear();
+    assert(tight.put(1, 150, &ev) != nullptr);
+    assert(tight.put(2, 100, &ev) == nullptr && ev.empty() && tight.size() == 1);
+    assert(tight.put(3, 50, &ev) != nullptr && ev.empty() && tight.size() == 2 && tight.bytes() == 200);
+    assert(tight.drop(1) && !tight.drop(1) && tight.size() == 1);
+    tight.clear();
+    assert(tight.size() == 0 && tight.bytes() == 0);
+
+    // A realistic Qwen4-shaped base (~306 MiB at 17.6K) with a 2-slot store: replace + LRU work.
+    b70::BaseSnapshotStore real(2, 700ULL << 20);
+    auto real_snap = [&](int pos) {
+        auto snap = make_snap(pos, static_cast<uint8_t>(pos));
+        // Pad the canonical buffers to roughly the measured shape so the budget math is exercised.
+        snap.running.resize(66'552'832, 3);
+        snap.kv.resize(static_cast<std::size_t>(pos) * 6528, 4);
+        snap.pooled.resize(static_cast<std::size_t>(pos) / 4 * 256, 5);
+        b70::BaseSnapshotHeader h;
+        h.pos = pos; h.max_ctx = 262144; h.tp = 2; h.kv_q8 = 1; h.kv_layers = 11; h.idx_layers = 11;
+        h.idx_pool_fp8 = 0; h.kpool = 4;
+        h.running_bytes = snap.running.size(); h.kv_bytes = snap.kv.size(); h.pooled_bytes = snap.pooled.size();
+        h.payload_crc32c = b70::base_snapshot_payload_crc(snap);
+        const auto enc2 = b70::encode_base_snapshot_header(h);
+        snap.header.assign(enc2.begin(), enc2.end());
+        return snap;
+    };
+    auto r1 = real_snap(17600);
+    auto r2 = real_snap(17600);
+    // 66.5M + 174.9M + 1.1M = ~242.5M + 70K; two fit in 700 MiB, three do not.
+    const std::size_t one = r1.ram_bytes();
+    assert(one < (350ULL << 20) && one > (200ULL << 20));
+    ev.clear();
+    assert(real.put(0, one, &ev) != nullptr);
+    *real.find(0) = std::move(r1);
+    assert(real.put(1, one, &ev) != nullptr && ev.empty());
+    *real.find(1) = std::move(r2);
+    auto r3 = real_snap(17600);
+    assert(real.put(2, one, &ev) != nullptr && ev.size() == 1 && ev[0] == 0 && real.size() == 2);
+    std::printf("[PASS] base snapshot header/payload CRC, LRU store and byte budget (%zu MiB/base)\n",
+                one / (1024u * 1024u));
+}
+
 static int lookup_brute_force(const std::vector<int32_t>& hist, int len, int32_t cur, int n, int max_out,
                               int32_t* out) {
     if (n <= 0 || max_out <= 0 || len < n - 1) return 0;
@@ -6698,6 +6814,7 @@ int main() {
     test_tp_q12_64_pack_and_reduce();
     test_tp_worker_pool_and_simd_bit_exact();
     test_checkpoint_store_and_layout();
+    test_base_snapshot_store_and_integrity();
     test_moe_router_determinism();
     test_moe_grouping_tile_bounds();
     test_qwen4_ple_ngram_hash();

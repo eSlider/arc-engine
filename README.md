@@ -77,7 +77,10 @@ exact medians in [docs/benches.md](docs/benches.md)).
   ~4.5% on `nat`, below the 5% default gate.
 - **Serve with memory.** `--serve` keeps Qwen4 running state in host RAM
   (`--ckpt-slots`, `--ckpt-budget-mb`). A session switch restores the state
-  instead of replaying the prompt.
+  instead of replaying the prompt. Opt-in system-prefix bases
+  (`--base-slots N --base-budget-mb M`, default 0/off; protocol `BS`/`BL`/`BU`,
+  RAM only) snapshot KV+indexer+running state of the leading system block so
+  A→B→A restores without a cold prefill (#760).
 - **Optional sampling (#607).** Greedy is the default and leaves the
   bit-identical argmax path untouched. `--temperature`, `--top-p`, `--top-k`,
   `--seed` (or the serve command `K <temperature> <top_p> <top_k> <seed>`,
