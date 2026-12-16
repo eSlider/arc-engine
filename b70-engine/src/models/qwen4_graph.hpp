@@ -642,6 +642,8 @@ public:
     // same n; greedy acceptance keeps the emitted tokens those of plain decode at any depth.
     // Wave-8K: B70_DF2_DEPTH_WINDOW > 0 swaps the EWMA for a sliding window of the last N steps and adds a
     // hysteresis band (B70_DF2_DEPTH_HYST); window 0 = the EWMA path, unchanged.
+    // Wave-8L: B70_DF2_MARGINAL=1 (opt-in) instead drafts a slot only while its per-slot survival probability
+    // clears B70_DF2_MARGINAL_MIN (default 0.50, the verify-slot cost in expected tokens). Default stays EWMA.
     bool df2_adaptive = true;
     qdf2::Df2DepthPolicy df2_depth;
     int spec_max_attached = 0;
@@ -3530,6 +3532,26 @@ private:
                 hyst = v;
             }
             df2_depth.configure(window, hyst);
+            // Wave-8L marginal per-slot depth (opt-in; window > 0 keeps the Wave-8K policy).
+            bool marginal_on = false;
+            if (const char* s = std::getenv("B70_DF2_MARGINAL"); s && *s) {
+                if (std::strcmp(s, "0") != 0 && std::strcmp(s, "1") != 0)
+                    throw std::invalid_argument("Qwen4Graph: B70_DF2_MARGINAL must be 0 or 1 (got '" +
+                                                std::string(s) + "')");
+                marginal_on = (std::strcmp(s, "1") == 0);
+            }
+            float marginal_min = qdf2::kMarginalMinDefault;
+            if (const char* s = std::getenv("B70_DF2_MARGINAL_MIN"); s && *s) {
+                char* end = nullptr;
+                const float v = std::strtof(s, &end);
+                if (!end || *end != '\0' || !std::isfinite(v) || v < 0.0f || v > 1.0f)
+                    throw std::invalid_argument(
+                        "Qwen4Graph: B70_DF2_MARGINAL_MIN must be a finite value in [0, 1] (got '" +
+                        std::string(s) + "')");
+                marginal_min = v;
+            }
+            if (window > 0) marginal_on = false;
+            df2_depth.configure_marginal(marginal_on, marginal_min);
         }
         df2_prefill_pipe = env_flag("B70_DF2_PREFILL_PIPE", true);
         lookup.configure(env_int("B70_LOOKUP_N", 4));
@@ -3574,16 +3596,19 @@ private:
         if (ddtree_on) std::snprintf(tree_desc, sizeof(tree_desc), "on(temp=%.2f cut=%.3f)", static_cast<double>(ddtree_temp),
                                      static_cast<double>(ddtree_cut));
         else std::snprintf(tree_desc, sizeof(tree_desc), "off(%s)", tree_why ? tree_why : "env");
+        char marg_desc[64] = "";
+        if (df2_depth.marginal_active())
+            std::snprintf(marg_desc, sizeof(marg_desc), " marginal=on(min=%.2f)", static_cast<double>(df2_depth.marginal_min()));
         std::fprintf(stderr,
                      "[b70_engine] DFlash-2 attached: spec=%d dcgdn=%d ssm_slabs=%d state_slabs=%d lm_head=%s(%d/rank0) "
                      "verify_chunk=%d p_min=%.3f adaptive=%d depth_window=%d depth_hyst=%.2f lookup_n=%d shortlist=%s "
-                     "ddtree=%s\n",
+                     "ddtree=%s%s\n",
                      spec_max, dcgdn_on ? 1 : 0, n_ssm_slabs, n_state_slabs,
                      (use_mtp_shortlist && ranks[0].mtp_v_count > 0)
                          ? (df2_mtp_widenable() ? "shortlist+widen" : "shortlist") : "full",
                      df2_lm_slice(0).v_cnt, ::b70::verify_chunk_width(), static_cast<double>(df2_pmin),
                      df2_adaptive ? 1 : 0, df2_depth.window(), static_cast<double>(df2_depth.hyst()), lookup.n(), sl_desc,
-                     tree_desc);
+                     tree_desc, marg_desc);
         reset();
     }
 
@@ -9034,11 +9059,19 @@ private:
                               df2_tot_tree_steps + df2_tree_steps, df2_tot_tree_branch_wins + df2_tree_branch_wins);
             }
             // Wave-8K: window-mode depth only (the default EWMA line stays byte-identical to Wave-8I).
-            char depth_sfx[96] = "";
+            char depth_sfx[192] = "";
             if (df2_adaptive && df2_depth.window() > 0) {
                 std::snprintf(depth_sfx, sizeof(depth_sfx), " | depth window=%d hyst=%.2f cur=%d mean=%.2f",
                               df2_depth.window(), static_cast<double>(df2_depth.hyst()), df2_depth.current(),
                               static_cast<double>(df2_depth.mean()));
+            } else if (df2_adaptive && df2_depth.marginal_active()) {
+                std::snprintf(depth_sfx, sizeof(depth_sfx),
+                              " | marginal min=%.2f cur=%d q=[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f]",
+                              static_cast<double>(df2_depth.marginal_min()), df2_depth.current(),
+                              static_cast<double>(df2_depth.slot_prob(0)), static_cast<double>(df2_depth.slot_prob(1)),
+                              static_cast<double>(df2_depth.slot_prob(2)), static_cast<double>(df2_depth.slot_prob(3)),
+                              static_cast<double>(df2_depth.slot_prob(4)), static_cast<double>(df2_depth.slot_prob(5)),
+                              static_cast<double>(df2_depth.slot_prob(6)));
             }
             std::fprintf(stderr,
                          "[b70_engine] DFlash-2 request: steps=%lld drafted=%lld accepted=%lld emitted=%lld AL=%.3f "
@@ -9408,6 +9441,7 @@ private:
         } else {
             df2_yield = qdf2::lookup_ewma(df2_yield, static_cast<float>(final_k - 1));
             df2_depth.observe(final_k - 1);  // Wave-8C/8K adaptive depth
+            df2_depth.observe_slots(final_tree ? final_depth : final_nd, final_k - 1);  // Wave-8L per-slot
         }
 
         if (prompt_had_picture_) mrope_.plan_text(pos0);
