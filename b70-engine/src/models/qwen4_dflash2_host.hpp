@@ -833,6 +833,16 @@ inline constexpr float kDepthEwmaNew = 0.30f;
 inline constexpr float kDepthStart = 4.0f;          // every request starts at full draft depth
 inline constexpr float kDepthHystDefault = 0.35f;
 
+// Wave-8L marginal per-slot policy: each slot keeps an EWMA of its survival probability
+// P(the first s+1 drafts are accepted), and slot s+1 is added only while that probability clears
+// `marginal_min_` (the per-slot verify-cost threshold in expected tokens). Undrafted slots forget an
+// old failure slowly toward the preceding slot's survival bound, so a prompt switch can widen again
+// without flipping the depth every step.
+inline constexpr float kMarginalMinDefault = 0.50f;
+inline constexpr float kMarginalEwmaOld = 0.70f;
+inline constexpr float kMarginalEwmaNew = 0.30f;
+inline constexpr float kMarginalRecover = 0.05f;
+
 class Df2DepthPolicy {
 public:
     // Smallest mean that maps to depth d (the Wave-8C table, kept verbatim: depth 6 is never chosen).
@@ -858,6 +868,21 @@ public:
         pos_ = 0;
     }
 
+    // Wave-8L: opt-in marginal policy, threshold in [0, 1]. Only active while window == 0 (window keeps its
+    // Wave-8K behaviour when both are requested; attach_dflash disables marginal for window > 0).
+    void configure_marginal(bool enabled, float min_prob) {
+        if (!std::isfinite(min_prob) || min_prob < 0.0f || min_prob > 1.0f)
+            throw std::invalid_argument("qdf2: B70_DF2_MARGINAL_MIN must be a finite value in [0, 1]");
+        marginal_ = enabled;
+        marginal_min_ = min_prob;
+    }
+
+    bool marginal_active() const noexcept { return marginal_ && window_ <= 0; }
+    float marginal_min() const noexcept { return marginal_min_; }
+    float slot_prob(int s) const noexcept {
+        return (s >= 0 && s < MAX_DRAFT) ? slot_q_[static_cast<size_t>(s)] : 0.0f;
+    }
+
     // Per-request start: full depth, empty window (also used on rewind / checkpoint restore).
     void reset() noexcept {
         ewma_ = kDepthStart;
@@ -865,6 +890,7 @@ public:
         fill_ = 0;
         pos_ = 0;
         ring_.fill(0);
+        slot_q_.fill(1.0f);
     }
 
     // One DFlash-2 step: `accepted` drafts were committed (final_k - 1).
@@ -876,6 +902,43 @@ public:
         if (fill_ < window_) ++fill_;
     }
 
+    // Wave-8L: one DFlash-2 step observed for the marginal policy. `drafted_depth` is the depth the step
+    // drafted (tree max depth for a DDTree step, chain draft count otherwise); `accepted` is final_k - 1.
+    // Every slot up to drafted_depth gets a success (1) or failure (0) sample; deeper slots are not drafted.
+    void observe_slots(int drafted_depth, int accepted) noexcept {
+        if (!marginal_active()) return;
+        const int nd = std::max(0, std::min(drafted_depth, MAX_DRAFT));
+        const int acc = std::max(0, std::min(accepted, nd));
+        for (int s = 0; s < nd; ++s) {
+            const float y = (s < acc) ? 1.0f : 0.0f;
+            slot_q_[static_cast<size_t>(s)] =
+                kMarginalEwmaOld * slot_q_[static_cast<size_t>(s)] + kMarginalEwmaNew * y;
+        }
+        for (int s = nd; s < MAX_DRAFT; ++s) {
+            if (s == 0) continue;
+            const float prev = slot_q_[static_cast<size_t>(s - 1)];
+            if (prev > slot_q_[static_cast<size_t>(s)])
+                slot_q_[static_cast<size_t>(s)] +=
+                    kMarginalRecover * (prev - slot_q_[static_cast<size_t>(s)]);
+        }
+        for (int s = 1; s < MAX_DRAFT; ++s)
+            slot_q_[static_cast<size_t>(s)] =
+                std::min(slot_q_[static_cast<size_t>(s)], slot_q_[static_cast<size_t>(s - 1)]);
+    }
+
+    // Depth for the marginal policy: the longest leading prefix of slots whose survival probability clears
+    // the per-slot verify-cost threshold, floor 1 / ceiling min(spec_max, MAX_DRAFT).
+    int marginal_depth(int spec_max) const noexcept {
+        const int top = std::min(spec_max, MAX_DRAFT);
+        if (top <= 0) return 0;
+        int d = 1;
+        for (int s = 0; s < top; ++s) {
+            if (slot_q_[static_cast<size_t>(s)] < marginal_min_) break;
+            d = s + 1;
+        }
+        return d;
+    }
+
     // Mean accepted drafts per step over the window (window mode) or the EWMA (default mode).
     float mean() const noexcept {
         if (window_ <= 0 || fill_ <= 0) return ewma_;
@@ -885,7 +948,12 @@ public:
     }
 
     // Depth for the next step, clamped to [2, spec_max]; advances the hysteresis state.
+    // Wave-8L: the marginal policy selects the depth from per-slot survival when active.
     int depth(int spec_max) noexcept {
+        if (marginal_active()) {
+            cur_ = marginal_depth(spec_max);
+            return cur_;
+        }
         const float e = mean();
         int d = map(e, spec_max);
         if (window_ > 0 && hyst_ > 0.0f && cur_ > 0 && d != cur_) {
@@ -921,6 +989,9 @@ private:
     int pos_ = 0;
     int fill_ = 0;
     std::array<int, kDepthWindowMax> ring_{};
+    bool marginal_ = false;
+    float marginal_min_ = kMarginalMinDefault;
+    std::array<float, MAX_DRAFT> slot_q_{};
 };
 
 // ---- Wave-8G prompt-lookup n-gram drafter (host only; B70_LOOKUP_N, `O lookup_n`) ----

@@ -104,6 +104,47 @@ effect. Window-8 is at most **+3.2%** @ 256 and loses up to **~8%** @ 768 →
 default stays EWMA. Per-slot accept (0.84, 0.62, 0.52, 0.52, 0.44, 0.32, 0.27);
 fixed `--spec 3` is +5.8% on that natural text.
 
+## Marginal per-slot draft depth (E17, opt-in)
+
+`B70_DF2_MARGINAL=1` replaces the accepted-drafts table with per-slot survival:
+`slot_q[s]` is an EWMA (0.70/0.30) of P(the first s+1 drafts are accepted), and
+slot s+1 is drafted only while `slot_q[s] >= B70_DF2_MARGINAL_MIN` (default
+**0.50**, the measured verify-slot cost in expected tokens). Undrafted slots
+forget an old failure toward the preceding slot at 0.05/step; `window > 0`
+still selects the Wave-8K window policy. Default stays the Wave-8C EWMA
+(`B70_DF2_MARGINAL` unset), so unflagged behaviour is unchanged.
+
+Measured with the same binary (`GSQ IQ3_S`, 2 cards, ctx 32 768, --spec 7;
+fixtures `nat.txt`, `prose.txt`, `rep.txt`). Controlled lossless f16
+(`--mode lossless --kv f16`), 256 generated tokens, medians of 3 for nat/prose
+(rep single run), **identical `TOKENS` across policies**:
+
+| policy | nat tok/s | accept | nd | prose tok/s | accept | nd | rep tok/s | accept | nd |
+|--------|----------:|-------:|---:|------------:|-------:|---:|----------:|-------:|---:|
+| legacy EWMA (default) | 128.85 | 52.6% | 4.56 | 102.11 | 38.0% | 3.01 | 235.66 | 96.9% | 6.94 |
+| marginal min 0.50 | **134.51 (+4.4%)** | 64.1% | 2.50 | **109.74 (+7.5%)** | 54.3% | 1.21 | 235.36 (−0.1%) | 96.9% | 6.94 |
+
+Production profile (`--mode balanced --kv q8_0`), medians 3×256 / 2×768;
+each policy is deterministic, cross-policy `TOKENS` differ by the known
+M non-batch-invariance of q8_0 KV:
+
+| length | policy | nat tok/s | accept | nd | prose tok/s | accept | nd | rep tok/s | accept | nd |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 256 | legacy EWMA | 149.24 | 53.5% | 4.66 | 111.60 | 35.9% | 2.94 | 280.24 | 96.9% | 6.94 |
+| 256 | marginal 0.50 | **156.10 (+4.6%)** | 65.6% | 2.94 | **113.92 (+2.1%)** | 53.4% | 1.09 | **281.55 (+0.5%)** | 96.9% | 6.94 |
+| 768 | legacy EWMA | 166.83 | 61.8% | 5.20 | 112.75 | 36.7% | 2.95 | 287.39 | 99.0% | 6.98 |
+| 768 | marginal 0.50 | **174.56 (+4.6%)** | 71.3% | 3.75 | **115.16 (+2.1%)** | 51.1% | 1.45 | **287.14 (−0.1%)** | 99.0% | 6.98 |
+
+Lossless f16 768 prose on the same `TOKENS` stream is +16% (94.27 → 109.35
+tok/s, accept 37.4% → 54.6%); nat 768 diverges at generated token 378 on the
+current engine (f16 M near-tie), so that cell is not cross-policy comparable.
+
+Decision: `nat` is +4.4–4.6%, below the +5% default gate; the default remains
+the legacy EWMA and the policy stays opt-in. `rep` has no regression and long
+answers do not drop. Parity: `rep/nat/short` 128-token lossless parity is green
+vs plain and at depths 7 and 3 under `B70_DF2_MARGINAL=1`; under q8_0 only
+per-policy determinism holds (cross-policy comparison is not meaningful).
+
 ## Serve vs `--prompt` — same engine, same step (E26 / #618)
 
 `arc-engine-serve` is not a slower path. It runs the same
