@@ -2884,6 +2884,41 @@ static void test_tp_q12_64_pack_and_reduce() {
     std::printf("[PASS] W6-C Q12_64 block-scaled prefill D2H pack/reduce (0-ULP scalar vs AVX-512F, TP=2 & TP=4)\n");
 }
 
+static void test_tp_q16_block_reduce() {
+    // 0-ULP scalar vs AVX-512F parity for the Q16_64 decode path (separate mul and add, no FMA contraction).
+    const size_t n_blocks = 37;
+    const size_t N = n_blocks * b70::TP_Q16_BLK;
+    const size_t bytes = b70::tp_q16_bytes(N);
+    assert(bytes == N * sizeof(int16_t) + n_blocks * sizeof(float));
+
+    std::mt19937 rng(20261216);
+    std::uniform_int_distribution<int> qdist(-32767, 32767);
+    std::vector<uint8_t> pkt[4];
+    for (int r = 0; r < 4; ++r) {
+        pkt[r].assign(bytes, 0u);
+        int16_t* q = reinterpret_cast<int16_t*>(pkt[r].data());
+        float* sc = reinterpret_cast<float*>(pkt[r].data() + N * sizeof(int16_t));
+        for (size_t b = 0; b < n_blocks; ++b) {
+            const float block_scale = (b == 0) ? 0.0f : (b == 1 ? 1e-5f : (b == 2 ? 1e-4f : 1.0f));
+            sc[b] = block_scale;
+            for (size_t k = 0; k < b70::TP_Q16_BLK; ++k) {
+                q[b * b70::TP_Q16_BLK + k] = static_cast<int16_t>((b == 0) ? 0 : qdist(rng));
+            }
+        }
+    }
+
+    const uint8_t* ptrs[4] = { pkt[0].data(), pkt[1].data(), pkt[2].data(), pkt[3].data() };
+    for (int tp : {2, 4}) {
+        std::vector<float> ref(N, 0.0f), simd(N, 0.0f);
+        b70::reduce_q16_blocks_scalar(reinterpret_cast<uint8_t*>(ref.data()), ptrs, tp, N, 0, n_blocks, true);
+        b70::tp_reduce_q16_slice(reinterpret_cast<uint8_t*>(simd.data()), ptrs, tp, N, 0, n_blocks, true);
+        for (size_t i = 0; i < N; ++i) {
+            assert(std::bit_cast<uint32_t>(ref[i]) == std::bit_cast<uint32_t>(simd[i]));
+        }
+    }
+    std::printf("[PASS] Q16_64 block-scaled reduce (0-ULP scalar vs AVX-512F, TP=2 & TP=4)\n");
+}
+
 static void test_ple_sharded_bf16_mapping() {
     // 1. Uniform 128-shard mapping (O(1) division fast-path)
     b70::PleShardedTable tbl;
@@ -4572,13 +4607,13 @@ static void test_base_snapshot_store_and_integrity() {
     b70::BaseSnapshotStore tight(8, 200);
     ev.clear();
     assert(tight.put(1, 150, &ev) != nullptr);
-    assert(tight.put(2, 100, &ev) == nullptr && ev.empty() && tight.size() == 1);
+    assert(tight.put(2, 250, &ev) == nullptr && ev.empty() && tight.size() == 1);
     assert(tight.put(3, 50, &ev) != nullptr && ev.empty() && tight.size() == 2 && tight.bytes() == 200);
     assert(tight.drop(1) && !tight.drop(1) && tight.size() == 1);
     tight.clear();
     assert(tight.size() == 0 && tight.bytes() == 0);
 
-    // A realistic Qwen4-shaped base (~306 MiB at 17.6K) with a 2-slot store: replace + LRU work.
+    // A Qwen4-shaped base (~174 MiB at 17.6K) with a 2-slot store: replace + LRU work.
     b70::BaseSnapshotStore real(2, 700ULL << 20);
     auto real_snap = [&](int pos) {
         auto snap = make_snap(pos, static_cast<uint8_t>(pos));
@@ -4597,9 +4632,12 @@ static void test_base_snapshot_store_and_integrity() {
     };
     auto r1 = real_snap(17600);
     auto r2 = real_snap(17600);
-    // 66.5M + 174.9M + 1.1M = ~242.5M + 70K; two fit in 700 MiB, three do not.
+    // 63.5 MiB running + 109.6 MiB KV + 1.1 MiB pooled + 0.07 MiB history = ~174.2 MiB.
     const std::size_t one = r1.ram_bytes();
-    assert(one < (350ULL << 20) && one > (200ULL << 20));
+    const std::size_t expect_one = 66'552'832u + 17'600u * 4u + 17'600u * 6'528u +
+                                   (17'600u / 4u) * 256u + b70::BaseSnapshotHeader::kEncodedBytes;
+    assert(one == expect_one);
+    assert(one < (250ULL << 20) && one > (150ULL << 20));
     ev.clear();
     assert(real.put(0, one, &ev) != nullptr);
     *real.find(0) = std::move(r1);
@@ -6987,6 +7025,7 @@ int main() {
     test_tp_allreduce_phase_protocol();
     test_tp_p2p_bf16_wire_math();
     test_tp_q12_64_pack_and_reduce();
+    test_tp_q16_block_reduce();
     test_tp_worker_pool_and_simd_bit_exact();
     test_checkpoint_store_and_layout();
     test_base_snapshot_store_and_integrity();
