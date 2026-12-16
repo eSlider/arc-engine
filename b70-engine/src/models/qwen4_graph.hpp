@@ -26,6 +26,7 @@
 #include "../../../shared/xe2_q8p_dpas_m8.hpp"
 #include "../../../shared/xe2_ops.hpp"
 #include "../../../shared/checkpoint.hpp"
+#include "../../../shared/base_snapshot.hpp"
 #include "../../../shared/vision_card.hpp"
 #include "../../../shared/vmm_kv.hpp"
 
@@ -357,6 +358,8 @@ public:
         // LM head & MTP scratch
         float* d_logits = nullptr;        // [MAX_LOGIT_BATCH, v_count]
         float* d_last_h = nullptr;        // [hc_dim]
+        uint8_t* d_base_scratch = nullptr; // #760: VMM host<->device bounce for base snapshots
+        size_t base_scratch_bytes = 0;
         float* d_mtp_h_in = nullptr;      // [MAX_PREFILL_CHUNK, hc_dim]
         float* d_mtp_eh_cat = nullptr;    // [MAX_PREFILL_CHUNK * hc, 2 * E]
         float* d_mtp_res_hc = nullptr;    // [MAX_PREFILL_CHUNK, hc_dim]
@@ -736,6 +739,13 @@ public:
     std::unique_ptr<CheckpointStore> ckpts;
     std::vector<int> ckpt_ple_layers;   // layer indices with a PLE conv history
     std::vector<int> ckpt_idx_layers;   // layer indices with a QSA raw-key ring
+
+    // #760: optional host-RAM system-prefix snapshots (KV + indexer pool + running state).
+    int base_slots_req = 0;
+    size_t base_budget_bytes = 0;
+    std::unique_ptr<BaseSnapshotStore> bases;
+    RunningStateLayout state_layout_;
+    bool state_layout_ready = false;
 
     int hc = 4;
     int hc_dim = 8192;
@@ -1249,11 +1259,13 @@ public:
     Qwen4Graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv,
                int req_mtp_draft = -1, int num_slots = 1, const AdaptiveMtpConfig& req_mtp_adaptive = {},
                const std::string& req_dflash_dir = "", int req_spec_k = -1, int req_ckpt_slots = 0,
-               int req_ckpt_budget_mb = 1536, const CvecOptions& req_cvec = {})
-        : cfg(gguf.cfg), q8_kv(use_q8_kv), tp(static_cast<int>(cards.size())),
+               int req_ckpt_budget_mb = 1536, const CvecOptions& req_cvec = {},
+               int req_base_slots = 0, int req_base_budget_mb = 1536)
+        : cfg(gguf.cfg), q8_kv(use_q8_kv), cvec_req(req_cvec), tp(static_cast<int>(cards.size())),
           ckpt_slots_req(req_ckpt_slots),
           ckpt_budget_bytes(req_ckpt_budget_mb > 0 ? static_cast<size_t>(req_ckpt_budget_mb) << 20 : 0),
-          cvec_req(req_cvec),
+          base_slots_req(req_base_slots),
+          base_budget_bytes(req_base_budget_mb > 0 ? static_cast<size_t>(req_base_budget_mb) << 20 : 0),
           prof_on(b70_prof_enabled()),
           prof_prefill("prefill", prof_on),
           prof_decode("decode", prof_on) {
@@ -2329,11 +2341,13 @@ public:
     Qwen4Graph(const SafetensorsSet& sf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv,
                int req_mtp_draft = -1, int num_slots = 1, const AdaptiveMtpConfig& req_mtp_adaptive = {},
                const std::string& req_dflash_dir = "", int req_spec_k = -1, int req_ckpt_slots = 0,
-               int req_ckpt_budget_mb = 1536, const CvecOptions& req_cvec = {})
-        : cfg(sf.cfg), q8_kv(use_q8_kv), tp(static_cast<int>(cards.size())),
+               int req_ckpt_budget_mb = 1536, const CvecOptions& req_cvec = {},
+               int req_base_slots = 0, int req_base_budget_mb = 1536)
+        : cfg(sf.cfg), q8_kv(use_q8_kv), cvec_req(req_cvec), tp(static_cast<int>(cards.size())),
           ckpt_slots_req(req_ckpt_slots),
           ckpt_budget_bytes(req_ckpt_budget_mb > 0 ? static_cast<size_t>(req_ckpt_budget_mb) << 20 : 0),
-          cvec_req(req_cvec),
+          base_slots_req(req_base_slots),
+          base_budget_bytes(req_base_budget_mb > 0 ? static_cast<size_t>(req_base_budget_mb) << 20 : 0),
           prof_on(b70_prof_enabled()),
           prof_prefill("prefill", prof_on),
           prof_decode("decode", prof_on) {
@@ -3395,11 +3409,11 @@ private:
         n_ssm_slabs = dcgdn_on ? 2 : n_state_slabs;
     }
 
-    // #582: size the running-state checkpoint layout once, from the allocated slabs and the layer list.
+    // #582/#760: size the running-state layout once, from the allocated slabs and the layer list.
     // Only the *active* slab of each ring is copied: the next speculative verify writes the others before
     // reading them, exactly as reset() relies on.
-    void init_checkpoints() {
-        if (ckpts || !supports_checkpoints()) return;
+    void init_state_layout() {
+        if (state_layout_ready) return;
         ckpt_ple_layers.clear();
         ckpt_idx_layers.clear();
         for (int l = 0; l < static_cast<int>(ranks[0].layers.size()); ++l) {
@@ -3417,6 +3431,14 @@ private:
         const int tail_rows = (kpool > 1) ? (kpool - 1) : 1;
         L.idx_layer_bytes = static_cast<size_t>(tail_rows) * static_cast<size_t>(idx_dim) * sizeof(float);
         L.last_h_bytes = (mtp_draft > 0) ? static_cast<size_t>(hc_dim) * sizeof(float) : 0;
+        state_layout_ = L;
+        state_layout_ready = true;
+    }
+
+    void init_checkpoints() {
+        if (ckpts || !supports_checkpoints()) return;
+        init_state_layout();
+        const RunningStateLayout& L = state_layout_;
         ckpts = std::make_unique<CheckpointStore>(ckpt_slots_req, ckpt_budget_bytes, L);
         std::fprintf(stderr,
                      "[b70_engine] checkpoints: slots=%d budget=%.0f MiB state=%.1f MiB/ckpt "
@@ -3427,6 +3449,83 @@ private:
                      static_cast<double>(L.conv_bytes) * tp / 1048576.0,
                      static_cast<double>(L.ssm_bytes) * tp / 1048576.0,
                      static_cast<double>(L.ple_bytes) * tp / 1048576.0, L.idx_layers);
+    }
+
+    // #760 base snapshot geometry helpers. The canonical byte order mirrors the protocol: per rank,
+    // each full-attention layer in load order (K data, V data, K scales, V scales) followed by each
+    // QSA layer's completed pooled indexer blocks.
+    int base_kv_layers() const {
+        int n = 0;
+        for (const LayerShard& lw : ranks[0].layers) {
+            if (lw.k_q8 || lw.k_f16) ++n;
+        }
+        return n;
+    }
+
+    int base_idx_layers() const {
+        int n = 0;
+        for (const LayerShard& lw : ranks[0].layers) {
+            if (lw.has_qsa && (lw.idx_k_pooled || lw.idx_k_pooled_q)) ++n;
+        }
+        return n;
+    }
+
+    size_t base_kv_layer_bytes(const LayerShard& lw, int pos) const {
+        const int kv_dim = lw.kv_heads * cfg.head_dim;
+        const size_t data = static_cast<size_t>(pos) * static_cast<size_t>(kv_dim) *
+                            (q8_kv ? sizeof(int8_t) : sizeof(sycl::half));
+        const size_t scale = q8_kv
+            ? static_cast<size_t>(pos) * static_cast<size_t>(kv_dim / 32) * sizeof(sycl::half)
+            : 0;
+        return 2 * data + 2 * scale;
+    }
+
+    size_t base_kv_rank_bytes(int pos) const {
+        size_t n = 0;
+        for (const LayerShard& lw : ranks[0].layers) {
+            if (lw.k_q8 || lw.k_f16) n += base_kv_layer_bytes(lw, pos);
+        }
+        return n;
+    }
+
+    size_t base_kv_bytes(int pos) const { return base_kv_rank_bytes(pos) * static_cast<size_t>(tp); }
+    size_t base_kv_rank_off(int r, int pos) const {
+        return static_cast<size_t>(r) * base_kv_rank_bytes(pos);
+    }
+
+    size_t base_pooled_layer_bytes(const LayerShard& lw, int pos) const {
+        if (!lw.has_qsa || !(lw.idx_k_pooled || lw.idx_k_pooled_q)) return 0;
+        const int nb = pos / kpool;
+        if (nb <= 0) return 0;
+        if (idx_pool_fp8) {
+            return static_cast<size_t>(nb) * static_cast<size_t>(idx_dim) +
+                   static_cast<size_t>(nb) * sizeof(sycl::half);
+        }
+        return static_cast<size_t>(nb) * static_cast<size_t>(idx_dim) * sizeof(sycl::half);
+    }
+
+    size_t base_pooled_rank_bytes(int pos) const {
+        size_t n = 0;
+        for (const LayerShard& lw : ranks[0].layers) n += base_pooled_layer_bytes(lw, pos);
+        return n;
+    }
+
+    size_t base_pooled_bytes(int pos) const {
+        return base_pooled_rank_bytes(pos) * static_cast<size_t>(tp);
+    }
+
+    size_t base_pooled_rank_off(int r, int pos) const {
+        return static_cast<size_t>(r) * base_pooled_rank_bytes(pos);
+    }
+
+    uint8_t* ensure_base_scratch(int r) {
+        RankState& rk = ranks[r];
+        if (!rk.vmm_kv) return nullptr;
+        if (!rk.d_base_scratch) {
+            rk.base_scratch_bytes = 4ULL << 20;
+            rk.d_base_scratch = devs[r].alloc_dev<uint8_t>(rk.base_scratch_bytes);
+        }
+        return rk.d_base_scratch;
     }
 
     // Wave-8I: the drafter scores the compact MTP shortlist head and may widen off it (membership table present).
@@ -4625,6 +4724,280 @@ public:
     }
 
     bool checkpoint_drop(int id) override { return ckpts && ckpts->drop(id); }
+
+    // ---- #760 host-RAM system-prefix snapshots ------------------------------------------------------
+    // A base snapshot copies the positional KV rows, the pooled QSA indexer blocks, the raw-key tail and
+    // the running state of positions [0, cur_pos). Restore rewinds to the saved point and copies all of
+    // it back; the server only asks at the end of the leading system/developer turns and checks the
+    // token sequence + model/engine fingerprint before asking.
+    bool supports_base_snapshots() const override {
+        return base_slots_req > 0 && wide_slots == 1 && n_rec_layers > 0;
+    }
+    int base_snapshot_slots() const override { return supports_base_snapshots() ? base_slots_req : 0; }
+
+    bool base_snapshot_save(int id, int* pos, size_t* bytes, std::vector<int>* evicted) override {
+        if (!supports_base_snapshots() || cur_pos <= 0 || id < 0) return false;
+        init_state_layout();
+        if (!bases) {
+            bases = std::make_unique<BaseSnapshotStore>(base_slots_req, base_budget_bytes);
+            std::fprintf(stderr,
+                         "[b70_engine] base snapshots: slots=%d budget=%.0f MiB running=%.1f MiB/base\n",
+                         base_slots_req, static_cast<double>(base_budget_bytes) / 1048576.0,
+                         static_cast<double>(state_layout_.total()) / 1048576.0);
+        }
+        const int P = cur_pos;
+        if (P > max_ctx) return false;
+        const size_t running_need = state_layout_.total();
+        const size_t kv_need = base_kv_bytes(P);
+        const size_t pooled_need = base_pooled_bytes(P);
+        const size_t need = BaseSnapshotHeader::kEncodedBytes + static_cast<size_t>(P) * sizeof(int32_t) +
+                            running_need + kv_need + pooled_need;
+        BaseSnapshot* snap = nullptr;
+        try {
+            snap = bases->put(id, need, evicted);
+        } catch (const std::exception&) {
+            return false;   // host OOM: a base snapshot is an optimization, never fatal
+        }
+        if (snap == nullptr) return false;
+        try {
+            snap->history.assign(slot_token_history[0].begin(), slot_token_history[0].begin() + P);
+            snap->running.resize(running_need);
+            snap->kv.resize(kv_need);
+            snap->pooled.resize(pooled_need);
+            const RunningStateLayout& L = state_layout_;
+            const int tail_rows = (kpool > 1) ? (kpool - 1) : 1;
+            const size_t ple_layer_bytes = static_cast<size_t>(hc_dim) * 9u * sizeof(float);
+            for (int r = 0; r < tp; ++r) {
+                sycl::queue& q = devs[r].q;
+                RankState& rk = ranks[r];
+                // Running state (same canonical layout as a checkpoint).
+                q.memcpy(snap->running.data() + L.conv_off(r),
+                         rk.d_conv_state_slab + static_cast<size_t>(rk.active_conv_slab) * conv_snap_stride,
+                         L.conv_bytes);
+                q.memcpy(snap->running.data() + L.ssm_off(r),
+                         rk.d_ssm_state_slab + static_cast<size_t>(rk.active_ssm_slab) * ssm_snap_stride,
+                         L.ssm_bytes);
+                for (size_t j = 0; j < ckpt_ple_layers.size(); ++j) {
+                    const LayerShard& lw = rk.layers[static_cast<size_t>(ckpt_ple_layers[j])];
+                    q.memcpy(snap->running.data() + L.ple_off(r) + j * ple_layer_bytes,
+                             lw.ple_conv_state + static_cast<size_t>(rk.active_ple_slab) * hc_dim * 9,
+                             ple_layer_bytes);
+                }
+                for (size_t j = 0; j < ckpt_idx_layers.size(); ++j) {
+                    const LayerShard& lw = rk.layers[static_cast<size_t>(ckpt_idx_layers[j])];
+                    uint8_t* dst = snap->running.data() + L.idx_layer_off(r, static_cast<int>(j));
+                    for (int t = 0; t < tail_rows; ++t) {
+                        const int p = P - tail_rows + t;
+                        if (p < 0) continue;
+                        const int slot = ((p % raw_ring_cap) + raw_ring_cap) % raw_ring_cap;
+                        q.memcpy(dst + static_cast<size_t>(t) * static_cast<size_t>(idx_dim) * sizeof(float),
+                                 lw.idx_k_raw_ring + static_cast<size_t>(slot) * static_cast<size_t>(idx_dim),
+                                 static_cast<size_t>(idx_dim) * sizeof(float));
+                    }
+                }
+                if (L.last_h_bytes > 0 && rk.d_last_h) {
+                    q.memcpy(snap->running.data() + L.last_h_off(r), rk.d_last_h, L.last_h_bytes);
+                }
+                // KV rows and scales, canonical per layer: K data, V data, K scales, V scales.
+                ensure_vmm_kv_rank(r, P);
+                const bool paged = static_cast<bool>(rk.vmm_kv);
+                uint8_t* scratch = ensure_base_scratch(r);
+                const size_t scratch_bytes = rk.base_scratch_bytes;
+                uint8_t* kv_dst = snap->kv.data() + base_kv_rank_off(r, P);
+                uint8_t* pool_dst = snap->pooled.data() + base_pooled_rank_off(r, P);
+                for (const LayerShard& lw : rk.layers) {
+                    const bool is_q8 = lw.k_q8 != nullptr;
+                    if (!is_q8 && !lw.k_f16) continue;
+                    const int kv_dim = lw.kv_heads * cfg.head_dim;
+                    const size_t data_bytes = static_cast<size_t>(P) * static_cast<size_t>(kv_dim) *
+                                              (q8_kv ? sizeof(int8_t) : sizeof(sycl::half));
+                    const size_t scale_bytes = q8_kv
+                        ? static_cast<size_t>(P) * static_cast<size_t>(kv_dim / 32) * sizeof(sycl::half)
+                        : 0;
+                    auto d2h = [&](const void* dev, size_t n) {
+                        if (n == 0) return;
+                        if (paged) vmm_copy_host_dev(q, false, const_cast<void*>(dev), kv_dst, n, scratch, scratch_bytes);
+                        else q.memcpy(kv_dst, dev, n);
+                        kv_dst += n;
+                    };
+                    if (q8_kv) {
+                        d2h(lw.k_q8, data_bytes);
+                        d2h(lw.v_q8, data_bytes);
+                        d2h(lw.k_sc, scale_bytes);
+                        d2h(lw.v_sc, scale_bytes);
+                    } else {
+                        d2h(lw.k_f16, data_bytes);
+                        d2h(lw.v_f16, data_bytes);
+                    }
+                    if (pooled_need > 0 && lw.has_qsa && (lw.idx_k_pooled || lw.idx_k_pooled_q)) {
+                        const int nb = P / kpool;
+                        if (nb <= 0) continue;
+                        if (idx_pool_fp8) {
+                            const size_t qb = static_cast<size_t>(nb) * static_cast<size_t>(idx_dim);
+                            const size_t sb = static_cast<size_t>(nb) * sizeof(sycl::half);
+                            q.memcpy(pool_dst, lw.idx_k_pooled_q, qb);
+                            pool_dst += qb;
+                            q.memcpy(pool_dst, lw.idx_k_pooled_sc, sb);
+                            pool_dst += sb;
+                        } else {
+                            const size_t pb = static_cast<size_t>(nb) * static_cast<size_t>(idx_dim) *
+                                              sizeof(sycl::half);
+                            q.memcpy(pool_dst, lw.idx_k_pooled, pb);
+                            pool_dst += pb;
+                        }
+                    }
+                }
+                q.wait_and_throw();
+            }
+            BaseSnapshotHeader h;
+            h.pos = P;
+            h.max_ctx = max_ctx;
+            h.tp = tp;
+            h.kv_q8 = q8_kv ? 1 : 0;
+            h.kv_layers = base_kv_layers();
+            h.idx_layers = base_idx_layers();
+            h.idx_pool_fp8 = idx_pool_fp8 ? 1 : 0;
+            h.kpool = kpool;
+            h.running_bytes = running_need;
+            h.kv_bytes = kv_need;
+            h.pooled_bytes = pooled_need;
+            h.payload_crc32c = base_snapshot_payload_crc(*snap);
+            const auto enc = encode_base_snapshot_header(h);
+            snap->header.assign(enc.begin(), enc.end());
+        } catch (const std::exception&) {
+            bases->drop(id);
+            return false;
+        }
+        if (pos) *pos = P;
+        if (bytes) *bytes = need;
+        return true;
+    }
+
+    bool base_snapshot_restore(int id, int* pos, size_t* bytes) override {
+        BaseSnapshot* snap = bases ? bases->find(id) : nullptr;
+        if (!snap) return false;
+        BaseSnapshotHeader h;
+        std::string why;
+        if (!validate_base_snapshot(*snap, &h, &why)) return false;
+        if (h.pos <= 0 || h.pos > max_ctx) return false;
+        if (h.max_ctx != max_ctx || h.tp != tp || h.kv_q8 != (q8_kv ? 1 : 0) ||
+            h.kpool != kpool || h.idx_pool_fp8 != (idx_pool_fp8 ? 1 : 0) ||
+            h.kv_layers != base_kv_layers() || h.idx_layers != base_idx_layers()) {
+            return false;
+        }
+        init_state_layout();
+        const int P = h.pos;
+        if (h.running_bytes != state_layout_.total() ||
+            h.kv_bytes != base_kv_bytes(P) || h.pooled_bytes != base_pooled_bytes(P)) {
+            return false;
+        }
+        const RunningStateLayout& L = state_layout_;
+        const int tail_rows = (kpool > 1) ? (kpool - 1) : 1;
+        const size_t ple_layer_bytes = static_cast<size_t>(hc_dim) * 9u * sizeof(float);
+        for (int r = 0; r < tp; ++r) {
+            sycl::queue& q = devs[r].q;
+            RankState& rk = ranks[r];
+            ensure_vmm_kv_rank(r, P);
+            const bool paged = static_cast<bool>(rk.vmm_kv);
+            uint8_t* scratch = ensure_base_scratch(r);
+            const size_t scratch_bytes = rk.base_scratch_bytes;
+            const uint8_t* kv_src = snap->kv.data() + base_kv_rank_off(r, P);
+            const uint8_t* pool_src = snap->pooled.data() + base_pooled_rank_off(r, P);
+            for (const LayerShard& lw : rk.layers) {
+                const bool is_q8 = lw.k_q8 != nullptr;
+                if (!is_q8 && !lw.k_f16) continue;
+                const int kv_dim = lw.kv_heads * cfg.head_dim;
+                const size_t data_bytes = static_cast<size_t>(P) * static_cast<size_t>(kv_dim) *
+                                          (q8_kv ? sizeof(int8_t) : sizeof(sycl::half));
+                const size_t scale_bytes = q8_kv
+                    ? static_cast<size_t>(P) * static_cast<size_t>(kv_dim / 32) * sizeof(sycl::half)
+                    : 0;
+                auto h2d = [&](void* dev, size_t n) {
+                    if (n == 0) return;
+                    if (paged) vmm_copy_host_dev(q, true, dev, const_cast<uint8_t*>(kv_src), n, scratch, scratch_bytes);
+                    else q.memcpy(dev, kv_src, n);
+                    kv_src += n;
+                };
+                if (q8_kv) {
+                    h2d(lw.k_q8, data_bytes);
+                    h2d(lw.v_q8, data_bytes);
+                    h2d(lw.k_sc, scale_bytes);
+                    h2d(lw.v_sc, scale_bytes);
+                } else {
+                    h2d(lw.k_f16, data_bytes);
+                    h2d(lw.v_f16, data_bytes);
+                }
+                if (h.pooled_bytes > 0 && lw.has_qsa && (lw.idx_k_pooled || lw.idx_k_pooled_q)) {
+                    const int nb = P / kpool;
+                    if (nb <= 0) continue;
+                    if (idx_pool_fp8) {
+                        const size_t qb = static_cast<size_t>(nb) * static_cast<size_t>(idx_dim);
+                        const size_t sb = static_cast<size_t>(nb) * sizeof(sycl::half);
+                        q.memcpy(lw.idx_k_pooled_q, pool_src, qb);
+                        pool_src += qb;
+                        q.memcpy(lw.idx_k_pooled_sc, pool_src, sb);
+                        pool_src += sb;
+                    } else {
+                        const size_t pb = static_cast<size_t>(nb) * static_cast<size_t>(idx_dim) *
+                                          sizeof(sycl::half);
+                        q.memcpy(lw.idx_k_pooled, pool_src, pb);
+                        pool_src += pb;
+                    }
+                }
+            }
+            // Running state (same layout/refresh as checkpoint_restore).
+            q.memcpy(rk.d_conv_state_slab, snap->running.data() + L.conv_off(r), L.conv_bytes);
+            q.memcpy(rk.d_ssm_state_slab, snap->running.data() + L.ssm_off(r), L.ssm_bytes);
+            for (size_t j = 0; j < ckpt_ple_layers.size(); ++j) {
+                const LayerShard& lw = rk.layers[static_cast<size_t>(ckpt_ple_layers[j])];
+                q.memcpy(lw.ple_conv_state, snap->running.data() + L.ple_off(r) + j * ple_layer_bytes,
+                         ple_layer_bytes);
+            }
+            for (size_t j = 0; j < ckpt_idx_layers.size(); ++j) {
+                const LayerShard& lw = rk.layers[static_cast<size_t>(ckpt_idx_layers[j])];
+                const uint8_t* src = snap->running.data() + L.idx_layer_off(r, static_cast<int>(j));
+                for (int t = 0; t < tail_rows; ++t) {
+                    const int p = P - tail_rows + t;
+                    if (p < 0) continue;
+                    const int slot = ((p % raw_ring_cap) + raw_ring_cap) % raw_ring_cap;
+                    q.memcpy(lw.idx_k_raw_ring + static_cast<size_t>(slot) * static_cast<size_t>(idx_dim),
+                             src + static_cast<size_t>(t) * static_cast<size_t>(idx_dim) * sizeof(float),
+                             static_cast<size_t>(idx_dim) * sizeof(float));
+                }
+            }
+            if (L.last_h_bytes > 0 && rk.d_last_h) {
+                q.memcpy(rk.d_last_h, snap->running.data() + L.last_h_off(r), L.last_h_bytes);
+            }
+            q.wait_and_throw();
+            rk.active_conv_slab = 0;
+            rk.active_ssm_slab = 0;
+            rk.active_ple_slab = 0;
+            rk.dc_used = false;
+            rk.qsa_sel_reuse_nv = -1;
+            rk.tree_active = false;
+        }
+        reset_picture_sequence();
+        cur_pos = P;
+        mtp_pos = P;
+        slot_token_history[0] = snap->history;
+        for (size_t s = 1; s < slot_token_history.size(); ++s) slot_token_history[s].clear();
+        if (df2) df2->xedraft_reset_history();
+        lookup.clear();
+        lk_shadow.reset();
+        lk_yield = qdf2::kLookupYieldInit;
+        df2_yield = qdf2::kDf2YieldInit;
+        df2_widen.reset();
+        df2_sl_scanned = 0;
+        df2_shortlist_widened = false;
+        df2_ctx_lo = -1;
+        df2_depth.reset();
+        wide_state_dirty = false;
+        if (pos) *pos = P;
+        if (bytes) *bytes = snap->ram_bytes();
+        return true;
+    }
+
+    bool base_snapshot_drop(int id) override { return bases && bases->drop(id); }
 
     // DFlash-2 drives the same speculative decode entry point (decode_step_mtp dispatches to decode_step_dflash).
     bool supports_mtp() const override { return mtp_draft > 0 || spec_max > 0; }

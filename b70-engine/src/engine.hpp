@@ -108,7 +108,7 @@ public:
                     QualityMode quality = QualityMode::Lossless,
                     int speed_topk_cfg = -1, float speed_delta_cfg = kSpeedDeltaDefault,
                     DecodeWire decode_wire = DecodeWire::Auto, int ckpt_slots = 0, int ckpt_budget_mb = 1536,
-                    const CvecOptions& cvec = {})
+                    const CvecOptions& cvec = {}, int base_slots = 0, int base_budget_mb = 1536)
         : cards(card_list.empty() ? std::vector<int>{0} : card_list),
           wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))),
           q8_kv(use_q8_kv) {
@@ -130,7 +130,8 @@ public:
                 throw std::runtime_error("--vision supports only qwen4exp targets (got arch=" + cfg.arch + ")");
             if (cfg.arch == "qwen4exp") {
                 auto g = std::make_unique<Qwen4Graph>(sf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive,
-                                                      dflash_dir, df2_spec, ckpt_slots, ckpt_budget_mb, cvec);
+                                                      dflash_dir, df2_spec, ckpt_slots, ckpt_budget_mb, cvec,
+                                                      base_slots, base_budget_mb);
                 if (!vis_path.empty()) {
                     g->cfg.ple_image_token_id = resolve_qwen4_image_token(nullptr, gguf_path, g->cfg,
                                                                            g->cfg.ple_image_token_id);
@@ -163,7 +164,8 @@ public:
                 graph = std::make_unique<Qwen35Graph>(gguf, cards, max_ctx, q8_kv);
             } else if (cfg.arch == "qwen4exp") {
                 auto g = std::make_unique<Qwen4Graph>(gguf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive,
-                                                      dflash_dir, df2_spec, ckpt_slots, ckpt_budget_mb, cvec);
+                                                      dflash_dir, df2_spec, ckpt_slots, ckpt_budget_mb, cvec,
+                                                      base_slots, base_budget_mb);
                 if (!vis_path.empty()) {
                     g->cfg.ple_image_token_id = resolve_qwen4_image_token(&gguf, gguf_path, g->cfg,
                                                                            g->cfg.ple_image_token_id);
@@ -269,6 +271,18 @@ public:
         return true;
     }
     bool checkpoint_drop(int id) { return graph && graph->checkpoint_drop(id); }
+    // #760: host-RAM system-prefix snapshots (Qwen4 single-sequence). 0 slots = unsupported/off.
+    int base_snapshot_slots() const { return graph ? graph->base_snapshot_slots() : 0; }
+    bool base_snapshot_save(int id, int* pos, size_t* bytes, std::vector<int>* evicted) {
+        return graph && graph->base_snapshot_save(id, pos, bytes, evicted);
+    }
+    bool base_snapshot_restore(int id, int* pos, size_t* bytes) {
+        if (!graph || !graph->base_snapshot_restore(id, pos, bytes)) return false;
+        cur_pos = graph->current_pos();
+        prefill_total_hint = -1;
+        return true;
+    }
+    bool base_snapshot_drop(int id) { return graph && graph->base_snapshot_drop(id); }
     // Server hint: the absolute prompt end of the F sequence now starting. The drafter's tap window is
     // masked from it; chunked prefill (checkpoints split F) must not look like a short prompt.
     void set_prefill_total_hint(int total) { prefill_total_hint = total; }
