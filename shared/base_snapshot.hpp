@@ -8,16 +8,27 @@
 // server owns the key, pinning and budget; this header owns the payload metadata, integrity check
 // and the host-memory store.
 //
-// The snapshot is RAM-only by design (no disk path, no prompt text, no token ids outside the
-// server's own token sequence check).
+// Phase 2 (#761) adds an opt-in NVMe/SSD container (AEB1): a 512-byte header with magic, version,
+// SHA-256 base key and fingerprint, embedded snapshot header, payload CRC32C and header CRC32C,
+// followed by the canonical history/running/KV/indexer payload. Writes are atomic (tmp + fsync +
+// rename + parent fsync); reads prefer O_DIRECT with a buffered fallback. The server owns the
+// directory, quota, TTL and LRU; the engine only reads/writes the path it is given.
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <cstdio>
+#include <ctime>
+#include <fcntl.h>
 #include <limits>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 namespace b70 {
@@ -198,7 +209,7 @@ inline uint32_t base_snapshot_payload_crc(const BaseSnapshot& s) {
 // validate_base_snapshot checks the encoded header CRC, the declared buffer sizes and the payload
 // CRC. A corrupt snapshot is rejected whole; the caller falls back to a cold prefill.
 inline bool validate_base_snapshot(const BaseSnapshot& s, BaseSnapshotHeader* hdr_out = nullptr,
-                                   std::string* why = nullptr) {
+                                   std::string* why = nullptr, const uint32_t* payload_crc = nullptr) {
     BaseSnapshotHeader h;
     if (!decode_base_snapshot_header(s.header.data(), s.header.size(), &h, why)) return false;
     if (h.pos <= 0 || h.pos > h.max_ctx || h.max_ctx <= 0 || h.tp <= 0) {
@@ -214,11 +225,390 @@ inline bool validate_base_snapshot(const BaseSnapshot& s, BaseSnapshotHeader* hd
         if (why) *why = "payload size mismatch";
         return false;
     }
-    if (base_snapshot_payload_crc(s) != h.payload_crc32c) {
+    const uint32_t got_crc = payload_crc ? *payload_crc : base_snapshot_payload_crc(s);
+    if (got_crc != h.payload_crc32c) {
         if (why) *why = "payload crc mismatch";
         return false;
     }
     if (hdr_out) *hdr_out = h;
+    return true;
+}
+
+// AEB1 file container (#761). Layout (little-endian, little-endian token ids in history):
+//   0   u32 magic 0x31424541 ("AEB1")     16  [32] sha256 base key (tokens+len+fingerprint)
+//   4   u32 version (1)                   48  [32] sha256 engine fingerprint string
+//   8   u32 header_bytes (512)            80  u32 token_count (= inner pos)
+//   12  u32 flags (0)                     84  u32 reserved
+//                                         88  u64 created_unix
+//                                         96  u64 payload_bytes
+//                                         104 u32 payload_crc32c
+//                                         108 u32 header_crc32c (over header with this field zero)
+//                                         112 u32 inner_header_bytes (80)
+//                                         116 u32 reserved
+//                                         120 u64 reserved
+//                                         128 [80] embedded BaseSnapshotHeader
+//                                         208..511 zero padding
+struct Aeb1Header {
+    static constexpr uint32_t kMagic = 0x31424541u;   // "AEB1"
+    static constexpr uint32_t kVersion = 1;
+    static constexpr std::size_t kBytes = 512;
+    static constexpr std::size_t kPayloadOff = 512;
+
+    uint32_t magic = kMagic;
+    uint32_t version = kVersion;
+    uint32_t header_bytes = static_cast<uint32_t>(kBytes);
+    uint32_t flags = 0;
+    std::array<uint8_t, 32> base_key{};
+    std::array<uint8_t, 32> fingerprint{};
+    uint32_t token_count = 0;
+    uint64_t created_unix = 0;
+    uint64_t payload_bytes = 0;
+    uint32_t payload_crc32c = 0;
+    uint32_t header_crc32c = 0;
+    uint32_t inner_header_bytes = static_cast<uint32_t>(BaseSnapshotHeader::kEncodedBytes);
+    std::array<uint8_t, BaseSnapshotHeader::kEncodedBytes> inner{};
+};
+
+inline std::array<uint8_t, Aeb1Header::kBytes> encode_aeb1_header(const Aeb1Header& h) {
+    std::array<uint8_t, Aeb1Header::kBytes> out{};
+    auto* d = out.data();
+    base_detail::put_u32(d + 0, h.magic);
+    base_detail::put_u32(d + 4, h.version);
+    base_detail::put_u32(d + 8, h.header_bytes);
+    base_detail::put_u32(d + 12, h.flags);
+    std::memcpy(d + 16, h.base_key.data(), h.base_key.size());
+    std::memcpy(d + 48, h.fingerprint.data(), h.fingerprint.size());
+    base_detail::put_u32(d + 80, h.token_count);
+    base_detail::put_u32(d + 84, 0);
+    base_detail::put_u64(d + 88, h.created_unix);
+    base_detail::put_u64(d + 96, h.payload_bytes);
+    base_detail::put_u32(d + 104, h.payload_crc32c);
+    base_detail::put_u32(d + 108, 0);
+    base_detail::put_u32(d + 112, h.inner_header_bytes);
+    base_detail::put_u32(d + 116, 0);
+    base_detail::put_u64(d + 120, 0);
+    std::memcpy(d + 128, h.inner.data(), h.inner.size());
+    const uint32_t hc = base_detail::crc32c_update(0, d, Aeb1Header::kBytes);
+    base_detail::put_u32(d + 108, hc);
+    return out;
+}
+
+inline bool decode_aeb1_header(const uint8_t* data, std::size_t n, Aeb1Header* out,
+                               std::string* why = nullptr) {
+    if (n != Aeb1Header::kBytes) {
+        if (why) *why = "bad aeb1 header size";
+        return false;
+    }
+    const uint32_t want_crc = base_detail::get_u32(data + 108);
+    std::array<uint8_t, Aeb1Header::kBytes> copy{};
+    std::memcpy(copy.data(), data, Aeb1Header::kBytes);
+    base_detail::put_u32(copy.data() + 108, 0);
+    const uint32_t got_crc = base_detail::crc32c_update(0, copy.data(), Aeb1Header::kBytes);
+    if (want_crc != got_crc) {
+        if (why) *why = "aeb1 header crc mismatch";
+        return false;
+    }
+    Aeb1Header h;
+    h.magic = base_detail::get_u32(data + 0);
+    h.version = base_detail::get_u32(data + 4);
+    h.header_bytes = base_detail::get_u32(data + 8);
+    h.flags = base_detail::get_u32(data + 12);
+    std::memcpy(h.base_key.data(), data + 16, h.base_key.size());
+    std::memcpy(h.fingerprint.data(), data + 48, h.fingerprint.size());
+    h.token_count = base_detail::get_u32(data + 80);
+    h.created_unix = base_detail::get_u64(data + 88);
+    h.payload_bytes = base_detail::get_u64(data + 96);
+    h.payload_crc32c = base_detail::get_u32(data + 104);
+    h.header_crc32c = want_crc;
+    h.inner_header_bytes = base_detail::get_u32(data + 112);
+    std::memcpy(h.inner.data(), data + 128, h.inner.size());
+    if (h.magic != Aeb1Header::kMagic || h.version != Aeb1Header::kVersion ||
+        h.header_bytes != Aeb1Header::kBytes ||
+        h.inner_header_bytes != BaseSnapshotHeader::kEncodedBytes) {
+        if (why) *why = "bad aeb1 magic/version/header";
+        return false;
+    }
+    if (out) *out = h;
+    return true;
+}
+
+namespace base_detail {
+inline bool write_all_fd(int fd, const void* data, std::size_t n) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    while (n > 0) {
+        const ssize_t w = ::write(fd, p, n);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        p += w;
+        n -= static_cast<std::size_t>(w);
+    }
+    return true;
+}
+
+inline void fsync_parent_dir(const std::string& path) {
+    const auto pos = path.find_last_of('/');
+    const std::string dir = pos == std::string::npos ? std::string(".")
+                            : pos == 0 ? std::string("/") : path.substr(0, pos);
+    const int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) {
+        (void)::fsync(dfd);
+        ::close(dfd);
+    }
+}
+} // namespace base_detail
+
+// Atomically writes one base snapshot as AEB1: temp file 0600 in the destination directory, fsync,
+// rename and parent-directory fsync. `base_key` and `fingerprint` are the 32-byte digests the server
+// computed; no prompt text is added to the header.
+inline bool write_base_snapshot_aeb1(const std::string& path, const BaseSnapshot& s,
+                                     const std::array<uint8_t, 32>& base_key,
+                                     const std::array<uint8_t, 32>& fingerprint,
+                                     std::string* why = nullptr) {
+    BaseSnapshotHeader ih;
+    if (!validate_base_snapshot(s, &ih, why)) return false;
+    if (path.empty() || path.find('\n') != std::string::npos || path.find('\r') != std::string::npos) {
+        if (why) *why = "bad path";
+        return false;
+    }
+    const uint64_t payload_bytes = static_cast<uint64_t>(s.history.size()) * sizeof(int32_t) +
+                                   s.running.size() + s.kv.size() + s.pooled.size();
+    if (payload_bytes != ih.running_bytes + ih.kv_bytes + ih.pooled_bytes +
+                              static_cast<uint64_t>(ih.pos) * sizeof(int32_t)) {
+        if (why) *why = "payload size mismatch";
+        return false;
+    }
+    Aeb1Header h;
+    h.base_key = base_key;
+    h.fingerprint = fingerprint;
+    h.token_count = static_cast<uint32_t>(ih.pos);
+    h.created_unix = static_cast<uint64_t>(::time(nullptr));
+    h.payload_bytes = payload_bytes;
+    h.payload_crc32c = ih.payload_crc32c;
+    h.inner = encode_base_snapshot_header(ih);
+    const auto header = encode_aeb1_header(h);
+
+    static std::atomic<uint64_t> seq{0};
+    const std::string tmp = path + ".tmp." + std::to_string(static_cast<long long>(::getpid())) + "." +
+                            std::to_string(seq.fetch_add(1, std::memory_order_relaxed));
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        if (why) *why = "open temp failed";
+        return false;
+    }
+    (void)::fchmod(fd, 0600);
+    bool ok = base_detail::write_all_fd(fd, header.data(), header.size()) &&
+              base_detail::write_all_fd(fd, s.history.data(), s.history.size() * sizeof(int32_t)) &&
+              base_detail::write_all_fd(fd, s.running.data(), s.running.size()) &&
+              base_detail::write_all_fd(fd, s.kv.data(), s.kv.size()) &&
+              base_detail::write_all_fd(fd, s.pooled.data(), s.pooled.size()) &&
+              ::fsync(fd) == 0;
+    if (::close(fd) != 0) ok = false;
+    if (!ok) {
+        ::unlink(tmp.c_str());
+        if (why) *why = "write failed";
+        return false;
+    }
+    if (::rename(tmp.c_str(), path.c_str()) != 0) {
+        ::unlink(tmp.c_str());
+        if (why) *why = "rename failed";
+        return false;
+    }
+    base_detail::fsync_parent_dir(path);
+    return true;
+}
+
+namespace base_detail {
+struct PayloadSegments {
+    uint8_t* ptr[4];
+    std::size_t len[4];
+    int count = 0;
+    void add(uint8_t* p, std::size_t n) {
+        if (n == 0) return;
+        ptr[count] = p;
+        len[count] = n;
+        ++count;
+    }
+    // Copies bytes starting at payload offset `off` into the segment stream. The caller feeds
+    // contiguous offsets in increasing order, but a buffered fallback restarts at 0 and overwrites.
+    void copy_from(uint64_t off, const uint8_t* src, std::size_t n) const {
+        while (n > 0) {
+            uint64_t base = 0;
+            int seg = -1;
+            for (int i = 0; i < count; ++i) {
+                if (off < base + len[i]) {
+                    seg = i;
+                    break;
+                }
+                base += len[i];
+            }
+            if (seg < 0) return;
+            const uint64_t within = off - base;
+            const std::size_t take = static_cast<std::size_t>(
+                std::min<uint64_t>(n, static_cast<uint64_t>(len[seg]) - within));
+            std::memcpy(ptr[seg] + within, src, take);
+            off += take;
+            src += take;
+            n -= take;
+        }
+    }
+};
+
+inline bool read_payload_file(const std::string& path, uint64_t file_size, const PayloadSegments& segs,
+                              uint32_t* payload_crc_out, std::string* why) {
+    const uint64_t payload_off = Aeb1Header::kPayloadOff;
+    auto feed = [&](uint64_t file_off, const uint8_t* buf, std::size_t n, uint32_t* crc) {
+        if (file_off + n <= payload_off) return;
+        const uint64_t from = std::max<uint64_t>(file_off, payload_off);
+        const uint64_t to = std::min<uint64_t>(file_off + n, file_size);
+        if (to > from) {
+            const auto part = static_cast<std::size_t>(to - from);
+            const uint8_t* src = buf + (from - file_off);
+            // CRC is computed on the fly over the payload copy, saving a second 300 MiB pass.
+            *crc = crc32c_update(*crc, src, part);
+            segs.copy_from(from - payload_off, src, part);
+        }
+    };
+
+    // Prefer O_DIRECT with a 1 MiB aligned bounce buffer; fall back to buffered on any direct I/O
+    // refusal (filesystems that do not support it, unaligned odd sizes, etc.).
+    int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+    if (fd >= 0) {
+        constexpr std::size_t kChunk = 1u << 20;
+        void* bounce_raw = nullptr;
+        bool ok = ::posix_memalign(&bounce_raw, 4096, kChunk) == 0;
+        auto* bounce = static_cast<uint8_t*>(bounce_raw);
+        uint32_t crc = 0;
+        if (ok) {
+            uint64_t off = 0;
+            while (off < file_size) {
+                const ssize_t r = ::pread(fd, bounce, kChunk, static_cast<off_t>(off));
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    ok = false;
+                    break;
+                }
+                if (r == 0) {
+                    ok = false;
+                    break;
+                }
+                feed(off, bounce, static_cast<std::size_t>(r), &crc);
+                off += static_cast<uint64_t>(r);
+            }
+            if (off != file_size) ok = false;
+        }
+        ::free(bounce_raw);
+        ::close(fd);
+        if (ok) {
+            if (payload_crc_out) *payload_crc_out = crc;
+            return true;
+        }
+    }
+
+    fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (why) *why = "open failed";
+        return false;
+    }
+    std::vector<uint8_t> buf(1u << 20);
+    uint64_t off = 0;
+    uint32_t crc = 0;
+    bool ok = true;
+    while (off < file_size) {
+        const ssize_t r = ::pread(fd, buf.data(), buf.size(), static_cast<off_t>(off));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        if (r == 0) break;
+        feed(off, buf.data(), static_cast<std::size_t>(r), &crc);
+        off += static_cast<uint64_t>(r);
+    }
+    ::close(fd);
+    if (!ok || off != file_size) {
+        if (why) *why = "short read";
+        return false;
+    }
+    if (payload_crc_out) *payload_crc_out = crc;
+    return true;
+}
+} // namespace base_detail
+
+// Reads and validates one AEB1 file: header CRC, embedded snapshot header/geometry, payload size,
+// payload CRC32C and exact file length. Corrupt/truncated/incompatible files are rejected whole.
+inline bool read_base_snapshot_aeb1(const std::string& path, BaseSnapshot* out,
+                                    Aeb1Header* header_out = nullptr,
+                                    std::string* why = nullptr) {
+    if (!out) return false;
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (why) *why = "open failed";
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < static_cast<off_t>(Aeb1Header::kBytes)) {
+        ::close(fd);
+        if (why) *why = "bad file";
+        return false;
+    }
+    const uint64_t file_size = static_cast<uint64_t>(st.st_size);
+    std::array<uint8_t, Aeb1Header::kBytes> raw{};
+    std::size_t got = 0;
+    while (got < raw.size()) {
+        const ssize_t r = ::read(fd, raw.data() + got, raw.size() - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            if (why) *why = "header read failed";
+            return false;
+        }
+        if (r == 0) break;
+        got += static_cast<std::size_t>(r);
+    }
+    ::close(fd);
+    if (got != raw.size()) {
+        if (why) *why = "short header";
+        return false;
+    }
+    Aeb1Header ah;
+    if (!decode_aeb1_header(raw.data(), raw.size(), &ah, why)) return false;
+    BaseSnapshotHeader ih;
+    if (!decode_base_snapshot_header(ah.inner.data(), ah.inner.size(), &ih, why)) return false;
+    if (ih.pos <= 0 || ih.max_ctx <= 0 || ih.tp <= 0) {
+        if (why) *why = "bad geometry";
+        return false;
+    }
+    const uint64_t hist_bytes = static_cast<uint64_t>(ih.pos) * sizeof(int32_t);
+    const uint64_t payload = hist_bytes + ih.running_bytes + ih.kv_bytes + ih.pooled_bytes;
+    if (ah.token_count != static_cast<uint32_t>(ih.pos) || ah.payload_bytes != payload ||
+        ah.payload_crc32c != ih.payload_crc32c || file_size != Aeb1Header::kBytes + payload) {
+        if (why) *why = "size/crc header mismatch";
+        return false;
+    }
+    if (ih.running_bytes > (1ull << 34) || ih.kv_bytes > (1ull << 34) || ih.pooled_bytes > (1ull << 34) ||
+        ih.pos > (1 << 26)) {
+        if (why) *why = "payload too large";
+        return false;
+    }
+    BaseSnapshot s;
+    s.header.assign(ah.inner.begin(), ah.inner.end());
+    s.history.resize(static_cast<std::size_t>(ih.pos));
+    s.running.resize(static_cast<std::size_t>(ih.running_bytes));
+    s.kv.resize(static_cast<std::size_t>(ih.kv_bytes));
+    s.pooled.resize(static_cast<std::size_t>(ih.pooled_bytes), 0);
+    base_detail::PayloadSegments segs;
+    segs.add(reinterpret_cast<uint8_t*>(s.history.data()), s.history.size() * sizeof(int32_t));
+    segs.add(s.running.data(), s.running.size());
+    segs.add(s.kv.data(), s.kv.size());
+    segs.add(s.pooled.data(), s.pooled.size());
+    uint32_t payload_crc = 0;
+    if (!base_detail::read_payload_file(path, file_size, segs, &payload_crc, why)) return false;
+    if (!validate_base_snapshot(s, &ih, why, &payload_crc)) return false;
+    if (header_out) *header_out = ah;
+    *out = std::move(s);
     return true;
 }
 

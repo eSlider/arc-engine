@@ -398,6 +398,89 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                 std::printf("@@ERR base_unknown\n");
             }
             std::fflush(stdout);
+        } else if (cmd == "BP" || cmd == "BR") {
+            // #761: NVMe/SSD tier. BP <id> <keyhex> <fphex> <path> persists a RAM base as AEB1;
+            // BR <id> <path> loads an AEB1 file into a RAM base slot (validated, then BL restores).
+            int32_t bid = -1;
+            std::string keyhex, fphex, path;
+            bool parsed = false;
+            if (cmd == "BP") {
+                parsed = static_cast<bool>(iss >> bid >> keyhex >> fphex);
+                std::getline(iss, path);
+            } else {
+                parsed = static_cast<bool>(iss >> bid);
+                std::getline(iss, path);
+            }
+            while (!path.empty() && (path.front() == ' ' || path.front() == '\t')) path.erase(path.begin());
+            while (!path.empty() && (path.back() == '\r' || path.back() == '\n')) path.pop_back();
+            auto hexval = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                return -1;
+            };
+            auto parse_hex32 = [&](const std::string& s, std::array<uint8_t, 32>* out) -> bool {
+                if (s.size() != 64 || !out) return false;
+                for (size_t i = 0; i < 32; ++i) {
+                    const int hi = hexval(s[i * 2]);
+                    const int lo = hexval(s[i * 2 + 1]);
+                    if (hi < 0 || lo < 0) return false;
+                    (*out)[i] = static_cast<uint8_t>((hi << 4) | lo);
+                }
+                return true;
+            };
+            if (!parsed || bid < 0 || path.empty()) {
+                std::printf("@@ERR bad_base_request\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if (eng.base_snapshot_slots() <= 0) {
+                std::printf("@@ERR base_unsupported\n");
+                std::fflush(stdout);
+                continue;
+            }
+            std::array<uint8_t, 32> key{}, fp{};
+            if (cmd == "BP" && (!parse_hex32(keyhex, &key) || !parse_hex32(fphex, &fp))) {
+                std::printf("@@ERR bad_base_key\n");
+                std::fflush(stdout);
+                continue;
+            }
+            auto t0 = std::chrono::steady_clock::now();
+            int32_t pos = 0;
+            size_t bytes = 0;
+            bool ok = false;
+            std::string err;
+            std::vector<int> evicted;
+            try {
+                if (cmd == "BP") {
+                    ok = eng.base_snapshot_write_file(bid, path, key, fp, &bytes);
+                    if (!ok) err = "base_write_failed";
+                } else {
+                    ok = eng.base_snapshot_load_file(bid, path, &pos, &bytes, &evicted, &err);
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[b70_engine] base %s %d failed: %s\n", cmd.c_str(), bid, e.what());
+                ok = false;
+                if (err.empty()) err = cmd == "BP" ? "base_write_failed" : "base_bad_file";
+            }
+            auto t1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            if (!ok) {
+                std::printf("@@ERR %s\n", err.c_str());
+            } else if (cmd == "BP") {
+                std::printf("@@BWRITTEN %d %zu %.2f\n", bid, bytes, ms);
+            } else {
+                std::string ev;
+                for (size_t i = 0; i < evicted.size(); ++i) {
+                    if (i) ev += ",";
+                    ev += std::to_string(evicted[i]);
+                }
+                if (ev.empty())
+                    std::printf("@@BRLOADED %d %d %zu %.2f evicted=-\n", bid, pos, bytes, ms);
+                else
+                    std::printf("@@BRLOADED %d %d %zu %.2f evicted=%s\n", bid, pos, bytes, ms, ev.c_str());
+            }
+            std::fflush(stdout);
         } else if (cmd == "F") {
             std::vector<int32_t> toks;
             int32_t t;

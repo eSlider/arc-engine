@@ -79,8 +79,10 @@ exact medians in [docs/benches.md](docs/benches.md)).
   (`--ckpt-slots`, `--ckpt-budget-mb`). A session switch restores the state
   instead of replaying the prompt. Opt-in system-prefix bases
   (`--base-slots N --base-budget-mb M`, default 0/off; protocol `BS`/`BL`/`BU`,
-  RAM only) snapshot KV+indexer+running state of the leading system block so
-  A→B→A restores without a cold prefill (#760).
+  plus `BP`/`BR` for the opt-in AEB1 NVMe tier #761) snapshot
+  KV+indexer+running state of the leading system block so A→B→A restores
+  without a cold prefill (#760) and survives a restart from an AEB1 file
+  (header/fingerprint CRC32C, atomic write, O_DIRECT/fallback read, #761).
 - **Optional sampling (#607).** Greedy is the default and leaves the
   bit-identical argmax path untouched. `--temperature`, `--top-p`, `--top-k`,
   `--seed` (or the serve command `K <temperature> <top_p> <top_k> <seed>`,

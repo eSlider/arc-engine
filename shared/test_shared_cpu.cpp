@@ -4530,6 +4530,99 @@ static void test_base_snapshot_store_and_integrity() {
                 one / (1024u * 1024u));
 }
 
+// #761: AEB1 NVMe/SSD container: header/payload CRC, atomic write (+0600), O_DIRECT/fallback read,
+// corruption and truncation rejection.
+static void test_base_snapshot_aeb1_file() {
+    auto make_snap = [](int pos, uint8_t seed) {
+        b70::BaseSnapshot s;
+        s.history.resize(static_cast<std::size_t>(pos));
+        for (int i = 0; i < pos; ++i) s.history[static_cast<std::size_t>(i)] = 5000 + i;
+        s.running.assign(123, 7);
+        s.kv.assign(4097, seed);   // deliberately not a block multiple
+        s.pooled.assign(31, static_cast<uint8_t>(seed + 3));
+        b70::BaseSnapshotHeader h;
+        h.pos = pos;
+        h.max_ctx = 8192;
+        h.tp = 2;
+        h.kv_q8 = 1;
+        h.kv_layers = 11;
+        h.idx_layers = 11;
+        h.idx_pool_fp8 = 0;
+        h.kpool = 4;
+        h.running_bytes = s.running.size();
+        h.kv_bytes = s.kv.size();
+        h.pooled_bytes = s.pooled.size();
+        h.payload_crc32c = b70::base_snapshot_payload_crc(s);
+        const auto enc = b70::encode_base_snapshot_header(h);
+        s.header.assign(enc.begin(), enc.end());
+        return s;
+    };
+    std::array<uint8_t, 32> key{}, fp{};
+    for (size_t i = 0; i < 32; ++i) {
+        key[i] = static_cast<uint8_t>(0xA0 + i);
+        fp[i] = static_cast<uint8_t>(0x10 + i);
+    }
+    const std::string path = "/tmp/b70_aeb1_test_" + std::to_string(static_cast<long long>(::getpid())) + ".aeb1";
+    ::unlink(path.c_str());
+    auto snap = make_snap(257, 0x5A);
+    std::string why;
+    assert(b70::write_base_snapshot_aeb1(path, snap, key, fp, &why));
+    struct stat st{};
+    assert(::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode));
+    assert((st.st_mode & 0777) == 0600);
+    // No leftover temporary file next to the final name.
+    assert(::access((path + ".tmp.0.0").c_str(), F_OK) != 0);
+
+    b70::BaseSnapshot loaded;
+    b70::Aeb1Header ah;
+    assert(b70::read_base_snapshot_aeb1(path, &loaded, &ah, &why));
+    assert(ah.base_key == key && ah.fingerprint == fp);
+    assert(ah.token_count == 257 && ah.payload_bytes ==
+           static_cast<uint64_t>(snap.history.size()) * 4 + snap.running.size() + snap.kv.size() + snap.pooled.size());
+    assert(loaded.history == snap.history && loaded.running == snap.running &&
+           loaded.kv == snap.kv && loaded.pooled == snap.pooled);
+    // Reject foreign header fields (version) and header CRC corruption.
+    auto hdr = b70::encode_aeb1_header(ah);
+    auto bad_ver = hdr;
+    b70::base_detail::put_u32(bad_ver.data() + 4, 2);
+    assert(!b70::decode_aeb1_header(bad_ver.data(), bad_ver.size(), nullptr));
+    auto bad_crc = hdr;
+    bad_crc[40] ^= 0x01;
+    assert(!b70::decode_aeb1_header(bad_crc.data(), bad_crc.size(), nullptr));
+
+    // Corrupt payload byte, header byte and truncated file are rejected whole.
+    auto read_file = [](const std::string& p) {
+        std::ifstream in(p, std::ios::binary);
+        return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    auto write_file = [](const std::string& p, const std::vector<uint8_t>& b) {
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+    };
+    const auto good = read_file(path);
+    auto corrupt_payload = good;
+    corrupt_payload[corrupt_payload.size() - 5] ^= 0x40;
+    const std::string p2 = path + ".corrupt";
+    write_file(p2, corrupt_payload);
+    assert(!b70::read_base_snapshot_aeb1(p2, &loaded, nullptr, &why));
+    auto corrupt_header = good;
+    corrupt_header[130] ^= 0x01;
+    write_file(p2, corrupt_header);
+    assert(!b70::read_base_snapshot_aeb1(p2, &loaded, nullptr, &why));
+    auto truncated = good;
+    truncated.pop_back();
+    write_file(p2, truncated);
+    assert(!b70::read_base_snapshot_aeb1(p2, &loaded, nullptr, &why));
+    // A partial write temp file does not affect the intact final-name file.
+    write_file(p2, truncated);
+    assert(b70::read_base_snapshot_aeb1(path, &loaded, nullptr, &why));
+    ::unlink(p2.c_str());
+    ::unlink(path.c_str());
+    // Missing directory fails without leaving a file.
+    assert(!b70::write_base_snapshot_aeb1("/tmp/b70_no_such_dir_761/x.aeb1", snap, key, fp, &why));
+    std::printf("[PASS] AEB1 container header/payload CRC, atomic 0600 write, O_DIRECT/fallback read and corruption rejection\n");
+}
+
 static int lookup_brute_force(const std::vector<int32_t>& hist, int len, int32_t cur, int n, int max_out,
                               int32_t* out) {
     if (n <= 0 || max_out <= 0 || len < n - 1) return 0;
@@ -6815,6 +6908,7 @@ int main() {
     test_tp_worker_pool_and_simd_bit_exact();
     test_checkpoint_store_and_layout();
     test_base_snapshot_store_and_integrity();
+    test_base_snapshot_aeb1_file();
     test_moe_router_determinism();
     test_moe_grouping_tile_bounds();
     test_qwen4_ple_ngram_hash();
