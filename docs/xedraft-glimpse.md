@@ -1,0 +1,95 @@
+# XeDraft v2 / Glimpse v1 drafter contract (Qwen4-35B-A3B)
+
+Research slice for `vad/e2b-tiler#754` (H1 from `#747`/`#619`). Source checkpoint:
+`SergiioB/Glimpse-Qwen4-35B-A3B` (HF, 2026-12-14, commit `8b259dd6`), inspected
+locally under `/tmp/opencode/xedraft-754/model` (not committed to the repo).
+
+## Checkpoint facts
+
+| item | value |
+|---|---|
+| files | `model.safetensors` 798,977,512 B; `config.json`; `dflash_vocab_map.i32` 262,144 B |
+| SHA-256 | model `08b9d6fe…92fb`, vocab map `6fb59a10…6538` |
+| config | `architectures: ["XeDraftModel"]`, `model_type: "xedraft"`, `torch_dtype: bfloat16` |
+| geometry | 5 layers, H=2048, I=6144, 16/2 heads, head_dim 128, RoPE theta 1e7, eps 1e-6, vocab 248,320 |
+| `xedraft_config` | `format_version: 2`, `block_size: 8`, `conv_group_size: 16`, `injection_transfer: elementwise_gate`, `compact_vocab_size: 65536`, `target_vocab_size: 248320`, `num_target_layers: 40`, `target_layer_ids: [19,23,27,31,35]`, `hint_max_len: 8`, `in_place_lm_head: true`, `other_bucket: true`, `context_window: 2048`, `confidence_temperature: per_depth`, `block_attention: causal_open`, `selector_top_k: 64`, `ar_decoder: gru_attn_v1`, `ar_dim: 256`, `ar_ffn_dim: 384`, `ar_heads: 4`, `ar_cal_hidden: 64`, `suffix_ring_cap: 16384`, `proposal_top_p: 0.95`, `min_hint_match: 3`, `copy_inject_min_len: 3`, `default_proj: w4a16` |
+| tensors | **116** (91 BF16 + 25 F32), **397,869,712** parameters |
+
+Tensor census:
+
+- **9 global**: `fc.weight [2048,10240]`, `hidden_norm.weight`, `norm.weight`,
+  `slot_embed.{hint_gate, hint_len_embed[8,2048], mask_embed, slot_pos_embed[8,2048]}`,
+  `other_head.weight [1,2048]`, `confidence.temperature [8]` (F32).
+- **16 per layer × 5**: norms; `attention_conv` / `mlp_conv` base kernels
+  `[2,2,2048]` + kernel projections `[512,2048]`; `self_attn.{q,k,v,o,q_norm,k_norm}`;
+  `mlp.{gate,up,down}`; **`inj_gate [2048]`**.
+- **27 AR32** (vs DFlash-2's 3 `candidate_selector.*` tensors): `ar_decoder.hidden_proj.weight
+  [768,2048]` BF16, `ar_decoder.v_in` / `v_out [248320,256]` BF16 (~242.5 MiB together),
+  `ar_decoder.b_out [248320]` F32, plus 23 small FP32 GRU/attention/SiLU-FFN/scorer/calibration
+  matrices (`w_hist, w_rg, w_h, w_q/k/v/o, w_gate/up/down, w_sel, w_gamma, w_cal1/2`, norms, biases).
+
+Compared with the current DFlash-2 drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`, 81 BF16 tensors,
+395,158,784 params): the 5-layer trunk geometry and the 5 target taps `[19,23,27,31,35]` are the
+same; `candidate_selector.predecessor/successor_codebook` are gone (the two 248320×256 BF16
+codebooks are replaced by the equally sized `v_in/v_out` **host-RAM** AR32 tables). New in
+Glimpse: `inj_gate`, `slot_embed.slot_pos_embed` (added to mask/hint slots only), `causal_open`
+block attention, compact 65K vocab map (`65,536` unique ids, first `0`, last `248079`), per-depth
+confidence, and the AR32 `gru_attn_v1` sequential candidate decoder (top-64 candidates + 16K
+hash suffix ring). File size is therefore essentially identical (799 MB), but the GPU weight
+footprint is smaller because the selector codebooks are not uploaded.
+
+## VRAM / host-RAM budget (2× B580, ctx 262144 q8_0, vision on card3)
+
+The existing DFlash-2 loader accounting (`qwen4_dflash2.hpp`, q4 default) is reused as the
+baseline; `xedraft::memory_budget()` in `b70-engine/src/models/qwen4_xedraft_host.hpp` computes:
+
+| mode (TP=2) | VRAM weights/rank | KV rings/rank (5×2×4096×256 fp16) | total VRAM | AR32 host RAM |
+|---|---:|---:|---:|---:|
+| **Q4** (q4_0_p big + q8_0_p small, default analogue) | 153.1 MiB | 20.0 MiB | **0.34 GiB** | BF16 tables 248.7 MiB; i8-packed 190.7 MiB |
+| Q8 | — | 20.0 MiB | 0.57 GiB | 190.7–248.7 MiB |
+| BF16 | — | 20.0 MiB | 1.04 GiB | 190.7–248.7 MiB |
+
+Tap staging (`tap_rows × (10240+2048+512) × 4 B/rank`) is allocated on the first forward like
+DFlash-2; e.g. 512 rows adds 25 MiB/rank (50 MiB both). DFlash-2 measured 0.49 GiB over 2 ranks
+including its rank-0 Q8 codebooks; Glimpse drops the codebooks to host RAM and replaces them with
+`v_in/v_out` host tables, so the VRAM delta vs DFlash-2 is small and negative (~−0.1 GiB),
+while host RAM grows by the AR32 tables (~191–249 MiB total, one copy per process, not per rank).
+At the XeBit3 262K prod profile (~21.99 GiB current with MTP4) a DFlash-2-class drafter measured
+~20.5 GiB with MTP head replaced, so the Glimpse drafter should fit in the same envelope; exact
+prod VRAM needs a GPU window once the runtime path exists.
+
+## Implemented in this slice (CPU-tested, no runtime switch yet)
+
+- `shared/safetensors.hpp`:
+  - `b70::is_xedraft_dir()` (fail-closed `XeDraftModel` + `xedraft_config` detection);
+  - `b70::XeDraftConfig` / `b70::XeDraftExpect` and `b70::validate_xedraft_set()`: strict
+    top-level + `xedraft_config` key sets (unknown keys fail), exact geometry/behavior values,
+    exact 116-tensor manifest with dtype/shape/byte-size/parameter-total checks;
+  - `b70::load_xedraft_vocab_map()`: exact length, SHA-256 match, bounds and uniqueness.
+- `b70-engine/src/models/qwen4_xedraft_host.hpp` (`b70::xedraft`):
+  slot planning (`build_slots`), `open_key_mask`, v2 BF16 slot embeddings (known rows never get
+  `slot_pos_embed`), suffix-copy ring (`SuffixHistory`), and `memory_budget()` for Q4/Q8/BF16.
+- `shared/test_shared_cpu.cpp`: synthetic tiny fixture always runs (valid + 23 config mutations +
+  missing/extra/dtype/shape tensor mutations + vocab-map negatives + slot/open-key/suffix + budget);
+  live Glimpse directory validates when present (`B70_XEDRAFT_LIVE_DIR`, default
+  `/tmp/opencode/xedraft-754/model`).
+
+Default MTP4/DFlash-2 paths are untouched: no new CLI flag is wired to a runtime that does not
+exist yet.
+
+## Next phases (runtime + A/B, 3–5 sessions total)
+
+1. **Loader/upload (opt-in)**: `Qwen4XeDraft` modelled on `Qwen4DFlash2` for the shared trunk in
+   q4_0_p/q8_0_p/BF16, host AR32 weight load (`v_in/v_out` BF16 or i8-packed, `prepare_i8`),
+   `hidden_proj`, slot tables, `inj_gate`; expose `--xedraft <dir>` only when complete, fail closed
+   against `--dflash`/wide slots like DFlash-2. No change to default MTP4/DFlash-2.
+2. **Host AR32 + compact head**: port `xedraft_ar32.hpp` (`XeDraftHashSuffixRing`,
+   `xedraft_ar32_warm_start/step`, AVX2 path + scalar fallback) and in-place 65K lm_head gather
+   under TP=2, with CPU bit-exact tests against the reference and the live config/map.
+3. **Graph path**: causal/open-key block attention for the B-tier (slot 0 anchor-only is identical
+   to existing causal), `slot_pos_embed`, `inj_gate` residual, `causal_open` masking for hints,
+   AR32 sequential proposal replacing the selector walk; integrate `decode_step_dflash` commit.
+4. **Gate**: AOT G21 build + `verify-aot` + spill-gate 0 new, CPU tests, then GPU A/B via
+   `bin/arc-window.sh` (XeBit3 262K q8_0, greedy + sampled seed, 3-run medians) vs prod MTP4
+   adaptive (143.49 tok/s sampled, #749) and DFlash-2 (124.49): require ≥5 % gain with
+   TOKENS/ndiff=0 parity and no VRAM overflow; otherwise record numbers and keep default.
