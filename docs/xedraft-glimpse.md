@@ -77,6 +77,31 @@ prod VRAM needs a GPU window once the runtime path exists.
 Default MTP4/DFlash-2 paths are untouched: no new CLI flag is wired to a runtime that does not
 exist yet.
 
+## Session 2: host AR32 + compact-head CPU path
+
+Added `b70-engine/src/models/qwen4_xedraft_ar32.hpp` (`b70::xedraft`):
+
+- `XeDraftHashSuffixRing` (16K O(1) trigram hash ring, brute-force parity checked over
+  ring wraparound), `XeDraftAR32Weights` / `XeDraftAR32Workspace` / `xedraft_ar32_warm_start` /
+  `xedraft_ar32_step` (AVX2/FMA runtime dispatch + scalar fallback, INT8 per-row packing
+  `prepare_i8`, `v_out` BF16→i8, `top_prob_t1`), `xedraft_propose_chain` (K-step sequential
+  proposal over per-step top-k candidates with suffix-copy injection and confidence).
+- `load_xedraft_ar32_weights(const SafetensorsSet&, const XeDraftConfig&, XeDraftAR32Weights&, bool pack_i8)`
+  — fail-closed shape/dtype mapping of all 27 `ar_decoder.*` tensors into host vectors; live Glimpse
+  load validates 248,320×256 `v_in/v_out` and packs `v_out_i8` (61.6 MiB including scales).
+- `InPlaceHeadGatherPlan` / `plan_in_place_head()` — compact 65K vocab map → target `lm_head` TP shard
+  rows, exact remap check, 16-row block read-amplification gate. On the live Glimpse map at TP=2
+  (`[0,124160)` / `[124160,248320)`): owned compact indices **56,336 / 9,200** (sum 65,536),
+  read amplification **1.00x / 1.00x** (16-row aligned map; zero copy in place).
+- CPU tests (`shared/test_shared_cpu.cpp`): live AR32 loader + one step + full K=7 proposal chain +
+  compact-head plan (TP2); synthetic FP32 vs INT8 7-step max drift `0.01223` (<0.15), copy-token
+  injection, confidence bounds, hash-ring parity and head-plan fail-closed negatives.
+  `ALL SHARED CPU UNIT TESTS PASSED!` (live model required; ~1.5 s).
+
+Still no CLI flag: the GPU producer path (W4/Q4 trunk, `causal_open`/hints attention, `slot_pos_embed`,
+`inj_gate`, compact LM head gather under TP=2) and `Qwen4Graph` commit integration are the remaining
+runtime work; default MTP4/DFlash-2 untouched.
+
 ## Next phases (runtime + A/B, 3–5 sessions total)
 
 1. **Loader/upload (opt-in)**: `Qwen4XeDraft` modelled on `Qwen4DFlash2` for the shared trunk in
