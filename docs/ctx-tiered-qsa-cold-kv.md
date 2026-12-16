@@ -2,17 +2,30 @@
 
 Issue: `vad/e2b-tiler#783` (epic #551). Research only; **no engine code, defaults, prod unit/config/dist/db changed; no GPU window taken**.
 
-**Verdict: DO NOT BUILD (negative).** On our 2×12 GB B580 a tiered GPU LRU slab + host/NVMe
-cold KV does not pay for itself at 262K (the KV already fits, VMM already pages it on demand)
-and for >262K it is strictly more work and risk than the existing/planned paths: the `long`
-profile already serves **393216 q8_0** (`B70_QSA_SCORE_CHUNK=65536`, `B70_IDX_POOL_FP8=1`,
-`mtp 0`, measured ceiling 409.6K), a V-only 4-bit branch (`feat/kv-q4`, commit `68cf9b9`)
-closes 512K, and 1M is not a realistic target on 22 GiB total VRAM (5.2–10.6 GiB over the
-wall before any cold tier). The SYCL/Xe2 port would need a new per-block cold store, a
-staging/scatter path in the QSA kernels, and would multiply miss traffic on MTP/DFlash
-verify (up to `8 × n_top_pool` union blocks per 8-row tile). No prototype was attempted;
-the remaining gate for any future revisit is a pinned H2D benchmark (Gate 0), since sysfs
-reports PCIe 2.5 GT/s ×1 (≈250 MB/s/direction) on all three cards.
+**Verdict (revised after #784 hardware measurements): Gate 0 passes on the host path, but
+full exact-q8 cold KV is still NOT worth building for 1M; 512K exact q8 + vision is
+feasible only with a host-RAM cold tier and a multi-week engine change, and is dominated by
+the existing V-only 4-bit branch.** Measured Gate 0: pinned H2D/D2H streaming is
+**7.0–14.3 GB/s** per card (not 250 MB/s; lspci/sysfs reports 2.5 GT/s ×1 but the real
+transfer rate is 7–14 GB/s), and a host gather of 512 QSA blocks (1.06 MiB) plus one
+contiguous H2D costs **0.117–0.196 ms/layer/rank** (0.49–0.90 ms/token for 10 layers on
+both ranks at 100% miss). Per-block 2176 B H2D is much slower (3.8–4.0 µs/block,
+1.96–2.04 ms/layer/rank) — it must be gathered, not copied block-by-block.
+Measured full-context VRAM (static KV, B70_VMM_KV=0, no vision, reserve 64 MiB):
+262144 q8_0 MTP4 = **21.99 GiB**; 393216 q8_0 MTP0 + chunked scores = **21.80 GiB**
+(fits; **with vision `B70_IDX_POOL_FP8=1` is rejected**, so `long` must use fp8=0 with
+vision); 512K q8_0 MTP0 needs ~23.1 GiB (**+1.1 GiB over the practical wall**); 1M q8_0
+MTP0 needs ~28.1 GiB (**+6.1 GiB over**). Vision stays on card3 (~1.25 GiB of its own
+11.33 GiB card), leaving ~10 GiB free there; P2P works on all pairs but card3→main reads
+are only **963 MB/s** (main→card3 7.0 GB/s), and 1M q8 trunk KV (10.6 GiB) does not even
+fit card3 after vision. Host RAM currently has ~7 GiB available with 8 GiB swap used;
+512K cold KV is ~5.3 GiB (needs LM4 PLE to free host RAM), 1M is ~10.6 GiB (does not fit),
+and NVMe random reads are **4.4 ms/layer at QD=8** for 512×4 KiB (QD1 32.5 ms/layer).
+No full prototype or TOKENS A/B was built: the spike is the measured Gate 0/VRAM/KV-read
+benchmarks in `b70-engine/tests/gate0_h2d_bench.cpp`, `p2p_probe.cpp` and
+`tools/nvme-bench-784/main.go`; the remaining work for a real cold-KV prototype is large
+(slab allocator, write-through prefill spill, gather/contiguous staging kernel, QSA
+indexing, checkpoint/base-snapshot coherence).
 
 ## 1. Audit: where the memory actually lives
 
@@ -162,20 +175,123 @@ checkpoints already budget 1.5+1.5 GiB host RAM.
     right answer for knowledge beyond 393K; pushing the active window to 1M exact q8_0 on
     22 GiB has a poor quality/latency/memory tradeoff.
 
-## 4. Why not prototype now
+## 4. Why not a full prototype now
 
-- No scenario where it beats an existing path on this host; the only positive cell is
-  "exact q8_0 at 512K without MTP" and it is dominated by the existing V-4bit branch in
-  effort, memory margin and risk (and requires a host bandwidth/no-swap story that is not
-  there yet).
-- Xe2/SYCL requires new code across `shared/xe2_ops.hpp` (block-indexed KV load/staging,
-  union across verify rows, miss bitmaps), `qwen4_graph.hpp` (slab allocation, LRU/CLOCK,
-  write-through prefill spill, checkpoint/base-snapshot invalidation/coherence, VMM bounce
-  DMA), and serve/ops flags; the math must stay exact for greedy parity, and spill-gate/AOT
-  G21 verification would be a multi-session effort for a negative expected gain.
-- Gate 0 (pinned 512 MB H2D/D2H) is unmeasured and sysfs suggests x1; measuring it is only
-  worth doing if a future hard requirement asks for exact q8_0 >393K with MTP off and LM4
-  PLE freeing host RAM.
+- 1M exact q8_0 + vision is impossible by the measured budget (~28.1 GiB vs 21.99 GiB
+  wall) without at least ~6 GiB of cold/quant savings, and the cold tier itself does not
+  fit in host RAM (10.6 GiB vs ~7 GiB available) or on card3 after vision (~10 GiB free);
+  NVMe at 4.4 ms/layer/QD8 would cap decode near 30–40 tok/s and verify union is worse.
+- 512K exact q8_0 + vision needs ~1.1 GiB back; a host-RAM slab is plausible but requires
+  a multi-week engine change across `shared/xe2_ops.hpp` (gather/contiguous staging and
+  block-indexed attention), `qwen4_graph.hpp` (slab allocator/LRU, write-through prefill
+  spill, checkpoint/base-snapshot coherence), LM4 PLE to free host RAM, and a fp8+vision
+  fix. The existing q4v branch closes 512K with no host tier and ~−4.9% decode; under the
+  ≥5% / quality gate the cold-q8 path is not worth building unless exact q8 parity at
+  512K is a hard requirement.
+- 393K+vision is already reachable with `long` and `B70_IDX_POOL_FP8=0` (21.80 GiB), once
+  the vision/fp8 rejection is fixed or the profile drops fp8.
 
-No GPU window was taken, `gpu.lock` was untouched, and prod remained `active` with
-`status=ok`, `vision=true`, `restarts=0`.
+## 5. Follow-up #784: measured hardware numbers
+
+All GPU measurements were taken inside `arc-window.sh --tag slab-1m-784` windows with the
+production engine stopped; the unit was restored to `active`/health ok after each window.
+Sources: `b70-engine/tests/gate0_h2d_bench.cpp`, `b70-engine/tests/p2p_probe.cpp`,
+`tools/nvme-bench-784/main.go`.
+
+### Gate 0 — PCIe/H2D/D2H (pinned host USM → device USM)
+
+`lspci -vv` / sysfs for 03:00.0, 07:00.0, 0d:00.0 all report `LnkCap/LnkSta: 2.5 GT/s,
+Width x1` (max supported 2.5 GT/s), but the measured copy engine does not obey that ceiling:
+
+| test (per card) | card 0 (03) | card 1 (07) | card 2 / card3 (0d) |
+|---|---:|---:|---:|
+| stream 64 MiB H2D QD1 | 14210 MB/s | 7172 MB/s | 7015 MB/s |
+| stream 64 MiB D2H QD1 | 13923 MB/s | 7104 MB/s | 7080 MB/s |
+| 2 KiB QD1 latency / BW | 9.0 µs / 227 MB/s | 8.8 µs / 234 MB/s | 9.1 µs / 225 MB/s |
+| 4 KiB QD1 latency / BW | 9.4 µs / 438 MB/s | 9.6 µs / 426 MB/s | 10.5 µs / 392 MB/s |
+| 4 KiB QD8 BW | 849 MB/s | 810 MB/s | 729 MB/s |
+| 64 KiB QD1 | 5.06 GB/s (13.0 µs) | 3.57 GB/s (18.4 µs) | 3.35 GB/s (19.6 µs) |
+| 2 MiB QD1 | 13.55 GB/s (154.7 µs) | 6.98 GB/s (300.5 µs) | 6.80 GB/s (308.6 µs) |
+| scatter 512×2176 B QD1/QD8 | 1.96 / 1.95 ms/layer/rank | 2.04 / 2.04 ms | 10.2 / 2.69 ms |
+| scatter 4096×2176 B QD8 | 15.67 ms/layer/rank | 16.34 ms | 18.16 ms |
+| **gather 512 + one contiguous H2D** | **0.117 ms/layer/rank** | **0.188 ms** | **0.196 ms** |
+| gather 4096 + one contiguous H2D | 1.193 ms/layer/rank | 2.156 ms | 2.079 ms |
+
+Interpretation: small per-block SYCL copies are launch/overhead bound (3.8–4.0 µs/block);
+QD=8 does not help scatter. A host-side gather into a pinned/contiguous buffer followed by
+one H2D is ~17× faster at 512 blocks. Cost of one cold miss-sized fetch per decode token
+(512 blocks × 10 trunk layers, 2176 B/block/layer/rank) is 1.17–1.96 ms at 100% miss,
+0.26–0.43 ms at 22% miss, 0.59–0.98 ms at 50% miss (both ranks run in parallel). For
+MTP/DFlash verify the QSA tile union is up to `8 × n_top_pool = 4096` blocks; a full-miss
+tile costs 11.9–21.6 ms per 8-row verify step across 10 layers, i.e. 2.6–4.7 ms/step at
+22% miss (if union is near its cap) — cold KV and speculative verify do not mix cheaply.
+
+### P2P and NVMe tiers
+
+- Level Zero peer access is allowed on all pairs. card0↔card1: 7.05–7.16 GB/s both ways.
+  card0/1 → card3: 7.0 GB/s; **card3 → card0/1: 963 MB/s** (asymmetric; card3 is on a
+  separate downstream bridge). Card3 has ~10 GiB free after vision (~1.25 GiB); 512K q8
+  trunk KV 5.3 GiB fits there but is slower to read than host gather, and 1M q8 trunk KV
+  10.6 GiB does not fit.
+- `/mnt/2TB` NVMe random 4 KiB reads (512 blocks/layer, 1 GiB file, O_DIRECT):
+  page-cache warm 0.394 ms/layer (5318 MB/s); cold QD1 32.46 ms/layer (65 MB/s,
+  63 µs/read); cold QD8 4.378 ms/layer (479 MB/s, 8.5 µs/read). A 1M cold KV with 56%
+  misses would be NVMe-bound at ~24.5 ms/token before compute; verify union would be far
+  worse. NVMe is only viable as a cold snapshot/base tier, not per-token random KV.
+
+### VRAM budget measured (`B70_MEM_RESERVE_MB=64`, static KV, full context)
+
+Static KV (`B70_VMM_KV=0`) with no vision isolates full main-card usage; vision on card3 is
+a separate 11.33 GiB card plus ~0.9 MiB/card M-RoPE scratch on the main cards:
+
+| config (main cards 0,1, TP=2) | measured / estimated | vs wall 21.99 GiB | result |
+|---|---:|---:|---|
+| 262144 q8_0 MTP4 (prod `fast`) | **21.99 GiB** | 0.00 | fits (prod, vision card3) |
+| 393216 q8_0 MTP0 chunk=65536 fp8=0 | **21.80 GiB** | −0.19 | fits; with vision works only fp8=0 |
+| 393216 q8_0 MTP4 chunk fp8=0 | ~23.6 GiB | +1.6 | fails: card0 requested +150 MiB at 11497/11541 |
+| 524288 q8_0 MTP0 chunk fp8=0 | ~23.1 GiB | +1.1 | fails: card0 requested +64 MiB at 11541/11541 |
+| 524288 q8_0 MTP4 chunk fp8=0 | ~25.0 GiB | +3.0 | fails: card0 requested +256 MiB at 11491/11541 |
+| 1048576 q8_0 MTP0 chunk fp8=0 | ~28.1 GiB | +6.1 | fails: card0 requested +256 MiB at 11330/11541 |
+| 1048576 q8_0 MTP4 chunk fp8=0 | ~29.8 GiB | +7.8 | fails: card0 requested +256 MiB at 11374/11541 |
+
+Details/blockers found while measuring:
+
+- `--vision` + `B70_IDX_POOL_FP8=1` is rejected at graph attach:
+  `Qwen4Graph: vision does not support B70_IDX_POOL_FP8`. So the documented `long`
+  profile (chunk+fp8) does **not** start with vision; with fp8=0, 393216 q8_0 MTP0 loads
+  with vision (`VRAM=19.26 GiB` at startup, VMM uncommitted) and its full-context static
+  size is 21.80 GiB (fits with ~0.2 GiB margin).
+- `B70_VMM_KV=auto` prints low startup VRAM because KV pages are uncommitted (e.g. 1M
+  q8_0 MTP0 fp8=1 prints 18.61 GiB at 2 tokens) — do not use startup numbers as the
+  full-context budget; VMM hits the ceiling at ~409.6K tokens as documented in
+  `e2b-tiler/docs/repo/profiles.md`.
+- q4v (V 4-bit, `origin/feat/kv-q4`) saves half of V: ~1.0 GiB at 393K, ~1.33 GiB at 512K,
+  ~2.66 GiB at 1M (trunk KV 10.625 → ~7.97 KiB/token). At 512K q8_0+q4v ≈ 21.8 GiB fits
+  without a cold tier; at 1M q4v ≈ 25.4 GiB still +3.4 GiB over the wall.
+- Per-card limit observed: `limit=11541 MiB` per card (11.33 GiB visible, 64 MiB reserve);
+  practical full-context max 21.99 GiB total (262K static). Main cards at 262K+vision have
+  ~282 MiB/card headroom; card3 vision ~1.25 GiB leaves ~10 GiB free on card3.
+
+### Final recommendation for #784
+
+- **393K + vision:** available now via `long` profile with `B70_IDX_POOL_FP8=0`
+  (21.80 GiB main + vision on card3), after either allowing fp8+vision or dropping fp8
+  from the long profile. This is a concrete one-line/flag fix candidate, not a cold-KV task.
+- **512K exact q8_0 MTP0 + vision:** cold slab is technically plausible: hot slab must hold
+  ~400–450K of 512K (~78–88% resident) to free ~1.1 GiB; cold ~5.3 GiB host RAM (host
+  currently ~7 GiB available + 8 GiB swap used; requires LM4 PLE first), expected gather
+  cost 0.26–0.98 ms/token at 22–50% miss, plus a new staging kernel and engine integration
+  (multi-week, no MTP; fp8+vision blocked). The existing q4v branch is strictly simpler
+  (no host tier, no gather) and fits ~21.8 GiB, at measured −4.9% decode and greedy drift;
+  prefer q4v unless exact greedy q8 parity at 512K is mandatory.
+- **1M + vision:** not feasible as exact q8_0 with cold KV: needs ~28.1 GiB (+6.1 GiB over
+  wall), cold KV 10.6 GiB > 7 GiB host available / 29 GiB total, NVMe QD8 4.4 ms/layer
+  (24.5 ms/token at 56% miss + verify union), card3 after vision ~10 GiB cannot hold
+  10.6 GiB q8 trunk KV. Best 1M route remains q4v/q4_0 KV quant + card3/host slab or MoE
+  offload, or RAG/2dph; do not build a cold-q8 engine path for 1M.
+- **Prototype status:** minimal spike done (Gate 0, P2P, NVMe, full-context static VRAM,
+  real KV gather/scatter microbench); no opt-in engine cold-KV prototype and no TOKENS A/B
+  — not justified by the measured budget/speed and the much cheaper q4v path.
+
+No engine defaults/prod unit/etc were changed; all GPU windows were run through
+`arc-window.sh --tag slab-1m-784` and prod was restored `active`/health ok after each.
