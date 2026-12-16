@@ -95,8 +95,8 @@ and profile. Decision: **feasibility negative, default unchanged, no prototype**
 ## 4. Artifacts / reproduction
 
 - Work branch: `research/bitplane-lmhead#777` (from `origin/main` `edb7d24`).
-- Window log: `/tmp/opencode/bitplane-lmhead-777-prof/window.log`;
-  raw runs/profiler stderr: `/tmp/opencode/bitplane777/`.
+- Raw runs/profiler stderr were scratch under `/tmp/opencode` and removed per the
+  agent-cleanup contract; measured numbers are recorded in this file and in #777.
 - Summary file: `/tmp/opencode/bitplane-lmhead-777.md`.
 
 ## 5. Remainder / what would change the verdict
