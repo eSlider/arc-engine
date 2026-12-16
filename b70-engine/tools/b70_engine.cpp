@@ -115,11 +115,11 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                 eng.graph->supports_vision() ? 1 : 0, json.supported() ? 1 : 0, eng.checkpoint_slots());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
-    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s json_schema=%d ckpt=%d %s%s\n",
+    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s json_schema=%d ckpt=%d ckpt_bytes=%zu %s%s\n",
                 eng.cfg.arch.c_str(), eng.max_ctx, eng.kv_name(),
                 eng.cfg.vocab_size, eng.cfg.eos_id, eng.cards.size(), eng.wide_slots,
                 eng.mtp_draft_count(), eng.mtp_is_adaptive() ? 1 : 0, tok ? 1 : 0, eng.spec_kind(),
-                json.supported() ? 1 : 0, eng.checkpoint_slots(),
+                json.supported() ? 1 : 0, eng.checkpoint_slots(), eng.checkpoint_bytes(),
                 eng.quality_desc(" ").c_str(), eng.wire_desc(" ").c_str());
     std::fflush(stdout);
 
