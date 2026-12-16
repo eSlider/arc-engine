@@ -1358,4 +1358,482 @@ inline DFlash2Config validate_dflash2_set(const SafetensorsSet& st, const DFlash
     return out;
 }
 
+// -----------------------------------------------------------------------------
+// 6b. XeDraft v2 / Glimpse v1 drafter detection + fail-closed config/tensor validation
+//     (Qwen4-35B-A3B Glimpse: 116 tensors, 397,869,712 parameters, architectures[0] = XeDraftModel,
+//      format_version = 2, AR32 gru_attn_v1, compact 65K vocab map, causal_open + slot_pos + inj_gate).
+//     Mirrors the xe-serve contract (src/xedraft_contract.hpp, src/xedraft_runtime.hpp) fail-closed.
+// -----------------------------------------------------------------------------
+inline bool is_xedraft_dir(const std::string& path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::is_directory(path, ec)) return false;
+    const fs::path cfg_p = fs::path(path) / "config.json";
+    if (!fs::is_regular_file(cfg_p, ec)) return false;
+    try {
+        const JsonVal c = parse_json_file(cfg_p.string());
+        const JsonVal* xc = c.find("xedraft_config");
+        if (!xc || !xc->is_obj()) return false;
+        const JsonVal* mt = c.find("model_type");
+        if (mt && (!mt->is_str() || mt->as_str() != "xedraft")) return false;
+        const JsonVal* a = c.find("architectures");
+        if (!a || !a->is_arr() || a->arr.empty()) return false;
+        return a->arr[0].as_str() == "XeDraftModel";
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+struct XeDraftConfig {
+    int format_version = 0;
+    // top-level geometry
+    int hidden = 0;
+    int intermediate = 0;
+    int n_layers = 0;
+    int n_heads = 0;
+    int n_kv_heads = 0;
+    int head_dim = 0;
+    int vocab = 0;
+    float rms_eps = 0.0f;
+    double rope_theta = 0.0;
+    // xedraft_config
+    int block_size = 0;
+    int conv_group_size = 0;
+    int compact_vocab_size = 0;
+    int target_vocab_size = 0;
+    int num_target_layers = 0;
+    std::vector<int> target_layer_ids;
+    int hint_max_len = 0;
+    bool in_place_lm_head = false;
+    bool other_bucket = true;
+    int context_window = 0;
+    int selector_top_k = 16;
+    int selector_n_prev = 1;
+    float proposal_top_p = 1.0f;
+    int min_hint_match = 0;
+    int copy_inject_min_len = 0;
+    int ar_dim = 256;
+    int ar_ffn_dim = 384;
+    int ar_heads = 4;
+    int ar_cal_hidden = 64;
+    int suffix_ring_cap = 4096;
+    std::string injection_transfer;
+    std::string confidence_temperature;
+    std::string block_attention;
+    std::string ar_decoder;
+    std::string default_proj;
+    std::string vocab_map_file;
+    std::string vocab_map_sha256;
+    std::vector<float> selector_unary_scale;
+    std::vector<float> selector_edge_scale;
+    std::vector<float> copy_bonus;
+    size_t n_tensors = 0;
+    uint64_t n_params = 0;
+};
+
+// Expected Qwen4 Glimpse v1 (XeDraft format_version = 2, AR32) geometry. The CPU test overrides these
+// for a small synthetic fixture; the default is the published checkpoint contract.
+struct XeDraftExpect {
+    int hidden = 2048;
+    int intermediate = 6144;
+    int n_layers = 5;
+    int n_heads = 16;
+    int n_kv_heads = 2;
+    int head_dim = 128;
+    int vocab = 248320;
+    int block_size = 8;
+    int conv_group_size = 16;
+    int hint_max_len = 8;
+    int compact_vocab_size = 65536;
+    int target_vocab_size = 248320;
+    int num_target_layers = 40;
+    int context_window = 2048;
+    int selector_top_k = 64;
+    int selector_n_prev = 1;
+    float proposal_top_p = 0.95f;
+    int min_hint_match = 3;
+    int copy_inject_min_len = 3;
+    int ar_dim = 256;
+    int ar_ffn_dim = 384;
+    int ar_heads = 4;
+    int ar_cal_hidden = 64;
+    int suffix_ring_cap = 16384;
+    std::vector<int> target_layer_ids = {19, 23, 27, 31, 35};
+    double rms_eps = 1e-6;
+    double rope_theta = 1e7;
+    size_t n_tensors = 116;
+    uint64_t n_params = 397869712ull;
+};
+
+inline XeDraftConfig validate_xedraft_set(const SafetensorsSet& st, const XeDraftExpect& want = XeDraftExpect{}) {
+    namespace fs = std::filesystem;
+    auto fail = [](const std::string& why) -> std::runtime_error {
+        return std::runtime_error("XeDraft drafter validation failed: " + why);
+    };
+    const JsonVal c = parse_json_file((fs::path(st.dir_path) / "config.json").string());
+    if (!c.is_obj()) throw fail("config.json is not an object");
+
+    auto req = [&](const JsonVal& o, const char* key) -> const JsonVal& {
+        const JsonVal* v = o.find(key);
+        if (!v) throw fail(std::string("missing config key '") + key + "'");
+        return *v;
+    };
+    auto req_int = [&](const JsonVal& o, const char* key, int64_t expect) -> int {
+        const JsonVal& v = req(o, key);
+        if (!v.is_int() || v.as_int() != expect)
+            throw fail(std::string("config '") + key + "' must be " + std::to_string(expect));
+        return static_cast<int>(v.as_int());
+    };
+    auto int_in = [&](const JsonVal& o, const char* key, int64_t lo, int64_t hi) -> int {
+        const JsonVal& v = req(o, key);
+        if (!v.is_int()) throw fail(std::string("xedraft_config '") + key + "' must be an integer");
+        if (v.as_int() < lo || v.as_int() > hi)
+            throw fail(std::string("xedraft_config '") + key + "' out of range");
+        return static_cast<int>(v.as_int());
+    };
+    auto req_num = [&](const JsonVal& o, const char* key, double expect) -> double {
+        const JsonVal& v = req(o, key);
+        const double d = v.as_double(std::numeric_limits<double>::quiet_NaN());
+        if (!v.is_num() || !(std::fabs(d - expect) <= 1e-12 * std::max(1.0, std::fabs(expect))))
+            throw fail(std::string("config '") + key + "' has an unexpected value");
+        return d;
+    };
+    auto req_str = [&](const JsonVal& o, const char* key, const char* expect) {
+        const JsonVal& v = req(o, key);
+        if (!v.is_str() || v.as_str() != expect)
+            throw fail(std::string("config '") + key + "' must be '" + expect + "'");
+    };
+    auto opt_null_or_str = [&](const JsonVal& o, const char* key, const char* expect) {
+        const JsonVal* v = o.find(key);
+        if (!v || v->is_null()) return;
+        if (!v->is_str() || v->as_str() != expect)
+            throw fail(std::string("config '") + key + "' must be null or '" + expect + "'");
+    };
+    auto req_null = [&](const JsonVal& o, const char* key) {
+        if (const JsonVal* v = o.find(key); v && !v->is_null())
+            throw fail(std::string("config '") + key + "' must be null or absent");
+    };
+
+    XeDraftConfig out;
+    {
+        const JsonVal& a = req(c, "architectures");
+        if (!a.is_arr() || a.arr.size() != 1 || a.arr[0].as_str() != "XeDraftModel")
+            throw fail("architectures must be [\"XeDraftModel\"]");
+    }
+    req_str(c, "model_type", "xedraft");
+    opt_null_or_str(c, "torch_dtype", "bfloat16");
+    req_null(c, "quantization_config");
+    out.hidden       = req_int(c, "hidden_size", want.hidden);
+    out.intermediate = req_int(c, "intermediate_size", want.intermediate);
+    out.n_layers     = req_int(c, "num_hidden_layers", want.n_layers);
+    out.n_heads      = req_int(c, "num_attention_heads", want.n_heads);
+    out.n_kv_heads   = req_int(c, "num_key_value_heads", want.n_kv_heads);
+    out.head_dim     = req_int(c, "head_dim", want.head_dim);
+    out.vocab        = req_int(c, "vocab_size", want.vocab);
+    out.rms_eps      = static_cast<float>(req_num(c, "rms_norm_eps", want.rms_eps));
+    out.rope_theta   = req_num(c, "rope_theta", want.rope_theta);
+    if (out.hidden % 128 != 0 || out.intermediate % 128 != 0) throw fail("hidden/intermediate must be multiples of 128");
+    if (out.head_dim != 128) throw fail("only head_dim=128 is supported");
+    if (out.n_heads <= 0 || out.n_kv_heads <= 0 || out.n_heads % out.n_kv_heads != 0 ||
+        out.n_heads / out.n_kv_heads > 16)
+        throw fail("need num_attention_heads % num_key_value_heads == 0 and GQA group <= 16");
+
+    const JsonVal& xc = req(c, "xedraft_config");
+    if (!xc.is_obj()) throw fail("xedraft_config must be an object");
+    static constexpr const char* kReqKeysV2[] = {"format_version",   "block_size",         "conv_group_size",
+                                                 "injection_transfer", "compact_vocab_size", "hint_max_len",
+                                                 "in_place_lm_head", "target_layer_ids"};
+    static constexpr const char* kOptKeysV2[] = {"target_vocab_size",   "num_target_layers",    "other_bucket",
+                                                 "context_window",      "confidence_temperature", "block_attention",
+                                                 "vocab_map_file",      "vocab_map_sha256",     "selector_n_prev",
+                                                 "proposal_top_p",      "min_hint_match",       "copy_inject_min_len",
+                                                 "selector_unary_scale","selector_edge_scale",  "copy_bonus",
+                                                 "selector_top_k",      "ar_decoder",           "ar_dim",
+                                                 "ar_ffn_dim",          "ar_heads",             "ar_cal_hidden",
+                                                 "suffix_ring_cap",     "default_proj"};
+    for (const auto& kv : xc.obj) {
+        bool known = false;
+        for (const char* k : kReqKeysV2) known = known || kv.first == k;
+        for (const char* k : kOptKeysV2) known = known || kv.first == k;
+        if (!known) throw fail("xedraft_config key '" + kv.first + "' is not supported");
+    }
+    for (const char* k : kReqKeysV2) {
+        if (!xc.find(k)) throw fail(std::string("xedraft_config needs ") + k);
+    }
+    out.format_version = req_int(xc, "format_version", 2);
+    out.block_size     = req_int(xc, "block_size", want.block_size);
+    if (out.block_size < 2 || out.block_size > 16) throw fail("block_size outside [2, 16]");
+    out.conv_group_size = int_in(xc, "conv_group_size", 1, INT32_MAX);
+    if (out.conv_group_size != want.conv_group_size || out.hidden % out.conv_group_size != 0)
+        throw fail("conv_group_size must equal expected and divide hidden_size");
+    req_str(xc, "injection_transfer", "elementwise_gate");
+    out.injection_transfer = "elementwise_gate";
+    out.compact_vocab_size = req_int(xc, "compact_vocab_size", want.compact_vocab_size);
+    if (out.compact_vocab_size > out.vocab) throw fail("compact_vocab_size > vocab_size");
+    out.hint_max_len = req_int(xc, "hint_max_len", want.hint_max_len);
+    if (out.hint_max_len < 1 || out.hint_max_len > 16) throw fail("hint_max_len outside [1, 16]");
+    {
+        const JsonVal& ip = req(xc, "in_place_lm_head");
+        if (!ip.is_bool() || !ip.as_bool()) throw fail("xedraft_config 'in_place_lm_head' must be true");
+        out.in_place_lm_head = true;
+    }
+    {
+        const JsonVal& ids = req(xc, "target_layer_ids");
+        if (!ids.is_arr() || ids.arr.size() != want.target_layer_ids.size())
+            throw fail("target_layer_ids must list " + std::to_string(want.target_layer_ids.size()) + " layers");
+        for (size_t i = 0; i < ids.arr.size(); ++i) {
+            const JsonVal& v = ids.arr[i];
+            if (!v.is_int() || v.as_int() != want.target_layer_ids[i])
+                throw fail("target_layer_ids has an unexpected value");
+            out.target_layer_ids.push_back(static_cast<int>(v.as_int()));
+        }
+    }
+    for (int L : out.target_layer_ids)
+        if (L < 0 || L + 1 >= want.num_target_layers) throw fail("target layer " + std::to_string(L) + " has no layer L+1 to tap");
+    if (const JsonVal* v = xc.find("target_vocab_size")) {
+        if (!v->is_int() || v->as_int() != want.target_vocab_size) throw fail("target_vocab_size mismatch");
+        out.target_vocab_size = static_cast<int>(v->as_int());
+    }
+    if (const JsonVal* v = xc.find("num_target_layers")) {
+        if (!v->is_int() || v->as_int() != want.num_target_layers) throw fail("num_target_layers mismatch");
+        out.num_target_layers = static_cast<int>(v->as_int());
+    }
+    if (const JsonVal* v = xc.find("other_bucket")) {
+        if (!v->is_bool() || !v->as_bool()) throw fail("other_bucket must be true");
+        out.other_bucket = true;
+    }
+    if (const JsonVal* v = xc.find("context_window")) {
+        if (!v->is_int() || v->as_int() != want.context_window) throw fail("context_window mismatch");
+        out.context_window = static_cast<int>(v->as_int());
+    } else {
+        out.context_window = 2048;
+    }
+    {
+        const JsonVal& v = req(xc, "confidence_temperature");
+        if (!v.is_str() || v.as_str() != "per_depth") throw fail("confidence_temperature must be 'per_depth'");
+        out.confidence_temperature = v.as_str();
+    }
+    {
+        const JsonVal& v = req(xc, "block_attention");
+        if (!v.is_str() || v.as_str() != "causal_open") throw fail("block_attention must be 'causal_open'");
+        out.block_attention = v.as_str();
+    }
+    if (const JsonVal* v = xc.find("vocab_map_file")) {
+        if (!v->is_str() || v->as_str().empty()) throw fail("vocab_map_file must be a non-empty string");
+        if (v->as_str().find('/') != std::string::npos || v->as_str().find('\\') != std::string::npos ||
+            v->as_str().find("..") != std::string::npos)
+            throw fail("vocab_map_file must be a plain filename");
+        out.vocab_map_file = v->as_str();
+    } else {
+        out.vocab_map_file = "dflash_vocab_map.i32";
+    }
+    {
+        const JsonVal* v = xc.find("vocab_map_sha256");
+        if (!v) throw fail("missing vocab_map_sha256");
+        if (!v->is_str() || v->as_str().size() != 64) throw fail("vocab_map_sha256 must be a 64-hex SHA-256 string");
+        for (char ch : v->as_str()) {
+            if (!std::isxdigit(static_cast<unsigned char>(ch))) throw fail("vocab_map_sha256 has non-hex characters");
+        }
+        out.vocab_map_sha256 = v->as_str();
+    }
+    auto float_vec = [&](const char* key, size_t expect_n, float lo, float hi) -> std::vector<float> {
+        const JsonVal& v = req(xc, key);
+        if (!v.is_arr() || v.arr.size() != expect_n)
+            throw fail(std::string("xedraft_config '") + key + "' has an unexpected length");
+        std::vector<float> vals(expect_n);
+        for (size_t i = 0; i < expect_n; ++i) {
+            const JsonVal& e = v.arr[i];
+            if (!e.is_num()) throw fail(std::string("xedraft_config '") + key + "' must hold numbers");
+            const float x = static_cast<float>(e.as_double());
+            if (!std::isfinite(x) || x < lo || x > hi)
+                throw fail(std::string("xedraft_config '") + key + "' value out of range");
+            vals[i] = x;
+        }
+        return vals;
+    };
+    if (const JsonVal* v = xc.find("selector_n_prev")) {
+        if (!v->is_int() || v->as_int() != want.selector_n_prev) throw fail("selector_n_prev mismatch");
+        out.selector_n_prev = static_cast<int>(v->as_int());
+    }
+    if (const JsonVal* v = xc.find("proposal_top_p")) {
+        if (!v->is_num()) throw fail("proposal_top_p must be numeric");
+        const float p = static_cast<float>(v->as_double());
+        if (!std::isfinite(p) || std::fabs(p - want.proposal_top_p) > 1e-6f) throw fail("proposal_top_p mismatch");
+        out.proposal_top_p = p;
+    }
+    if (const JsonVal* v = xc.find("min_hint_match")) {
+        if (!v->is_int() || v->as_int() != want.min_hint_match) throw fail("min_hint_match mismatch");
+        out.min_hint_match = static_cast<int>(v->as_int());
+    }
+    if (const JsonVal* v = xc.find("copy_inject_min_len")) {
+        if (!v->is_int() || v->as_int() != want.copy_inject_min_len) throw fail("copy_inject_min_len mismatch");
+        out.copy_inject_min_len = static_cast<int>(v->as_int());
+    }
+    if (xc.find("selector_unary_scale")) out.selector_unary_scale = float_vec("selector_unary_scale", want.block_size - 1, 0.0f, 16.0f);
+    if (xc.find("selector_edge_scale")) out.selector_edge_scale = float_vec("selector_edge_scale", want.block_size - 1, 0.0f, 16.0f);
+    if (xc.find("copy_bonus")) out.copy_bonus = float_vec("copy_bonus", static_cast<size_t>(want.hint_max_len) * (want.block_size - 1), -16.0f, 32.0f);
+    {
+        const JsonVal* v = xc.find("selector_top_k");
+        const int k = v ? int_in(xc, "selector_top_k", 16, 64) : 16;
+        if (k != want.selector_top_k) throw fail("selector_top_k mismatch");
+        out.selector_top_k = k;
+    }
+    {
+        const JsonVal& v = req(xc, "ar_decoder");
+        if (!v.is_str() || v.as_str() != "gru_attn_v1") throw fail("ar_decoder must be 'gru_attn_v1'");
+        out.ar_decoder = v.as_str();
+    }
+    out.ar_dim = req_int(xc, "ar_dim", want.ar_dim);
+    if (out.ar_dim < 64 || out.ar_dim > 512 || out.ar_dim % 32 != 0) throw fail("ar_dim out of range");
+    out.ar_ffn_dim = req_int(xc, "ar_ffn_dim", want.ar_ffn_dim);
+    if (out.ar_ffn_dim < 64 || out.ar_ffn_dim > 1024 || out.ar_ffn_dim % 32 != 0) throw fail("ar_ffn_dim out of range");
+    out.ar_heads = req_int(xc, "ar_heads", want.ar_heads);
+    if (out.ar_heads < 1 || out.ar_heads > 16 || out.ar_dim % out.ar_heads != 0) throw fail("ar_heads out of range");
+    out.ar_cal_hidden = req_int(xc, "ar_cal_hidden", want.ar_cal_hidden);
+    if (out.ar_cal_hidden < 16 || out.ar_cal_hidden > 256) throw fail("ar_cal_hidden out of range");
+    if (xc.find("suffix_ring_cap")) {
+        const int cap = int_in(xc, "suffix_ring_cap", 64, 65536);
+        if ((cap & (cap - 1)) != 0) throw fail("suffix_ring_cap must be a power of 2");
+        if (cap != want.suffix_ring_cap) throw fail("suffix_ring_cap mismatch");
+        out.suffix_ring_cap = cap;
+    } else {
+        out.suffix_ring_cap = 4096;
+    }
+    if (const JsonVal* v = xc.find("default_proj")) {
+        if (!v->is_str() || (v->as_str() != "int8" && v->as_str() != "w4a16"))
+            throw fail("default_proj must be 'int8' or 'w4a16'");
+        out.default_proj = v->as_str();
+    } else {
+        out.default_proj = "int8";
+    }
+
+    // Exact tensor manifest: BF16 backbone + BF16 folded AR32 tables, F32 small AR32 tensors.
+    struct Spec { std::string name; const char* dtype; std::vector<int64_t> shape; };
+    std::vector<Spec> spec;
+    const int64_t E = want.hidden, I = want.intermediate, HD = want.head_dim;
+    const int64_t QD = static_cast<int64_t>(want.n_heads) * HD;
+    const int64_t KVD = static_cast<int64_t>(want.n_kv_heads) * HD;
+    const int64_t n_taps = static_cast<int64_t>(want.target_layer_ids.size());
+    const int64_t conv_n = 4 * (E / want.conv_group_size);
+    spec.push_back({"fc.weight", "BF16", {E, n_taps * E}});
+    spec.push_back({"hidden_norm.weight", "BF16", {E}});
+    spec.push_back({"norm.weight", "BF16", {E}});
+    spec.push_back({"slot_embed.hint_gate", "BF16", {E}});
+    spec.push_back({"slot_embed.hint_len_embed", "BF16", {want.hint_max_len, E}});
+    spec.push_back({"slot_embed.mask_embed", "BF16", {E}});
+    spec.push_back({"slot_embed.slot_pos_embed", "BF16", {want.block_size, E}});
+    spec.push_back({"other_head.weight", "BF16", {1, E}});
+    spec.push_back({"confidence.temperature", "F32", {want.block_size}});
+    for (int l = 0; l < want.n_layers; ++l) {
+        const std::string p = "layers." + std::to_string(l) + ".";
+        spec.push_back({p + "input_layernorm.weight", "BF16", {E}});
+        spec.push_back({p + "post_attention_layernorm.weight", "BF16", {E}});
+        spec.push_back({p + "attention_conv.base_kernel", "BF16", {2, 2, E}});
+        spec.push_back({p + "attention_conv.kernel_projection.weight", "BF16", {conv_n, E}});
+        spec.push_back({p + "mlp_conv.base_kernel", "BF16", {2, 2, E}});
+        spec.push_back({p + "mlp_conv.kernel_projection.weight", "BF16", {conv_n, E}});
+        spec.push_back({p + "self_attn.q_proj.weight", "BF16", {QD, E}});
+        spec.push_back({p + "self_attn.k_proj.weight", "BF16", {KVD, E}});
+        spec.push_back({p + "self_attn.v_proj.weight", "BF16", {KVD, E}});
+        spec.push_back({p + "self_attn.o_proj.weight", "BF16", {E, QD}});
+        spec.push_back({p + "self_attn.q_norm.weight", "BF16", {HD}});
+        spec.push_back({p + "self_attn.k_norm.weight", "BF16", {HD}});
+        spec.push_back({p + "mlp.gate_proj.weight", "BF16", {I, E}});
+        spec.push_back({p + "mlp.up_proj.weight", "BF16", {I, E}});
+        spec.push_back({p + "mlp.down_proj.weight", "BF16", {E, I}});
+        spec.push_back({p + "inj_gate", "BF16", {E}});
+    }
+    const int64_t D = want.ar_dim, F = want.ar_ffn_dim, HA = want.ar_heads, C = want.ar_cal_hidden;
+    const int64_t max_k = want.block_size - 1;
+    spec.push_back({"ar_decoder.hidden_proj.weight", "BF16", {3 * D, E}});
+    spec.push_back({"ar_decoder.v_in", "BF16", {want.vocab, D}});
+    spec.push_back({"ar_decoder.v_out", "BF16", {want.vocab, D}});
+    spec.push_back({"ar_decoder.b_out", "F32", {want.vocab}});
+    spec.push_back({"ar_decoder.w_hist", "F32", {D, 2 * D}});
+    spec.push_back({"ar_decoder.rms_hist", "F32", {D}});
+    spec.push_back({"ar_decoder.e_depth", "F32", {max_k, D}});
+    spec.push_back({"ar_decoder.rms_in", "F32", {D}});
+    spec.push_back({"ar_decoder.w_rg", "F32", {2 * D, 2 * D}});
+    spec.push_back({"ar_decoder.b_rg", "F32", {2 * D}});
+    spec.push_back({"ar_decoder.w_h", "F32", {D, 2 * D}});
+    spec.push_back({"ar_decoder.b_h", "F32", {D}});
+    spec.push_back({"ar_decoder.w_q", "F32", {D, D}});
+    spec.push_back({"ar_decoder.w_k", "F32", {D, D}});
+    spec.push_back({"ar_decoder.w_v", "F32", {D, D}});
+    spec.push_back({"ar_decoder.w_o", "F32", {D, D}});
+    spec.push_back({"ar_decoder.w_gate", "F32", {F, 2 * D}});
+    spec.push_back({"ar_decoder.w_up", "F32", {F, 2 * D}});
+    spec.push_back({"ar_decoder.w_down", "F32", {D, F}});
+    spec.push_back({"ar_decoder.rms_out", "F32", {D}});
+    spec.push_back({"ar_decoder.w_sel", "F32", {D, D}});
+    spec.push_back({"ar_decoder.w_gamma", "F32", {HA, D}});
+    spec.push_back({"ar_decoder.b_gamma", "F32", {HA}});
+    spec.push_back({"ar_decoder.w_cal1", "F32", {C, D + 5}});
+    spec.push_back({"ar_decoder.b_cal1", "F32", {C}});
+    spec.push_back({"ar_decoder.w_cal2", "F32", {4, C}});
+    spec.push_back({"ar_decoder.b_cal2", "F32", {4}});
+
+    if (want.n_tensors != 0 && spec.size() != want.n_tensors)
+        throw fail("manifest self-check: expected " + std::to_string(want.n_tensors) + " tensors, built " +
+                   std::to_string(spec.size()));
+    if (st.tensors.size() != spec.size())
+        throw fail("expected " + std::to_string(spec.size()) + " tensors, found " + std::to_string(st.tensors.size()));
+    uint64_t params = 0;
+    for (const auto& s : spec) {
+        const SFTensorInfo* ti = st.find(s.name);
+        if (!ti) throw fail("missing tensor " + s.name);
+        const bool is_bf16 = std::string(s.dtype) == "BF16";
+        if (ti->dtype != s.dtype || ti->ggml_type != (is_bf16 ? GGML_BF16 : GGML_F32))
+            throw fail("tensor " + s.name + " has dtype " + ti->dtype + ", expected " + s.dtype);
+        if (ti->shape != s.shape) throw fail("tensor " + s.name + " has an unexpected shape");
+        uint64_t n = 1;
+        for (int64_t d : s.shape) n *= static_cast<uint64_t>(d);
+        if (ti->nbytes != n * (is_bf16 ? 2u : 4u)) throw fail("tensor " + s.name + " byte size mismatch");
+        params += n;
+    }
+    if (want.n_params != 0 && params != want.n_params)
+        throw fail("parameter total " + std::to_string(params) + " != " + std::to_string(want.n_params));
+    out.n_tensors = spec.size();
+    out.n_params = params;
+    return out;
+}
+
+// Raw little-endian int32 vocab map: exact length, SHA-256 (when declared), bounds, uniqueness.
+inline std::vector<int32_t> load_xedraft_vocab_map(const std::string& path, const XeDraftConfig& cfg, int target_vocab) {
+    auto fail = [](const std::string& why) -> std::runtime_error {
+        return std::runtime_error("XeDraft vocab map validation failed: " + why);
+    };
+    if (target_vocab <= 0) throw fail("target_vocab must be positive");
+    if (path.empty()) throw fail("empty vocab map path");
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw fail("cannot open " + path);
+    f.seekg(0, std::ios::end);
+    const std::streamoff bytes = f.tellg();
+    if (bytes <= 0 || (bytes % 4) != 0) throw fail("invalid byte length in " + path);
+    f.seekg(0);
+    std::vector<uint8_t> raw(static_cast<size_t>(bytes));
+    if (!f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(bytes))) throw fail("cannot read " + path);
+    if (!cfg.vocab_map_sha256.empty()) {
+        const std::string got = sha256_hex(raw.data(), raw.size());
+        std::string want = cfg.vocab_map_sha256;
+        for (char& ch : want) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (got != want) throw fail("SHA-256 mismatch on " + path + " (got " + got + ", expected " + want + ")");
+    }
+    const int n = static_cast<int>(bytes / 4);
+    if (n != cfg.compact_vocab_size)
+        throw fail("map holds " + std::to_string(n) + " ids, expected " + std::to_string(cfg.compact_vocab_size));
+    std::vector<int32_t> ids(static_cast<size_t>(n));
+    std::vector<uint8_t> seen(static_cast<size_t>(target_vocab), 0u);
+    for (int i = 0; i < n; ++i) {
+        const uint8_t* p = raw.data() + static_cast<size_t>(i) * 4;
+        const uint32_t u = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+                           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+        const int32_t id = static_cast<int32_t>(u);
+        if (id < 0 || id >= target_vocab) throw fail("id " + std::to_string(id) + " outside [0, target_vocab)");
+        if (seen[static_cast<size_t>(id)]++) throw fail("duplicate id " + std::to_string(id) + " at index " + std::to_string(i));
+        ids[static_cast<size_t>(i)] = id;
+    }
+    return ids;
+}
+
 } // namespace b70
