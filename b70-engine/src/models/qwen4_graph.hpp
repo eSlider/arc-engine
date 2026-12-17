@@ -8703,6 +8703,15 @@ public:
         return covered == vocab;
     }
 
+    bool copy_recent_tokens(std::vector<int32_t>& out, size_t max_n) const override {
+        const auto& h = slot_token_history[0];
+        const size_t avail = std::min(h.size(), static_cast<size_t>(std::max(0, cur_pos)));
+        const size_t take = std::min(max_n, avail);
+        out.assign(h.begin() + static_cast<std::ptrdiff_t>(avail - take),
+                   h.begin() + static_cast<std::ptrdiff_t>(avail));
+        return true;
+    }
+
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
         if (M <= 0 || M > prefill_chunk_cap) throw std::runtime_error("Invalid chunk size");
         if (M > max_ctx - cur_pos) throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
@@ -9315,7 +9324,7 @@ public:
                 ple_ev_valid[0] = 0; // queue synced at the first logits read-back
             } else if (spec_sample) {
                 int32_t sampled_toks[MAX_MTP_DRAFT + 1]{};
-                sample_verify_rows_rank(0, M_ver_cur, pos0, nullptr, *sp, *sampler, sampled_toks);
+                sample_verify_rows_rank(0, M_ver_cur, pos0, nullptr, ver_toks, *sp, *sampler, sampled_toks);
                 k_accept = spec_accept_sampled(ver_toks, sampled_toks, cur_nd, max_new, is_stop_tok, emit);
             } else {
                 k_accept = spec_accept(ver_toks, pred_toks, cur_nd, max_new, delta,
@@ -9472,7 +9481,7 @@ public:
                                                         is_stop_tok, *sp, *sampler, emit);
                 } else if (spec_sample) {
                     int32_t sampled_toks[MAX_MTP_DRAFT + 1]{};
-                    sample_verify_rows_rank(r, M_ver_cur, pos0, nullptr, *sp, *sampler, sampled_toks);
+                    sample_verify_rows_rank(r, M_ver_cur, pos0, nullptr, ver_toks, *sp, *sampler, sampled_toks);
                     k_accept = spec_accept_sampled(ver_toks, sampled_toks, cur_nd, max_new, is_stop_tok, emit);
                 } else {
                     k_accept = spec_accept(ver_toks, pred_toks, cur_nd, max_new, delta,
@@ -9534,12 +9543,27 @@ private:
         if (spec_logits_host_.size() < need) spec_logits_host_.assign(need, 0.0f);
     }
 
+    // Sample one logits row with the opt-in recent-token window built from the
+    // committed slot history plus an optional chain (anchor + drafts up to this row).
+    int32_t sample_with_window(const float* logits, size_t n, const SamplingParams& sp,
+                               TokenSampler& sampler, uint64_t counter, size_t base_avail,
+                               const int32_t* extra, size_t extra_len) {
+        if (!sp.penalty_active()) return sampler.sample(logits, n, sp, counter);
+        const auto& h = slot_token_history[0];
+        const size_t avail = std::min(base_avail, h.size());
+        std::vector<int32_t> hist;
+        sampler_penalty_window(hist, h.data(), avail, extra, extra_len,
+                               static_cast<size_t>(sp.penalty_last_n));
+        return sampler.sample(logits, n, sp, counter, hist.data(), hist.size());
+    }
+
     int32_t sample_single_step(int32_t tok, const SamplingParams& sp, TokenSampler& sampler) {
         (void)forward_chunk(&tok, 1, true);
         std::vector<float> logits;
         if (!copy_last_logits(logits))
             throw std::runtime_error("Qwen4: sampled speculative fallback logits unavailable");
-        return sampler.sample(logits, sp, static_cast<uint64_t>(cur_pos));
+        return sample_with_window(logits.data(), logits.size(), sp, sampler, static_cast<uint64_t>(cur_pos),
+                                  static_cast<size_t>(std::max(0, cur_pos)), nullptr, 0);
     }
 
     // #749: assemble full-vocabulary target logits rows from every TP shard on the host and
@@ -9547,6 +9571,7 @@ private:
     // Must be called concurrently by all `tp` ranks inside allreduce.run_parallel() (tp > 1);
     // the barrier orders all shard copies before any rank reads the full rows.
     void sample_verify_rows_rank(int r, int M, int pos0, const int32_t* depths,
+                                 const int32_t* ver_toks,
                                  const SamplingParams& sp, TokenSampler& sampler,
                                  int32_t* out_sampled) {
         const int vocab = cfg.vocab_size;
@@ -9569,12 +9594,15 @@ private:
             for (int row = 0; row < M; ++row) out_sampled[row] = spec_sampled_host_[static_cast<size_t>(row)];
             return;
         }
+        if (depths != nullptr && sp.penalty_active())
+            throw std::runtime_error("Qwen4: penalized verify requires chain ordering");
         for (int row = 0; row < M; ++row) {
             const int depth = depths ? depths[row] : row;
             const uint64_t counter = static_cast<uint64_t>(pos0) + static_cast<uint64_t>(depth) + 1u;
-            const int32_t tok = sampler.sample(
+            const int32_t tok = sample_with_window(
                 spec_logits_host_.data() + static_cast<size_t>(row) * vocab,
-                static_cast<size_t>(vocab), sp, counter);
+                static_cast<size_t>(vocab), sp, sampler, counter,
+                static_cast<size_t>(std::max(0, pos0)), ver_toks, static_cast<size_t>(row + 1));
             out_sampled[row] = tok;
             if (tp > 1) spec_sampled_host_[static_cast<size_t>(row)] = tok;
         }
@@ -9608,9 +9636,10 @@ private:
                 return spec_sampled_host_[static_cast<size_t>(row)];
             }
             const uint64_t counter = static_cast<uint64_t>(pos0) + static_cast<uint64_t>(row) + 1u;
-            const int32_t tok = sampler.sample(
+            const int32_t tok = sample_with_window(
                 spec_logits_host_.data() + static_cast<size_t>(row) * vocab,
-                static_cast<size_t>(vocab), sp, counter);
+                static_cast<size_t>(vocab), sp, sampler, counter,
+                static_cast<size_t>(std::max(0, pos0)), ver_toks, static_cast<size_t>(row + 1));
             if (tp > 1) spec_sampled_host_[static_cast<size_t>(row)] = tok;
             if (tp > 1) allreduce.barrier.arrive("Qwen4: peer aborted at sampled verify sample");
             return tok;
@@ -9847,7 +9876,8 @@ private:
         // drafted nodes, depth <= n_req) so low-acceptance prose keeps its lean M = 1 + n_req verify cost while
         // high-acceptance code/maths/CJK scale up to full 7-node trees. Needs the full committed history for PLE.
         const bool tree_walk = ddtree_on && !use_lookup && !prompt_had_picture_ &&
-                               slot_token_history[0].size() >= static_cast<size_t>(pos0);
+                               slot_token_history[0].size() >= static_cast<size_t>(pos0) &&
+                               !(sp && sp->penalty_active());
         if (tree_walk) {
             wp.use_tree = true;
             wp.tree_temp = ddtree_temp;
@@ -10042,7 +10072,7 @@ private:
                 if (is_tree) {
                     for (int j = 0; j < M; ++j) depth_buf[j] = static_cast<int>(tmeta.depth[j]);
                 }
-                sample_verify_rows_rank(r, M, pos0, is_tree ? depth_buf : nullptr, *sp, *sampler, sampled);
+                sample_verify_rows_rank(r, M, pos0, is_tree ? depth_buf : nullptr, ver_toks, *sp, *sampler, sampled);
                 if (has_ple && tp == 1 && spec_verify_fast_) ple_ev_valid[0] = 0; // queue synced at logits read-back
                 if (is_tree) {
                     k = qdf2::tree_sample_accept(ver_toks, sampled, tmeta, M, max_new, is_stop_tok, emit, path);

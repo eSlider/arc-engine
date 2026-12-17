@@ -94,6 +94,8 @@ public:
     SamplingParams sampling_;
     std::vector<float> sample_logits_;
     TokenSampler sampler_;
+    std::vector<int32_t> sampler_history_;      // fallback window for graphs without token history
+    std::vector<int32_t> sampler_recent_;       // scratch for graph-supplied history
     // #749: sampled speculative decode (B70_SPEC_SAMPLING, default on; 0 restores the #607
     // sampled single-step path). Greedy never reads it.
     bool spec_sampling_ = true;
@@ -376,6 +378,7 @@ public:
         graph->reset();
         cur_pos = 0;
         prefill_total_hint = -1;
+        sampler_history_.clear();
     }
 
     void set_sampling(const SamplingParams& params) { sampling_ = params; }
@@ -393,10 +396,30 @@ public:
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) {
         int32_t tok = graph->forward_chunk(tokens, M, compute_logits);
         cur_pos = graph->current_pos();
+        if (tokens != nullptr && M > 0) {
+            const size_t max_hist = static_cast<size_t>(kMaxPenaltyLastN);
+            sampler_history_.insert(sampler_history_.end(), tokens, tokens + M);
+            if (sampler_history_.size() > max_hist)
+                sampler_history_.erase(sampler_history_.begin(),
+                                       sampler_history_.end() - static_cast<std::ptrdiff_t>(max_hist));
+        }
         if (compute_logits && sampling_.enabled()) {
             if (!graph->copy_last_logits(sample_logits_))
                 throw std::runtime_error("sampling requires full logits, but this graph has no logits row");
-            tok = sampler_.sample(sample_logits_, sampling_, static_cast<uint64_t>(cur_pos));
+            const int32_t* hist = nullptr;
+            size_t hist_len = 0;
+            if (sampling_.penalty_active()) {
+                const size_t want = static_cast<size_t>(sampling_.penalty_last_n);
+                if (graph->copy_recent_tokens(sampler_recent_, want)) {
+                    sampler_recent_.resize(std::min(sampler_recent_.size(), want));
+                    hist = sampler_recent_.data();
+                    hist_len = sampler_recent_.size();
+                } else if (!sampler_history_.empty()) {
+                    hist = sampler_history_.data();
+                    hist_len = sampler_history_.size();
+                }
+            }
+            tok = sampler_.sample(sample_logits_, sampling_, static_cast<uint64_t>(cur_pos), hist, hist_len);
         }
         return tok;
     }

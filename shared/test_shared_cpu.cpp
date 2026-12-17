@@ -6946,6 +6946,343 @@ static void test_sampler_seeded_contract() {
     std::printf("[PASS] seeded sampler: greedy ties, top_k, top_p, temperature, position-determinism, masks\n");
 }
 
+static void test_sampler_penalty_contract() {
+    using b70::SamplingParams;
+    using b70::TokenSampler;
+    // Off state: neutral defaults must keep the pre-penalty sampler bit-identical,
+    // including when a history is supplied and penalty_last_n is non-zero.
+    SamplingParams neutral;
+    assert(!neutral.enabled());
+    assert(!neutral.penalty_active());
+    assert(neutral.penalty_last_n == 64);
+    assert(neutral.repetition_penalty == 1.0f && neutral.frequency_penalty == 0.0f &&
+           neutral.presence_penalty == 0.0f);
+    assert(b70::sampling_validation_error(neutral).empty());
+
+    const std::vector<float> baseline_logits = {
+        1.2f, 0.4f, -0.3f, 2.1f, 0.7f, -1.0f, 0.9f, 1.8f,
+        0.1f, 0.5f, 2.4f, -0.2f, 0.3f, 1.1f, -0.4f, 0.8f};
+    SamplingParams base;
+    base.temperature = 0.9f;
+    base.top_p = 0.9f;
+    base.top_k = 5;
+    base.seed = 42;
+    SamplingParams a = base;
+    SamplingParams b = base;
+    b.top_k = 0;
+    b.top_p = 0.75f;
+    b.temperature = 0.7f;
+    b.seed = 123;
+    SamplingParams c = base;
+    c.top_k = 2;
+    c.top_p = 1.0f;
+    c.seed = 7;
+    const std::vector<int32_t> exp_a = {7, 3, 10, 3, 10, 7, 7, 0, 10, 10, 7, 10, 7, 10, 3, 10};
+    const std::vector<int32_t> exp_b = {3, 3, 10, 3, 10, 10, 10, 0, 3, 3, 7, 3, 7, 10, 10, 10};
+    const std::vector<int32_t> exp_c = {10, 10, 10, 10, 3, 3, 3, 10, 10, 3, 10, 10, 10, 10, 3, 3};
+    TokenSampler sampler;
+    const std::vector<int32_t> ignored_history = {0, 1, 2, 3, 4, 5};
+    auto run16 = [&](const SamplingParams& sp) {
+        std::vector<int32_t> out;
+        for (uint64_t pos = 0; pos < 16; ++pos)
+            out.push_back(sampler.sample(baseline_logits, sp, 10 + pos, ignored_history.data(),
+                                         ignored_history.size()));
+        return out;
+    };
+    assert(run16(a) == exp_a);
+    assert(run16(b) == exp_b);
+    assert(run16(c) == exp_c);
+    SamplingParams explicit_off = a;
+    explicit_off.penalty_last_n = 0;
+    assert(run16(explicit_off) == exp_a);
+    explicit_off = a;
+    explicit_off.repetition_penalty = 1.0f;
+    explicit_off.frequency_penalty = 0.0f;
+    explicit_off.presence_penalty = 0.0f;
+    assert(run16(explicit_off) == exp_a);
+    // Greedy off state still uses the original argmax/tie contract.
+    const std::vector<float> ties = {-1.0f, 5.0f, 5.0f, -1.0f};
+    assert(TokenSampler::greedy(ties) == 1);
+
+    // Penalty formula: repetition once per distinct token (sign-preserving
+    // multiplicative), frequency per occurrence, presence once.
+    {
+        std::vector<float> logits = {1.0f, -2.0f, 0.0f, 3.0f};
+        SamplingParams p;
+        p.repetition_penalty = 2.0f;
+        p.frequency_penalty = 0.5f;
+        p.presence_penalty = 0.25f;
+        p.penalty_last_n = 64;
+        const std::vector<int32_t> hist = {0, 1, 0};
+        std::vector<int32_t> scratch;
+        b70::sampler_apply_penalties(logits.data(), logits.size(), p, hist.data(), hist.size(), scratch);
+        assert(std::fabs(logits[0] - (-0.75f)) < 1e-6f);
+        assert(std::fabs(logits[1] - (-4.75f)) < 1e-6f);
+        assert(std::fabs(logits[2] - 0.0f) < 1e-6f);
+        assert(std::fabs(logits[3] - 3.0f) < 1e-6f);
+    }
+    // Window boundary N: only the last N tokens count, N > history includes all,
+    // N == 1 is the single last token, and repeated history entries count.
+    {
+        auto applied = [&](int64_t last_n, const std::vector<int32_t>& hist) {
+            std::vector<float> logits = {1.0f, 1.0f, 1.0f, 1.0f};
+            SamplingParams p;
+            p.repetition_penalty = 2.0f;
+            p.penalty_last_n = static_cast<int>(last_n);
+            std::vector<int32_t> scratch;
+            b70::sampler_apply_penalties(logits.data(), logits.size(), p, hist.data(), hist.size(), scratch);
+            return logits;
+        };
+        auto l2 = applied(2, {0, 1, 2, 3});
+        assert(l2[0] == 1.0f && l2[1] == 1.0f && l2[2] == 0.5f && l2[3] == 0.5f);
+        auto l1 = applied(1, {0, 1, 2, 3});
+        assert(l1[0] == 1.0f && l1[1] == 1.0f && l1[2] == 1.0f && l1[3] == 0.5f);
+        auto lall = applied(10, {0, 1, 2, 3});
+        assert(lall[0] == 0.5f && lall[1] == 0.5f && lall[2] == 0.5f && lall[3] == 0.5f);
+        // A history window ignores tokens outside N: bounded last-N semantics.
+        std::vector<float> a4 = {1.0f, 1.0f, 1.0f, 1.0f};
+        std::vector<float> a4b = a4;
+        SamplingParams p;
+        p.frequency_penalty = 0.5f;
+        p.penalty_last_n = 2;
+        std::vector<int32_t> scratch;
+        const std::vector<int32_t> h1 = {0, 0, 2, 3};
+        const std::vector<int32_t> h2 = {1, 1, 2, 3};
+        b70::sampler_apply_penalties(a4.data(), a4.size(), p, h1.data(), h1.size(), scratch);
+        b70::sampler_apply_penalties(a4b.data(), a4b.size(), p, h2.data(), h2.size(), scratch);
+        assert(a4 == a4b);
+        assert(a4[0] == 1.0f && a4[1] == 1.0f && std::fabs(a4[2] - 0.5f) < 1e-6f &&
+               std::fabs(a4[3] - 0.5f) < 1e-6f);
+    }
+    // Non-finite logits are left untouched by the penalty pass.
+    {
+        std::vector<float> logits = {std::numeric_limits<float>::quiet_NaN(),
+                                     -std::numeric_limits<float>::infinity(), 2.0f};
+        SamplingParams p;
+        p.repetition_penalty = 2.0f;
+        std::vector<int32_t> scratch;
+        const std::vector<int32_t> hist = {0, 1, 2};
+        b70::sampler_apply_penalties(logits.data(), logits.size(), p, hist.data(), hist.size(), scratch);
+        assert(std::isnan(logits[0]));
+        assert(std::isinf(logits[1]) && logits[1] < 0.0f);
+        assert(logits[2] == 1.0f);
+    }
+    // Window construction/reset boundaries: base + extra tail, 0/N/oversized N.
+    {
+        std::vector<int32_t> out;
+        const std::vector<int32_t> bh = {1, 2, 3};
+        const std::vector<int32_t> ex = {4, 5};
+        b70::sampler_penalty_window(out, bh.data(), bh.size(), ex.data(), ex.size(), 0);
+        assert(out.empty());
+        b70::sampler_penalty_window(out, bh.data(), bh.size(), ex.data(), ex.size(), 2);
+        assert((out == std::vector<int32_t>{4, 5}));
+        b70::sampler_penalty_window(out, bh.data(), bh.size(), ex.data(), ex.size(), 3);
+        assert((out == std::vector<int32_t>{3, 4, 5}));
+        b70::sampler_penalty_window(out, bh.data(), bh.size(), ex.data(), ex.size(), 10);
+        assert((out == std::vector<int32_t>{1, 2, 3, 4, 5}));
+        b70::sampler_penalty_window(out, bh.data(), bh.size(), ex.data(), ex.size(), 1);
+        assert((out == std::vector<int32_t>{5}));
+        const std::vector<int32_t> one = {7};
+        b70::sampler_penalty_window(out, one.data(), one.size(), ex.data(), ex.size(), 2);
+        assert((out == std::vector<int32_t>{4, 5}));
+        b70::sampler_penalty_window(out, nullptr, 0, nullptr, 0, 4);
+        assert(out.empty());
+    }
+    // Penalized greedy (temperature 0) picks host argmax after the penalty.
+    {
+        std::vector<float> logits = {4.0f, 3.0f, 0.0f};
+        SamplingParams g;
+        g.temperature = 0.0f;
+        g.top_p = 1.0f;
+        g.top_k = 0;
+        g.repetition_penalty = 2.0f;
+        g.penalty_last_n = 2;
+        const std::vector<int32_t> h0 = {0};
+        const std::vector<int32_t> h1 = {1};
+        const std::vector<int32_t> empty;
+        assert(sampler.sample(logits, g, 0, h0.data(), h0.size()) == 1); // 4/2=2 < 3
+        assert(sampler.sample(logits, g, 0, h1.data(), h1.size()) == 0); // 3/2=1.5 < 4
+        assert(sampler.sample(logits, g, 0, empty.data(), empty.size()) == 0);
+        SamplingParams g_off = g;
+        g_off.repetition_penalty = 1.0f;
+        bool threw = false;
+        try {
+            (void)sampler.sample(logits, g_off, 0, h0.data(), h0.size());
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        assert(threw); // greedy off state still takes the engine argmax path, not this sampler
+    }
+    // Invalid penalty parameters fail closed.
+    {
+        auto invalid = [&](SamplingParams p) {
+            bool threw = false;
+            try {
+                (void)sampler.sample(baseline_logits, p, 0);
+            } catch (const std::invalid_argument&) {
+                threw = true;
+            }
+            assert(threw);
+        };
+        SamplingParams p = base;
+        p.repetition_penalty = 0.9f;
+        invalid(p);
+        p = base;
+        p.frequency_penalty = std::numeric_limits<float>::quiet_NaN();
+        invalid(p);
+        p = base;
+        p.penalty_last_n = -1;
+        invalid(p);
+        p = base;
+        p.penalty_last_n = b70::kMaxPenaltyLastN + 1;
+        invalid(p);
+        p = base;
+        p.repetition_penalty = 1.1f;
+        p.penalty_last_n = 0;
+        invalid(p);
+        p = base;
+        p.presence_penalty = 0.1f;
+        p.penalty_last_n = 0;
+        invalid(p);
+    }
+    // Seeded determinism with penalties: same seed+history repeats exactly,
+    // another seed diverges, and only the bounded last-N history matters.
+    {
+        SamplingParams p = base;
+        p.seed = 314;
+        p.repetition_penalty = 1.2f;
+        p.frequency_penalty = 0.1f;
+        p.presence_penalty = 0.05f;
+        p.penalty_last_n = 4;
+        auto run_seq = [&](TokenSampler& s, uint64_t seed, const std::vector<int32_t>& init) {
+            SamplingParams q = p;
+            q.seed = seed;
+            std::vector<int32_t> h = init;
+            std::vector<int32_t> out;
+            for (uint64_t i = 0; i < 32; ++i) {
+                const int32_t id = s.sample(baseline_logits, q, 100 + i, h.data(), h.size());
+                out.push_back(id);
+                h.push_back(id);
+                if (h.size() > static_cast<size_t>(q.penalty_last_n)) h.erase(h.begin());
+            }
+            return out;
+        };
+        const std::vector<int32_t> init = {1, 2, 3};
+        TokenSampler s1, s2;
+        auto x1 = run_seq(s1, 314, init);
+        auto x2 = run_seq(s2, 314, init);
+        auto x3 = run_seq(s1, 315, init);
+        assert(x1 == x2);
+        assert(x1 != x3);
+        // Reusing the sampler with the same explicit history is deterministic (no hidden state).
+        TokenSampler fresh;
+        assert(run_seq(fresh, 314, init) == x1);
+        // Old tokens outside last_n=4 do not affect the result.
+        const std::vector<int32_t> init_old = {9, 8, 7, 6, 1, 2, 3};
+        TokenSampler s3;
+        assert(run_seq(s3, 314, init_old) == x1);
+    }
+    // Serial vs speculative verify with the same penalty window: every emitted
+    // token equals serial sampling, for perfect drafts and with a mismatch.
+    {
+        constexpr int V = 16;
+        constexpr int ROWS = 10;
+        std::vector<std::vector<float>> rows(ROWS, std::vector<float>(V, 0.0f));
+        for (int r = 0; r < ROWS; ++r) {
+            for (int i = 0; i < V; ++i) {
+                rows[static_cast<size_t>(r)][static_cast<size_t>(i)] =
+                    0.35f * static_cast<float>((i * 7 + r * 5) % 13) - 2.0f;
+            }
+            rows[static_cast<size_t>(r)][static_cast<size_t>(r % 8)] += 1.4f;
+            rows[static_cast<size_t>(r)][15] = -50.0f;
+        }
+        const std::vector<int32_t> base_hist = {1, 2, 1, 5};
+        const int32_t anchor = 1;
+        const int P = static_cast<int>(base_hist.size());
+        auto is_stop = [](int32_t id) { return id == 15; };
+        auto run_case = [&](const SamplingParams& sp, bool lazy) {
+            // Serial reference starting from the pending anchor at position P.
+            std::vector<int32_t> serial;
+            std::vector<int32_t> h = base_hist;
+            h.push_back(anchor);
+            for (int r = 0; r < ROWS - 1; ++r) {
+                const int32_t tok = sampler.sample(rows[static_cast<size_t>(r)], sp,
+                                                   static_cast<uint64_t>(P + 1 + r), h.data(), h.size());
+                serial.push_back(tok);
+                h.push_back(tok);
+            }
+            for (int nd = 0; nd < 8; ++nd) {
+                for (int mismatch = -1; mismatch < nd; mismatch += 3) {
+                    std::vector<int32_t> drafts(static_cast<size_t>(nd));
+                    for (int j = 0; j < nd; ++j) drafts[static_cast<size_t>(j)] = serial[static_cast<size_t>(j)];
+                    if (mismatch >= 0) drafts[static_cast<size_t>(mismatch)] =
+                        (drafts[static_cast<size_t>(mismatch)] + 1) % V;
+                    std::vector<int32_t> ver(static_cast<size_t>(nd + 1));
+                    ver[0] = anchor;
+                    for (int j = 0; j < nd; ++j) ver[static_cast<size_t>(j + 1)] = drafts[static_cast<size_t>(j)];
+                    const int M = nd + 1;
+                    std::vector<int32_t> sampled(static_cast<size_t>(M), -1);
+                    auto sample_row = [&](int row) {
+                        std::vector<int32_t> hist;
+                        b70::sampler_penalty_window(hist, base_hist.data(), base_hist.size(),
+                                                    ver.data(), static_cast<size_t>(row + 1),
+                                                    static_cast<size_t>(sp.penalty_last_n));
+                        return sampler.sample(rows[static_cast<size_t>(row)], sp,
+                                              static_cast<uint64_t>(P + 1 + row), hist.data(), hist.size());
+                    };
+                    std::vector<int32_t> emit;
+                    if (lazy) {
+                        int32_t out[16]{};
+                        int k = 1;
+                        const int32_t first = sample_row(0);
+                        sampled[0] = first;
+                        out[0] = first;
+                        for (int j = 0; j < nd; ++j) {
+                            if (is_stop(out[j]) || k >= 10) break;
+                            if (out[j] != ver[static_cast<size_t>(j + 1)]) break;
+                            out[j] = ver[static_cast<size_t>(j + 1)];
+                            ++k;
+                            sampled[static_cast<size_t>(j + 1)] = sample_row(j + 1);
+                            out[k - 1] = sampled[static_cast<size_t>(j + 1)];
+                        }
+                        emit.assign(out, out + k);
+                    } else {
+                        for (int row = 0; row < M; ++row) sampled[static_cast<size_t>(row)] = sample_row(row);
+                        int32_t emit_buf[16]{};
+                        const int k = b70::spec_accept_sampled(ver.data(), sampled.data(), nd, 10, is_stop, emit_buf);
+                        emit.assign(emit_buf, emit_buf + k);
+                    }
+                    assert(!emit.empty() && emit.size() <= serial.size());
+                    for (size_t i = 0; i < emit.size(); ++i) assert(emit[i] == serial[i]);
+                }
+            }
+        };
+        SamplingParams sp = base;
+        sp.temperature = 0.8f;
+        sp.top_p = 0.9f;
+        sp.top_k = 6;
+        sp.seed = 99;
+        sp.repetition_penalty = 1.25f;
+        sp.frequency_penalty = 0.15f;
+        sp.presence_penalty = 0.2f;
+        sp.penalty_last_n = 5;
+        run_case(sp, false);
+        run_case(sp, true);
+        SamplingParams sp_off = sp;
+        sp_off.repetition_penalty = 1.0f;
+        sp_off.frequency_penalty = 0.0f;
+        sp_off.presence_penalty = 0.0f;
+        run_case(sp_off, false);
+        SamplingParams sp_greedy = sp;
+        sp_greedy.temperature = 0.0f;
+        sp_greedy.top_p = 1.0f;
+        sp_greedy.top_k = 0;
+        run_case(sp_greedy, false);
+        run_case(sp_greedy, true);
+    }
+    std::printf("[PASS] sampler penalties: off parity, formula, window/reset bounds, determinism, verify parity\n");
+}
+
 static void test_spec_sampled_contract() {
     using b70::SamplingParams;
     using b70::TokenSampler;
@@ -7147,6 +7484,7 @@ static void test_vision_card_selector() {
 int main() {
     test_base_snapshot_crc32c();
     test_sampler_seeded_contract();
+    test_sampler_penalty_contract();
     test_spec_sampled_contract();
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
