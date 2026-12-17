@@ -1624,6 +1624,22 @@ static void test_e28_e4m3_pool_codec() {
     auto enc = [](float v) { return b70::e4m3_encode(v); };
     auto dec = [](uint8_t b) { return b70::e4m3_to_f32(b); };
 
+    // The bitwise decoder must be bit-identical to the ldexp reference for every code.
+    for (int code = 0; code < 256; ++code) {
+        const int e = (code >> 3) & 0xF, m = code & 0x7;
+        float want = 0.0f;
+        if (!(e == 0xF && m == 0x7)) {
+            const float raw = (e == 0) ? std::ldexp(static_cast<float>(m), -9)
+                                       : std::ldexp(1.0f + static_cast<float>(m) / 8.0f, e - 7);
+            want = (code & 0x80) ? -raw : raw;
+        }
+        const float got = dec(static_cast<uint8_t>(code));
+        uint32_t gb = 0, wb = 0;
+        std::memcpy(&gb, &got, sizeof gb);
+        std::memcpy(&wb, &want, sizeof wb);
+        assert(gb == wb);
+    }
+
     // Reference codes (e4m3fn: bias 7, min normal 2^-6, min subnormal 2^-9, max 448 = 0x7E).
     assert(enc(0.0f) == 0x00 && enc(-0.0f) == 0x00);
     assert(enc(1.0f) == 0x38 && enc(-1.0f) == 0xB8);

@@ -332,6 +332,72 @@ gate was run for q4v in this measurement, so keep it opt-in/experimental. `--kv 
 rejected. Vision smoke: tiny WebP HTTP 200 and text HTTP 200; card3 free memory 11605 -> 10421 MiB (~1.16 GiB),
 card0/1 2149 MiB free with paged KV. See [docs/ctx-memory.md](ctx-memory.md) for the codec and budget details.
 
+### M=1 indexer decode optimization (2026-12-17, #74)
+
+Same setup as the #71 512K profile (`--kv q4v --mtp 0`, `B70_QSA_SCORE_CHUNK=65536`,
+`B70_IDX_POOL_FP8=1`, `B70_QSA_IDX_XMX=1`, `B70_QSA_IDX_DECODE_SCALAR=1`). Same-host A/B, baseline public
+main `6f405f7` vs #74 binary.
+
+At 412,485 tokens the M=1 decode indexer (`qsa_indexer` 14.239 ms/step of 22.094 ms GPU busy) was dominated
+by the legacy 4-bit chunk top-k. Per-layer microbench (one B580, 103,122 pooled blocks -> 2 chunks):
+
+| part (M=1, per layer) | baseline | #74 |
+|---|---:|---:|
+| E4M3 pool score (2 chunks) | 0.1694 ms | **0.1398 ms** |
+| chunk top-k (2 chunks) | 1.0958 ms | **0.2506 ms** |
+| chunk merge | 0.0221 ms | 0.0221 ms |
+| score + top-k + merge (x10 layers) | 12.87 ms/step | **4.13 ms/step** |
+| engine `qsa_indexer` (`B70_PROF`) | 14.239 ms/step | **4.633 ms/step (−67.5 %)** |
+| engine `gpu_busy` (`B70_PROF`) | 22.094 ms/step | **13.138 ms/step (−40.5 %)** |
+
+The remainder (~1.37 ms baseline) is the indexer projections/norm/rope/pool plus chunk launches: the 2-chunk
+path adds 30 launches/step over single-shot (launch floor ~52.5 us/step). The score kernel preloads the
+4-head Q row into registers once per subgroup and uses a bitwise E4M3 decoder (bit-identical to the `ldexp`
+reference for all 256 codes). The chunk top-k for M <= 8 uses 512 threads/row with one 256-bin histogram per
+subgroup (4 x 8-bit radix, same threshold/tie budget, ascending candidates), gated by
+`B70_QSA_IDX_DECODE_SCALAR=1`. Prefill keeps the legacy chunk kernel; `B70_QSA_IDX_XMX=1` remains prefill-only
+(M >= 32), and `M=1` falls back to the scalar path. No default or production config changed.
+
+A/B (`B70_PROF=0`; 4K decode is 64 generated tokens, needle decode is 40):
+
+| measurement | baseline `6f405f7` | #74 |
+|---|---:|---:|
+| 4K q4v prefill (tok/s) | 5242.0 | 5256.7 |
+| 4K q4v decode (ms / tok/s) | 542 / 118.1 | 543 / 117.9 |
+| 4K q8_0 paged prefill / decode | 4901.9 / 553 ms | 5022.4 / 553 ms |
+| 412,485-token needle prefill (tok/s) | 2662.3 | 2677.4 |
+| 412,485-token needle decode (ms / tok/s) | 889 / 44.99 | **504 / 79.37 (+76.4 %)** |
+| 412,485 needle facts / greedy md5 | 3/3, `a3d7633a…` | **3/3, `a3d7633a…`** |
+| 393,216-ctx q8_0 needle prefill (tok/s) | 3146.8 | 3173.1 |
+| 393,216-ctx q8_0 needle decode (ms / tok/s) | 743 / 53.84 | **470 / 85.11 (+58.1 %)** |
+| 393,216 q8_0 facts / greedy md5 | 3/3, `f4e5e8bc…` | **3/3, `f4e5e8bc…`** |
+| static q4v banner / free per card | 21.76 GiB / 272 MiB | **21.76 GiB / 272 MiB** |
+| paged q8_0 banner / free per card | 18.01 GiB / 2072 MiB | **18.01 GiB / 2072 MiB** |
+
+4K q4v and 4K q8_0 greedy md5 are identical between arms (`865c992b88a3d1f86d56d8f2825fd644`). The 393K
+q8_0 control improves with the same kernels (its visible block count also crosses the 65536 chunk cap).
+Exactness: the full chunk pipeline (E4M3 score -> chunk top-k -> merge) is bit-identical old vs new for
+M=1,2,3,5,8 (350,288 bytes, 0 diff), and a tie-heavy/non-positive GPU case matches the host chunked reference
+(`bad=0`).
+
+`B70_QSA_SCORE_CHUNK` sweep on the #74 binary, 189,450-token needle (all caps 3/3 facts, same greedy md5
+`abbc4532…`):
+
+| cap | active chunks | prefill tok/s | decode 40 tok (ms / tok/s) | free per card |
+|---:|---:|---:|---:|---:|
+| 8192 | 6 | 3269.8 | 454 / 88.11 | 371 MiB |
+| 16384 | 3 | 3322.3 | 421 / 95.01 | 370 MiB |
+| 32768 | 2 | 3446.0 | 418 / 95.69 | 342 MiB |
+| **65536** | **2** | **3660.7** | **403 / 99.26** | **272 MiB** |
+| 131072 | 1 | 3664.6 | 404 / 99.01 | 131 MiB |
+
+At 189K, cap 65536 is already single-shot for the active range; 131072 gives no decode gain and cuts free
+VRAM by 141 MiB/card. At 412K cap 65536 exercises two chunks (the measured profile above); a 131072 cap would
+raise the score buffer from 128 to 256 MiB/rank (+0.25 GiB static banner), so the 512K profile keeps 65536.
+Upstream `long_qsa.hpp` (`B70_M7_LONG_QSA`, kept default off upstream after a neutral/slightly slower
+hardware ABBA) was reviewed as an exact coarse-to-fine selector oracle; it expects a full-row score buffer
+and is left as a future per-chunk candidate, not enabled here.
+
 ## Agent / checkpoints
 
 ~17.6K system prompt ≈ **~16 s** cold prefill on `IQ3_S` (≈17.6K/1093) or

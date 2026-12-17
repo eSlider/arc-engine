@@ -346,17 +346,27 @@ inline float ue4m3_to_f32(uint8_t x) {
 // Symmetric values with 3 mantissa bits: |rel err| <= 2^-4 of the value, or <= 2^-4 of the row scale for
 // subnormals. Decode is exact for every code the encoder emits.
 inline float e4m3_to_f32(uint8_t b) {
-    const int e = (b >> 3) & 0xF, m = b & 0x7;
-    if (e == 0xF && m == 0x7) return 0.0f;   // 0x7F/0xFF are NaN; e4m3_encode never emits them
-    float raw;
+    const uint32_t e = (b >> 3) & 0xFu;
+    const uint32_t m = b & 0x7u;
+    if (e == 0xFu && m == 0x7u) return 0.0f;   // 0x7F/0xFF are NaN; e4m3_encode never emits them
+    const uint32_t sign = static_cast<uint32_t>(b & 0x80u) << 24;
+    uint32_t bits;
+    if (e == 0u) {
+        if (m == 0u) {
+            bits = sign;
+        } else {
+            // Subnormal: m * 2^-9, normalized to a float bit pattern (exact for m = 1..7).
+            const int l = (m >= 4u) ? 2 : ((m >= 2u) ? 1 : 0);
+            const uint32_t mant = (m - (1u << l)) << (23 - l);
+            bits = sign | ((118u + static_cast<uint32_t>(l)) << 23) | mant;
+        }
+    } else {
+        bits = sign | ((e + 120u) << 23) | (m << 20);
+    }
 #ifndef B70_SHARED_HOST_ONLY
-    raw = (e == 0) ? sycl::ldexp(static_cast<float>(m), -9)
-                   : sycl::ldexp(1.0f + static_cast<float>(m) / 8.0f, e - 7);
-    return (b & 0x80u) ? -raw : raw;
+    return sycl::bit_cast<float>(bits);
 #else
-    raw = (e == 0) ? std::ldexp(static_cast<float>(m), -9)
-                   : std::ldexp(1.0f + static_cast<float>(m) / 8.0f, e - 7);
-    return (b & 0x80u) ? -raw : raw;
+    return std::bit_cast<float>(bits);
 #endif
 }
 
