@@ -227,6 +227,32 @@ labels name the path taken (`local_*` ≤ `local_max`, `part_*` above it).
   MTP0/1/2 together after `VerifyScope` revert; natural Go can split MTP0.
   Lossless: MTP0/1/2/3 + DFlash2 agreed on three E14 prompts.
 
+### Arithmetic-invariance matrix (2026-12-17)
+
+`tools/invariance-matrix` on `GSQ IQ3_S`, TP=2, ctx 4096, `--gen 64`, AOT G21;
+profiles `lossless-f16` and `q8_0`, fixture prompts `short` and `nat`. `exact`
+means identical greedy tokens (or `WIDE_PARITY ... [EXACT PASS]` for all slots);
+`DIFF` gives the first differing token index and values (baseline vs variant).
+
+| case | lossless f16 | q8_0 |
+|---|---|---|
+| repeat `short` / `nat` | exact | exact |
+| `--slots 4` `short` | exact | exact (reported) |
+| `--slots 4` `nat` | DIFF @50 (279 vs 15153) | DIFF @47 (494 vs 539) |
+| `--wide-bench` B=1 `short` | exact, WIDE_PARITY EXACT PASS | exact, WIDE_PARITY EXACT PASS (reported) |
+| `--wide-bench` B=4 `short` | exact, WIDE_PARITY EXACT PASS | DIFF slot 3 step 58 (98418 vs 112412) |
+| `--wide-bench` B=8 `short` | exact, WIDE_PARITY EXACT PASS | DIFF slot 4 step 0 (11455 vs 13) |
+| `--mtp 2` `short` | exact | exact (reported; q8_0 MTP is prompt-sensitive) |
+| `B70_PREFILL_CHUNK` 1 / 4 / 16 `short` | exact | exact (reported) |
+| `B70_PREFILL_CHUNK` 64 `nat` | DIFF @47 (494 vs 539) | DIFF @47 (494 vs 539) |
+| `B70_PREFILL_CHUNK` 128 `nat` | DIFF @50 (279 vs 15153) | DIFF @47 (494 vs 539) |
+| flat 256 rows `nat` | DIFF @50 (279 vs 15153) | DIFF @47 (494 vs 539) |
+
+The 64/128/256-row splits are all 64-row aligned yet still differ from the
+512-row pipeline on `nat`, so chunk alignment alone does not make prefill
+arithmetic M-invariant. The contract and non-guaranteed cases are in
+[docs/quality-modes.md](quality-modes.md).
+
 ## Long context — capacity
 
 | Model / quant | ctx / KV | VRAM (mode) | Fits 2×12 GB |
