@@ -107,7 +107,8 @@ exact medians in [docs/benches.md](docs/benches.md)).
   an 8-bit RGB picture and answers `@@IMG <key> <rows> <first id> <seconds>`;
   the prompt uses the contiguous ids `first .. first + rows - 1` between
   `<|vision_start|>` and `<|vision_end|>`. Text-only prompts without `--vision`
-  take the unchanged path.
+  take the unchanged path. Picture chunks pool indexer keys with 3D M-RoPE in
+  both F16 and E4M3 (`B70_IDX_POOL_FP8`) pool modes.
 
 ```mermaid
 graph LR

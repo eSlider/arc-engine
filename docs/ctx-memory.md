@@ -65,6 +65,8 @@ brings it back under the limit. The guard does not change the kernel arithmetic 
 Default **0** (F16). When on, every pooled block row is stored as 128 E4M3 codes plus one `f16` row scale
 (`amax/448`) = 130 B instead of 256 B; `launch_qsa_pool_blocks_128_fp8` writes it and
 `launch_qsa_score_128_impl` dequantizes on read. The DDTree scratch (`d_idx_tree_pooled`) stays F16.
+Vision picture chunks use the same codec through the M-RoPE pool kernel (its first-row 3D RoPE
+coordinates are unchanged), so `--vision` works with either indexer pool format.
 
 Saving: 0.69 → 0.35 GiB/rank at 1M, 0.34 → 0.17 GiB/rank at 512K.
 
