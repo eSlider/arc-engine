@@ -20,6 +20,7 @@
 #include "hc_plan.hpp"
 #include "checkpoint.hpp"
 #include "base_snapshot.hpp"
+#include "deadwork.hpp"
 #include "vision_card.hpp"
 #include "../b70-engine/src/models/qwen4_dflash2_host.hpp"
 #include "../b70-engine/src/models/qwen4_xedraft_host.hpp"
@@ -8947,6 +8948,96 @@ static void run() {
 }
 } // namespace wave8x
 
+static void test_wave16l_mtp_deadwork_conditions() {
+    using namespace b70::deadwork;
+    // QSA MTP draft index reuse conditions: opt-in flag, draft-only, M=1, non-tree, j>=1, same visible blocks.
+    assert(!mtp_qsa_index_track(false, 0, 1, false));
+    assert(!mtp_qsa_index_track(true, -1, 1, false));  // trunk / verify / kv_only / prefill
+    assert(!mtp_qsa_index_track(true, 0, 2, false));   // batched verify
+    assert(!mtp_qsa_index_track(true, 1, 1, true));    // DDTree verify
+    assert(mtp_qsa_index_track(true, 0, 1, false));
+    assert(mtp_qsa_index_track(true, 3, 1, false));
+
+    assert(!mtp_qsa_index_reuse(false, 1, 16, 16));
+    assert(!mtp_qsa_index_reuse(true, 0, 16, 16));     // j=0 always selects fresh
+    assert(!mtp_qsa_index_reuse(true, 1, -1, 16));     // no recorded selection
+    assert(!mtp_qsa_index_reuse(true, 2, 16, 17));     // newly completed pooled block forces fresh select
+    assert(mtp_qsa_index_reuse(true, 1, 16, 16));
+    assert(mtp_qsa_index_reuse(true, 4, 0, 0));
+
+    // Adaptive MTP4 simulation over a kpool=4 block boundary: variable nd, stale record after trunk/restore.
+    {
+        constexpr int kpool = 4;
+        constexpr int top_k = 4;
+        int record = -1;                 // rk.qsa_sel_reuse_nv
+        int fresh_selects = 0, reuses = 0;
+        auto draft_call = [&](int draft_j, int pos) {
+            const int nv = (pos + 1) / kpool;
+            const int prev = record;
+            record = -1;                 // every call starts by clearing the record
+            const bool track = mtp_qsa_index_track(true, draft_j, 1, false);
+            const bool sparse = nv * kpool > top_k;
+            if (sparse && mtp_qsa_index_reuse(track, draft_j, prev, nv)) {
+                ++reuses;
+                record = nv;
+            } else if (sparse) {
+                ++fresh_selects;
+                if (track) record = nv;
+            }
+        };
+        auto non_draft_call = [&](int M) {
+            // trunk verify / kv_only resync / checkpoint restore: no draft_j and never reuses; clears record.
+            assert(!mtp_qsa_index_track(true, -1, M, false));
+            record = -1;
+        };
+        const int step_nd[] = {3, 1, 4, 2, 4, 0};
+        int pos = 5;                     // next draft position; crosses 8/12/16/20/24 boundaries
+        for (int nd : step_nd) {
+            for (int j = 0; j < nd; ++j) draft_call(j, pos + j);
+            // target verify / resync are non-draft calls and must clear the record
+            non_draft_call(1 + nd);
+            assert(record == -1);
+            // next step j=0 must not reuse even if a stale value existed
+            record = 999;
+            const int nv0 = (pos + nd + 1) / kpool;
+            const int prev = record;
+            record = -1;
+            if (mtp_qsa_index_reuse(mtp_qsa_index_track(true, 0, 1, false), 0, prev, nv0)) {
+                assert(false && "j=0 must never reuse");
+            }
+            pos += nd;
+        }
+        assert(fresh_selects > 0 && reuses > 0);
+        // Crossing a block boundary inside one step: j=0 and j=1 see different nv -> j=1 is fresh.
+        record = -1;
+        fresh_selects = reuses = 0;
+        draft_call(0, 7);                // pos 7 -> nv (7+1)/4 = 2
+        draft_call(1, 8);                // pos 8 -> nv (8+1)/4 = 2 (still same complete block, tail dense)
+        assert(fresh_selects == 1 && reuses == 1);
+        record = -1;
+        fresh_selects = reuses = 0;
+        draft_call(0, 9);                // pos 9 -> nv 2
+        draft_call(1, 10);               // pos 10 -> nv 2
+        draft_call(2, 11);               // pos 11 -> nv 3 (pos 12 completes block 3) -> fresh
+        assert(fresh_selects == 2 && reuses == 1);
+    }
+
+    // Dead greedy argmax skip: opt-in flag, sampling request, no out_best_vals, no draft gather, no JSON mask.
+    assert(!skip_dead_argmax(false, true, false, 0, false));
+    assert(!skip_dead_argmax(true, false, false, 0, false));   // greedy path unchanged
+    assert(!skip_dead_argmax(true, true, true, 0, false));     // out_best_vals consumer
+    assert(!skip_dead_argmax(true, true, false, 1, false));    // draft-logit gather consumer
+    assert(!skip_dead_argmax(true, true, false, 0, true));     // JSON mask applies argmax
+    assert(skip_dead_argmax(true, true, false, 0, false));
+
+    // Split inject GEMM skip: only when opted in and the caller never reads d_hc_inject (KV-only resync/prefill).
+    assert(!skip_split_inject_dead(false, false));
+    assert(!skip_split_inject_dead(true, true));
+    assert(skip_split_inject_dead(true, false));
+
+    std::printf("[PASS] Wave-16L MTP dead-work conditions (QSA index reuse/adaptive boundaries, dead argmax, split inject)\n");
+}
+
 int main() {
     test_kv_q4_codec_and_roundtrip();
     test_base_snapshot_crc32c();
@@ -8988,6 +9079,7 @@ int main() {
     test_gdn_wy_prep_recur_host_ref();
     test_gdn_beta_alpha_fusion_host_ref();
     wave8x::run();
+    test_wave16l_mtp_deadwork_conditions();
     test_e28_e4m3_pool_codec();
     test_qwen4_split_gguf_autodiscovery();
     test_qwen4_p0_bounds_and_metadata_validation();

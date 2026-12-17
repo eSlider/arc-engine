@@ -238,6 +238,9 @@ public:
     // B70_SPEC_SAMPLING=0 restores the sampled single-step path). Graphs that implement
     // it use the deterministic target sample of every verify row and accept a draft iff
     // it matches that sample (bit-identical to serial sampling).
+    // Tell the graph that the caller samples from the logits row and overwrites the returned next token.
+    // Graphs may use this to skip a dead greedy argmax when B70_SKIP_DEAD_ARGMAX is enabled.
+    virtual void set_sampling_request(bool /*enabled*/) {}
     virtual bool supports_spec_sampling() const { return false; }
     virtual void decode_step_mtp_sampled(
         int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,

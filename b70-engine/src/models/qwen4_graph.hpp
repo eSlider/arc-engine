@@ -29,6 +29,7 @@
 #include "../../../shared/xe2_gdn_fused.hpp"
 #include "../../../shared/checkpoint.hpp"
 #include "../../../shared/base_snapshot.hpp"
+#include "../../../shared/deadwork.hpp"
 #include "../../../shared/vision_card.hpp"
 #include "../../../shared/vmm_kv.hpp"
 
@@ -1228,6 +1229,9 @@ public:
     // #755 opt-in sampled verify fast path: LM-head logits only (skip unused GPU argmax
     // and argmax D2H/barrier) + copy/sample verify rows lazily until the first rejection.
     bool spec_verify_fast_ = env_flag("B70_SPEC_VERIFY_FAST", false);
+    // Sampling requests overwrite the next token with the sampler, so a greedy argmax row in forward_chunk is dead
+    // when B70_SKIP_DEAD_ARGMAX=1. Set by UniversalEngine::set_sampling (rank-uniform configuration).
+    bool sampling_overwrites_next_id_ = false;
     TPAllReduce allreduce;
     PLEUringReader ple_uring;
     PLEAsyncPool ple_pool;
@@ -4024,6 +4028,7 @@ public:
             ranks[r].active_ssm_slab  = 0;
             ranks[r].active_ple_slab  = 0;
             ranks[r].dc_used = false;
+            ranks[r].qsa_sel_reuse_nv = -1;
             if (n_rec_layers > 0) {
                 devs[r].q.memset(ranks[r].d_conv_state_slab, 0, slabs_to_zero * conv_snap_stride * sizeof(float));
                 devs[r].q.memset(ranks[r].d_ssm_state_slab,  0, ssm_slabs_to_zero * ssm_snap_stride  * sizeof(float));
@@ -4663,6 +4668,7 @@ public:
             rk.active_ssm_slab  = 0;
             rk.active_ple_slab  = 0;
             rk.dc_used = false;
+            rk.qsa_sel_reuse_nv = -1;
         }
         reset_picture_sequence();
         cur_pos = st->pos;
@@ -5031,6 +5037,7 @@ public:
 
     // DFlash-2 drives the same speculative decode entry point (decode_step_mtp dispatches to decode_step_dflash).
     bool supports_mtp() const override { return mtp_draft > 0 || spec_max > 0; }
+    void set_sampling_request(bool enabled) override { sampling_overwrites_next_id_ = enabled; }
     bool supports_spec_sampling() const override { return supports_mtp(); }
     void decode_step_mtp_sampled(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
                                  int* out_drafted, int* out_accepted, const std::vector<int32_t>* stop_ids,
@@ -5480,6 +5487,17 @@ private:
 
     static bool hc_traffic_enabled() {
         static const bool v = env_flag("B70_HC_TRAFFIC", false);
+        return v;
+    }
+
+    // Defaults preserve public main `6473e01` behaviour; set to 0 for rollback.
+    bool mtp_share_qsa_index_enabled() const {
+        static const bool v = env_flag("B70_MTP_SHARE_QSA_INDEX", true);
+        return v;
+    }
+
+    bool skip_split_inject_enabled() const {
+        static const bool v = env_flag("B70_SKIP_SPLIT_INJECT", true);
         return v;
     }
 
@@ -6057,7 +6075,7 @@ private:
         // forces a fresh selection). Drafts only: trunk layers never pass mtp_draft_j and stay exact top-k, and
         // the target verifies every draft, so the emitted stream is exact. Any other call clears the record, so a
         // stale d_top_blocks row is never reused.
-        static const bool mtp_share_qsa_idx = env_flag("B70_MTP_SHARE_QSA_INDEX", true);
+        const bool mtp_share_qsa_idx = mtp_share_qsa_index_enabled();
         const int sel_nv_prev = rk.qsa_sel_reuse_nv;
         rk.qsa_sel_reuse_nv = -1;
         if (run_indexer) {
@@ -6095,11 +6113,11 @@ private:
                     qsa_pool_blocks_rank(r, lw, pl.b_first, n_new);
                 }
             }
-            const bool sel_track = mtp_share_qsa_idx && mtp_draft_j >= 0 && M == 1 && !tree;
+            const bool sel_track = deadwork::mtp_qsa_index_track(mtp_share_qsa_idx, mtp_draft_j, M, tree);
             // E28: the chunked select needs its candidate scratch; a consistent plan always provides it.
             const bool sel_ok = qsa_chunk.cap == 0 || (rk.d_idx_cand_s && rk.d_idx_cand_b);
-            if (!kv_only && pl.needs_sparse && rk.d_idx_scores && rk.d_top_blocks && sel_ok && sel_track &&
-                mtp_draft_j > 0 && sel_nv_prev == pl.nv_blocks) {
+            if (!kv_only && pl.needs_sparse && rk.d_idx_scores && rk.d_top_blocks && sel_ok &&
+                deadwork::mtp_qsa_index_reuse(sel_track, mtp_draft_j, sel_nv_prev, pl.nv_blocks)) {
                 do_sparse = true;
                 rk.qsa_sel_reuse_nv = pl.nv_blocks;
             } else if (!kv_only && pl.needs_sparse && rk.d_idx_scores && rk.d_top_blocks && sel_ok) {
@@ -7299,7 +7317,8 @@ private:
                                          PreD2HFn&& while_gpu_runs, bool wide = false,
                                          const int32_t* draft_toks = nullptr, int n_draft = 0,
                                          float* out_best_vals = nullptr, float* out_draft_vals = nullptr,
-                                         const DdTreePlan* draft_tree = nullptr) {
+                                         const DdTreePlan* draft_tree = nullptr,
+                                         bool sampling_overwrites_ids = false) {
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         ProfAccum* pr = prof_for_rank(r);
@@ -7336,34 +7355,54 @@ private:
             launch_apply_allowed_mask(q, rk.d_logits, B_out, v_cnt, v_off, rk.d_json_mask,
                                       json_mask_bits(), words);
         }
-        {
-            ScopedProfSink _(pr, l_arg, static_cast<double>(B_out) * v_cnt * 4.0);
-            launch_argmax_val_batched(q, rk.d_logits, B_out, v_cnt, v_off,
-                                      rk.d_argmax_ids, rk.d_argmax_vals,
-                                      rk.d_argmax_tmp_vals, rk.d_argmax_tmp_ids, id_map);
-        }
         // Full-vocab rows only (the MTP shortlist maps indices, so it never gathers draft logits).
         const int n_gather = (draft_toks != nullptr && id_map == nullptr && !wide)
             ? std::min(std::min(n_draft, B_out), MV_MAX) : 0;
-        if (n_gather > 0 && draft_tree != nullptr) {
-            // Wave-8I: draft j is tree node j + 1, scored on its parent's row.
-            DdTreeToks8 dt{};
-            uint32_t rows4 = 0u;
-            for (int j = 0; j < n_gather; ++j) {
-                dt.ids[j] = draft_toks[j];
-                rows4 |= static_cast<uint32_t>(ddt_parent(*draft_tree, j + 1)) << (4 * j);
+        // Wave-16L: a sampling request overwrites every out_ids row when there is no out_best_vals consumer, no
+        // draft-logit gather and no JSON mask, so the batched greedy argmax launch + D2H are dead work. Rank-uniform
+        // condition; the greedy path stays unchanged.
+        static const bool skip_dead_argmax_enabled = env_flag("B70_SKIP_DEAD_ARGMAX", false);
+        const bool skip_argmax = deadwork::skip_dead_argmax(skip_dead_argmax_enabled, sampling_overwrites_ids,
+                                                             out_best_vals != nullptr, n_gather, json_apply);
+        if (!skip_argmax) {
+            {
+                ScopedProfSink _(pr, l_arg, static_cast<double>(B_out) * v_cnt * 4.0);
+                launch_argmax_val_batched(q, rk.d_logits, B_out, v_cnt, v_off,
+                                          rk.d_argmax_ids, rk.d_argmax_vals,
+                                          rk.d_argmax_tmp_vals, rk.d_argmax_tmp_ids, id_map);
             }
-            launch_gather_draft_logits_tree(q, rk.d_logits, v_cnt, v_off, dt, rows4, n_gather,
-                                            reinterpret_cast<float*>(rk.d_argmax_buf + 2 * logit_batch_cap));
-        } else if (n_gather > 0) {
-            InlineTokens8 dt{};
-            for (int j = 0; j < n_gather; ++j) dt.ids[j] = draft_toks[j];
-            launch_gather_draft_logits(q, rk.d_logits, v_cnt, v_off, dt, n_gather,
-                                       reinterpret_cast<float*>(rk.d_argmax_buf + 2 * logit_batch_cap));
+            if (n_gather > 0 && draft_tree != nullptr) {
+                // Wave-8I: draft j is tree node j + 1, scored on its parent's row.
+                DdTreeToks8 dt{};
+                uint32_t rows4 = 0u;
+                for (int j = 0; j < n_gather; ++j) {
+                    dt.ids[j] = draft_toks[j];
+                    rows4 |= static_cast<uint32_t>(ddt_parent(*draft_tree, j + 1)) << (4 * j);
+                }
+                launch_gather_draft_logits_tree(q, rk.d_logits, v_cnt, v_off, dt, rows4, n_gather,
+                                                reinterpret_cast<float*>(rk.d_argmax_buf + 2 * logit_batch_cap));
+            } else if (n_gather > 0) {
+                InlineTokens8 dt{};
+                for (int j = 0; j < n_gather; ++j) dt.ids[j] = draft_toks[j];
+                launch_gather_draft_logits(q, rk.d_logits, v_cnt, v_off, dt, n_gather,
+                                           reinterpret_cast<float*>(rk.d_argmax_buf + 2 * logit_batch_cap));
+            }
         }
 
         // Execute overlapped CPU work while blk.40 + mtp_lm_head + argmax are running on GPU!
         while_gpu_runs();
+
+        if (skip_argmax) {
+            // Same ordering as the argmax D2H path: this rank's lm_head is complete before rank 0 samples logits,
+            // and the barrier keeps the peer-abort rendezvous count identical across ranks. out_ids is overwritten
+            // by the sampling caller; draft-value consumers get the same -1e38f sentinel as a missing gather row.
+            q.wait_and_throw();
+            if (tp > 1) allreduce.barrier.arrive("Qwen4: peer aborted at argmax");
+            for (int b = 0; b < B_out; ++b) out_ids[b] = -1;
+            if (out_draft_vals)
+                for (int j = 0; j < n_draft; ++j) out_draft_vals[j] = -1e38f;
+            return;
+        }
 
         const unsigned phase = rk.reducer_phase;
         rk.reducer_phase ^= 1u;
@@ -7457,9 +7496,10 @@ private:
     void run_lm_head_argmax_rank(int r, bool use_mtp_res, int row_offset, int B_out, int32_t* out_ids, bool wide = false,
                                  const int32_t* draft_toks = nullptr, int n_draft = 0,
                                  float* out_best_vals = nullptr, float* out_draft_vals = nullptr,
-                                 const DdTreePlan* draft_tree = nullptr) {
+                                 const DdTreePlan* draft_tree = nullptr, bool sampling_overwrites_ids = false) {
         run_lm_head_argmax_rank_overlap(r, use_mtp_res, row_offset, B_out, out_ids, []() noexcept {}, wide,
-                                        draft_toks, n_draft, out_best_vals, out_draft_vals, draft_tree);
+                                        draft_toks, n_draft, out_best_vals, out_draft_vals, draft_tree,
+                                        sampling_overwrites_ids);
     }
 
     // Exact global softmax p_max + argmax over B=1 row (for Adaptive MTP draft on TP=1, TP=2, OR TP=4!).
@@ -7994,7 +8034,8 @@ private:
         // (hw.inject is not even loaded), so only the split path loses work.
         run_hc_mix_rank(r, rk.d_mtp_res_hc, lw.hc_attn, M, true, "mtp_layer",
                         /*skip_norm=*/false, false, false, nullptr, nullptr, /*wide=*/false,
-                        /*skip_split_inject=*/!compute_last_logit);
+                        /*skip_split_inject=*/deadwork::skip_split_inject_dead(skip_split_inject_enabled(),
+                                                                               compute_last_logit));
         const int rope_delta = mrope_text_rope_delta();
         if (!compute_last_logit) {
             run_qsa_block_rank(r, lw, M, mtp_pos0, "mtp_layer", /*wide=*/false, /*kv_only=*/true,
@@ -9019,7 +9060,9 @@ public:
 
             if (compute_logits) {
                 int32_t tok_r = -1;
-                run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, M - 1, 1, &tok_r);
+                run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, M - 1, 1, &tok_r, /*wide=*/false,
+                                        nullptr, 0, nullptr, nullptr, nullptr,
+                                        /*sampling_overwrites_ids=*/sampling_overwrites_next_id_);
                 if (r == 0) next_tok = tok_r;
             }
             // DFlash-2 context: every committed row's taps -> drafter K/V ring at pos0 .. pos0 + M - 1.
@@ -9445,7 +9488,9 @@ public:
                 run_lm_head_argmax_rank(0, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks, /*wide=*/false,
                                         ver_toks + 1, cur_nd, best_vals, draft_vals);
             } else {
-                run_lm_head_argmax_rank(0, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks);
+                run_lm_head_argmax_rank(0, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks, /*wide=*/false,
+                                        nullptr, 0, nullptr, nullptr, nullptr,
+                                        /*sampling_overwrites_ids=*/spec_sample);
             }
             if (!verify_fast) ple_ev_valid[0] = 0; // In-order queue synced at argmax -> Layer-0 PLE upload is guaranteed complete!
             if (pr) pr->add_host("mtp_verify", (now_s() - ver_t0) * 1e3);
@@ -9602,7 +9647,9 @@ public:
                     run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks, /*wide=*/false,
                                             ver_toks + 1, cur_nd, best_vals, draft_vals);
                 } else {
-                    run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks);
+                    run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks, /*wide=*/false,
+                                            nullptr, 0, nullptr, nullptr, nullptr,
+                                            /*sampling_overwrites_ids=*/spec_sample);
                 }
                 if (pr) pr->add_host("mtp_verify", (now_s() - ver_t0) * 1e3);
 
@@ -10186,7 +10233,9 @@ private:
                     run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M, pred, /*wide=*/false,
                                             ver_toks + 1, nd, best_vals, draft_vals, is_tree ? &tplan : nullptr);
                 } else {
-                    run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M, pred);
+                    run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M, pred, /*wide=*/false,
+                                            nullptr, 0, nullptr, nullptr, nullptr,
+                                            /*sampling_overwrites_ids=*/spec_sample);
                 }
             }
             if (has_ple && tp == 1 && !(spec_sample && spec_verify_fast_)) ple_ev_valid[0] = 0;  // as the MTP TP=1 path: queue synced at the argmax read-back
