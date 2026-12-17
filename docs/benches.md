@@ -285,34 +285,52 @@ One long-prompt run (not a median): `IQ3_S`, ctx 262144, DFlash2 `--spec 7`,
 (prefill predates E14). Filled 64K/128K/262K natural/agent decode systematically:
 `not measured`.
 
-## 512K long context — opt-in `q4v` KV (2026-12-17)
+## 512K long context — opt-in `q4v` KV (2026-12-17, #66 + #71)
 
 Setup: Qwen4-35B-A3B XeBit3, TP=2, AOT G21, ctx 524288, `--kv q4v --mode balanced --mtp 0`,
-`B70_MEM_RESERVE_MB=64`, `B70_QSA_SCORE_CHUNK=65536`, `B70_IDX_POOL_FP8=1`, `B70_QSA_IDX_XMX=1`.
-Vision off unless noted. `q4v` is opt-in and lossy on the V side; the default stays `q8_0` MTP4 at 262144.
+`B70_MEM_RESERVE_MB=64`, `B70_QSA_SCORE_CHUNK=65536`, `B70_IDX_POOL_FP8=1`, `B70_QSA_IDX_XMX=1`, plus the
+production sparse-attention env flags. Vision off unless noted. `q4v` is opt-in and lossy on the V side; the
+default stays `q8_0` MTP4 at 262144. Same-host A/B = same fixture and env, baseline `d990348` vs #71 binary.
 
-| measurement | result |
-|---|---:|
-| VRAM banner, static KV (`B70_VMM_KV=0`) | **21.76 GiB** (278 MiB free/card) |
-| VRAM banner, same without chunk/fp8 | 22.27 GiB (16 MiB free/card) |
-| VRAM banner, paged KV (`auto`) at load | 18.01 GiB (KV paged; 2158 MiB free/card) |
-| paged KV committed after 418K prefill | 1560 MiB/card (853 MiB free/card) |
-| 4K prefill / decode (`--gen 64`, static) | 3633.9 tok/s / 86.2 tok/s |
-| 418,452-token needle prefill / TTFT | 2245.2 tok/s / 186.38 s |
-| 418,452-token needle decode / recall | 39.68 tok/s / **3/3** facts |
-| same needle with paged KV | 2243.9 tok/s / 39.64 tok/s / 3/3 |
-| vision on card3 (`/health`, vision+text smoke) | `ok`, ctx 524288, `vision:true`, `restarts:0`; HTTP 200 / 200 |
+| measurement | #71 baseline | #71 after (XMX flags on) | after (flags off) |
+|---|---:|---:|---:|
+| VRAM banner, static KV (`B70_VMM_KV=0`) | 21.76 GiB | **21.76 GiB** (272 MiB free/card) | — |
+| VRAM banner, paged KV (`auto`) at load | 18.01 GiB | **18.01 GiB** (2152 MiB free/card) | — |
+| 4K prefill (tok/s) | 4538.3 | **5288.5** | 4530.3 |
+| 4K decode 64 tok (ms / tok/s) | 694 / 92.2 | **542 / 118.1** | 542 / 118.1 |
+| 412,485-token needle prefill (tok/s) | 2558.6 | **2678.3** | 2560.1 |
+| 412,485-token needle decode 40 tok (ms / tok/s) | 983 / 40.69 | **890 / 44.94** | 882 / 45.35 |
+| same needle, paged KV decode / recall | 39.64* / 3/3 | **44.99 / 3/3** | — |
+| vision on card3 (`/health`, vision+text) | — | `ok`, ctx 524288, `vision:true`, `restarts:0`; 200/200 | — |
 
-The 4K greedy stream md5 was `865c992b88a3d1f86d56d8f2825fd644` for `q8_0` and `q4v` under the same paged
-KV/prompt, and for `q4v` static, chunked+fp8 and paged KV (one fixture, not a general parity guarantee).
-Vision smoke: a tiny WebP image returned HTTP 200 (`OK`, prompt_tokens 39); a text-only request also returned
-HTTP 200 (`OK`). With paged KV the vision encoder moved card3 free memory from 11605 to 10421 MiB
-(~1.16 GiB) and left card0/1 at 2155 vs 2158 MiB free without vision, so the main-graph ceiling is unchanged.
-The q8_0-only sparse-attention XMX env flags do not alter q4v output or memory.
+`*` historical #66 paged figure (banner 18.01 GiB; paged #71 prefill 2674.7 tok/s). The earlier #66 session
+reported 4K 3633.9 tok/s / 86.2 tok/s and 418,452-token needle 2245.2 tok/s / 39.68 tok/s with a smaller env
+flag set; #71 uses the full production flag set on both arms, so compare the same-host A/B columns. `q8_0`
+control on the same host: 4K 5033.3 tok/s / 552 ms (115.9 tok/s); at ctx 393216, 296,923 tokens it gives
+prefill 3171.7 tok/s, decode 745 ms / 53.69 tok/s, 3/3 facts, 21.60 GiB banner / 275 MiB free per card;
+q4v at the same ctx/prompt gives 3186.2 tok/s, 739 ms / 54.13 tok/s, 3/3, 20.66 GiB / 835 MiB per card.
+So the long-context factor 4K->~297K is ~2.16x (q8_0) / ~2.18x (q4v), and q4v is at parity with q8_0 there.
+
+Profile at 412K (`B70_PROF`): baseline `qsa_attn` 3.881 ms/step -> 1.506 ms at 4K, and 4.002 -> 1.550 ms
+at 412K; 412K decode is now `qsa_indexer` 14.24 ms (64% of 22.09 ms GPU busy), sparse attention 1.55 ms
+(7%), dense trunk 6.31 ms (29%). The indexer dominates long-context decode and is independent of the KV
+codec. `B70_GQA_DECODE_TILED=1` measured the same 4K q4v time (542-543 ms, same md5); `B70_QSA_ATTN_XMX_GRF=128`
+is q8_0-only, q4v uses 256 GRF (0 new spills). The 4K greedy md5 `865c992b88a3d1f86d56d8f2825fd644` is
+unchanged for q4v/q8_0 and for flags on/off; the read-only path also keeps the 412,485-token md5
+`1be5b9db671f47351f73c4fe200fcea8` identical with flags off. Flags on stays 3/3 facts but can change the
+long continuation tokens (FP16 XMX dequant path); it is still opt-in.
+
+MTP at 512K q4v does not fit: see [docs/ctx-memory.md](ctx-memory.md) for the exact per-rank breakdown
+(MTP layer weights 344.95 MiB/rank duplicated on both cards; MTP KV 416 MiB/rank for q4v vs 544 for q8_0;
+draft shortlist 42.81 MiB/rank; scratch, replay and 31.69 MiB/rank per extra state slab). `--mtp 1` adds
+~909 MiB/rank (~1.77 GiB total); `--mtp 1/2/4` all fail at 512K (short ~0.50 GiB/card guard for MTP1), and
+even `B70_TP_LOCAL_MTP=0 B70_MTP_SHORTLIST=0` fails (still ~0.20 GiB/card over guard). MTP0's 4K ceiling is
+the structural limit at 512K (~107 tok/s q8_0 MTP0 in #66; 118 tok/s q4v here).
 
 Not measured / limits: V is block-32 4-bit (error <= 0.5 quantisation step in the CPU codec test); no PPL/KL
 gate was run for q4v in this measurement, so keep it opt-in/experimental. `--kv q4` / `q4_0` (4-bit K) is
-rejected. See [docs/ctx-memory.md](ctx-memory.md) for the codec and budget details.
+rejected. Vision smoke: tiny WebP HTTP 200 and text HTTP 200; card3 free memory 11605 -> 10421 MiB (~1.16 GiB),
+card0/1 2149 MiB free with paged KV. See [docs/ctx-memory.md](ctx-memory.md) for the codec and budget details.
 
 ## Agent / checkpoints
 

@@ -126,12 +126,22 @@ source within half a quantisation step, the exact `amax/7` scale, all-zero and f
 elementwise / 8-wide / 32-wide read paths, and the mode mapping. AOT G21 builds with no new spilling kernel
 (the three pre-existing Fa2 / QSA-XMX-128 spills are unchanged).
 
+The QSA sparse-attention XMX kernels (`B70_QSA_ATTN_XMX`, `B70_QSA_ATTN_XMX_V2`, and the small-M split-K
+decode kernels behind `B70_QSA_ATTN_DECODE_XMX` / `B70_QSA_ATTN_DECODE_PIPE`) are templated on the V codec:
+K stays q8_0 and V is read as q8_0 or block-32 4-bit. `B70_QSA_ATTN_XMX_GRF=128` remains q8_0-only; q4v uses
+the 256-GRF kernel so no spilling image is added. The generic mixed dense decode/tree/wide path keeps K on
+the direct int8x8 path and reads V4 as two 32-bit words per 8 values; the generic sparse M=1 decode path reads
+one packed byte per lane per 32-value block (low = dim `32b+lane`, high = `32b+lane+16`). The read-path
+changes are bit-exact: with the XMX sparse-attention flags off, the 4K greedy md5 and the 412,485-token
+needle md5 match the pre-optimization binary (`865c992b88a3d1f86d56d8f2825fd644` and
+`1be5b9db671f47351f73c4fe200fcea8`); the 4K fixture also keeps that md5 with the flags on. The XMX path
+rounds dequantized K/V/P to FP16, so long-prompt continuation tokens are not guaranteed identical to the
+FP32 shared-KV path (needle recall stays 3/3).
+
 Limits: V-side error is bounded by `0.5 * scale` per element; greedy output is not guaranteed identical to
 `q8_0` in general (on a 4K natural prompt `q8_0` and `q4v` produced the same 65-token greedy stream, md5
 `865c992b88a3d1f86d56d8f2825fd644`, but that is one fixture, not a guarantee). No PPL/KL gate was measured for
-this opt-in codec; treat it as experimental until that gate is run. The q8_0-only sparse-attention XMX flags
-(`B70_QSA_ATTN_XMX`, `B70_QSA_ATTN_XMX_V2`, `B70_QSA_ATTN_DECODE_XMX`) are not used by `q4v`; its sparse
-path uses the shared-KV SIMD kernel, so enabling those flags does not change q4v output.
+this opt-in codec; treat it as experimental until that gate is run.
 
 ## 512K profile
 
@@ -145,29 +155,97 @@ without it (2.7× prefill at 262K, see above). `B70_QSA_SCORE_CHUNK=65536` is ex
 `B70_IDX_POOL_FP8=1` is the lossy E4M3 pool with the quality gate above.
 
 Measured on 2× Arc B580, Qwen4-35B-A3B XeBit3, TP=2, AOT G21, ctx 524288, `--kv q4v --mode balanced
---mtp 0`, `B70_MEM_RESERVE_MB=64` (static KV, `B70_VMM_KV=0`):
+--mtp 0`, `B70_MEM_RESERVE_MB=64` (static KV, `B70_VMM_KV=0`) with the production env flag set from the
+project's engine environment (including `B70_QSA_ATTN_XMX=1`, `B70_QSA_ATTN_XMX_V2=1`,
+`B70_QSA_ATTN_DECODE_XMX=1`):
 
 | run | KV/flags | VRAM banner | free per main card |
 |---|---|---:|---:|
 | q4v, chunk+fp8 off | static | 22.27 GiB | 16 MiB |
-| q4v, chunk 65536 + fp8 + idx XMX | static | **21.76 GiB** | **278 MiB** |
-| q4v, chunk 65536 + fp8 + idx XMX | paged KV (`auto`) | 18.01 GiB (weights+scratch; KV paged) | 2158 MiB at load, 853 MiB after 418K prefill |
+| q4v, chunk 65536 + fp8 + idx XMX | static | **21.76 GiB** | **272 MiB** |
+| q4v, chunk 65536 + fp8 + idx XMX | paged KV (`auto`) | 18.01 GiB (weights+scratch; KV paged) | 2152 MiB at load |
 
 The 21.76 GiB static banner is ~40 MiB above the earlier 21.72 GiB combined figure; the XMX E4M3 score path
 adds 16 MiB/rank of F16 scratch, which accounts for most of the difference. The free-VRAM margin at reserve
-64 is still ~278 MiB/card. With the default paged-KV path (`B70_VMM_KV=auto`) the banner excludes paged KV:
-after a 418K-token prefill the pool had 1560 MiB/card committed and 853 MiB/card free. Long-context NIAH at
-418,452 tokens: prefill **2245.2 tok/s** (186.38 s), decode **39.68 tok/s**, facts **3/3** (same 3/3 and md5
-under paged KV). Vision on the third card does not change the main-card ceiling: encoder + slab uses ~1.16 GiB
-on card3, while the main graph keeps `ctx=524288`, `vision=true`, `restarts=0`.
+64 is 272 MiB/card in the #71 session (278 MiB in the #66 run; same 21.76 GiB banner rounded). With the
+default paged-KV path (`B70_VMM_KV=auto`) the banner excludes paged KV. Long-context NIAH on the #71 fixture
+(412,485 tokens; same prompt static and paged): prefill **2678.3 tok/s** (154.01 s), decode **44.94 tok/s**,
+facts **3/3**; paged KV decodes **44.99 tok/s** with the same 3/3 and md5. The earlier #66 session reported
+2245.2 tok/s / 39.68 tok/s on a 418,452-token prompt with a smaller env flag set; the same-host binary A/B
+in the next section is the code-change comparison. Vision on the third card does not change the main-card
+ceiling: encoder + slab uses ~1.16 GiB on card3, while the main graph keeps `ctx=524288`, `vision=true`,
+`restarts=0` (health `ctx=524288`, `kv=q4v`, `mtp=0`, `vision:true`; image HTTP 200, text HTTP 200).
 
 Budget at 512K with `q8_0` remains 25.49 GiB today (q8_0 + MTP4) − 2.37 (MTP off) − 0.25 (chunked scores)
 − 0.34 (E4M3 pool) = 22.53 GiB, which still does not fit the 21.99 GiB wall; the V-side 4-bit step is what
 brings 512K under the wall. `lm_head` is already Q8_0_P for XeBit inputs (`B70_XEBIT4_BF16_LMH=0` is the
 default), so that 0.47 GiB is already inside today's numbers.
 
+### q4v decode optimization and long-context breakdown (2026-12-17)
+
+Same-host A/B on the same prompt fixtures and environment (`--kv q4v --mode balanced --mtp 0`, static KV,
+`B70_MEM_RESERVE_MB=64`, `B70_QSA_SCORE_CHUNK=65536`, `B70_IDX_POOL_FP8=1`, `B70_QSA_IDX_XMX=1`, plus the
+production sparse-attention XMX flags):
+
+| measurement | before | after, XMX flags on | after, flags off |
+|---|---:|---:|---:|
+| 4K prefill (tok/s) | 4538.3 | **5288.5** | 4530.3 |
+| 4K decode, 64 tok (ms / tok/s) | 694 ms / 92.2 | **542 ms / 118.1** | 542 ms / 118.1 |
+| 4K `qsa_attn` (`B70_PROF`, ms/step) | 3.881 | **1.506** | — |
+| 412,485-token needle prefill (tok/s) | 2558.6 | **2678.3** | 2560.1 |
+| 412,485-token needle decode 40 tok (ms / tok/s) | 983 ms / 40.69 | **890 ms / 44.94** | 882 ms / 45.35 |
+| same needle, paged KV banner / decode | 18.01 GiB / 39.64 | **18.01 GiB / 44.99** | — |
+
+`q8_0` control on the same host: 4K 5033.3 tok/s prefill / 552 ms decode (115.9 tok/s), md5 identical for
+all 4K runs (`865c...`). The 4K q4v-vs-q8_0 V penalty was ~1.26x before and ~1.02x after (parity within
+fixture noise). At 412K the 40-token decode gain is ~2.3 ms/step, matching the `qsa_attn` drop; the profile
+at 412K is now `qsa_indexer` 14.24 ms (64%), sparse attention 1.55 ms (7%), dense trunk 6.31 ms (29%) of
+22.09 ms GPU busy (baseline 14.53 / 4.00 / 6.32 of 24.85 ms). The indexer path is codec-independent and
+dominates long-context decode; `B70_QSA_IDX_XMX=1` requires M >= 32 (prefill only), so MTP0 M=1 decode stays
+on the scalar indexer path. `B70_GQA_DECODE_TILED=1` gave the same 4K q4v time (542-543 ms, md5 same) and is
+not needed.
+
+Long-context q8_0 control at ctx 393,216, 296,923 tokens (static, same flags): q8_0 prefill 3171.7 tok/s,
+decode 40 tok in 745 ms (53.69 tok/s), 3/3 facts, 21.60 GiB banner / 275 MiB free per card. q4v at the same
+ctx/prompt: prefill 3186.2 tok/s, decode 739 ms (54.13 tok/s), 3/3 facts, 20.66 GiB banner / 835 MiB free per
+card. Thus at ~297K tokens q4v is ~1.008x q8_0 (parity), and the 4K-to-long-context factor is ~2.16x (q8_0)
+to ~2.18x (q4v), not a KV codec penalty.
+
+### MTP at 512K q4v — memory audit (2026-12-17)
+
+MTP layer weights are loaded unsharded on every rank (`B70_TP_LOCAL_MTP=1` default), so they are duplicated
+on both cards. At ctx 524288 with q4v, the extra memory for `--mtp N` is (per rank unless noted):
+
+| component | bytes / rank | notes |
+|---|---:|---|
+| MTP layer weights (unsharded) | 344.95 MiB | MoE experts XeBit3 315.0 MiB; QSA/HC/fc XeBit4 26.20 MiB; norms/router/indexer BF16/F32 3.75 MiB |
+| same weights on both cards | 689.90 MiB total | duplicated because the local MTP layer runs unsharded on both ranks |
+| draft head `lm_head_draft` shortlist | 42.81 MiB | 81,920-row shortlist split by row; 85.63 MiB both ranks (no full lm_head_draft load); `B70_MTP_SHORTLIST=0` removes it |
+| MTP KV (q4v, unsharded 2 KV heads) | 416.00 MiB | K 256 + V 128 + scales 32; duplicated on both ranks = 832 MiB total. q8_0 would be V 256 -> 544 MiB/rank (q4v saves 128 MiB/rank) |
+| MTP indexer pool (E4M3, fp8) + raw ring | 16.75 MiB | `B70_IDX_POOL_FP8=1` at 512K |
+| MTP runtime scratch | 32.03 MiB | last_h, h_in, eh_cat, res_hc |
+| GDN replay buffer (MTP mode) | 3.78 MiB | allocated once when MTP is on |
+| extra state slab per draft depth | 31.69 MiB | SSM 30.0 + conv 1.41 + PLE 0.28; `state_slabs = 1 + N` |
+| local-MTP widened scratch | 21.00 MiB | `B70_TP_LOCAL_MTP=1` widens q/k/attn scratch for all ranks |
+
+`--mtp 1` therefore adds ~909 MiB/rank (~1.77 GiB across both cards), `--mtp 2` ~941 MiB/rank, `--mtp 4`
+~1004 MiB/rank. The MTP0 static q4v run leaves 272 MiB/card physically free (engine allocation is 21.76 GiB
+total; the reserve guard still has ~400 MiB/card of headroom before its 11,541 MiB/card limit). Probes at
+512K q4v all fail: `--mtp 1` (requested +64 MiB, in_use 11535/11541), `--mtp 2` (+90, 11457/11541),
+`--mtp 4` (+150, 11460/11541). Thus MTP1 is short by ~0.50 GiB/card (~1.0 GiB total) against the guard,
+and ~0.62 GiB/card (~1.24 GiB total) against physical free; MTP4 is short by ~0.59 GiB/card guard
+(~1.18 GiB total) and ~0.71 GiB/card physical (~1.43 GiB total). Reduced state does not fit either:
+`B70_TP_LOCAL_MTP=0 B70_MTP_SHORTLIST=0 --mtp 1` fails at 512K (requested +128 MiB, in_use 11530/11541);
+measured at ctx 393,216 it costs ~548 MiB/card vs ~804 MiB/card for the default local MTP1, extrapolating to
+~600 MiB/card at 512K, still ~0.20 GiB/card (~0.39 GiB total) over the guard headroom (~0.32 GiB/card over
+physical free). Fitting MTP at 512K would need a 4-bit K codec for the MTP KV layer (q4_0 K saves ~64 MiB/rank
+on the sharded KV) plus offloading MTP weights/scratch/state or a larger wall; MTP4 at 512K is not reachable
+on this hardware without that stretch work. MTP0 at 4K is the structural ceiling (~107 tok/s q8_0 MTP0 in
+the #66 session; 118 tok/s q4v in this A/B) whereas production MTP4 at 262K is ~190 tok/s.
+
 The `q8_0` MTP0 profile at 393,216 with chunked scores and the F16 indexer pool still fits at ~21.8 GiB
-(vision works on the third card; issue #49).
+(vision works on the third card; issue #49); with `B70_IDX_POOL_FP8=1` it measures 21.60 GiB total / 275 MiB
+free per card above.
 
 ## 1M stretch (not implemented)
 

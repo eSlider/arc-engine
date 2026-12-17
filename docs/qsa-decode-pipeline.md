@@ -2,8 +2,10 @@
 
 Opt-in `B70_QSA_ATTN_DECODE_PIPE=1` (default `0`) selects
 `QsaSparseAttn256XmxQ8DecodePipeKernel` for the small-M (`M = 2..8`)
-q8_0 sparse decode/verify path; when the flag is off the existing
-`QsaSparseAttn256XmxQ8Kernel<256, true>` is used unchanged.
+q8_0/q4v sparse decode/verify path; when the flag is off the existing
+`QsaSparseAttn256XmxQ8Kernel<256, true>` is used unchanged. Both kernels are
+templated on the V codec (`B70_KV_Q8` or `B70_KV_Q4`; K stays q8_0), and the
+GPU test checks the q4v V1/pipe paths against the FP32 shared-KV reference too.
 
 The kernel keeps the V1 BK=16 tile grid, split boundaries and online-softmax
 arithmetic, so the partial `(O, max, sum)` and the reduced output are

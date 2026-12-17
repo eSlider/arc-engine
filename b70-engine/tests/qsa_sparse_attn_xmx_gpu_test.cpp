@@ -66,6 +66,7 @@ CompareStats compare_out(const std::vector<float>& ref, const std::vector<float>
 
 struct Shape {
     int M, pos0, n_top_pool;
+    bool q4v = false;
 };
 
 void run_shape(b70::DeviceContext& d, const Shape& s, std::mt19937& rng) {
@@ -86,7 +87,13 @@ void run_shape(b70::DeviceContext& d, const Shape& s, std::mt19937& rng) {
     for (auto& v : Q) v = qd(rng);
     std::vector<int8_t> K(static_cast<size_t>(max_seq) * kv_dim), V(K.size());
     for (auto& v : K) v = static_cast<int8_t>(i8d(rng));
-    for (auto& v : V) v = static_cast<int8_t>(i8d(rng));
+    if (s.q4v) {
+        std::uniform_int_distribution<int> ub(0, 255);
+        for (size_t i = 0; i < V.size() / 2; ++i) V[i] = static_cast<int8_t>(ub(rng));
+        V.resize(V.size() / 2);
+    } else {
+        for (auto& v : V) v = static_cast<int8_t>(i8d(rng));
+    }
     const int kv_blks = kv_dim / 32;
     std::vector<sycl::half> Ksc(static_cast<size_t>(max_seq) * kv_blks), Vsc(Ksc.size());
     for (auto& v : Ksc) v = static_cast<sycl::half>(scd(rng));
@@ -134,22 +141,43 @@ void run_shape(b70::DeviceContext& d, const Shape& s, std::mt19937& rng) {
     d.q.memcpy(dTb, top_blocks.data(), top_blocks.size() * sizeof(int32_t));
     d.q.wait();
 
-    // Baseline: current FP32 shared-KV q8 kernel (flag off by default in this process).
-    b70::launch_qsa_sparse_attn_256<b70::B70_KV_Q8, b70::B70_KV_Q8>(
-        d.q, dQ, nullptr, nullptr, dK, dKs, dV, dVs, dTb, dOutRef,
-        s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale);
+    // Baseline: current FP32 shared-KV kernel with the same KV codec pair (flag off by default).
+    if (s.q4v) {
+        b70::launch_qsa_sparse_attn_256<b70::B70_KV_Q8, b70::B70_KV_Q4>(
+            d.q, dQ, nullptr, nullptr, dK, dKs, dV, dVs, dTb, dOutRef,
+            s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale);
+    } else {
+        b70::launch_qsa_sparse_attn_256<b70::B70_KV_Q8, b70::B70_KV_Q8>(
+            d.q, dQ, nullptr, nullptr, dK, dKs, dV, dVs, dTb, dOutRef,
+            s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale);
+    }
     // New XMX tile8-union kernel, launched directly (independent of the env gate).
-    b70::launch_qsa_sparse_attn_256_xmx_q8(
-        d.q, dQ, dK, dKs, dV, dVs, dTb, dUg, dUm, dUc, union_cap, dOutXmx,
-        s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale);
-    b70::launch_qsa_sparse_attn_256_xmx_q8(
-        d.q, dQ, dK, dKs, dV, dVs, dTb, dUg, dUm, dUc, union_cap, dOutXmx2,
-        s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale);
+    if (s.q4v) {
+        b70::launch_qsa_sparse_attn_256_xmx_q8<b70::B70_KV_Q4>(
+            d.q, dQ, dK, dKs, dV, dVs, dTb, dUg, dUm, dUc, union_cap, dOutXmx,
+            s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale);
+        b70::launch_qsa_sparse_attn_256_xmx_q8<b70::B70_KV_Q4>(
+            d.q, dQ, dK, dKs, dV, dVs, dTb, dUg, dUm, dUc, union_cap, dOutXmx2,
+            s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale);
+    } else {
+        b70::launch_qsa_sparse_attn_256_xmx_q8(
+            d.q, dQ, dK, dKs, dV, dVs, dTb, dUg, dUm, dUc, union_cap, dOutXmx,
+            s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale);
+        b70::launch_qsa_sparse_attn_256_xmx_q8(
+            d.q, dQ, dK, dKs, dV, dVs, dTb, dUg, dUm, dUc, union_cap, dOutXmx2,
+            s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale);
+    }
     if (s.M >= 32) {
         // V2 prefill path (B70_QSA_ATTN_XMX_V2): precision-safe BK16 double-V, bit-exact to V1.
-        b70::launch_qsa_sparse_attn_256_xmx_q8_v2_grf<256>(
-            d.q, dQ, dK, dKs, dV, dVs, dUg, dUm, dUc, union_cap, dOutV2,
-            s.M, s.pos0, n_heads, n_kv_heads, scale);
+        if (s.q4v) {
+            b70::launch_qsa_sparse_attn_256_xmx_q8_v2_grf<256, b70::B70_KV_Q4>(
+                d.q, dQ, dK, dKs, dV, dVs, dUg, dUm, dUc, union_cap, dOutV2,
+                s.M, s.pos0, n_heads, n_kv_heads, scale);
+        } else {
+            b70::launch_qsa_sparse_attn_256_xmx_q8_v2_grf<256>(
+                d.q, dQ, dK, dKs, dV, dVs, dUg, dUm, dUc, union_cap, dOutV2,
+                s.M, s.pos0, n_heads, n_kv_heads, scale);
+        }
     }
     d.q.wait();
 
@@ -164,8 +192,9 @@ void run_shape(b70::DeviceContext& d, const Shape& s, std::mt19937& rng) {
     const bool deterministic = (std::memcmp(got.data(), got2.data(), got.size() * sizeof(float)) == 0);
     char buf[320];
     std::snprintf(buf, sizeof buf,
-                  "shape M=%d pos0=%d n_top_pool=%d: max_abs=%.3e mean_abs=%.3e rel_l2=%.3e max_ref=%.3f bad(>2e-2)=%d nan=%d",
-                  s.M, s.pos0, s.n_top_pool, st.max_abs, st.mean_abs, st.rel_l2, st.max_ref, st.bad, st.nan_n);
+                  "shape%s M=%d pos0=%d n_top_pool=%d: max_abs=%.3e mean_abs=%.3e rel_l2=%.3e max_ref=%.3f bad(>2e-2)=%d nan=%d",
+                  s.q4v ? " q4v" : "", s.M, s.pos0, s.n_top_pool, st.max_abs, st.mean_abs, st.rel_l2,
+                  st.max_ref, st.bad, st.nan_n);
     check(st.nan_n == 0, buf);
     check(st.bad == 0, "all outputs within 2e-2 of the FP32 scalar reference");
     check(st.rel_l2 < 2e-2, "relative L2 drift below 2e-2");
@@ -187,14 +216,25 @@ void run_shape(b70::DeviceContext& d, const Shape& s, std::mt19937& rng) {
             const size_t o_floats = static_cast<size_t>(s.M) * n_heads * n_splits * 256u;
             float* part_o = dPart;
             float* part_ms = dPart + o_floats;
-            b70::launch_qsa_sparse_attn_256_decode_xmx_q8(
-                d.q, dQ, dK, dKs, dV, dVs, dTb, dUg, dUm, dUc, union_cap,
-                part_o, part_ms, dOutSplit,
-                s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale, n_splits);
-            b70::launch_qsa_sparse_attn_256_decode_xmx_q8(
-                d.q, dQ, dK, dKs, dV, dVs, dTb, dUg, dUm, dUc, union_cap,
-                part_o, part_ms, dOutSplit2,
-                s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale, n_splits);
+            if (s.q4v) {
+                b70::launch_qsa_sparse_attn_256_decode_xmx_q8<b70::B70_KV_Q4>(
+                    d.q, dQ, dK, dKs, dV, dVs, dTb, dUg, dUm, dUc, union_cap,
+                    part_o, part_ms, dOutSplit,
+                    s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale, n_splits);
+                b70::launch_qsa_sparse_attn_256_decode_xmx_q8<b70::B70_KV_Q4>(
+                    d.q, dQ, dK, dKs, dV, dVs, dTb, dUg, dUm, dUc, union_cap,
+                    part_o, part_ms, dOutSplit2,
+                    s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale, n_splits);
+            } else {
+                b70::launch_qsa_sparse_attn_256_decode_xmx_q8(
+                    d.q, dQ, dK, dKs, dV, dVs, dTb, dUg, dUm, dUc, union_cap,
+                    part_o, part_ms, dOutSplit,
+                    s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale, n_splits);
+                b70::launch_qsa_sparse_attn_256_decode_xmx_q8(
+                    d.q, dQ, dK, dKs, dV, dVs, dTb, dUg, dUm, dUc, union_cap,
+                    part_o, part_ms, dOutSplit2,
+                    s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale, n_splits);
+            }
             d.q.wait();
             std::vector<float> split_got(Q.size()), split_got2(Q.size());
             d.q.memcpy(split_got.data(), dOutSplit, split_got.size() * sizeof(float));
@@ -211,10 +251,17 @@ void run_shape(b70::DeviceContext& d, const Shape& s, std::mt19937& rng) {
             check(sst.bad == 0, "split-K XMX outputs within 2e-2 of the FP32 reference");
             check(sst.rel_l2 < 2e-2, "split-K relative L2 drift below 2e-2");
             check(sdet, "two split-K XMX launches are bit-identical");
-            b70::launch_qsa_sparse_attn_256_decode_xmx_q8(
-                d.q, dQ, dK, dKs, dV, dVs, dTb, dUg, dUm, dUc, union_cap,
-                part_o, part_ms, dOutPipe,
-                s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale, n_splits, true);
+            if (s.q4v) {
+                b70::launch_qsa_sparse_attn_256_decode_xmx_q8<b70::B70_KV_Q4>(
+                    d.q, dQ, dK, dKs, dV, dVs, dTb, dUg, dUm, dUc, union_cap,
+                    part_o, part_ms, dOutPipe,
+                    s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale, n_splits, true);
+            } else {
+                b70::launch_qsa_sparse_attn_256_decode_xmx_q8(
+                    d.q, dQ, dK, dKs, dV, dVs, dTb, dUg, dUm, dUc, union_cap,
+                    part_o, part_ms, dOutPipe,
+                    s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale, n_splits, true);
+            }
             d.q.wait();
             std::vector<float> pipe_got(Q.size());
             d.q.memcpy(pipe_got.data(), dOutPipe, pipe_got.size() * sizeof(float));
@@ -233,10 +280,17 @@ void run_shape(b70::DeviceContext& d, const Shape& s, std::mt19937& rng) {
         }
         if (s.M >= 2 && (env_on("B70_QSA_ATTN_DECODE_XMX") || env_on("B70_QSA_ATTN_DECODE_PIPE"))) {
             // Exercise the env dispatcher path with the graph's argument shape (verify M=2..8).
-            b70::launch_qsa_sparse_attn_256<b70::B70_KV_Q8, b70::B70_KV_Q8>(
-                d.q, dQ, nullptr, nullptr, dK, dKs, dV, dVs, dTb, dOutDisp,
-                s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale,
-                b70::DdTreePlan{}, dUg, dUm, dUc, union_cap, dPart, scratch_floats);
+            if (s.q4v) {
+                b70::launch_qsa_sparse_attn_256<b70::B70_KV_Q8, b70::B70_KV_Q4>(
+                    d.q, dQ, nullptr, nullptr, dK, dKs, dV, dVs, dTb, dOutDisp,
+                    s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale,
+                    b70::DdTreePlan{}, dUg, dUm, dUc, union_cap, dPart, scratch_floats);
+            } else {
+                b70::launch_qsa_sparse_attn_256<b70::B70_KV_Q8, b70::B70_KV_Q8>(
+                    d.q, dQ, nullptr, nullptr, dK, dKs, dV, dVs, dTb, dOutDisp,
+                    s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale,
+                    b70::DdTreePlan{}, dUg, dUm, dUc, union_cap, dPart, scratch_floats);
+            }
             d.q.wait();
             std::vector<float> disp(Q.size());
             d.q.memcpy(disp.data(), dOutDisp, disp.size() * sizeof(float));
@@ -291,6 +345,14 @@ int main() {
     run_shape(d, {5, 8192, 512}, rng);
     run_shape(d, {8, 300, 8}, rng);
     run_shape(d, {8, 2048, 64}, rng);
+    // q4v (K q8_0 + V packed nibbles) on the same shapes: shared-KV reference vs XMX prefill/decode.
+    run_shape(d, {24, 30, 8, true}, rng);
+    run_shape(d, {40, 2048, 32, true}, rng);
+    run_shape(d, {1, 30, 8, true}, rng);
+    run_shape(d, {1, 2048, 32, true}, rng);
+    run_shape(d, {2, 2048, 32, true}, rng);
+    run_shape(d, {5, 8192, 512, true}, rng);
+    run_shape(d, {8, 300, 8, true}, rng);
     if (failures) {
         std::printf("QSA SPARSE XMX GPU TEST FAILED (%d)\n", failures);
         return 1;
