@@ -15,6 +15,7 @@
 #include "tokenizer.hpp"
 #include "tp_allreduce.hpp"
 #include "xe2_ops.hpp"
+#include "xe2_gdn_fused.hpp"
 #include "dispatch_m.hpp"
 #include "hc_plan.hpp"
 #include "checkpoint.hpp"
@@ -39,6 +40,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <random>
 #include <thread>
 #include <vector>
@@ -8677,6 +8679,274 @@ static void test_kv_q4_codec_and_roundtrip() {
     std::printf("[PASS] KV q4 block codec, scale accuracy, decode/staging read paths and roundtrip\n");
 }
 
+// Wave-8X: the fused GDN step's host plan. The fused kernel owns every Q/K conv channel exactly once only when
+// each local K head is read by the same number (>= 1) of local V heads; otherwise the graph keeps the unfused chain.
+namespace wave8x {
+using b70::gdn_fused::Plan;
+using b70::gdn_fused::StepArgs;
+using b70::gdn_fused::WideArgs;
+
+static bool throws_with(const std::function<void()>& fn, const char* needle) {
+    try {
+        fn();
+    } catch (const std::invalid_argument& e) {
+        return needle == nullptr || std::string(e.what()).find(needle) != std::string::npos;
+    }
+    return false;
+}
+
+static void test_plan_and_heads() {
+    using b70::gdn_fused::k_head_of;
+    using b70::gdn_fused::kMaxRows;
+    using b70::gdn_fused::slm_floats;
+    using b70::gdn_fused::uniform_readers_per_k;
+    // HF-grouped Qwen4 (H_k = 16, H_v = 32, 2 V heads per K head): V heads 2k and 2k+1 read K head k.
+    for (int h = 0; h < 32; ++h) assert(k_head_of(h, 16, 0, 2) == h / 2);
+    // Tiled layout: V head h reads K head (offset + h) mod H_k.
+    for (int h = 0; h < 32; ++h) assert(k_head_of(h, 16, 0, 0) == h % 16);
+    assert(k_head_of(3, 8, 16, 0) == 3 && k_head_of(3, 8, 16, 2) == 1);
+    // TP = 1 / 2 / 4 with Q/K head sharding (local offset 0): two readers per local K head, grouped or tiled.
+    for (int tp : {1, 2, 4}) {
+        assert(uniform_readers_per_k(16 / tp, 32 / tp, 0, 2) == 2);
+        assert(uniform_readers_per_k(16 / tp, 32 / tp, 0, 0) == 2);
+    }
+    assert(uniform_readers_per_k(16, 16, 0, 0) == 1);
+    assert(uniform_readers_per_k(16, 16, 0, 1) == 1);
+    // TP = 2 without Q/K sharding: rank 1 holds all 16 K heads but its V heads 16..31 read only K heads 8..15.
+    assert(uniform_readers_per_k(16, 16, 16, 2) == 0);
+    assert(uniform_readers_per_k(16, 16, 0, 2) == 0);
+    assert(uniform_readers_per_k(16, 24, 0, 0) == 0);
+    assert(uniform_readers_per_k(0, 32, 0, 2) == 0 && uniform_readers_per_k(16, 0, 0, 2) == 0);
+    assert(uniform_readers_per_k(16, 32, -1, 2) == 0);
+    assert(uniform_readers_per_k(16, 32, 0, -2) == 0);
+    // Overflow-free hv_offset + h_v (32-bit unsigned head math, matches 64-bit reference at INT_MAX).
+    assert(uniform_readers_per_k(3, 3, INT_MAX, 0) == 1);
+    for (int h = 0; h < 3; ++h)
+        assert(k_head_of(h, 3, INT_MAX, 0) == static_cast<int>((static_cast<int64_t>(INT_MAX) + h) % 3));
+    assert(k_head_of(INT_MAX, 7, INT_MAX, 0) == static_cast<int>((2LL * INT_MAX) % 7));
+    assert(k_head_of(INT_MAX, 7, INT_MAX, 5) == static_cast<int>(((2LL * INT_MAX) / 5) % 7));
+    assert(uniform_readers_per_k(4, 8, INT_MAX - 3, 2) == 2);
+    // Plan::make rejects degenerate or overflowing geometries instead of dividing by zero / narrowing.
+    assert(!Plan::make(128, 0, 32, 0, 2).fusable());
+    assert(!Plan::make(128, 16, 0, 0, 2).fusable());
+    assert(!Plan::make(128, -16, 32, 0, 2).fusable());
+    assert(!Plan::make(128, 16, 32, -1, 2).fusable());
+    assert(!Plan::make(128, 16, 32, 0, -2).fusable());
+    assert(!Plan::make(96, 16, 32, 0, 2).fusable() && !Plan::make(65, 16, 32, 0, 2).fusable());
+    assert(!Plan::make(128, 1 << 23, 1 << 23, 0, 0).fusable());
+    {
+        const Plan p = Plan::make(128, 1 << 21, 1 << 21, 0, 0);
+        assert(p.fusable() && p.readers_per_k() == 1 && p.conv_dim() == 3 * (1 << 28));
+        assert(p.counters_needed(64) == 0u);
+    }
+    // Qwen4-35B-A3B TP = 1 grouped: 16 K heads, 32 V heads, 2 readers.
+    const Plan p = Plan::make(128, 16, 32, 0, 2);
+    assert(p.fusable() && p.readers_per_k() == 2 && p.S() == 128 && p.H_k() == 16 && p.H_v() == 32);
+    assert(p.hv_offset() == 0 && p.hf_v_per_k() == 2);
+    assert(p.qk_dim() == 2048 && p.v_dim() == 4096 && p.conv_dim() == 8192);
+    assert(p.counters_needed(1) == 16u && p.counters_needed(8) == 128u && p.counters_needed(0) == 0u);
+    const Plan p2 = Plan::make(64, 4, 8, 0, 0);
+    assert(p2.fusable() && p2.readers_per_k() == 2 && p2.conv_dim() == 2 * 256 + 512);
+    assert(!Plan::make(128, 16, 16, 16, 2).fusable());
+    assert(!Plan{}.fusable() && Plan{}.readers_per_k() == 0 && Plan{}.counters_needed(64) == 0u);
+    for (int tp : {1, 2, 4})
+        for (int hf : {0, 2})
+            assert(Plan::make(128, 16 / tp, 32 / tp, 0, hf).readers_per_k() ==
+                   uniform_readers_per_k(16 / tp, 32 / tp, 0, hf));
+    // SLM plan: 7 M*S row arrays + norm weights + FWHT signs + decay/beta + L2 partials; M=16 stays <= 64 KiB + int.
+    assert(slm_floats(128, 1) == 7 * 128 + 256 + 2 + 2 * 8);
+    assert(slm_floats(128, 16) == 14880);
+    assert(slm_floats(128, kMaxRows) * sizeof(float) + sizeof(int) <= 64 * 1024);
+    assert(slm_floats(64, 16) == 7 * 16 * 64 + 128 + 32 + 2 * 16 * 4);
+    std::printf("[PASS] Wave-8X fused GDN plan: grouped/tiled K-head mapping, uniform readers per K head at TP 1/2/4 "
+                "(0 = keep the unfused chain), overflow-free head math, SLM tile <= 64 KiB at M = 16\n");
+}
+
+static float g_dummy[4];
+static uint32_t g_ctr[64 * 16];
+
+static StepArgs good_step(const Plan& p, int M) {
+    StepArgs a;
+    a.qkvz_in = g_dummy; a.in_row_stride = p.conv_dim() + p.v_dim(); a.conv_w = g_dummy;
+    a.conv_state = g_dummy; a.g = g_dummy; a.beta = g_dummy;
+    a.z_base = g_dummy; a.z_row_stride = p.conv_dim() + p.v_dim(); a.z_col_offset = p.conv_dim();
+    a.ssm_norm = g_dummy; a.ssm_state = g_dummy; a.norm_out = g_dummy;
+    a.M = M; a.eps = 1e-6f; a.qk_arrive = g_ctr; a.qk_arrive_count = static_cast<size_t>(p.H_k());
+    return a;
+}
+static WideArgs good_wide(const Plan& p, int B) {
+    WideArgs a;
+    a.qkvz_in = g_dummy; a.in_row_stride = p.conv_dim() + p.v_dim(); a.conv_w = g_dummy;
+    a.conv_state = g_dummy; a.conv_slot_stride = static_cast<size_t>(p.conv_dim()) * 3;
+    a.g = g_dummy; a.beta = g_dummy; a.z_base = g_dummy; a.z_row_stride = p.conv_dim() + p.v_dim();
+    a.z_col_offset = p.conv_dim(); a.ssm_norm = g_dummy; a.ssm_state = g_dummy;
+    a.ssm_slot_stride = static_cast<size_t>(p.H_v()) * p.S() * p.S(); a.norm_out = g_dummy;
+    static int32_t slots[64], pos[64];
+    a.d_slots = slots; a.d_pos = pos; a.B = B; a.eps = 1e-6f;
+    a.qk_arrive = g_ctr; a.qk_arrive_count = static_cast<size_t>(B) * p.H_k();
+    return a;
+}
+
+static void test_launch_checks() {
+    using b70::gdn_fused::check_step_args;
+    using b70::gdn_fused::check_wide_args;
+    const Plan p = Plan::make(128, 16, 32, 0, 2);
+    const Plan p1 = Plan::make(128, 16, 16, 0, 0);
+    for (int M = 1; M <= b70::gdn_fused::kMaxRows; ++M) check_step_args(p, good_step(p, M), 128);
+    {
+        StepArgs a = good_step(p, 4);
+        a.in_row_stride = p.conv_dim(); a.z_row_stride = p.v_dim(); a.z_col_offset = 0;
+        check_step_args(p, a, 128);
+        a.qk_arrive = nullptr; a.qk_arrive_count = 0;
+        check_step_args(p1, a, 128);
+    }
+    auto bad_step = [&](const char* what, auto&& mutate, const Plan& pl = Plan::make(128, 16, 32, 0, 2), int S = 128) {
+        StepArgs a = good_step(pl.fusable() ? pl : Plan::make(128, 16, 32, 0, 2), 4);
+        mutate(a);
+        assert(throws_with([&] { check_step_args(pl, a, S); }, what));
+    };
+    bad_step("fusable plan", [](StepArgs&) {}, Plan{});
+    bad_step("fusable plan", [](StepArgs&) {}, Plan::make(128, 16, 32, 0, 2), 64);
+    bad_step("bad row count", [](StepArgs& a) { a.M = 0; });
+    bad_step("bad row count", [](StepArgs& a) { a.M = 17; });
+    bad_step("missing buffer", [](StepArgs& a) { a.ssm_norm = nullptr; });
+    bad_step("arrival counters", [](StepArgs& a) { a.qk_arrive = nullptr; });
+    bad_step("arrival counters", [](StepArgs& a) { a.qk_arrive_count = 15; });
+    bad_step("input row stride", [&](StepArgs& a) { a.in_row_stride = p.conv_dim() - 1; });
+    bad_step("negative z column offset", [](StepArgs& a) { a.z_col_offset = -1; });
+    bad_step("z row stride", [&](StepArgs& a) { a.z_row_stride = a.z_col_offset + p.v_dim() - 1; });
+    bad_step("z row stride", [](StepArgs& a) { a.z_col_offset = INT_MAX; a.z_row_stride = INT_MAX; });
+    bad_step("conv slab stride", [&](StepArgs& a) { a.conv_snap_stride = static_cast<size_t>(p.conv_dim()) * 3 - 1; });
+    bad_step("SSM slab stride", [](StepArgs& a) { a.ssm_snap_stride = 32u * 128u * 128u - 1u; });
+    bad_step("negative ring", [](StepArgs& a) { a.conv_ring_n = -2; });
+    bad_step("bad conv ring", [](StepArgs& a) { a.conv_ring_n = 4; a.conv_ring_active = 4; });
+    bad_step("bad conv ring", [](StepArgs& a) { a.conv_ring_n = 4; a.conv_ring_active = -1; });
+    bad_step("bad SSM ring", [](StepArgs& a) { a.ssm_ring_n = 3; a.ssm_ring_active = 3; });
+    {
+        StepArgs a = good_step(p, 4);
+        a.ssm_ring_n = 3; a.ssm_ring_active = 7; a.final_only_dst = g_dummy;
+        check_step_args(p, a, 128);
+        a.conv_ring_n = 8; a.conv_ring_active = 7; a.conv_snap_stride = static_cast<size_t>(p.conv_dim()) * 3;
+        check_step_args(p, a, 128);
+    }
+    const int8_t signs[4] = {1, -1, 1, -1};
+    bad_step("FWHT sign offset", [&](StepArgs& a) { a.xebit4_signs = signs; a.xebit4_sign_off = -1; });
+    bad_step("FWHT sign offset", [&](StepArgs& a) { a.xebit4_signs = signs; a.xebit4_sign_off = INT_MAX - 100; });
+    {
+        const Plan p64 = Plan::make(64, 16, 32, 0, 2);
+        StepArgs a = good_step(p64, 2);
+        a.xebit4_signs = signs;
+        assert(throws_with([&] { check_step_args(p64, a, 64); }, "FWHT needs S = 128"));
+    }
+    for (int B : {1, 7, 32, 64}) check_wide_args(p, good_wide(p, B), 128);
+    auto bad_wide = [&](const char* what, auto&& mutate) {
+        WideArgs a = good_wide(p, 8);
+        mutate(a);
+        assert(throws_with([&] { check_wide_args(p, a, 128); }, what));
+    };
+    bad_wide("bad wide batch", [](WideArgs& a) { a.B = 0; });
+    bad_wide("bad wide batch", [](WideArgs& a) { a.B = 65; });
+    bad_wide("missing wide buffer", [](WideArgs& a) { a.d_pos = nullptr; });
+    bad_wide("wide arrival counters", [](WideArgs& a) { a.qk_arrive_count = 8 * 16 - 1; });
+    bad_wide("wide arrival counters", [](WideArgs& a) { a.qk_arrive = nullptr; });
+    bad_wide("conv slot stride", [](WideArgs& a) { --a.conv_slot_stride; });
+    bad_wide("SSM slot stride", [](WideArgs& a) { --a.ssm_slot_stride; });
+    bad_wide("negative z column offset", [](WideArgs& a) { a.z_col_offset = -4096; });
+    bad_wide("input row stride", [](WideArgs& a) { a.in_row_stride = 100; });
+    {
+        WideArgs a = good_wide(p, 8);
+        assert(throws_with([&] { check_wide_args(p, a, 64); }, "fusable plan"));
+        a.qk_arrive = nullptr; a.qk_arrive_count = 0;
+        check_wide_args(p1, a, 128);
+    }
+    std::printf("[PASS] Wave-8X fused GDN launch checks: plan/S match, rows, buffers, counters (H_k chain, B x H_k "
+                "wide), non-negative offsets, minimum row / slab / slot strides, rings, FWHT sign range\n");
+}
+
+static void test_tree_plan_check() {
+    using b70::DdTreePlan;
+    using b70::gdn_fused::check_tree_plan;
+    constexpr int N = b70::kDdTreeRows;
+    namespace q = b70::qdf2;
+    int shapes = 0, branching = 0, rejected = 0;
+    for (int n = 2; n <= N; ++n) {
+        std::vector<std::vector<int8_t>> trees;
+        wave8i::enum_trees(n, trees);
+        for (const auto& par : trees) {
+            const q::DdTreeMeta m = wave8i::meta_of(par);
+            const int L = q::ddtree_first_leaf(m, n);
+            const DdTreePlan t = b70::ddtree_pack(m.parent, m.depth, m.anc_mask, m.gdn_save_slot,
+                                                   m.gdn_restore_slot, n, L);
+            ++shapes;
+            branching += m.is_tree ? 1 : 0;
+            check_tree_plan(t, n);
+            for (int fr = 0; fr < n; ++fr) { DdTreePlan u = t; u.final_row = fr; check_tree_plan(u, n); }
+            auto expect_bad = [&](DdTreePlan u, const char* what) {
+                assert(throws_with([&] { check_tree_plan(u, n); }, what));
+                ++rejected;
+            };
+            { DdTreePlan u = t; u.final_row = n; expect_bad(u, "gdn_fused"); }
+            { DdTreePlan u = t; u.final_row = -1; expect_bad(u, "gdn_fused"); }
+            { DdTreePlan u = t; u.n = n + 1 <= N ? n + 1 : n - 1; expect_bad(u, "gdn_fused"); }
+            for (int r = 0; r < n; ++r) {
+                const uint32_t sh = 4u * static_cast<uint32_t>(r);
+                for (uint32_t bad : {4u, 5u, 14u}) {
+                    DdTreePlan u = t; u.save4 = (u.save4 & ~(0xFu << sh)) | (bad << sh);
+                    if (b70::ddt_nib(u.save4, r) != b70::ddt_nib(t.save4, r)) expect_bad(u, "gdn_fused");
+                    DdTreePlan v = t; v.restore4 = (v.restore4 & ~(0xFu << sh)) | (bad << sh);
+                    if (b70::ddt_nib(v.restore4, r) != b70::ddt_nib(t.restore4, r)) expect_bad(v, "gdn_fused");
+                }
+                {
+                    DdTreePlan u = t;
+                    u.depth4 = (u.depth4 & ~(0xFu << sh)) | (((b70::ddt_depth(t, r) + 1) & 0xFu) << sh);
+                    expect_bad(u, "gdn_fused");
+                }
+                {
+                    const uint32_t anc = b70::ddt_anc(t, r);
+                    for (uint32_t m2 : {anc & ~1u, anc & ~(1u << r), anc | (r + 1 < N ? (1u << (r + 1)) : 0u)}) {
+                        if (m2 == anc) continue;
+                        DdTreePlan u = t;
+                        u.anc8 = (u.anc8 & ~(0xFFull << (8 * r))) | (static_cast<uint64_t>(m2 & 0xFFu) << (8 * r));
+                        expect_bad(u, "gdn_fused");
+                    }
+                }
+                {
+                    DdTreePlan u = t;
+                    u.parent4 = (u.parent4 & ~(0xFu << sh)) | (static_cast<uint32_t>(r == 0 ? 0 : r) << sh);
+                    expect_bad(u, "gdn_fused");
+                }
+                if (b70::ddt_restore(t, r) >= 0) {
+                    DdTreePlan u = t;
+                    const uint32_t other = static_cast<uint32_t>((b70::ddt_restore(t, r) + 1) % b70::kDdTreeSlots);
+                    u.restore4 = (u.restore4 & ~(0xFu << sh)) | (other << sh);
+                    if (other != static_cast<uint32_t>(b70::ddt_restore(t, r))) expect_bad(u, "gdn_fused");
+                    DdTreePlan v = t; v.restore4 |= 0xFu << sh; expect_bad(v, "gdn_fused");
+                } else if (r > 0) {
+                    DdTreePlan u = t; u.restore4 = (u.restore4 & ~(0xFu << sh)); expect_bad(u, "gdn_fused");
+                }
+            }
+        }
+    }
+    assert(shapes == 1 + 2 + 5 + 14 + 42 + 132 + 429);
+    {   // a save into a live slot (two saves into slot 0 before the restore)
+        const int8_t parent[] = {-1, 0, 1, 0, 3}, depth[] = {0, 1, 2, 1, 2};
+        const uint8_t anc[] = {0x1, 0x3, 0x7, 0x9, 0x19};
+        const int8_t save[] = {0, 0, -1, -1, -1}, restore[] = {-1, -1, -1, 0, -1};
+        const DdTreePlan t = b70::ddtree_pack(parent, depth, anc, save, restore, 5, 2);
+        assert(throws_with([&] { check_tree_plan(t, 5); }, "save into a live slot"));
+        assert(throws_with([&] { check_tree_plan(t, 4); }, "tree rows != M"));
+    }
+    std::printf("[PASS] Wave-8X fused GDN tree-plan check: all %d DFS pre-order trees of 2..8 nodes (%d branching) "
+                "accepted for every final row, %d single-field corruptions rejected\n", shapes, branching, rejected);
+}
+
+static void run() {
+    test_plan_and_heads();
+    test_launch_checks();
+    test_tree_plan_check();
+}
+} // namespace wave8x
+
 int main() {
     test_kv_q4_codec_and_roundtrip();
     test_base_snapshot_crc32c();
@@ -8717,6 +8987,7 @@ int main() {
     test_qsa_score_xmx_e4m3_eligibility();
     test_gdn_wy_prep_recur_host_ref();
     test_gdn_beta_alpha_fusion_host_ref();
+    wave8x::run();
     test_e28_e4m3_pool_codec();
     test_qwen4_split_gguf_autodiscovery();
     test_qwen4_p0_bounds_and_metadata_validation();
