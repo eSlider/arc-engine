@@ -322,11 +322,11 @@ private:
                 launch_rope_wide(q, d_k, M, lw.n_kv_heads, lw.head_dim, lw.rope_dim, d_pos, lw.rope_theta, true, rf);
                 if (!q8_kv) {
                     launch_kv_write_wide_f16(q, d_k, d_v, lw.k_f16, lw.v_f16, M, d_slots, d_pos, slot_ctx, lw.n_kv_heads, lw.head_dim);
-                    launch_gqa_attn_wide_impl<false>(q, d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
+                    launch_gqa_attn_wide_impl<0>(q, d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
                                                      d_attn, M, d_slots, d_pos, slot_ctx, cfg.n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
                 } else {
                     launch_kv_write_wide_q8(q, d_k, d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, M, d_slots, d_pos, slot_ctx, lw.n_kv_heads, lw.head_dim);
-                    launch_gqa_attn_wide_impl<true>(q, d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                    launch_gqa_attn_wide_impl<1>(q, d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
                                                     d_attn, M, d_slots, d_pos, slot_ctx, cfg.n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
                 }
             } else {
@@ -334,11 +334,11 @@ private:
                 launch_rope(q, d_k, M, lw.n_kv_heads, lw.head_dim, lw.rope_dim, cur_pos, lw.rope_theta, true, rf);
                 if (!q8_kv) {
                     launch_kv_write_f16(q, d_k, d_v, lw.k_f16, lw.v_f16, M, cur_pos, lw.n_kv_heads, lw.head_dim);
-                    launch_gqa_attn_impl<false>(q, d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
+                    launch_gqa_attn_impl<0>(q, d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
                                                 d_attn, M, cur_pos, cfg.n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
                 } else {
                     launch_kv_write_q8(q, d_k, d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, M, cur_pos, lw.n_kv_heads, lw.head_dim);
-                    launch_gqa_attn_impl<true>(q, d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                    launch_gqa_attn_impl<1>(q, d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
                                                d_attn, M, cur_pos, cfg.n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
                 }
             }
