@@ -7481,6 +7481,398 @@ static void test_spec_sampled_contract() {
     std::printf("[PASS] sampled speculative DDTree acceptance (chain + branching) and determinism\n");
 }
 
+// #55: stop/EOS commit boundary golden fixtures for every speculative accept path.
+//
+// A verify block has rows 0 .. M-1: row 0 is the anchor cur_tok at pos0, rows 1..nd are
+// drafts. Acceptance returns k emitted tokens and commits k rows: committed row tokens are
+// ver_toks[0..k-1] (anchor + k-1 accepted non-stop drafts), while emit[0..k-1] is those
+// accepted drafts followed by the pending bonus/correction token. A stop token may only be
+// that pending bonus; it is never accepted as a draft, never committed, and nothing after it
+// is emitted. (k == committed_rows == emitted_tokens is the graph's history convention.)
+static void test_spec_stop_eos_commit_boundary() {
+    namespace q = b70::qdf2;
+    using wave8i::meta_of;
+    const auto stop99 = [](int32_t id) { return id == 99; };
+
+    auto check_chain = [&](const std::vector<int32_t>& ver, int k, const std::vector<int32_t>& emit,
+                           int max_new, auto&& is_stop) {
+        assert(k >= 1 && k <= static_cast<int>(ver.size()) && k <= max_new);
+        assert(static_cast<int>(emit.size()) == k);
+        // Accepted drafts are ver[1..k-1] and equal emit[0..k-2]; none may be a stop.
+        for (int i = 0; i < k - 1; ++i) {
+            assert(!is_stop(emit[static_cast<size_t>(i)]));
+            assert(emit[static_cast<size_t>(i)] == ver[static_cast<size_t>(i + 1)]);
+        }
+        // Committed rows never contain a stop token.
+        for (int i = 0; i < k; ++i) assert(!is_stop(ver[static_cast<size_t>(i)]));
+    };
+
+    // 1. Greedy chain: target stop mid-span ends the step; stop is the pending bonus, not a row.
+    {
+        const std::vector<int32_t> ver = {10, 11, 12, 13, 14};
+        const std::vector<int32_t> pred = {11, 12, 99, 13, 14};
+        int32_t emit[8]{};
+        int relaxed = -1;
+        const int k = b70::spec_accept(ver.data(), pred.data(), 4, 8, 0.0f, nullptr, nullptr,
+                                       stop99, emit, &relaxed);
+        const std::vector<int32_t> got(emit, emit + k);
+        assert(k == 3 && relaxed == 0);
+        assert((got == std::vector<int32_t>{11, 12, 99}));
+        check_chain(ver, k, got, 8, stop99);
+    }
+    // 2. Greedy chain: a stop draft matching the target is not accepted as a row.
+    {
+        const std::vector<int32_t> ver = {10, 11, 99, 13};
+        const std::vector<int32_t> pred = {11, 99, 13, 14};
+        int32_t emit[8]{};
+        const int k = b70::spec_accept(ver.data(), pred.data(), 3, 8, 0.0f, nullptr, nullptr, stop99, emit);
+        const std::vector<int32_t> got(emit, emit + k);
+        assert(k == 2 && (got == std::vector<int32_t>{11, 99}));
+        check_chain(ver, k, got, 8, stop99);
+    }
+    // 3. Greedy chain: mismatch before a later stop draft emits the correction and stops.
+    {
+        const std::vector<int32_t> ver = {10, 11, 12, 99};
+        const std::vector<int32_t> pred = {11, 21, 99, 0};
+        int32_t emit[8]{};
+        const int k = b70::spec_accept(ver.data(), pred.data(), 3, 8, 0.0f, nullptr, nullptr, stop99, emit);
+        const std::vector<int32_t> got(emit, emit + k);
+        assert(k == 2 && (got == std::vector<int32_t>{11, 21}));
+        check_chain(ver, k, got, 8, stop99);
+    }
+    // 4. Relaxed chain: a stop draft inside delta is never accepted; the target argmax is the bonus.
+    {
+        const std::vector<int32_t> ver = {10, 11, 99, 13};
+        const std::vector<int32_t> pred = {21, 22, 23, 24};
+        const std::vector<float> best = {5.0f, 5.0f, 5.0f, 5.0f};
+        const std::vector<float> drf = {5.0f, 4.9f, 4.9f, 4.9f};
+        int32_t emit[8]{};
+        int relaxed = -1;
+        const int k = b70::spec_accept(ver.data(), pred.data(), 3, 8, 0.2f, best.data(), drf.data(),
+                                       stop99, emit, &relaxed);
+        const std::vector<int32_t> got(emit, emit + k);
+        assert(k == 2 && relaxed == 1 && (got == std::vector<int32_t>{11, 22}));
+        check_chain(ver, k, got, 8, stop99);
+    }
+    // 5. Greedy chain: target stop at the root emits only that stop token; only the anchor commits.
+    {
+        const std::vector<int32_t> ver = {10, 11, 12};
+        const std::vector<int32_t> pred = {99, 0, 0};
+        int32_t emit[8]{};
+        const int k = b70::spec_accept(ver.data(), pred.data(), 2, 8, 0.0f, nullptr, nullptr, stop99, emit);
+        const std::vector<int32_t> got(emit, emit + k);
+        assert(k == 1 && (got == std::vector<int32_t>{99}));
+        check_chain(ver, k, got, 8, stop99);
+    }
+    // 6. max_new caps before the target stop: emit and commit stop at the cap, not later.
+    {
+        const std::vector<int32_t> ver = {10, 11, 12, 13};
+        const std::vector<int32_t> pred = {11, 12, 99, 0};
+        int32_t emit[8]{};
+        const int k = b70::spec_accept(ver.data(), pred.data(), 3, 2, 0.0f, nullptr, nullptr, stop99, emit);
+        const std::vector<int32_t> got(emit, emit + k);
+        assert(k == 2 && (got == std::vector<int32_t>{11, 12}));
+        check_chain(ver, k, got, 2, stop99);
+    }
+    // 7. Sampled chain golden fixtures: stop sample, stop draft match, mismatch, cap.
+    {
+        const std::vector<int32_t> ver = {10, 11, 12, 13};
+        int32_t emit[8]{};
+        // 7a. Stop sampled at row 1 after one accepted draft.
+        {
+            const std::vector<int32_t> sampled = {11, 99, 12, 13};
+            const int k = b70::spec_accept_sampled(ver.data(), sampled.data(), 3, 8, stop99, emit);
+            const std::vector<int32_t> got(emit, emit + k);
+            assert(k == 2 && (got == std::vector<int32_t>{11, 99}));
+            check_chain(ver, k, got, 8, stop99);
+        }
+        // 7b. Stop sampled as the first token: only the pending stop emits; anchor commits.
+        {
+            const std::vector<int32_t> sampled = {99, 0, 0, 0};
+            const int k = b70::spec_accept_sampled(ver.data(), sampled.data(), 3, 8, stop99, emit);
+            const std::vector<int32_t> got(emit, emit + k);
+            assert(k == 1 && (got == std::vector<int32_t>{99}));
+            check_chain(ver, k, got, 8, stop99);
+        }
+        // 7c. Sampled mismatch before a stop in the draft tail.
+        {
+            const std::vector<int32_t> ver_stop = {10, 11, 12, 99};
+            const std::vector<int32_t> sampled = {11, 22, 99, 0};
+            const int k = b70::spec_accept_sampled(ver_stop.data(), sampled.data(), 3, 8, stop99, emit);
+            const std::vector<int32_t> got(emit, emit + k);
+            assert(k == 2 && (got == std::vector<int32_t>{11, 22}));
+            check_chain(ver_stop, k, got, 8, stop99);
+        }
+        // 7d. Sampled max_new = 2 caps before the stop bonus.
+        {
+            const std::vector<int32_t> sampled = {11, 12, 99, 0};
+            const int k = b70::spec_accept_sampled(ver.data(), sampled.data(), 3, 2, stop99, emit);
+            const std::vector<int32_t> got(emit, emit + k);
+            assert(k == 2 && (got == std::vector<int32_t>{11, 12}));
+            check_chain(ver, k, got, 2, stop99);
+        }
+    }
+
+    auto check_tree = [&](const q::DdTreeMeta& tm, const std::vector<int32_t>& ver, int k,
+                          const std::vector<int32_t>& emit, const std::vector<int32_t>& path,
+                          int max_new, auto&& is_stop) {
+        assert(k >= 1 && k <= max_new && k <= static_cast<int>(ver.size()));
+        assert(static_cast<int>(emit.size()) == k && static_cast<int>(path.size()) == k);
+        assert(path[0] == 0);
+        for (int i = 1; i < k; ++i) assert(tm.parent[path[static_cast<size_t>(i)]] == path[static_cast<size_t>(i - 1)]);
+        for (int i = 0; i < k; ++i) assert(!is_stop(ver[static_cast<size_t>(path[static_cast<size_t>(i)])]));
+        for (int i = 0; i < k - 1; ++i) {
+            assert(!is_stop(emit[static_cast<size_t>(i)]));
+            assert(emit[static_cast<size_t>(i)] == ver[static_cast<size_t>(path[static_cast<size_t>(i + 1)])]);
+        }
+    };
+
+    // 8. Greedy DDTree golden fixtures.
+    {
+        const q::DdTreeMeta tree = meta_of({-1, 0, 1, 1, 0, 4, 4, 0});
+        const std::vector<int32_t> ver = {50, 61, 62, 63, 64, 65, 66, 67};
+        const auto stop66 = [](int32_t id) { return id == 66; };
+        // 8a. Mid-path target stop: node 1 accepted, node 1's stop argmax is the bonus, not a commit.
+        {
+            const std::vector<int32_t> pred = {61, 66, 71, 72, 73, 74, 75, 76};
+            int32_t emit[8]{}, path[8]{};
+            int relaxed = -1;
+            const int k = q::tree_accept(ver.data(), pred.data(), tree, 8, 100, 0.0f, nullptr, nullptr,
+                                         stop66, emit, path, &relaxed);
+            assert(k == 2 && relaxed == 0 && path[0] == 0 && path[1] == 1);
+            const std::vector<int32_t> got_e(emit, emit + k), got_p(path, path + k);
+            assert((got_e == std::vector<int32_t>{61, 66}));
+            check_tree(tree, ver, k, got_e, got_p, 100, stop66);
+        }
+        // 8b. Stop argmax at the root: the matching child is not accepted.
+        {
+            const auto stop64 = [](int32_t id) { return id == 64; };
+            const std::vector<int32_t> pred = {64, 70, 71, 72, 73, 74, 75, 76};
+            int32_t emit[8]{}, path[8]{};
+            const int k = q::tree_accept(ver.data(), pred.data(), tree, 8, 100, 0.0f, nullptr, nullptr,
+                                         stop64, emit, path);
+            assert(k == 1 && path[0] == 0 && emit[0] == 64);
+            const std::vector<int32_t> got_e(emit, emit + k), got_p(path, path + k);
+            check_tree(tree, ver, k, got_e, got_p, 100, stop64);
+        }
+        // 8c. Relaxed tree skips a stop token child and takes the next child within delta.
+        {
+            const q::DdTreeMeta star = meta_of({-1, 0, 0, 0});
+            const std::vector<int32_t> sver = {50, 61, 64, 67};
+            const std::vector<int32_t> pred = {40, 70, 72, 73};
+            const auto stop64 = [](int32_t id) { return id == 64; };
+            const float best[4] = {10.0f, 0.0f, 0.0f, 0.0f};
+            const float drf[3] = {9.5f, 9.8f, 8.0f};
+            int32_t emit[8]{}, path[8]{};
+            int relaxed = -1;
+            const int k = q::tree_accept(sver.data(), pred.data(), star, 4, 100, 1.0f, best, drf,
+                                         stop64, emit, path, &relaxed);
+            assert(k == 2 && relaxed == 1 && path[0] == 0 && path[1] == 1);
+            const std::vector<int32_t> got_e(emit, emit + k), got_p(path, path + k);
+            assert((got_e == std::vector<int32_t>{61, 70}));
+            check_tree(star, sver, k, got_e, got_p, 100, stop64);
+        }
+        // 8d. Chain-shaped tree equals spec_accept on stop fixtures.
+        {
+            const q::DdTreeMeta chain = meta_of({-1, 0, 1, 2});
+            const std::vector<int32_t> cver = {10, 11, 12, 13};
+            const std::vector<int32_t> pred = {11, 99, 12, 13};
+            int32_t e_chain[8]{}, e_tree[8]{}, path[8]{};
+            const int k_chain = b70::spec_accept(cver.data(), pred.data(), 3, 8, 0.0f, nullptr, nullptr,
+                                                 stop99, e_chain);
+            const int k_tree = q::tree_accept(cver.data(), pred.data(), chain, 4, 8, 0.0f, nullptr, nullptr,
+                                              stop99, e_tree, path);
+            assert(k_chain == k_tree && k_tree == 2);
+            for (int i = 0; i < k_tree; ++i) assert(e_chain[i] == e_tree[i] && path[i] == i);
+            const std::vector<int32_t> got_e(e_tree, e_tree + k_tree), got_p(path, path + k_tree);
+            check_tree(chain, cver, k_tree, got_e, got_p, 8, stop99);
+        }
+    }
+    // 9. Sampled DDTree golden fixtures.
+    {
+        const q::DdTreeMeta star = meta_of({-1, 0, 0, 0});
+        const std::vector<int32_t> ver = {50, 61, 64, 67};
+        const auto stop64 = [](int32_t id) { return id == 64; };
+        const auto stop66 = [](int32_t id) { return id == 66; };
+        // 9a. Stop sample at the root never accepts the matching stop child.
+        {
+            const std::vector<int32_t> sampled = {64, 0, 0, 0};
+            int32_t emit[8]{}, path[8]{};
+            const int k = q::tree_sample_accept(ver.data(), sampled.data(), star, 4, 8, stop64, emit, path);
+            assert(k == 1 && path[0] == 0 && emit[0] == 64);
+            const std::vector<int32_t> got_e(emit, emit + k), got_p(path, path + k);
+            check_tree(star, ver, k, got_e, got_p, 8, stop64);
+        }
+        // 9b. Accepted child then stop sample bonus: child commits, stop stays pending.
+        {
+            const std::vector<int32_t> sampled = {61, 66, 0, 0};
+            int32_t emit[8]{}, path[8]{};
+            const int k = q::tree_sample_accept(ver.data(), sampled.data(), star, 4, 8, stop66, emit, path);
+            assert(k == 2 && path[0] == 0 && path[1] == 1);
+            const std::vector<int32_t> got_e(emit, emit + k), got_p(path, path + k);
+            assert((got_e == std::vector<int32_t>{61, 66}));
+            check_tree(star, ver, k, got_e, got_p, 8, stop66);
+        }
+    }
+    std::printf("[PASS] speculative stop/EOS commit boundary golden fixtures (spec_accept, spec_accept_sampled, tree_accept, tree_sample_accept)\n");
+}
+
+// #55: prefix/base-cache boundary fixtures. Locks the BS header/payload golden bytes and
+// verifies that the speculative commit boundary (history length == cur_pos, stop pending and
+// not committed) is exactly what a base snapshot stores and accepts on restore.
+static void test_spec_prefix_base_boundary() {
+    namespace q = b70::qdf2;
+    using wave8i::meta_of;
+    auto to_hex = [](const std::vector<uint8_t>& bytes) {
+        std::string out;
+        out.reserve(bytes.size() * 2);
+        char b[3];
+        for (uint8_t v : bytes) {
+            std::snprintf(b, sizeof(b), "%02x", static_cast<unsigned>(v));
+            out += b;
+        }
+        return out;
+    };
+    auto make_snap = [](int pos, const std::vector<int32_t>& history, int kpool) {
+        b70::BaseSnapshot s;
+        s.history = history;
+        s.running.assign(8, 0x11);
+        s.kv.assign(12, 0x22);
+        s.pooled.assign(6, 0x33);
+        b70::BaseSnapshotHeader h;
+        h.pos = pos;
+        h.max_ctx = 16;
+        h.tp = 2;
+        h.kv_q8 = 1;
+        h.kv_layers = 3;
+        h.idx_layers = 2;
+        h.idx_pool_fp8 = 1;
+        h.kpool = kpool;
+        h.running_bytes = s.running.size();
+        h.kv_bytes = s.kv.size();
+        h.pooled_bytes = s.pooled.size();
+        h.payload_crc32c = b70::base_snapshot_payload_crc(s);
+        const auto enc = b70::encode_base_snapshot_header(h);
+        s.header.assign(enc.begin(), enc.end());
+        return s;
+    };
+
+    // 1. Golden BS header (80 bytes) + payload CRC32C fixture.
+    {
+        const std::vector<int32_t> hist = {11, 22, 33, 44, 55, 66, 77};
+        auto snap = make_snap(7, hist, 4);
+        b70::BaseSnapshotHeader hdr;
+        std::string why;
+        assert(b70::validate_base_snapshot(snap, &hdr, &why));
+        assert(hdr.pos == 7 && hdr.max_ctx == 16 && hdr.tp == 2 && hdr.kv_q8 == 1 &&
+               hdr.kv_layers == 3 && hdr.idx_layers == 2 && hdr.idx_pool_fp8 == 1 && hdr.kpool == 4 &&
+               hdr.running_bytes == 8 && hdr.kv_bytes == 12 && hdr.pooled_bytes == 6);
+        assert(b70::base_snapshot_payload_crc(snap) == 0x4490ae3du);
+        assert(hdr.payload_crc32c == 0x4490ae3du);
+        const std::string want_header =
+            "314e534201000000070000001000000002000000010000000300000002000000010000000400000008000000000000000c0000000000000006000000000000003dae904400000000000000008d32d0cf";
+        assert(to_hex(snap.header) == want_header);
+    }
+
+    // 2. Exact prefix boundary: validate rejects an off-by-one history length in both directions.
+    {
+        const auto good = make_snap(9, {1, 2, 3, 4, 5, 6, 16, 16, 16}, 4);
+        std::string why;
+        assert(b70::validate_base_snapshot(good, nullptr, &why));
+        auto short_hist = good;
+        short_hist.history.pop_back();
+        assert(!b70::validate_base_snapshot(short_hist, nullptr, &why));
+        assert(why == "history size mismatch");
+        auto long_hist = good;
+        long_hist.history.push_back(0);
+        assert(!b70::validate_base_snapshot(long_hist, nullptr, &why));
+        assert(why == "history size mismatch");
+        // Re-encoding the same payload with a mismatched pos fails validation.
+        auto bad_crc = good;
+        b70::BaseSnapshotHeader h;
+        assert(b70::decode_base_snapshot_header(bad_crc.header.data(), bad_crc.header.size(), &h));
+        h.pos = 8;
+        const auto enc = b70::encode_base_snapshot_header(h);
+        bad_crc.header.assign(enc.begin(), enc.end());
+        assert(!b70::validate_base_snapshot(bad_crc, nullptr, &why));
+    }
+
+    // 3. Stop commit boundary to prefix snapshot round-trip: pos0=6, anchor at 6, two accepted
+    //    drafts at 7..8, stop pending at 9. The snapshot at P=9 must hold exactly the pre-stop
+    //    history (length 9), preserve it through the LRU store and reject a post-stop history.
+    {
+        const int pos0 = 6;
+        const std::vector<int32_t> prior = {1, 2, 3, 4, 5, 6};
+        const std::vector<int32_t> ver = {16, 17, 18, 99};   // anchor, drafts, stop draft
+        const std::vector<int32_t> pred = {17, 18, 99, 0};
+        const auto stop99 = [](int32_t id) { return id == 99; };
+        int32_t emit[8]{};
+        const int k = b70::spec_accept(ver.data(), pred.data(), 3, 8, 0.0f, nullptr, nullptr,
+                                       stop99, emit);
+        assert(k == 3 && emit[0] == 17 && emit[1] == 18 && emit[2] == 99);
+        std::vector<int32_t> committed = prior;
+        committed.push_back(ver[0]);
+        for (int i = 0; i + 1 < k; ++i) committed.push_back(emit[i]);
+        assert(static_cast<int>(committed.size()) == pos0 + k);
+        assert(committed.back() == 18);
+        assert(std::find(committed.begin(), committed.end(), 99) == committed.end());
+
+        auto snap = make_snap(pos0 + k, committed, 4);
+        std::string why;
+        b70::BaseSnapshotHeader h;
+        assert(b70::validate_base_snapshot(snap, &h, &why));
+        assert(h.pos == pos0 + k && snap.history == committed);
+        b70::BaseSnapshotStore store(2, 0);
+        std::vector<int> ev;
+        assert(store.put(0, snap.ram_bytes(), &ev) != nullptr && ev.empty());
+        *store.find(0) = snap;
+        const b70::BaseSnapshot* restored = store.peek(0);
+        assert(restored != nullptr && restored->history == committed);
+        b70::BaseSnapshotHeader rh;
+        assert(b70::validate_base_snapshot(*restored, &rh, &why));
+        assert(rh.pos == pos0 + k);
+
+        // A post-stop snapshot (P+1 with the pending stop committed) is not the boundary: it has
+        // pos+1 history and would validate only if header pos were also P+1, which is not saved.
+        auto post_stop = snap;
+        post_stop.history.push_back(99);
+        assert(!b70::validate_base_snapshot(post_stop, nullptr, &why));
+        // The same pre-stop boundary restored into a prefix-cache replay continues identically.
+        std::vector<int32_t> serial = prior;
+        serial.push_back(16);
+        serial.push_back(17);
+        serial.push_back(18);
+        std::vector<int32_t> replay = restored->history;
+        replay.insert(replay.end(), {31, 32, 33});
+        serial.insert(serial.end(), {31, 32, 33});
+        assert(replay == serial);
+        assert(std::find(replay.begin(), replay.end(), 99) == replay.end());
+    }
+
+    // 4. Tree path commit boundary: path tokens (root + accepted nodes) are committed, the stop
+    //    bonus is pending and excluded from the snapshot history.
+    {
+        const q::DdTreeMeta star = meta_of({-1, 0, 0, 0});
+        const std::vector<int32_t> ver = {50, 61, 64, 67};
+        const std::vector<int32_t> sampled = {64, 0, 0, 0};
+        const auto stop64 = [](int32_t id) { return id == 64; };
+        int32_t emit[8]{}, path[8]{};
+        const int k = q::tree_sample_accept(ver.data(), sampled.data(), star, 4, 8, stop64, emit, path);
+        assert(k == 1 && emit[0] == 64 && path[0] == 0);
+        std::vector<int32_t> committed = {3, 4, 5};
+        for (int i = 0; i < k; ++i) committed.push_back(ver[path[i]]);
+        assert((committed == std::vector<int32_t>{3, 4, 5, 50}));
+        assert(std::find(committed.begin(), committed.end(), 64) == committed.end());
+        auto snap = make_snap(static_cast<int>(committed.size()), committed, 4);
+        b70::BaseSnapshotHeader h;
+        std::string why;
+        assert(b70::validate_base_snapshot(snap, &h, &why));
+        assert(h.pos == 4 && snap.history == committed);
+    }
+
+    std::printf("[PASS] prefix/base-cache boundary fixtures (BS header golden bytes/CRC, exact history-vs-pos boundaries, speculative stop commit snapshot round-trip)\n");
+}
+
 static void test_vision_card_selector() {
     using b70::VisionCardKind;
     b70::VisionCardSelector sel;
@@ -7514,6 +7906,8 @@ int main() {
     test_sampler_seeded_contract();
     test_sampler_penalty_contract();
     test_spec_sampled_contract();
+    test_spec_stop_eos_commit_boundary();
+    test_spec_prefix_base_boundary();
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
     test_iq_types_dequant_and_dot();
