@@ -23,6 +23,7 @@
 #include "../b70-engine/src/models/qwen4_dflash2_host.hpp"
 #include "../b70-engine/src/models/qwen4_xedraft_host.hpp"
 #include "../b70-engine/src/models/qwen4_xedraft_ar32.hpp"
+#include "../b70-engine/src/models/qwen4_picture_cache_host.hpp"
 #include "../b70-engine/src/sampler.hpp"
 
 #include <unistd.h>
@@ -7901,6 +7902,365 @@ static void test_vision_card_selector() {
     std::printf("[PASS] --vision-card selector: index, host DRM alias, PCI BDF normalization and lookup\n");
 }
 
+namespace {
+
+struct VisionPicGrid {
+    int32_t first_id = 0;
+    int grid_t = 1, grid_h = 0, grid_w = 0;
+};
+using VisionPicCache = b70::PictureCache<VisionPicGrid>;
+using VisionPic = VisionPicCache::Pic;
+
+constexpr int kVisionPicNEmbd = 4;
+constexpr int kVisionPicCount = 6;
+constexpr size_t kVisionPicBytes = size_t(kVisionPicCount) * kVisionPicNEmbd * sizeof(float);
+
+std::vector<float> vision_test_rows(uint32_t key, uint64_t projector) {
+    std::vector<float> rows(size_t(kVisionPicCount) * kVisionPicNEmbd);
+    for (int i = 0; i < kVisionPicCount; ++i)
+        for (int c = 0; c < kVisionPicNEmbd; ++c)
+            rows[size_t(i) * kVisionPicNEmbd + c] =
+                float((key * 131u + uint32_t(projector) * 17u + uint32_t(i) * 7u + uint32_t(c) * 3u) % 1024u) * 0.25f -
+                64.0f;
+    return rows;
+}
+
+std::string vision_rows_digest(const std::vector<float>& rows) {
+    return b70::sha256_hex(rows.data(), rows.size() * sizeof(float));
+}
+
+std::string vision_row_map_digest(const VisionPicCache& cache, int32_t first_id) {
+    std::vector<float> rows;
+    rows.reserve(size_t(kVisionPicCount) * kVisionPicNEmbd);
+    for (int i = 0; i < kVisionPicCount; ++i) {
+        const auto* row = cache.find_row(first_id + i);
+        assert(row != nullptr);
+        rows.insert(rows.end(), row->data, row->data + kVisionPicNEmbd);
+    }
+    return vision_rows_digest(rows);
+}
+
+VisionPicCache::Pic vision_test_pic(uint32_t key, const std::string& raw, uint64_t projector, int32_t first_id) {
+    VisionPic pic;
+    pic.count = kVisionPicCount;
+    pic.grid_h = 2;
+    pic.grid_w = 3;
+    pic.first_id = first_id;
+    pic.raw_content = raw;
+    pic.projector_id = projector;
+    pic.rows = vision_test_rows(key, projector);
+    return pic;
+}
+
+}  // namespace
+
+// #60: picture registry/cache invariants and golden fixtures for the host-only cache policy shared by
+// Qwen4Graph::add_picture (key reuse, collision, refresh, cached-vs-cold row parity).
+static void test_vision_picture_cache_lifecycle() {
+    const uint64_t p1 = 0x100, p2 = 0x200;
+    const std::string golden_cold = "ca7d75d804b05c7d0077b8c3d223ff893c2354915b7b27668df0a2877882cc87";
+    const std::string golden_refresh = "b55643ab0ca473521ad984a7c621c118a73d670b1defadf644f1ee8688a52fee";
+    VisionPicCache cache;
+    cache.configure(kVisionPicNEmbd, 1, false, nullptr, 0, kVisionPicBytes * 8);
+    assert(vision_rows_digest(vision_test_rows(7, p1)) == golden_cold);
+
+    const auto lr = cache.lookup(7, "img-A", p1, 7);
+    assert(lr.kind == VisionPicCache::LookupKind::Miss && lr.pic == nullptr);
+    cache.validate_host_cap(kVisionPicBytes);
+    cache.validate_id_space(false, kVisionPicCount);
+    auto pic = vision_test_pic(7, "img-A", p1, cache.next_id);
+    const VisionPicGrid grid{pic.first_id, 1, pic.grid_h, pic.grid_w};
+    auto& held = cache.emplace_new(7, std::move(pic));
+    cache.insert_rows(held, 7, grid);
+    cache.finish_new(held, kVisionPicBytes);
+    const int32_t first = held.first_id;
+    const float* cold_row0 = cache.row_at(first).data;
+    assert(first == VisionPicCache::id0);
+    assert(cache.next_id == first + kVisionPicCount);
+    assert(cache.host_bytes == kVisionPicBytes);
+    assert(cache.pic_at(7).used == 1);
+    for (int i = 0; i < kVisionPicCount; ++i) {
+        const auto* row = cache.find_row(first + i);
+        assert(row != nullptr && row->key == 7 && row->end_id == first + kVisionPicCount);
+        assert(row->pic.first_id == first && row->pic.grid_t == 1 && row->pic.grid_h == 2 && row->pic.grid_w == 3);
+        assert(row->data == cold_row0 + size_t(i) * kVisionPicNEmbd);
+    }
+    // Cold and cached lookups expose exactly the same rows and row pointers.
+    assert(vision_row_map_digest(cache, first) == golden_cold);
+    const auto hit = cache.lookup(7, "img-A", p1, 7);
+    assert(hit.kind == VisionPicCache::LookupKind::Cached && hit.pic == &cache.pic_at(7));
+    assert(hit.pic->first_id == first && hit.pic->used == 2);
+    assert(cache.row_at(first).data == cold_row0);
+    assert(vision_row_map_digest(cache, first) == golden_cold);
+    assert(cache.host_bytes == kVisionPicBytes && cache.next_id == first + kVisionPicCount);
+
+    // A different file under a live key is rejected without touching the cached picture.
+    bool collision = false;
+    try {
+        (void)cache.lookup(7, "img-B", p1, 7);
+    } catch (const std::invalid_argument& e) {
+        collision = std::string(e.what()) == "image-id-collision: key 7 holds another picture";
+    }
+    assert(collision);
+    assert(cache.pic_at(7).used == 2 && cache.pic_at(7).projector_id == p1);
+    assert(vision_row_map_digest(cache, first) == golden_cold);
+
+    // Same content with a new projector identity is a refresh, not a hit; lookup leaves the old rows
+    // untouched until the caller commits the new encode (so a failed encode cannot corrupt the cache).
+    const auto refresh = cache.lookup(7, "img-A", p2, 7);
+    assert(refresh.kind == VisionPicCache::LookupKind::Refresh && refresh.pic == &cache.pic_at(7));
+    assert(refresh.pic->used == 2 && refresh.pic->projector_id == p1);
+    assert(vision_row_map_digest(cache, first) == golden_cold);
+    const auto fresh = vision_test_rows(7, p2);
+    assert(fresh.size() == refresh.pic->rows.size());
+    std::copy(fresh.begin(), fresh.end(), refresh.pic->rows.begin());   // in-place refresh: pointers stay valid
+    refresh.pic->projector_id = p2;
+    refresh.pic->used = cache.next_used();
+    assert(refresh.pic->first_id == first && cache.row_at(first).data == cold_row0);
+    assert(cache.host_bytes == kVisionPicBytes && cache.next_id == first + kVisionPicCount);
+    assert(vision_row_map_digest(cache, first) == golden_refresh);
+    const auto hit2 = cache.lookup(7, "img-A", p2, 7);
+    assert(hit2.kind == VisionPicCache::LookupKind::Cached && hit2.pic->first_id == first && hit2.pic->used == 4);
+    assert(vision_row_map_digest(cache, first) == golden_refresh);
+
+    // Size and ID-space guards.
+    const size_t saved_cap = cache.host_cap;
+    cache.host_cap = kVisionPicBytes;
+    cache.validate_host_cap(kVisionPicBytes);
+    bool cap_rejected = false;
+    try {
+        cache.validate_host_cap(kVisionPicBytes + 1);
+    } catch (const std::invalid_argument& e) {
+        cap_rejected = std::string(e.what()).find("B70_QWEN4_VISION_HOST_MB") != std::string::npos;
+    }
+    assert(cap_rejected);
+    cache.host_cap = saved_cap;
+    const int32_t saved_next = cache.next_id;
+    cache.next_id = std::numeric_limits<int32_t>::max() - 2;
+    bool id_rejected = false;
+    try {
+        cache.validate_id_space(false, kVisionPicCount);
+    } catch (const std::runtime_error& e) {
+        id_rejected = std::string(e.what()).find("picture ID space exhausted") != std::string::npos;
+    }
+    assert(id_rejected);
+    cache.validate_id_space(true, kVisionPicCount);   // refresh reuses its existing id range
+    cache.next_id = saved_next;
+    std::printf("[PASS] vision picture cache lifecycle (cached hit, collision, projector refresh, cached-vs-cold golden parity)\n");
+}
+
+// #60: host-cap LRU eviction, key reuse after eviction, and monotonic non-reused picture IDs.
+static void test_vision_picture_cache_eviction() {
+    VisionPicCache cache;
+    cache.configure(kVisionPicNEmbd, 1, false, nullptr, 0, kVisionPicBytes * 2);
+    auto add = [&](uint32_t key, const std::string& raw, uint64_t projector) {
+        const auto lr = cache.lookup(key, raw, projector, int(key));
+        assert(lr.kind == VisionPicCache::LookupKind::Miss && lr.pic == nullptr);
+        auto pic = vision_test_pic(key, raw, projector, cache.next_id);
+        cache.validate_host_cap(kVisionPicBytes);
+        cache.validate_id_space(false, pic.count);
+        const VisionPicGrid grid{pic.first_id, 1, pic.grid_h, pic.grid_w};
+        auto& held = cache.emplace_new(key, std::move(pic));
+        cache.insert_rows(held, key, grid);
+        cache.finish_new(held, kVisionPicBytes);
+        return held.first_id;
+    };
+    const uint64_t p = 0x200;
+    const int32_t a = add(7, "img-7", p);
+    const int32_t b = add(8, "img-8", p);
+    assert(a == VisionPicCache::id0 && b == a + kVisionPicCount);
+    assert(cache.host_bytes == 2 * kVisionPicBytes);
+    assert(vision_row_map_digest(cache, a) == "b55643ab0ca473521ad984a7c621c118a73d670b1defadf644f1ee8688a52fee");
+    assert(vision_row_map_digest(cache, b) == "a8660d6b39cdeabf108b9eda42275bad918e8f46bad3e3d9f8d4c657f3c2b444");
+    // Reuse key 7 so key 8 becomes the least recently used entry.
+    const auto hit = cache.lookup(7, "img-7", p, 7);
+    assert(hit.kind == VisionPicCache::LookupKind::Cached);
+    const int32_t c = add(9, "img-9", p);
+    assert(c == b + kVisionPicCount);
+    assert(cache.host_bytes == 2 * kVisionPicBytes);
+    assert(cache.find_pic(7) && cache.find_pic(9) && !cache.find_pic(8));
+    for (int i = 0; i < kVisionPicCount; ++i) {
+        assert(cache.find_row(a + i) != nullptr && cache.find_row(c + i) != nullptr);
+        assert(cache.find_row(b + i) == nullptr);
+    }
+    assert(vision_row_map_digest(cache, c) == "8bd80a84db264c789dee65338a9051cc138a4e45920099c934c045f02851a950");
+
+    // Evicted keys are misses on reuse and get a fresh contiguous ID range; old IDs stay unregistered.
+    const int32_t b2 = add(8, "img-8", p);
+    assert(b2 == c + kVisionPicCount && b2 != b);
+    assert(cache.host_bytes == 2 * kVisionPicBytes);
+    assert(cache.find_pic(9) && cache.find_pic(8) && !cache.find_pic(7));
+    for (int i = 0; i < kVisionPicCount; ++i) {
+        assert(cache.find_row(a + i) == nullptr && cache.find_row(b + i) == nullptr);
+        assert(cache.find_row(b2 + i) != nullptr && cache.find_row(c + i) != nullptr);
+    }
+    assert(vision_row_map_digest(cache, b2) == "a8660d6b39cdeabf108b9eda42275bad918e8f46bad3e3d9f8d4c657f3c2b444");
+    std::printf("[PASS] vision picture cache eviction (LRU hit ordering, host cap trim, key reuse with fresh IDs, golden parity)\n");
+}
+
+// #60: slab victim planning/materialization, tp=1 resident skip, external host-pointer/accounting rules,
+// and tp>1 shadow budgeting.
+static void test_vision_picture_cache_slab_and_residency() {
+    const uint64_t p = 0x200;
+    // --- Internal TP=1 slab: LRU victim materialized to host before reuse.
+    std::vector<float> slab(size_t(2) * kVisionPicCount * kVisionPicNEmbd);
+    VisionPicCache cache;
+    cache.configure(kVisionPicNEmbd, 1, false, slab.data(), slab.size(), kVisionPicBytes * 2);
+    auto add_slab = [&](uint32_t key) {
+        const std::string raw = "img-" + std::to_string(key);
+        const auto lr = cache.lookup(key, raw, p, int(key));
+        assert(lr.kind == VisionPicCache::LookupKind::Miss);
+        VisionPic pic;
+        pic.count = kVisionPicCount;
+        pic.grid_h = 2;
+        pic.grid_w = 3;
+        pic.first_id = cache.next_id;
+        pic.raw_content = raw;
+        pic.projector_id = p;
+        cache.validate_host_cap(kVisionPicBytes);
+        cache.validate_id_space(false, pic.count);
+        std::vector<VisionPic*> victims;
+        pic.d_rows = cache.plan_slab(size_t(kVisionPicCount) * kVisionPicNEmbd, victims);
+        assert(pic.d_rows != nullptr && victims.empty());
+        const auto data = vision_test_rows(key, p);
+        std::copy(data.begin(), data.end(), pic.d_rows);   // mock encoder output into the slab slot
+        const VisionPicGrid grid{pic.first_id, 1, pic.grid_h, pic.grid_w};
+        auto& held = cache.emplace_new(key, std::move(pic));
+        cache.insert_rows(held, key, grid);
+        cache.finish_new(held, kVisionPicBytes);
+        return held.first_id;
+    };
+    const int32_t a = add_slab(10);
+    const int32_t b = add_slab(11);
+    assert(cache.row_at(a).data == slab.data());
+    assert(cache.row_at(b).data == slab.data() + size_t(kVisionPicCount) * kVisionPicNEmbd);
+    assert(cache.host_bytes == 0);
+    assert(cache.pic_at(10).rows.empty() && cache.pic_at(11).rows.empty());
+    const auto hit = cache.lookup(10, "img-10", p, 10);
+    assert(hit.kind == VisionPicCache::LookupKind::Cached);
+    // Key 10 is now newer than key 11: the next full-slab insertion reuses key 11's slot.
+    const std::string raw12 = "img-12";
+    const auto lr12 = cache.lookup(12, raw12, p, 12);
+    assert(lr12.kind == VisionPicCache::LookupKind::Miss);
+    auto pic12 = vision_test_pic(12, raw12, p, cache.next_id);
+    std::vector<VisionPic*> victims;
+    const float* dst = cache.plan_slab(size_t(kVisionPicCount) * kVisionPicNEmbd, victims);
+    assert(dst == slab.data() + size_t(kVisionPicCount) * kVisionPicNEmbd);
+    assert(victims.size() == 1 && victims[0] == cache.find_pic(11));
+    assert(cache.find_pic(11)->rows.empty() && cache.find_pic(11)->d_rows != nullptr);
+    const auto b_expected = vision_test_rows(11, p);
+    // Production order: materialize the victim to host before overwriting its slab slot.
+    VisionPic& victim = *victims[0];
+    victim.rows.assign(victim.d_rows, victim.d_rows + size_t(kVisionPicCount) * kVisionPicNEmbd);
+    cache.retarget_rows(victim);
+    victim.d_rows = nullptr;
+    cache.add_host_bytes(victim.rows.size() * sizeof(float));
+    assert(vision_row_map_digest(cache, b) == vision_rows_digest(b_expected));
+    pic12.d_rows = const_cast<float*>(dst);
+    const auto data12 = vision_test_rows(12, p);
+    std::copy(data12.begin(), data12.end(), pic12.d_rows);
+    const VisionPicGrid grid12{pic12.first_id, 1, pic12.grid_h, pic12.grid_w};
+    auto& held12 = cache.emplace_new(12, std::move(pic12));
+    cache.insert_rows(held12, 12, grid12);
+    cache.finish_new(held12, kVisionPicBytes);
+    const int32_t c = held12.first_id;
+    assert(cache.host_bytes == kVisionPicBytes);
+    assert(cache.pic_at(10).rows.empty() && cache.row_at(a).data == slab.data());
+    assert(cache.row_at(b).data == victim.rows.data());
+    assert(cache.row_at(c).data == slab.data() + size_t(kVisionPicCount) * kVisionPicNEmbd);
+    assert(vision_row_map_digest(cache, c) == vision_rows_digest(data12));
+
+    // --- TP=1 trim must skip GPU-resident entries even when they are the LRU.
+    std::vector<float> slab2(size_t(kVisionPicCount) * kVisionPicNEmbd);
+    VisionPicCache skip;
+    skip.configure(kVisionPicNEmbd, 1, false, slab2.data(), slab2.size(), kVisionPicBytes);
+    auto add_host = [&](VisionPicCache& c, uint32_t key, bool with_slab) {
+        const std::string raw = "img-" + std::to_string(key);
+        const auto lr = c.lookup(key, raw, p, int(key));
+        assert(lr.kind == VisionPicCache::LookupKind::Miss);
+        auto pic = vision_test_pic(key, raw, p, c.next_id);
+        std::vector<VisionPic*> victims;
+        if (with_slab) {
+            pic.d_rows = c.plan_slab(size_t(kVisionPicCount) * kVisionPicNEmbd, victims);
+            assert(pic.d_rows != nullptr && victims.empty());
+            pic.rows.clear();
+            const auto data = vision_test_rows(key, p);
+            std::copy(data.begin(), data.end(), pic.d_rows);
+        }
+        c.validate_host_cap(kVisionPicBytes);
+        c.validate_id_space(false, pic.count);
+        const VisionPicGrid grid{pic.first_id, 1, pic.grid_h, pic.grid_w};
+        auto& held = c.emplace_new(key, std::move(pic));
+        c.insert_rows(held, key, grid);
+        c.finish_new(held, kVisionPicBytes);
+        return held.first_id;
+    };
+    const int32_t ra = add_host(skip, 20, true);
+    assert(skip.host_bytes == 0 && skip.row_at(ra).data == slab2.data());
+    const int32_t rb = add_host(skip, 21, false);
+    const int32_t rc = add_host(skip, 22, false);
+    assert(skip.host_bytes == kVisionPicBytes);
+    assert(skip.find_pic(20) && skip.find_pic(22) && !skip.find_pic(21));
+    assert(skip.row_at(ra).data == slab2.data() && skip.find_row(rb) == nullptr && skip.find_row(rc) != nullptr);
+
+    // --- External vision: rows always point to host memory, d_rows is budgeted and evictable.
+    std::vector<float> slab3(size_t(2) * kVisionPicCount * kVisionPicNEmbd);
+    VisionPicCache ext;
+    ext.configure(kVisionPicNEmbd, 1, true, slab3.data(), slab3.size(), kVisionPicBytes);
+    auto add_ext = [&](uint32_t key) {
+        const std::string raw = "img-" + std::to_string(key);
+        const auto lr = ext.lookup(key, raw, p, int(key));
+        assert(lr.kind == VisionPicCache::LookupKind::Miss);
+        auto pic = vision_test_pic(key, raw, p, ext.next_id);
+        std::vector<VisionPic*> victims;
+        pic.d_rows = ext.plan_slab(size_t(kVisionPicCount) * kVisionPicNEmbd, victims);
+        assert(pic.d_rows != nullptr && victims.empty());
+        const VisionPicGrid grid{pic.first_id, 1, pic.grid_h, pic.grid_w};
+        auto& held = ext.emplace_new(key, std::move(pic));
+        ext.insert_rows(held, key, grid);
+        ext.finish_new(held, kVisionPicBytes);
+        return held.first_id;
+    };
+    const int32_t ea = add_ext(30);
+    assert(ext.host_bytes == kVisionPicBytes);
+    assert(ext.pic_at(30).d_rows == slab3.data());
+    assert(ext.row_at(ea).data == ext.pic_at(30).rows.data());
+    assert(ext.row_at(ea).data != ext.pic_at(30).d_rows);
+    const int32_t eb = add_ext(31);
+    assert(ext.host_bytes == kVisionPicBytes);
+    assert(ext.find_pic(31) && !ext.find_pic(30));
+    assert(ext.find_row(ea) == nullptr && ext.row_at(eb).data == ext.pic_at(31).rows.data());
+
+    // --- TP>1: a slab-resident picture still budgets its lazy host shadow and is evictable.
+    std::vector<float> slab4(size_t(kVisionPicCount) * kVisionPicNEmbd);
+    VisionPicCache tp2;
+    tp2.configure(kVisionPicNEmbd, 2, false, slab4.data(), slab4.size(), kVisionPicBytes);
+    {
+        const auto lr = tp2.lookup(40, "img-40", p, 40);
+        assert(lr.kind == VisionPicCache::LookupKind::Miss);
+        auto pic = vision_test_pic(40, "img-40", p, tp2.next_id);
+        std::vector<VisionPic*> victims;
+        pic.d_rows = tp2.plan_slab(size_t(kVisionPicCount) * kVisionPicNEmbd, victims);
+        assert(pic.d_rows == slab4.data() && victims.empty());
+        pic.rows.clear();
+        const VisionPicGrid grid{pic.first_id, 1, pic.grid_h, pic.grid_w};
+        auto& held = tp2.emplace_new(40, std::move(pic));
+        tp2.insert_rows(held, 40, grid);
+        tp2.finish_new(held, kVisionPicBytes);
+        assert(tp2.host_bytes == kVisionPicBytes);
+    }
+    {
+        auto pic = vision_test_pic(41, "img-41", p, tp2.next_id);
+        const VisionPicGrid grid{pic.first_id, 1, pic.grid_h, pic.grid_w};
+        auto& held = tp2.emplace_new(41, std::move(pic));
+        tp2.insert_rows(held, 41, grid);
+        tp2.finish_new(held, kVisionPicBytes);
+    }
+    assert(tp2.find_pic(41) && !tp2.find_pic(40));
+    assert(tp2.host_bytes == kVisionPicBytes);
+    std::printf("[PASS] vision picture cache slab/residency (LRU slab victim materialization, tp=1 resident skip, external host rows, tp>1 shadow budget)\n");
+}
+
 int main() {
     test_base_snapshot_crc32c();
     test_sampler_seeded_contract();
@@ -7967,6 +8327,9 @@ int main() {
     test_ple_sharded_bf16_mapping();
     test_tiktoken_model_loader();
     test_vision_card_selector();
+    test_vision_picture_cache_lifecycle();
+    test_vision_picture_cache_eviction();
+    test_vision_picture_cache_slab_and_residency();
     std::printf("ALL SHARED CPU UNIT TESTS PASSED!\n");
     return 0;
 }

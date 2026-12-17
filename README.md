@@ -116,7 +116,9 @@ exact medians in [docs/benches.md](docs/benches.md)).
   the prompt uses the contiguous ids `first .. first + rows - 1` between
   `<|vision_start|>` and `<|vision_end|>`. Text-only prompts without `--vision`
   take the unchanged path. Picture chunks pool indexer keys with 3D M-RoPE in
-  both F16 and E4M3 (`B70_IDX_POOL_FP8`) pool modes.
+  both F16 and E4M3 (`B70_IDX_POOL_FP8`) pool modes. Picture cache key reuse,
+  refresh, eviction and cached-vs-cold invariants are documented in
+  [docs/vision-picture-cache.md](docs/vision-picture-cache.md).
 
 ```mermaid
 graph LR
