@@ -398,6 +398,95 @@ Upstream `long_qsa.hpp` (`B70_M7_LONG_QSA`, kept default off upstream after a ne
 hardware ABBA) was reviewed as an exact coarse-to-fine selector oracle; it expects a full-row score buffer
 and is left as a future per-chunk candidate, not enabled here.
 
+## Fused single-launch GDN decode/verify (#76, opt-in `B70_GDN_FUSED`)
+
+Public main `3a0e52b` vs the Wave-8X single-launch GDN step port
+(`shared/xe2_gdn_fused.hpp`; opt-in flag, default off). Same host/fixture/env;
+2x Arc B580, Qwen4-35B-A3B XeBit3, TP=2, AOT G21, static KV unless noted.
+512K profile: `--ctx 524288 --kv q4v --mode balanced --mtp 0` with prod flags
+plus `B70_QSA_SCORE_CHUNK=65536 B70_IDX_POOL_FP8=1 B70_QSA_IDX_XMX=1
+B70_QSA_IDX_DECODE_SCALAR=1`; 4K decode is 64 generated tokens, needle decode
+40 tokens. `B70_GDN_FUSED=1` was passed only to the new arm.
+
+| measurement | baseline `3a0e52b` | fused GDN |
+|---|---:|---:|
+| 4K q4v prefill (tok/s) | 5281.8 | 5261.4 |
+| 4K q4v decode 64 tok (ms / tok/s) | 542 / 118.08 | **538 / 118.96 (+0.7 %)** |
+| 4K q4v decode, fused=0 fallback (ms / tok/s) | 542 / 118.08 | 542 / 118.08 |
+| 4K q8_0 paged prefill / decode | 5012.1 / 553 ms (115.73) | 5027.3 / **549 ms (116.58, +0.7 %)** |
+| 412,485 needle q4v prefill (tok/s) | 2676.7 | 2680.9 |
+| 412,485 needle q4v decode 40 tok (ms / tok/s) | 505 / 79.21 | **501 / 79.84 (+0.8 %)** |
+| 412,485 needle facts / greedy md5 | 3/3, `a3d7633a…` | **3/3, `a3d7633a…`** |
+| 393,216-ctx q8_0 needle prefill (tok/s) | 3175.4 | 3175.6 |
+| 393,216-ctx q8_0 needle decode 40 tok (ms / tok/s) | 471 / 84.93 | **465 / 86.02 (+1.28 %)** |
+| 393,216 q8_0 facts / greedy md5 | 3/3, `f4e5e8bc…` | **3/3, `f4e5e8bc…`** |
+| static q4v banner / free per card | 21.76 GiB / 272 MiB | 21.76 GiB / 272 MiB |
+| paged q8_0 banner / free per card | 18.01 GiB / 2072 MiB | 18.01 GiB / 2072 MiB |
+| 393K q8_0 banner / free per card | 21.60 GiB / 275 MiB | 21.60 GiB / 275 MiB |
+
+4K q4v and 4K q8_0 greedy md5 are identical between arms
+(`865c992b88a3d1f86d56d8f2825fd644`); `B70_GDN_FUSED=0` is bit-identical to
+baseline and does not allocate counters. Prefill uses the M >= 16 chunked
+chain, so its buckets and launches are unchanged (`gdn_step` 20.76 vs 20.82 ms,
+`gdn_conv1d` 8.37 vs 8.38 ms, launches 5967.5/step at 4K profiled).
+
+`B70_PROF=1` decode breakdown (ms/step):
+
+| bucket | 4K base | 4K fused | 412K base | 412K fused |
+|---|---:|---:|---:|---:|
+| `gdn_step` (recurrence+norm+sigmoid) | 0.190 | — | 0.189 | — |
+| `gdn_conv1d` | 0.067 | — | 0.069 | — |
+| `gdn_fused` | — | **0.212** | — | **0.212** |
+| GDN total (step + conv) | 0.257 | **0.212** | 0.258 | **0.212** |
+| `gpu_busy` total | 8.669 | **8.394** | 13.388 | **13.208** |
+| `qsa_indexer` | 0.457 | 0.457 | 4.633 | 4.633 |
+| `qsa_attn` | 1.505 | 1.505 | 1.549 | 1.549 |
+| launches/step | 968.0 | **938.0** | 998.6 | **968.6** |
+| profiled decode 40 tok (ms / tok/s) | — | — | 917 / 43.62 | **891 / 44.89** |
+
+The fused step removes 30 launches/step (one per GDN layer) and 0.046 ms/step
+of GDN kernel time; the measured unprofiled gain is ~0.10 ms/step (0.8 % at
+412K) because the GDN kernel share is small next to the QSA indexer (4.633
+ms/step) and dense trunk. Profiled `qsa_indexer`/`qsa_attn` are identical;
+profiled needle md5 is identical between arms (`abbc4532…`). Profiled prefill
+is unchanged (188.1 vs 188.2 s; 2192.6 vs 2191.7 tok/s).
+
+262,144 q8_0 MTP4 temp engine (prod-profile flags, `--ctx 262144 --kv q8_0
+--mode balanced --mtp 4 --mtp-adaptive --mtp-tau 0.9 --mtp-tau-cum 0.10
+--mtp-depth-decay 0.95`, loopback child process; prod unit untouched):
+
+| measurement | baseline `3a0e52b` | fused GDN |
+|---|---:|---:|
+| 4K adaptive MTP4 decode 64 tok | 254 ms (251.97 tok/s) | 253 ms (252.96, +0.4 %) |
+| 4K fixed MTP4 decode 64 tok | 258 ms (248.06 tok/s) | 256 ms (250.00, +0.8 %) |
+| greedy md5 (both modes) | `865c992b…` | **`865c992b…`** (== MTP0) |
+| profiled adaptive steps / tokens | 6 / 15 (2.50 tok/step) | 6 / 15 (2.50 tok/step) |
+| profiled `gpu_busy` (ms/step) | 11.772 | **11.458 (−2.7 %)** |
+| `gdn_step` + `gdn_conv1d` (ms/step) | 0.258 + 0.116 = 0.374 | — |
+| `gdn_fused` (ms/step) | — | **0.324** |
+| launches/step | 1119.0 | **1089.0** |
+| profiled decode wall (ms/step) | 18.850 | 18.458 |
+
+GPU parity gate `b70-engine/tests/gdn_fused_gpu_test.cpp` (precise FP flags):
+**494/494 cases, 0 mismatches, max_ulp 0**, self-checks ok (M = 1..16,
+plain/ring/DC-GDN/DDTree, FWHT signs on/off, TP=1/2/4 grouped/tiled, S=128/64,
+one-reader layouts, replay rows, wide B=1..64 fresh/reused/restarted slots,
+repeated-run determinism). CPU host suite passes; warm-state determinism gate
+passes with the flag on (repeat, A->B->A, checkpoint/base restore, adaptive
+MTP vs MTP0, wide-slot reuse).
+
+AOT G21 spill gate vs `3a0e52b`: baseline 18 images / 1903 kernels / 3 spilling
+/ 63,488 B; new 18 images / 1909 kernels / 3 spilling / 63,488 B (same
+pre-existing Fa2 f16/q8 35,520 + 26,816 B and QsaSparseAttn256Xmx 1,152 B; the
+six new fused kernels add 0 B spill; no pre-existing spill was eliminated).
+`scripts/verify-aot.sh` passes (`intel_gpu_bmg_g21`).
+
+Limitations: default off; no default, unit, `/etc` or `dist` change. Falls back
+to the legacy chain for M >= 16 prefill, the XeBit4 FWHT fp16 prefill operand
+(`gdn_xe_fuse_prf`), and ranked TP geometries without uniform readers per K
+head (grouped TP without Q/K sharding). The win is small because GDN is a
+small share of decode; the larger 512K share remains the QSA indexer.
+
 ## Agent / checkpoints
 
 ~17.6K system prompt ≈ **~16 s** cold prefill on `IQ3_S` (≈17.6K/1093) or
