@@ -487,6 +487,43 @@ to the legacy chain for M >= 16 prefill, the XeBit4 FWHT fp16 prefill operand
 head (grouped TP without Q/K sharding). The win is small because GDN is a
 small share of decode; the larger 512K share remains the QSA indexer.
 
+## MTP dead-work skips (#78)
+
+Defaults preserve public `main` behaviour (`B70_MTP_SHARE_QSA_INDEX` and
+`B70_SKIP_SPLIT_INJECT` default on, `=0` rollback); `B70_SKIP_DEAD_ARGMAX` is
+opt-in default off. Details and audit in [docs/mtp-deadwork.md](mtp-deadwork.md).
+2x Arc B580, AOT G21, Qwen4-35B-A3B XeBit3, 262144 `q8_0` balanced, MTP4
+adaptive/fixed, 4K = 6,342 prompt tokens and 60K = 89,525 prompt tokens, 128
+decoded tokens per request.
+
+| arm (MTP4 adaptive) | 4K greedy ms | 4K sample ms | 60K greedy ms | 60K sample ms |
+|---|---:|---:|---:|---:|
+| baseline `6473e01` | 591.5 | 725.5 | 642.2 | 715.3 |
+| new default (share+inject on, argmax off) | 591.0 / 591.2 | 724.6 / 726.1 | 642.2 | 714.2 |
+| legacy rollback (share+inject+argmax off) | 580.5 | 718.5 | 658.5 | 727.1 |
+| `SHARE_QSA_INDEX=1` only (inject/argmax off) | 591.5 | 725.4 | 642.3 | 718.9 |
+| `SKIP_SPLIT_INJECT=1` only (share/argmax off) | 580.5 | 717.5 | 656.1 | 726.7 |
+| `SKIP_DEAD_ARGMAX=1` only (share/inject off) | 580.5 | 721.5 | 656.5 | 727.5 |
+| all on (default + dead argmax) | 591.5 | 724.5 | 642.8 | 718.0 |
+
+- Index reuse (`B70_MTP_SHARE_QSA_INDEX`) saves 4.8 launches/step and 0.086
+  ms/step in `mtp_layer` at 60K (legacy rollback 658.5 -> share on 642.3 ms,
+  +2.5% greedy; 727.1 -> 718.9 ms, +1.1% sampling, same MTP steps). At 4K the
+  changed draft trajectory adds one adaptive step, so rollback is slightly
+  faster there (581 vs 591 ms greedy). Default keeps reuse on, matching main.
+- Dead sampling argmax (`B70_SKIP_DEAD_ARGMAX`) is default off and neutral with
+  `B70_SPEC_VERIFY_FAST=1` (already logits-only); on the non-fast sampled path
+  it removes 3 launches/step and ~0.011 ms/step (profiled wall 21.36 -> 21.09
+  ms/step at 4K, 20.92 -> 20.81 at 60K, within noise), md5 unchanged.
+- Split inject skip (`B70_SKIP_SPLIT_INJECT`, default on) removes 2.0
+  launches/step (`mtp_layer` 100.7 -> 98.7) and 0.003 ms/step; wall delta below
+  noise.
+- Parity vs `6473e01` with defaults (flags unset): md5 identical on 4K/60K,
+  MTP4 adaptive/fixed, greedy/sampling; lossless f16 fixed rollback/default/base
+  md5 identical; warm-state determinism gate passes with defaults (and rollback
+  / all-on). 512K q4v MTP0 needle control: 79.05 -> 79.37 tok/s, same md5
+  `a3d7633a…`, facts 3/3, prefill 2679.5 vs 2679.4 tok/s, VRAM 21.76 GiB.
+
 ## Agent / checkpoints
 
 ~17.6K system prompt ≈ **~16 s** cold prefill on `IQ3_S` (≈17.6K/1093) or

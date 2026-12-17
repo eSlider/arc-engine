@@ -388,7 +388,10 @@ public:
         sampler_history_.clear();
     }
 
-    void set_sampling(const SamplingParams& params) { sampling_ = params; }
+    void set_sampling(const SamplingParams& params) {
+        sampling_ = params;
+        if (graph) graph->set_sampling_request(params.enabled());
+    }
     const SamplingParams& sampling() const noexcept { return sampling_; }
     bool sampling_enabled() const noexcept { return sampling_.enabled(); }
     bool spec_sampling_enabled() const noexcept {
