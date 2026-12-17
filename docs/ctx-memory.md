@@ -211,6 +211,33 @@ ctx/prompt: prefill 3186.2 tok/s, decode 739 ms (54.13 tok/s), 3/3 facts, 20.66 
 card. Thus at ~297K tokens q4v is ~1.008x q8_0 (parity), and the 4K-to-long-context factor is ~2.16x (q8_0)
 to ~2.18x (q4v), not a KV codec penalty.
 
+### M=1 indexer decode path (2026-12-17, #74)
+
+The #74 decode changes add no device allocation and do not change the score-buffer or pool layout:
+static q4v stays **21.76 GiB / 272 MiB free per card** and paged q8_0 stays **18.01 GiB / 2072 MiB free per
+card** at ctx 524288. New kernels use registers (Q preload) and the existing 32 KiB-per-WG SLM histogram for
+the M<=8 chunk top-k; spill gate is unchanged (`18 images, 1903 kernels, 3 spilling, 63488 B`, the three
+pre-existing Fa2/QSA-128 spills, 0 new).
+
+`B70_QSA_IDX_DECODE_SCALAR=1` now also selects the per-SG 8-bit chunk top-k for M<=8 (score + single-shot
+top-k were already on this flag). `B70_QSA_IDX_XMX=1` remains prefill-only (`M >= 32`). At 412,485 tokens
+`qsa_indexer` drops 14.239 -> 4.633 ms/step (gpu_busy 22.094 -> 13.138), decode 40 tok 889 -> 504 ms
+(44.99 -> 79.37 tok/s); 393,216-ctx q8_0 decode 743 -> 470 ms (53.84 -> 85.11 tok/s); greedy md5 and 3/3
+facts are unchanged.
+
+Score-buffer memory as a function of `B70_QSA_SCORE_CHUNK` at ctx 524288 (`prefill_mb_cap=512`, 4 B/score):
+
+| cap | score buffer per rank | static free/card at 189K (no MTP) |
+|---:|---:|---:|
+| 8192 | 16 MiB | 371 MiB |
+| 16384 | 32 MiB | 370 MiB |
+| 32768 | 64 MiB | 342 MiB |
+| **65536** | **128 MiB** | **272 MiB** |
+| 131072 | 256 MiB (+0.25 GiB total) | 131 MiB |
+
+The 189K sweep shows 65536 is the best speed/memory point (decode 403 ms vs 404 ms at 131072, +141 MiB/card
+free); the 512K profile stays at 65536. See [docs/benches.md](benches.md) for the full A/B and exactness data.
+
 ### MTP at 512K q4v — memory audit (2026-12-17)
 
 MTP layer weights are loaded unsharded on every rank (`B70_TP_LOCAL_MTP=1` default), so they are duplicated
