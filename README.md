@@ -199,6 +199,7 @@ GGUF only. `*.gguf` is gitignored.
 
 [benches](docs/benches.md) ·
 [quality modes](docs/quality-modes.md) ·
+[serve warm-state determinism](docs/warm-state-determinism.md) ·
 [launch overhead](docs/launch-overhead.md) ·
 [DG2 / A770M](docs/llama-sycl-dg2.md) ·
 [perf summary](docs/llama-perf-summary.md) ·

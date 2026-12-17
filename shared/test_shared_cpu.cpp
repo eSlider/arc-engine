@@ -8261,6 +8261,267 @@ static void test_vision_picture_cache_slab_and_residency() {
     std::printf("[PASS] vision picture cache slab/residency (LRU slab victim materialization, tp=1 resident skip, external host rows, tp>1 shadow budget)\n");
 }
 
+// #62: cross-request warm-state determinism and reset parity fixtures.
+// Drives the host-side primitives used by consecutive --serve requests (ngram
+// lookup drafter, adaptive MTP gating, greedy speculative acceptance, PLE slot
+// history, checkpoint store and base-snapshot prefix boundary) over a pure
+// history->token target. A warm/reset/restored request must reproduce the cold
+// greedy stream exactly across repeated identical prompts, A->B->A, checkpoint
+// and base restore boundaries, adaptive MTP depths and slot reuse.
+static void test_serve_warm_state_determinism() {
+    namespace q = b70::qdf2;
+    auto target = [](const std::vector<int32_t>& s) -> int32_t {
+        uint64_t h = 1469598103934665603ull;
+        for (int32_t x : s) {
+            h ^= static_cast<uint64_t>(static_cast<uint32_t>(x)) + 0x9e3779b97f4a7c15ull;
+            h *= 1099511628211ull;
+        }
+        h ^= h >> 33;
+        h *= 0xff51afd7ed558ccdull;
+        h ^= h >> 33;
+        return 1000 + static_cast<int32_t>(h % 4000u);
+    };
+    auto run_request = [&](const std::vector<int32_t>& prompt, int max_new, int depth,
+                           bool adaptive, bool use_lookup) {
+        std::vector<int32_t> hist = prompt;
+        q::PromptLookup lk;
+        if (use_lookup) lk.configure(3);
+        b70::AdaptiveMtpConfig acfg{};
+        acfg.enabled = adaptive;
+        acfg.tau_step = 0.60f;
+        acfg.tau_cum = 0.30f;
+        acfg.tau_skip = 0.0f;
+        acfg.depth_decay = 1.0f;
+        acfg.drop_tail = true;
+        std::vector<int32_t> out;
+        int32_t cur = target(hist);
+        out.push_back(cur);
+        while (static_cast<int>(out.size()) < max_new) {
+            if (depth <= 0) {
+                hist.push_back(cur);
+                cur = target(hist);
+                out.push_back(cur);
+                continue;
+            }
+            const int max_nd = std::min(depth, max_new - static_cast<int>(out.size()));
+            int32_t ver[8]{};
+            ver[0] = cur;
+            int nd = 0;
+            if (use_lookup) {
+                int32_t prop[8]{};
+                nd = lk.propose(hist.data(), static_cast<int>(hist.size()), cur, max_nd, prop);
+                for (int j = 0; j < nd; ++j) ver[1 + j] = prop[j];
+            }
+            while (nd < max_nd) {
+                std::vector<int32_t> tmp = hist;
+                tmp.push_back(cur);
+                for (int j = 1; j <= nd; ++j) tmp.push_back(ver[j]);
+                ver[nd + 1] = target(tmp);
+                ++nd;
+            }
+            int cur_nd = 0;
+            float cum = 1.0f;
+            for (int j = 0; j < nd; ++j) {
+                const float p = 0.45f + 0.10f * static_cast<float>((j + 3 * static_cast<int>(hist.size())) % 5);
+                const auto dec = b70::adaptive_mtp_step_decision(acfg, j, nd, p, cum);
+                cum = dec.new_cum_prob;
+                if (dec.keep_draft) cur_nd = j + 1;
+                if (!dec.continue_next) break;
+            }
+            if (!adaptive) cur_nd = nd;
+            if (cur_nd <= 0) {
+                hist.push_back(ver[0]);
+                cur = target(hist);
+                out.push_back(cur);
+                continue;
+            }
+            std::vector<int32_t> pred(static_cast<size_t>(cur_nd + 1));
+            std::vector<int32_t> seq = hist;
+            seq.push_back(ver[0]);
+            pred[0] = target(seq);
+            for (int j = 1; j <= cur_nd; ++j) {
+                seq.push_back(ver[j]);
+                pred[static_cast<size_t>(j)] = target(seq);
+            }
+            int32_t emit[8]{};
+            const int rem = max_new - static_cast<int>(out.size());
+            const auto no_stop = [](int32_t) { return false; };
+            const int k = b70::spec_accept(ver, pred.data(), cur_nd, rem, 0.0f, nullptr, nullptr, no_stop, emit);
+            for (int j = 0; j < k && static_cast<int>(out.size()) < max_new; ++j) out.push_back(emit[j]);
+            for (int j = 0; j < k; ++j) hist.push_back(ver[j]);
+            cur = emit[k - 1];
+        }
+        return out;
+    };
+
+    const std::vector<int32_t> A = {11, 22, 33, 44, 55, 66, 77, 88};
+    const std::vector<int32_t> B = {91, 92, 93, 94, 95, 96, 97, 98, 99};
+    const int max_new = 40;
+
+    // 1. Cold A == repeated A == A after B (A->B->A) == non-spec decode == adaptive MTP + lookup.
+    const auto cold_a = run_request(A, max_new, 4, true, true);
+    const auto repeat_a = run_request(A, max_new, 4, true, true);
+    assert(repeat_a == cold_a);
+    const auto cold_b = run_request(B, max_new, 4, true, true);
+    const auto after_b = run_request(A, max_new, 4, true, true);
+    assert(after_b == cold_a && cold_b != cold_a);
+    const auto after_a = run_request(B, max_new, 4, true, true);
+    assert(after_a == cold_b);
+    assert(run_request(A, max_new, 0, false, false) == cold_a);
+    assert(run_request(A, max_new, 2, false, false) == cold_a);
+    assert(run_request(A, max_new, 7, true, true) == cold_a);
+
+    // 2. PromptLookup reset parity: after indexing B, clearing and re-indexing A yields the same proposals
+    //    as a fresh lookup on A (serves R reset and checkpoint/base derived-state reset).
+    {
+        q::PromptLookup warm;
+        warm.configure(3);
+        std::vector<int32_t> hist = A;
+        int32_t out[8]{};
+        warm.propose(hist.data(), static_cast<int>(hist.size()), 777, 4, out);
+        hist = B;
+        warm.propose(hist.data(), static_cast<int>(hist.size()), 888, 4, out);
+        warm.clear();
+        hist = A;
+        const int nw = warm.propose(hist.data(), static_cast<int>(hist.size()), 777, 4, out);
+        q::PromptLookup fresh;
+        fresh.configure(3);
+        int32_t want[8]{};
+        const int nf = fresh.propose(hist.data(), static_cast<int>(hist.size()), 777, 4, want);
+        assert(nw == nf);
+        for (int i = 0; i < nw; ++i) assert(out[i] == want[i]);
+    }
+
+    // 3. Adaptive MTP policy isolation: per-step decisions depend only on this step's fresh cumulative
+    //    confidence and the immutable config, never on the previous request's decisions.
+    {
+        b70::AdaptiveMtpConfig cfg{};
+        cfg.enabled = true;
+        cfg.tau_step = 0.70f;
+        cfg.tau_cum = 0.30f;
+        cfg.depth_decay = 1.0f;
+        cfg.drop_tail = true;
+        auto decisions = [&](uint32_t seed) {
+            std::vector<int> code;
+            float cum = 1.0f;
+            for (int j = 0; j < 6; ++j) {
+                const float p = static_cast<float>((seed * 37u + static_cast<uint32_t>(j) * 17u) % 100u) / 100.0f;
+                const auto d = b70::adaptive_mtp_step_decision(cfg, j, 6, p, cum);
+                cum = d.new_cum_prob;
+                code.push_back((d.keep_draft ? 2 : 0) | (d.continue_next ? 1 : 0));
+                if (!d.continue_next) break;
+            }
+            return code;
+        };
+        const auto a1 = decisions(11);
+        decisions(99);
+        const auto a2 = decisions(11);
+        assert(a1 == a2 && !a1.empty());
+    }
+
+    // 4. Checkpoint and base-snapshot prefix restore boundaries. The saved point holds exactly [0, P);
+    //    restoring it after a distractor request and feeding the tail reproduces the cold full stream.
+    {
+        const std::vector<int32_t> prefix(A.begin(), A.begin() + 5);
+        const std::vector<int32_t> tail(A.begin() + 5, A.end());
+        assert(prefix.size() + tail.size() == A.size());
+        const auto cold_full = run_request(A, max_new, 4, true, true);
+        b70::RunningStateLayout layout;
+        layout.tp = 1;
+        layout.conv_bytes = 16;
+        layout.ssm_bytes = 32;
+        layout.last_h_bytes = 8;
+        b70::CheckpointStore ck(4, 0, layout);
+        std::vector<int> ev;
+        b70::RunningState* st = ck.put(7, &ev);
+        assert(st != nullptr && ev.empty());
+        st->pos = static_cast<int>(prefix.size());
+        st->history = prefix;
+        st->bytes.assign(layout.total(), 0x5A);
+        // Run and restore a distractor B checkpoint, then restore A's prefix again (A->B->A).
+        b70::RunningState* stb = ck.put(8, &ev);
+        assert(stb != nullptr);
+        stb->pos = static_cast<int>(B.size());
+        stb->history = B;
+        stb->bytes.assign(layout.total(), 0xA5);
+        b70::RunningState* back = ck.find(7);
+        assert(back != nullptr && back->pos == 5 && back->history == prefix);
+        std::vector<int32_t> restored_prompt = back->history;
+        restored_prompt.insert(restored_prompt.end(), tail.begin(), tail.end());
+        assert(restored_prompt == A);
+        assert(run_request(restored_prompt, max_new, 4, true, true) == cold_full);
+
+        b70::BaseSnapshot snap;
+        snap.history = prefix;
+        snap.running.assign(16, 0x11);
+        snap.kv.assign(24, 0x22);
+        snap.pooled.assign(8, 0x33);
+        b70::BaseSnapshotHeader h;
+        h.pos = static_cast<int>(prefix.size());
+        h.max_ctx = 64;
+        h.tp = 2;
+        h.kv_q8 = 0;
+        h.kv_layers = 2;
+        h.idx_layers = 1;
+        h.kpool = 4;
+        h.running_bytes = snap.running.size();
+        h.kv_bytes = snap.kv.size();
+        h.pooled_bytes = snap.pooled.size();
+        h.payload_crc32c = b70::base_snapshot_payload_crc(snap);
+        const auto enc = b70::encode_base_snapshot_header(h);
+        snap.header.assign(enc.begin(), enc.end());
+        b70::BaseSnapshotHeader check;
+        std::string why;
+        assert(b70::validate_base_snapshot(snap, &check, &why));
+        b70::BaseSnapshotStore bases(2, 0);
+        assert(bases.put(3, snap.ram_bytes(), &ev) != nullptr);
+        *bases.find(3) = snap;
+        const b70::BaseSnapshot* held = bases.peek(3);
+        assert(held != nullptr && b70::validate_base_snapshot(*held, &check, &why));
+        assert(check.pos == 5 && held->history == prefix);
+        std::vector<int32_t> base_prompt = held->history;
+        base_prompt.insert(base_prompt.end(), tail.begin(), tail.end());
+        assert(base_prompt == A);
+        assert(run_request(base_prompt, max_new, 4, true, true) == cold_full);
+        // An off-by-one prefix boundary is rejected, so a mismatched snapshot falls back to cold.
+        auto bad = snap;
+        bad.history.push_back(0);
+        assert(!b70::validate_base_snapshot(bad, nullptr, &why));
+    }
+
+    // 5. Wide-slot PLE history reuse A->B->A on the same slot at pos=0 matches a fresh sequence.
+    {
+        const int ngram = 3, per_gram = 8, n_heads = 16, eos = 248044;
+        const uint64_t mult[3] = {1000003ull, 2000003ull, 3000017ull};
+        uint32_t offsets[16], vocabs[16];
+        for (int i = 0; i < 16; ++i) {
+            vocabs[i] = 10000000u + static_cast<uint32_t>(i * 17);
+            offsets[i] = static_cast<uint32_t>(i) * 10000000u;
+        }
+        std::vector<std::vector<int32_t>> slot_hist(2);
+        auto feed_slot = [&](int slot, const std::vector<int32_t>& seq) {
+            for (int p = 0; p < static_cast<int>(seq.size()); ++p) {
+                int32_t tk = seq[static_cast<size_t>(p)];
+                int32_t sl = slot, po = p;
+                std::vector<int32_t> rows(n_heads, -1);
+                b70::ple_compute_ngram_rows_wide(slot_hist, &tk, &sl, &po, 1, ngram, per_gram, eos,
+                                                 mult, offsets, vocabs, rows.data());
+                std::vector<int32_t> ref(n_heads, -1);
+                b70::ple_compute_ngram_rows(seq.data(), p, 1, ngram, per_gram, eos, mult, offsets, vocabs, ref.data());
+                assert(rows == ref);
+                if (p == 0) slot_hist[static_cast<size_t>(slot)].clear();
+                slot_hist[static_cast<size_t>(slot)].resize(static_cast<size_t>(p + 1), eos);
+                slot_hist[static_cast<size_t>(slot)][static_cast<size_t>(p)] = tk;
+            }
+        };
+        feed_slot(1, A);
+        feed_slot(0, B);
+        feed_slot(1, B);
+        feed_slot(1, A);
+    }
+    std::printf("[PASS] serve warm-state determinism (repeat, A->B->A, reset parity, checkpoint/base prefix restore, adaptive MTP, slot reuse)\n");
+}
+
 int main() {
     test_base_snapshot_crc32c();
     test_sampler_seeded_contract();
@@ -8330,6 +8591,7 @@ int main() {
     test_vision_picture_cache_lifecycle();
     test_vision_picture_cache_eviction();
     test_vision_picture_cache_slab_and_residency();
+    test_serve_warm_state_determinism();
     std::printf("ALL SHARED CPU UNIT TESTS PASSED!\n");
     return 0;
 }
