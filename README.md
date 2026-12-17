@@ -301,10 +301,26 @@ Model files (`*.gguf`, `*.safetensors`) are gitignored.
 [contributing](CONTRIBUTING.md) ·
 [upstream](UPSTREAM.md)
 
+## Acknowledgements
+
+`arc-engine` builds on work from Steve Seguin's
+[`b70_engine`](https://github.com/steveseguin/b70-optimization-lab) (vendored,
+Unlicense), [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT; IQ tables
+and format/reference behavior), [Strata](https://github.com/alesha-pro/Strata)
+(MIT; control-vector design) and
+[`xe-serve`](https://github.com/SergiioB/xe-serve) (Apache-2.0; adapted XeBit
+and kernel code). Benchmarks use Qwen4-35B-A3B (Qwen Team, Alibaba Group) and
+public community checkpoints from ISTA-DASLab, Unsloth, SergiioB, RadixArk and
+omkardamame; model weights are not distributed here.
+
+See [NOTICE](NOTICE) for the full third-party notices, license links and the
+list of model checkpoints evaluated in benchmarks.
+
 
 ## License
 
 [MIT](LICENSE). Copyright (c) 2026 Andriy Oblivantsev.
 
-Upstream `b70_engine` is public domain (Unlicense). IQ tables in
-`shared/iq_tables.hpp` keep the llama.cpp MIT notice.
+`LICENSE` covers this project's own code and documentation. Vendored and
+adapted third-party code remains under its upstream licenses; see
+[NOTICE](NOTICE).
