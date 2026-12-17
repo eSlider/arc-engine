@@ -70,6 +70,36 @@ coordinates are unchanged), so `--vision` works with either indexer pool format.
 
 Saving: 0.69 → 0.35 GiB/rank at 1M, 0.34 → 0.17 GiB/rank at 512K.
 
+### Prefill XMX score path (`B70_QSA_IDX_XMX=1`)
+
+Without the XMX kernel the E4M3 pool fell back to the scalar `(row, block)` score kernel, which cost
+**2.7× prefill** at 262K. With `B70_QSA_IDX_XMX=1` prefill batches (M ≥ 32, 4 indexer heads, non-tree)
+now use the XMX score kernel for both pool formats:
+
+- an E4M3 code value is exact in F16 (3 mantissa bits), so the conversion kernel writes the code values
+  into an F16 scratch without rounding;
+- the per-block row scale (`amax/448`, non-negative) is applied once in FP32 after the ReLU/head sum,
+  which preserves the scalar E4M3 arithmetic up to DPAS accumulation order (`qsa_score_128_scalar_ref`
+  comparison in `b70-engine/tests/qsa_score_xmx_gpu_test.cpp`: max relative L2 drift ~1.2e-7);
+- decode/verify (M ≤ 8), DDTree verification and non-4-head models keep the scalar path; the F16 pool
+  path is unchanged.
+
+The scratch is `(score_w + 32) × 128 × 2 B` per rank when both flags are on: 16 MiB at a 65536-block
+chunk or 262K single-shot, 32 MiB at 512K single-shot, 64 MiB at 1M single-shot. It reduces the net
+pool saving by that amount (for example ~92 MiB saved minus 16 MiB at 262K).
+
+Measured (2× Arc B580, Qwen4-35B-A3B XeBit3, TP=2, ctx 393216, `q8_0`, balanced, MTP=0, chunk cap
+65536, vision + cvec; all three arms exact needle recall 1/1 on the 262K NIAH case):
+
+| workload | `fp8=0` F16 | `fp8=1` scalar (legacy) | `fp8=1` XMX |
+|---|---:|---:|---:|
+| 262K NIAH prefill (239,841 tok) | 84.9 s | 207.4 s | **85.1 s** |
+| 153K prefill (153,549 tok) | 52.9 s | 103.2 s | **53.1 s** |
+| 153K decode (128 tok) | 83.3 tok/s | 81.1 tok/s | 81.1 tok/s |
+
+Decode/verify still uses the unchanged scalar E4M3 path (−2.7 % vs F16, the pre-existing pool cost);
+the XMX change recovers the prefill gap to within +0.3 % of F16.
+
 This one **is** lossy: 3 mantissa bits bound the relative error at 2^-4 of the value (of the row scale near
 zero), and the score kernel is a dot product of 128 such values. Ship it only with the quality gate
 (prefill-logit KL vs F16 ≤ 0.02, needle at 60K/190K not below the F16 baseline, decode within −2 %).

@@ -320,6 +320,7 @@ public:
         float* d_attn = nullptr;
         float* d_idx_q = nullptr;         // [MAX_PREFILL_CHUNK, idx_n_head * idx_dim]
         sycl::half* d_idx_q_f16 = nullptr; // [pad16(prefill_mb_cap), idx_n_head * idx_dim] XMX score scratch
+        sycl::half* d_idx_k_f16 = nullptr; // [score_w + xmx pad, idx_dim] E4M3 pool -> F16 XMX scratch
         float* d_idx_k_raw = nullptr;     // [MAX_PREFILL_CHUNK, idx_dim]
         float* d_idx_scores = nullptr;    // [MAX_PREFILL_CHUNK, min(max_blocks, chunk cap)] (only when max_ctx > top_k)
         int32_t* d_top_blocks = nullptr;  // [MAX_PREFILL_CHUNK, n_top_pool]
@@ -3838,6 +3839,10 @@ private:
                 rk.d_idx_q      = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * idx_n_head * idx_dim);
                 rk.d_idx_q_f16  = devs[r].alloc_dev<sycl::half>(
                     static_cast<size_t>(2) * idx_rows_pad * idx_n_head * idx_dim);
+                if (idx_pool_fp8 && env_flag("B70_QSA_IDX_XMX", false)) {
+                    rk.d_idx_k_f16 = devs[r].alloc_dev<sycl::half>(
+                        static_cast<size_t>(score_w + qsa_score_xmx_pad_rows) * idx_dim);
+                }
                 rk.d_idx_k_raw  = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * idx_dim);
                 rk.d_idx_scores = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * score_w);
                 rk.d_top_blocks = devs[r].alloc_dev<int32_t>(static_cast<size_t>(prefill_mb_cap) * n_top_pool);
@@ -5852,7 +5857,8 @@ private:
     }
 
     // E28 step 3: the committed indexer pool is F16, or E4M3 codes plus one scale per block row when
-    // B70_IDX_POOL_FP8=1 (0.69 -> 0.35 GiB/rank at 1M; the score kernel dequantizes on read).
+    // B70_IDX_POOL_FP8=1 (0.69 -> 0.35 GiB/rank at 1M; the scalar score dequantizes on read, the
+    // XMX prefill path decodes codes into an F16 scratch and applies the row scale after the head sum).
     void alloc_idx_k_pooled(int r, LayerShard& lw) {
         if (idx_pool_fp8) {
             lw.idx_k_pooled_q  = devs[r].alloc_dev<uint8_t>(static_cast<size_t>(max_blocks) * static_cast<size_t>(idx_dim));
@@ -5903,7 +5909,8 @@ private:
                 } else {
                     launch_qsa_score_128(q, rk.d_idx_q, lw.idx_k_pooled, rk.d_idx_scores,
                                          M, pos0, kpool, n_top_pool, stride, idx_n_head,
-                                         lw.idx_k_pooled_q, lw.idx_k_pooled_sc, rk.d_idx_q_f16);
+                                         lw.idx_k_pooled_q, lw.idx_k_pooled_sc, rk.d_idx_q_f16,
+                                         rk.d_idx_k_f16);
                 }
             }
             {
@@ -5934,7 +5941,8 @@ private:
                 } else {
                     launch_qsa_score_128_chunk(q, rk.d_idx_q, lw.idx_k_pooled, rk.d_idx_scores,
                                                M, pos0, kpool, n_top_pool, scan_w, cap, b_lo, idx_n_head,
-                                               lw.idx_k_pooled_q, lw.idx_k_pooled_sc, rk.d_idx_q_f16);
+                                               lw.idx_k_pooled_q, lw.idx_k_pooled_sc, rk.d_idx_q_f16,
+                                               rk.d_idx_k_f16);
                 }
             }
             {

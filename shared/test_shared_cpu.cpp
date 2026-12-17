@@ -1601,6 +1601,22 @@ static void test_qsa_score_128_decode_scalar_mask_m1_m5() {
     std::printf("[PASS] Decode/verify scalar QSA score mirror (M=1..5 masks, chunk b_lo/scan_w, one-SG K reuse)\n");
 }
 
+static void test_qsa_score_xmx_e4m3_eligibility() {
+    // Prefill XMX score kernel accepts the F16 pool directly, and the E4M3 pool when a
+    // dequant scratch is supplied. Small-M/decode, non-4-head models and empty scans stay scalar.
+    assert(b70::qsa_score_xmx_eligible(32, 4, 256, true, false, true, false));
+    assert(b70::qsa_score_xmx_eligible(64, 4, 13, true, false, true, false));
+    assert(!b70::qsa_score_xmx_eligible(31, 4, 256, true, false, true, false));
+    assert(!b70::qsa_score_xmx_eligible(32, 2, 256, true, false, true, false));
+    assert(!b70::qsa_score_xmx_eligible(32, 4, 0, true, false, true, false));
+    assert(!b70::qsa_score_xmx_eligible(32, 4, 256, true, false, false, false));
+    assert(b70::qsa_score_xmx_eligible(32, 4, 256, false, true, true, true));
+    assert(!b70::qsa_score_xmx_eligible(32, 4, 256, false, true, true, false));
+    assert(!b70::qsa_score_xmx_eligible(32, 4, 256, false, false, true, true));
+    assert(!b70::qsa_score_xmx_eligible(32, 4, 256, false, true, false, true));
+    std::printf("[PASS] QSA score XMX eligibility: F16 direct pool, E4M3 with dequant scratch, scalar fallbacks\n");
+}
+
 static void test_e28_e4m3_pool_codec() {
     // E28 step 3: the indexer pool stores E4M3 + one scale per block row. Codec must be exact on the grid
     // (encode(decode(c)) == c), saturating, and within 2^-4 relative error for any value in range.
@@ -1637,6 +1653,18 @@ static void test_e28_e4m3_pool_codec() {
         assert((x < 0.0f) == (y < 0.0f) || y == 0.0f);
     }
 
+    // Every finite E4M3 code is exactly representable in F16, so the XMX score path can
+    // carry the code values in F16 and apply the row scale once after the ReLU/head sum.
+    constexpr float kF16ExactCodes[] = {
+        0.0f, 0.001953125f, 0.5f, 1.0f, 1.875f, 2.0f, 240.0f, 448.0f
+    };
+    for (int b = 0; b < 256; ++b) {
+        if ((b & 0x7f) == 0x7f) continue;  // NaN codes (never emitted by the encoder)
+        const float v = dec(static_cast<uint8_t>(b));
+        assert(b70::qdf2::f16_to_f32(b70::qdf2::f32_to_f16_bits(v)) == v);
+    }
+    for (float v : kF16ExactCodes)
+        assert(b70::qdf2::f16_to_f32(b70::qdf2::f32_to_f16_bits(v)) == v);
     // Row-scale contract used by the kernels: amax / 448 keeps the whole row inside the code range.
     const float amax = 3.75f;
     const float scale = amax / 448.0f;
@@ -1645,7 +1673,7 @@ static void test_e28_e4m3_pool_codec() {
         assert(std::fabs(back - v) <= 0.0625f * amax + 1e-6f);
     }
 
-    std::printf("[PASS] E28 E4M3 indexer-pool codec: exact grid round-trip, saturation, 2^-4 bound\n");
+    std::printf("[PASS] E28 E4M3 indexer-pool codec: exact grid/F16 round-trip, saturation, 2^-4 bound\n");
 }
 
 static void test_qwen4_split_gguf_autodiscovery() {
@@ -7515,6 +7543,7 @@ int main() {
     test_qwen4_qsa_prefill_launch_guard();
     test_qsa_score_128_xmx_mask_and_index();
     test_qsa_score_128_decode_scalar_mask_m1_m5();
+    test_qsa_score_xmx_e4m3_eligibility();
     test_gdn_wy_prep_recur_host_ref();
     test_gdn_beta_alpha_fusion_host_ref();
     test_e28_e4m3_pool_codec();
