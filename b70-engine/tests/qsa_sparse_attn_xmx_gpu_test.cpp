@@ -135,7 +135,7 @@ void run_shape(b70::DeviceContext& d, const Shape& s, std::mt19937& rng) {
     d.q.wait();
 
     // Baseline: current FP32 shared-KV q8 kernel (flag off by default in this process).
-    b70::launch_qsa_sparse_attn_256<true>(
+    b70::launch_qsa_sparse_attn_256<b70::B70_KV_Q8, b70::B70_KV_Q8>(
         d.q, dQ, nullptr, nullptr, dK, dKs, dV, dVs, dTb, dOutRef,
         s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale);
     // New XMX tile8-union kernel, launched directly (independent of the env gate).
@@ -233,7 +233,7 @@ void run_shape(b70::DeviceContext& d, const Shape& s, std::mt19937& rng) {
         }
         if (s.M >= 2 && (env_on("B70_QSA_ATTN_DECODE_XMX") || env_on("B70_QSA_ATTN_DECODE_PIPE"))) {
             // Exercise the env dispatcher path with the graph's argument shape (verify M=2..8).
-            b70::launch_qsa_sparse_attn_256<true>(
+            b70::launch_qsa_sparse_attn_256<b70::B70_KV_Q8, b70::B70_KV_Q8>(
                 d.q, dQ, nullptr, nullptr, dK, dKs, dV, dVs, dTb, dOutDisp,
                 s.M, s.pos0, kpool, s.n_top_pool, n_heads, n_kv_heads, scale,
                 b70::DdTreePlan{}, dUg, dUm, dUc, union_cap, dPart, scratch_floats);

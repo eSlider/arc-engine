@@ -37,15 +37,18 @@ current.
 |---:|---|---|---|---|
 | **262144** | `q8_0`, MTP4 adaptive | production profile; optional vision on card3 | **~21.99 GiB — fits** | production default |
 | **393216** | `q8_0`, MTP0 | `B70_QSA_SCORE_CHUNK=65536`, F16 indexer pool (`B70_IDX_POOL_FP8=0`); vision on card3 | **~21.8 GiB — fits**; E4M3 pool variant starts lower (~19.0–19.3 GiB in the #50 smoke) | measured, supported opt-in |
-| **524288** | `q4v` (K `q8_0` + V block-32 4-bit), MTP0 | `B70_QSA_SCORE_CHUNK=65536`, `B70_IDX_POOL_FP8=1` (+ `B70_QSA_IDX_XMX=1`), `B70_MEM_RESERVE_MB=128` | expected **~20.8–21.7 GiB**; earlier combined measurements: needle 3/3, decode ~39 tok/s | **target, being verified in [#66](https://github.com/eSlider/arc-engine/issues/66)** — not default, not shipped on `main` yet |
+| **524288** | `q4v` (K `q8_0` + V block-32 4-bit), MTP0 | `B70_QSA_SCORE_CHUNK=65536`, `B70_IDX_POOL_FP8=1`, `B70_QSA_IDX_XMX=1`, `B70_MEM_RESERVE_MB=64` | **21.76 GiB static banner** (278 MiB/card free); paged KV load banner **18.01 GiB**; 418,452-token needle **3/3**, prefill **2245 tok/s**, decode **39.68 tok/s**; vision on card3 works | supported opt-in / experimental — lossy on V, PPL/KL gate not yet run |
 | **1048576** | exact `q8_0` does not fit | native model max; ~32.55 GiB today; stretch needs `q4_0` KV (not implemented) + tail MoE offload (~5% experts, ~0.65 GiB) + MTP0 + chunked/fp8 pool (~22.15 GiB) | does not fit — no exact `q8_0` 1M profile | stretch / deferred, not supported today |
 
-Current public `main` accepts only `--kv f16` and `--kv q8_0`; `q4v` / `q4_0`
-are not implemented yet, so the 512K and 1M rows above are targets/roadmap,
-not flags you can pass today. Without `--vision`, the text path is identical
+`--kv` accepts `f16`, `q8_0`, and the opt-in `q4v` (alias `k8v4`, K `q8_0` +
+V block-32 4-bit, `qwen4exp` only); `--kv q4` / `q4_0` (4-bit K) are still
+rejected. The 512K row above is supported opt-in/experimental and lossy on V
+(no PPL/KL gate yet); the production default stays `262144 / q8_0 / MTP4`.
+The 1M row remains a stretch/roadmap target (`q4_0` K and MoE tail offload are
+not implemented). Without `--vision`, the text path is identical
 (no 3D M-RoPE buffers, the `--slots 1` restriction is lifted, and serve image
 commands fail with `@@ERR no_vision`); 512K remains the largest practical
-target with margin on 2×12 GB. Details and budget math:
+context with margin on 2×12 GB. Details and budget math:
 [docs/ctx-memory.md](docs/ctx-memory.md).
 
 ### Indexer pool, chunked scores and prefill
@@ -98,7 +101,7 @@ expansion. Details: [docs/ctx-memory.md](docs/ctx-memory.md) and
 |---|---|
 | Qwen4-35B on 2× B580, production profile (XeBit3, 262K, `q8_0`, MTP4 adaptive) | **190.2 tok/s** greedy decode (192 tok); prefill **4,835 / 4,197 tok/s** at 3,926 / 58,191 tok (#64) |
 | Sampled coding-agent workload (512 tok, T=1.0, top-p 0.95, top-k 20) | MTP4 adaptive **184.0 tok/s** coding / **171.5 tok/s** natural; DFlash2-v1/v2 ~193 coding / ~144 natural, opt-in only |
-| Long context on 2×12 GB | 393,216 `q8_0` MTP0 with chunked scores: ~21.8 GiB; 153K decode **81.1–83.3 tok/s**, 262K NIAH prefill **84.9–85.1 s** with exact recall 1/1 |
+| Long context on 2×12 GB | 393,216 `q8_0` MTP0 with chunked scores: ~21.8 GiB; 153K decode **81.1–83.3 tok/s**, 262K NIAH prefill **84.9–85.1 s** with exact recall 1/1. Opt-in 524,288 `q4v` MTP0: 21.76 GiB static, 418,452-token needle 3/3, prefill **2245 tok/s**, decode **39.68 tok/s** (lossy on V, PPL/KL gate pending) |
 | Warm prefix restore | **57 ms** TTFT vs **1,653 ms** cold (6,743-token prompt, prod profile, #64); checkpoint restore **8 ms** vs **65 s** cold in an earlier compaction test |
 | Compaction without paying prefill again | `--serve` checkpoints (`--ckpt-slots`/`--ckpt-budget-mb`) and opt-in prefix base snapshots (RAM or AEB1 NVMe) |
 
@@ -119,7 +122,8 @@ prefill on Qwen4 `IQ2_S` at 128K. See
   `intel_gpu_bmg_g21`. No oneAPI is required to run the binary or the container.
 - **Two model inputs.** Standard GGUF with in-process tokenizer, or native
   XeBit `/ safetensors` (`xebit_qwen4/1`) with 4-bit and native 3-bit tiers.
-  KV is `f16` or `q8_0`. IQ1 through IQ4 load; grouped MoE prefill reads each
+  KV is `f16`, `q8_0`, or opt-in `q4v` (Qwen4 only; K `q8_0` + V block-32
+  4-bit). IQ1 through IQ4 load; grouped MoE prefill reads each
   expert's weights once per batch and an `IQ4_XS` dense path shares the XMX
   GEMM family with `Q4_K` (E31: 1093 tok/s at 11.5K, 1050 at 30K, 848 at 185K;
   exact medians in [docs/benches.md](docs/benches.md)).
@@ -248,7 +252,7 @@ b70_engine \
 | `ARC_ENGINE_MODEL_URL` | Qwen2.5-3B Q4_K_M | GGUF URL used only when the model is missing |
 | `ARC_ENGINE_CARDS` | `0` | `0` or `0,1` (or `0,1,2,3`) |
 | `ARC_ENGINE_CTX` | `4096` | context |
-| `ARC_ENGINE_KV` | `q8_0` | `f16` or `q8_0` |
+| `ARC_ENGINE_KV` | `q8_0` | `f16`, `q8_0`, or opt-in `q4v` (Qwen4 only) |
 | `ARC_ENGINE_EXTRA` | empty | extra args, e.g. `--mtp 4 --mtp-adaptive --ckpt-slots 4` |
 
 Build from source needs oneAPI 2026.2 and the pinned `ocloc` / `libigc2`.

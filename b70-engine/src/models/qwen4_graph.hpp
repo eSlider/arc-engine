@@ -608,7 +608,7 @@ public:
     int wide_slots = 1;
     int slot_ctx = 8192;
     int logit_batch_cap = MAX_LOGIT_BATCH;
-    bool q8_kv = false;
+    int kv_mode = 0;   // 0 f16, 1 q8_0, 2 q4v (K q8_0 + V block-32 4-bit)
     bool has_moe = false;
     bool has_ple = false;
     bool has_mtp = false;
@@ -1258,12 +1258,12 @@ public:
     ProfAccum prof_decode;
     ProfAccum* active_prof = nullptr;
 
-    Qwen4Graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv,
+    Qwen4Graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit, int use_kv_mode,
                int req_mtp_draft = -1, int num_slots = 1, const AdaptiveMtpConfig& req_mtp_adaptive = {},
                const std::string& req_dflash_dir = "", int req_spec_k = -1, int req_ckpt_slots = 0,
                int req_ckpt_budget_mb = 1536, const CvecOptions& req_cvec = {},
                int req_base_slots = 0, int req_base_budget_mb = 1536)
-        : cfg(gguf.cfg), q8_kv(use_q8_kv), cvec_req(req_cvec), tp(static_cast<int>(cards.size())),
+        : cfg(gguf.cfg), kv_mode(use_kv_mode), cvec_req(req_cvec), tp(static_cast<int>(cards.size())),
           ckpt_slots_req(req_ckpt_slots),
           ckpt_budget_bytes(req_ckpt_budget_mb > 0 ? static_cast<size_t>(req_ckpt_budget_mb) << 20 : 0),
           base_slots_req(req_base_slots),
@@ -1342,8 +1342,11 @@ public:
             prefill_chunk_cap = caps.chunk_cap;
             prefill_mb_cap = caps.mb_cap;
         }
-        if (q8_kv && (cfg.head_dim % 32 != 0)) {
-            throw std::runtime_error("Q8 KV cache requires head_dim divisible by 32");
+        if (kv_mode < 0 || kv_mode > 2) {
+            throw std::runtime_error("Qwen4Graph KV mode must be 0 (f16), 1 (q8_0) or 2 (q4v)");
+        }
+        if (kv_mode != 0 && (cfg.head_dim % 32 != 0)) {
+            throw std::runtime_error("Quantised KV cache requires head_dim divisible by 32");
         }
 
         H_k = cfg.ssm_group_count;
@@ -1807,9 +1810,12 @@ public:
                     size_t kv_elems = layer_kv_pos * static_cast<size_t>(l_kv_dim);
                     auto& rk_vmm = ranks[r];
                     const bool paged = static_cast<bool>(rk_vmm.vmm_kv);
-                    const size_t row_bytes = static_cast<size_t>(l_kv_dim) *
-                                             (q8_kv ? sizeof(int8_t) : sizeof(sycl::half));
-                    if (!q8_kv) {
+                    const size_t row_bytes_k = static_cast<size_t>(l_kv_dim) *
+                                               (kv_mode == 0 ? sizeof(sycl::half) : sizeof(int8_t));
+                    const size_t row_bytes_v = (kv_mode == 0) ? static_cast<size_t>(l_kv_dim) * sizeof(sycl::half)
+                                             : (kv_mode == 1) ? static_cast<size_t>(l_kv_dim) * sizeof(int8_t)
+                                                              : static_cast<size_t>(l_kv_dim / 2);
+                    if (kv_mode == 0) {
                         if (paged) {
                             lw.k_f16 = static_cast<sycl::half*>(rk_vmm.vmm_kv->slot_ptr(2 * rk_vmm.vmm_layer_ord));
                             lw.v_f16 = static_cast<sycl::half*>(rk_vmm.vmm_kv->slot_ptr(2 * rk_vmm.vmm_layer_ord + 1));
@@ -1819,6 +1825,7 @@ public:
                         }
                     } else {
                         size_t sc_elems = layer_kv_pos * static_cast<size_t>(l_kv_blks);
+                        const size_t kv_bytes_v = (kv_mode == 2) ? kv_elems / 2 : kv_elems;
                         if (paged) {
                             lw.k_q8 = static_cast<int8_t*>(rk_vmm.vmm_kv->slot_ptr(2 * rk_vmm.vmm_layer_ord));
                             lw.v_q8 = static_cast<int8_t*>(rk_vmm.vmm_kv->slot_ptr(2 * rk_vmm.vmm_layer_ord + 1));
@@ -1828,12 +1835,13 @@ public:
                         } else {
                             lw.k_q8 = devs[r].alloc_dev<int8_t>(kv_elems);
                             lw.k_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
-                            lw.v_q8 = devs[r].alloc_dev<int8_t>(kv_elems);
+                            lw.v_q8 = devs[r].alloc_dev<int8_t>(kv_bytes_v);
                             lw.v_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
                         }
                     }
                     if (paged) {
-                        rk_vmm.vmm_rows.emplace_back(2 * rk_vmm.vmm_layer_ord, row_bytes);
+                        rk_vmm.vmm_rows.emplace_back(2 * rk_vmm.vmm_layer_ord, row_bytes_k);
+                        rk_vmm.vmm_rows.emplace_back(2 * rk_vmm.vmm_layer_ord + 1, row_bytes_v);
                         ++rk_vmm.vmm_layer_ord;
                     }
 
@@ -2336,12 +2344,12 @@ public:
     // Unified HuggingFace Safetensors Constructor:
     //   - Clean-Room Native XeBit4 (xebit_qwen4/1 + ngram_int8_row128.bin + lm_head_draft, 1x / 2x / 4x TP)
     //   - Pure Lossless Native BF16 (direct 128-shard BF16 PLE + 4-way n_ff MoE + fast 1-pass loader, 1x / 2x / 4x TP)
-    Qwen4Graph(const SafetensorsSet& sf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv,
+    Qwen4Graph(const SafetensorsSet& sf, const std::vector<int>& cards, int ctx_limit, int use_kv_mode,
                int req_mtp_draft = -1, int num_slots = 1, const AdaptiveMtpConfig& req_mtp_adaptive = {},
                const std::string& req_dflash_dir = "", int req_spec_k = -1, int req_ckpt_slots = 0,
                int req_ckpt_budget_mb = 1536, const CvecOptions& req_cvec = {},
                int req_base_slots = 0, int req_base_budget_mb = 1536)
-        : cfg(sf.cfg), q8_kv(use_q8_kv), cvec_req(req_cvec), tp(static_cast<int>(cards.size())),
+        : cfg(sf.cfg), kv_mode(use_kv_mode), cvec_req(req_cvec), tp(static_cast<int>(cards.size())),
           ckpt_slots_req(req_ckpt_slots),
           ckpt_budget_bytes(req_ckpt_budget_mb > 0 ? static_cast<size_t>(req_ckpt_budget_mb) << 20 : 0),
           base_slots_req(req_base_slots),
@@ -2350,6 +2358,10 @@ public:
           prof_prefill("prefill", prof_on),
           prof_decode("decode", prof_on) {
         const bool is_xe = cfg.is_xebit4_hf;
+        if (kv_mode < 0 || kv_mode > 2)
+            throw std::runtime_error("Qwen4Graph KV mode must be 0 (f16), 1 (q8_0) or 2 (q4v)");
+        if (kv_mode != 0 && (cfg.head_dim % 32 != 0))
+            throw std::runtime_error("Quantised KV cache requires head_dim divisible by 32");
         if (is_xe && (cfg.n_embd % 8 || cfg.expert_ff_len % 8))
             throw std::runtime_error("XeBit4 dimensions must align to packed words");
         if (tp != 1 && tp != 2 && tp != 4) {
@@ -2910,9 +2922,12 @@ public:
                     const size_t kv_elems = layer_kv_pos * static_cast<size_t>(l_kv_dim);
                     auto& rk_vmm = ranks[r];
                     const bool paged = static_cast<bool>(rk_vmm.vmm_kv);
-                    const size_t row_bytes = static_cast<size_t>(l_kv_dim) *
-                                             (q8_kv ? sizeof(int8_t) : sizeof(sycl::half));
-                    if (!q8_kv) {
+                    const size_t row_bytes_k = static_cast<size_t>(l_kv_dim) *
+                                               (kv_mode == 0 ? sizeof(sycl::half) : sizeof(int8_t));
+                    const size_t row_bytes_v = (kv_mode == 0) ? static_cast<size_t>(l_kv_dim) * sizeof(sycl::half)
+                                             : (kv_mode == 1) ? static_cast<size_t>(l_kv_dim) * sizeof(int8_t)
+                                                              : static_cast<size_t>(l_kv_dim / 2);
+                    if (kv_mode == 0) {
                         if (paged) {
                             lw.k_f16 = static_cast<sycl::half*>(rk_vmm.vmm_kv->slot_ptr(2 * rk_vmm.vmm_layer_ord));
                             lw.v_f16 = static_cast<sycl::half*>(rk_vmm.vmm_kv->slot_ptr(2 * rk_vmm.vmm_layer_ord + 1));
@@ -2922,6 +2937,7 @@ public:
                         }
                     } else {
                         const size_t sc_elems = layer_kv_pos * static_cast<size_t>(l_kv_blks);
+                        const size_t kv_bytes_v = (kv_mode == 2) ? kv_elems / 2 : kv_elems;
                         if (paged) {
                             lw.k_q8 = static_cast<int8_t*>(rk_vmm.vmm_kv->slot_ptr(2 * rk_vmm.vmm_layer_ord));
                             lw.v_q8 = static_cast<int8_t*>(rk_vmm.vmm_kv->slot_ptr(2 * rk_vmm.vmm_layer_ord + 1));
@@ -2931,12 +2947,13 @@ public:
                         } else {
                             lw.k_q8 = devs[r].alloc_dev<int8_t>(kv_elems);
                             lw.k_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
-                            lw.v_q8 = devs[r].alloc_dev<int8_t>(kv_elems);
+                            lw.v_q8 = devs[r].alloc_dev<int8_t>(kv_bytes_v);
                             lw.v_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
                         }
                     }
                     if (paged) {
-                        rk_vmm.vmm_rows.emplace_back(2 * rk_vmm.vmm_layer_ord, row_bytes);
+                        rk_vmm.vmm_rows.emplace_back(2 * rk_vmm.vmm_layer_ord, row_bytes_k);
+                        rk_vmm.vmm_rows.emplace_back(2 * rk_vmm.vmm_layer_ord + 1, row_bytes_v);
                         ++rk_vmm.vmm_layer_ord;
                     }
                     if (layer_qsa) {
@@ -3466,12 +3483,16 @@ private:
 
     size_t base_kv_layer_bytes(const LayerShard& lw, int pos) const {
         const int kv_dim = lw.kv_heads * cfg.head_dim;
-        const size_t data = static_cast<size_t>(pos) * static_cast<size_t>(kv_dim) *
-                            (q8_kv ? sizeof(int8_t) : sizeof(sycl::half));
-        const size_t scale = q8_kv
-            ? static_cast<size_t>(pos) * static_cast<size_t>(kv_dim / 32) * sizeof(sycl::half)
+        const size_t row_k = static_cast<size_t>(kv_dim) *
+                             (kv_mode == 0 ? sizeof(sycl::half) : sizeof(int8_t));
+        const size_t row_v = (kv_mode == 0) ? static_cast<size_t>(kv_dim) * sizeof(sycl::half)
+                           : (kv_mode == 1) ? static_cast<size_t>(kv_dim) * sizeof(int8_t)
+                                            : static_cast<size_t>(kv_dim / 2);
+        const size_t data = static_cast<size_t>(pos) * (row_k + row_v);
+        const size_t scale = kv_mode != 0
+            ? 2 * static_cast<size_t>(pos) * static_cast<size_t>(kv_dim / 32) * sizeof(sycl::half)
             : 0;
-        return 2 * data + 2 * scale;
+        return data + scale;
     }
 
     size_t base_kv_rank_bytes(int pos) const {
@@ -4727,9 +4748,12 @@ public:
                     const bool is_q8 = lw.k_q8 != nullptr;
                     if (!is_q8 && !lw.k_f16) continue;
                     const int kv_dim = lw.kv_heads * cfg.head_dim;
-                    const size_t data_bytes = static_cast<size_t>(P) * static_cast<size_t>(kv_dim) *
-                                              (q8_kv ? sizeof(int8_t) : sizeof(sycl::half));
-                    const size_t scale_bytes = q8_kv
+                    const size_t k_data_bytes = static_cast<size_t>(P) * static_cast<size_t>(kv_dim) *
+                                                (kv_mode == 0 ? sizeof(sycl::half) : sizeof(int8_t));
+                    const size_t v_data_bytes = (kv_mode == 0) ? static_cast<size_t>(P) * static_cast<size_t>(kv_dim) * sizeof(sycl::half)
+                                              : (kv_mode == 1) ? static_cast<size_t>(P) * static_cast<size_t>(kv_dim) * sizeof(int8_t)
+                                                               : static_cast<size_t>(P) * static_cast<size_t>(kv_dim / 2);
+                    const size_t scale_bytes = kv_mode != 0
                         ? static_cast<size_t>(P) * static_cast<size_t>(kv_dim / 32) * sizeof(sycl::half)
                         : 0;
                     auto d2h = [&](const void* dev, size_t n) {
@@ -4738,14 +4762,14 @@ public:
                         else q.memcpy(kv_dst, dev, n);
                         kv_dst += n;
                     };
-                    if (q8_kv) {
-                        d2h(lw.k_q8, data_bytes);
-                        d2h(lw.v_q8, data_bytes);
+                    if (kv_mode != 0) {
+                        d2h(lw.k_q8, k_data_bytes);
+                        d2h(lw.v_q8, v_data_bytes);
                         d2h(lw.k_sc, scale_bytes);
                         d2h(lw.v_sc, scale_bytes);
                     } else {
-                        d2h(lw.k_f16, data_bytes);
-                        d2h(lw.v_f16, data_bytes);
+                        d2h(lw.k_f16, k_data_bytes);
+                        d2h(lw.v_f16, k_data_bytes);
                     }
                     if (pooled_need > 0 && lw.has_qsa && (lw.idx_k_pooled || lw.idx_k_pooled_q)) {
                         const int nb = P / kpool;
@@ -4771,7 +4795,7 @@ public:
             h.pos = P;
             h.max_ctx = max_ctx;
             h.tp = tp;
-            h.kv_q8 = q8_kv ? 1 : 0;
+            h.kv_q8 = (kv_mode != 0) ? 1 : 0;
             h.kv_layers = base_kv_layers();
             h.idx_layers = base_idx_layers();
             h.idx_pool_fp8 = idx_pool_fp8 ? 1 : 0;
@@ -4798,7 +4822,7 @@ public:
         std::string why;
         if (!validate_base_snapshot(*snap, &h, &why)) return false;
         if (h.pos <= 0 || h.pos > max_ctx) return false;
-        if (h.max_ctx != max_ctx || h.tp != tp || h.kv_q8 != (q8_kv ? 1 : 0) ||
+        if (h.max_ctx != max_ctx || h.tp != tp || h.kv_q8 != ((kv_mode != 0) ? 1 : 0) ||
             h.kpool != kpool || h.idx_pool_fp8 != (idx_pool_fp8 ? 1 : 0) ||
             h.kv_layers != base_kv_layers() || h.idx_layers != base_idx_layers()) {
             return false;
@@ -4825,9 +4849,12 @@ public:
                 const bool is_q8 = lw.k_q8 != nullptr;
                 if (!is_q8 && !lw.k_f16) continue;
                 const int kv_dim = lw.kv_heads * cfg.head_dim;
-                const size_t data_bytes = static_cast<size_t>(P) * static_cast<size_t>(kv_dim) *
-                                          (q8_kv ? sizeof(int8_t) : sizeof(sycl::half));
-                const size_t scale_bytes = q8_kv
+                const size_t k_data_bytes = static_cast<size_t>(P) * static_cast<size_t>(kv_dim) *
+                                            (kv_mode == 0 ? sizeof(sycl::half) : sizeof(int8_t));
+                const size_t v_data_bytes = (kv_mode == 0) ? static_cast<size_t>(P) * static_cast<size_t>(kv_dim) * sizeof(sycl::half)
+                                          : (kv_mode == 1) ? static_cast<size_t>(P) * static_cast<size_t>(kv_dim) * sizeof(int8_t)
+                                                           : static_cast<size_t>(P) * static_cast<size_t>(kv_dim / 2);
+                const size_t scale_bytes = kv_mode != 0
                     ? static_cast<size_t>(P) * static_cast<size_t>(kv_dim / 32) * sizeof(sycl::half)
                     : 0;
                 auto h2d = [&](void* dev, size_t n) {
@@ -4836,14 +4863,14 @@ public:
                     else q.memcpy(dev, kv_src, n);
                     kv_src += n;
                 };
-                if (q8_kv) {
-                    h2d(lw.k_q8, data_bytes);
-                    h2d(lw.v_q8, data_bytes);
+                if (kv_mode != 0) {
+                    h2d(lw.k_q8, k_data_bytes);
+                    h2d(lw.v_q8, v_data_bytes);
                     h2d(lw.k_sc, scale_bytes);
                     h2d(lw.v_sc, scale_bytes);
                 } else {
-                    h2d(lw.k_f16, data_bytes);
-                    h2d(lw.v_f16, data_bytes);
+                    h2d(lw.k_f16, k_data_bytes);
+                    h2d(lw.v_f16, k_data_bytes);
                 }
                 if (h.pooled_bytes > 0 && lw.has_qsa && (lw.idx_k_pooled || lw.idx_k_pooled_q)) {
                     const int nb = P / kpool;
@@ -4956,7 +4983,7 @@ public:
             return false;
         }
         if (h.pos <= 0 || h.pos > max_ctx || h.max_ctx != max_ctx || h.tp != tp ||
-            h.kv_q8 != (q8_kv ? 1 : 0) || h.kpool != kpool ||
+            h.kv_q8 != ((kv_mode != 0) ? 1 : 0) || h.kpool != kpool ||
             h.idx_pool_fp8 != (idx_pool_fp8 ? 1 : 0) ||
             h.kv_layers != base_kv_layers() || h.idx_layers != base_idx_layers() ||
             h.running_bytes != state_layout_.total() ||
@@ -5192,7 +5219,7 @@ public:
         if (mode < 0 || mode > 2) return false;
         // Lossless needs FP16 KV (and, Wave-8G, no explicit BF16 decode wire); a mode change needs an empty
         // sequence (no KV / GDN state yet, single or wide).
-        if (mode == static_cast<int>(QualityMode::Lossless) && q8_kv) return false;
+        if (mode == static_cast<int>(QualityMode::Lossless) && kv_mode != 0) return false;
         if (!decode_wire_allowed(decode_wire_req, static_cast<QualityMode>(mode))) return false;
         if (cur_pos > 0 || wide_state_dirty) return false;
         // topk_cfg < 0 keeps the stored setting AND whether it was explicit (the CLI passes -1 when
@@ -5711,11 +5738,13 @@ private:
             if (rec) continue;
             const bool unsharded = (tp == 1) || (l >= n_trunk);
             const size_t dim = static_cast<size_t>(unsharded ? cfg.n_kv_heads : kv_local) * cfg.head_dim;
-            const size_t row = dim * (q8_kv ? sizeof(int8_t) : sizeof(sycl::half));
-            rows.push_back(row);
-            max_row = std::max(max_row, row);
-            const size_t scale_row = q8_kv ? dim / 32 * sizeof(sycl::half) : 0;
-            static_bytes += 2 * (row + scale_row) * row_pos;
+            const size_t row_k = dim * (kv_mode == 0 ? sizeof(sycl::half) : sizeof(int8_t));
+            const size_t row_v = (kv_mode == 0) ? dim * sizeof(sycl::half)
+                               : (kv_mode == 1) ? dim * sizeof(int8_t) : dim / 2;
+            rows.push_back(std::max(row_k, row_v));
+            max_row = std::max(max_row, std::max(row_k, row_v));
+            const size_t scale_row = kv_mode != 0 ? dim / 32 * sizeof(sycl::half) : 0;
+            static_bytes += (row_k + row_v + 2 * scale_row) * row_pos;
         }
         if (rows.empty() || (!forced && static_bytes < (256ULL << 20))) return;
         for (int r = 0; r < tp; ++r) {
@@ -5766,7 +5795,6 @@ private:
         for (const auto& slot_row : rk.vmm_rows) {
             const size_t needed = static_cast<size_t>(end_pos) * slot_row.second;
             rk.vmm_kv->ensure_committed(slot_row.first, needed, /*zero_new=*/true);
-            rk.vmm_kv->ensure_committed(slot_row.first + 1, needed, /*zero_new=*/true);
         }
         if (std::getenv("B70_VMM_KV_TRACE")) {
             constexpr double mib = 1048576.0;
@@ -6148,11 +6176,12 @@ private:
         }
 
         const bool fuse_qsa_pre = !wide && !rope3d && rope_delta == 0 && (cfg.head_dim == 256 && cfg.rope_dim == 64);
-        // Wave-8E: Q8_0 KV gets the same single-launch fused prep as FP16 (B70_QSA_Q8_FUSE=0 -> 4-launch path).
+        // Wave-8E: quantised KV (q8_0 or q4v) gets the same single-launch fused prep as FP16
+        // (B70_QSA_Q8_FUSE=0 -> 4-launch path).
         static const bool qsa_q8_fuse_on = env_flag("B70_QSA_Q8_FUSE", true);
-        const bool fuse_qsa_pre_q8 = fuse_qsa_pre && q8_kv && qsa_q8_fuse_on;
+        const bool fuse_qsa_pre_q = fuse_qsa_pre && kv_mode != 0 && qsa_q8_fuse_on;
         if (kv_only) {
-            if (!q8_kv) {
+            if (kv_mode == 0) {
                 if (fuse_qsa_pre) {
                     ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 12.0);
                     launch_qsa_norm_rope_kv_write_f16(q, rk.d_k, rk.d_v, lw.k_norm, lw.k_f16, lw.v_f16,
@@ -6171,10 +6200,14 @@ private:
                         launch_kv_write_f16(q, rk.d_k, rk.d_v, lw.k_f16, lw.v_f16, M, pos0, kv_loc, cfg.head_dim);
                     }
                 }
-            } else if (fuse_qsa_pre_q8) {
+            } else if (fuse_qsa_pre_q) {
                 ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 10.0);
-                launch_qsa_norm_rope_kv_write_q8(q, rk.d_k, rk.d_v, lw.k_norm, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
-                                                 M, kv_loc, pos0, cfg.rms_eps, cfg.rope_theta);
+                b70::b70_kv_dispatch_q(kv_mode, [&](auto m) {
+                    constexpr int MODE = decltype(m)::value;
+                    launch_qsa_norm_rope_kv_write_qx<b70::b70_kv_mode<MODE>::k, b70::b70_kv_mode<MODE>::v>(
+                        q, rk.d_k, rk.d_v, lw.k_norm, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                        M, kv_loc, pos0, cfg.rms_eps, cfg.rope_theta);
+                });
             } else {
                 if (lw.k_norm) {
                     ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 8.0);
@@ -6186,22 +6219,30 @@ private:
                 }
                 {
                     ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 10.0);
-                    launch_kv_write_q8(q, rk.d_k, rk.d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, M, pos0, kv_loc, cfg.head_dim);
+                    b70::b70_kv_dispatch_q(kv_mode, [&](auto m) {
+                        constexpr int MODE = decltype(m)::value;
+                        launch_kv_write_qx<b70::b70_kv_mode<MODE>::k, b70::b70_kv_mode<MODE>::v>(
+                            q, rk.d_k, rk.d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, M, pos0, kv_loc, cfg.head_dim);
+                    });
                 }
             }
             return;
         }
-        const bool fuse_qsa_pre_qkv = fuse_qsa_pre && !q8_kv;
+        const bool fuse_qsa_pre_qkv = fuse_qsa_pre && kv_mode == 0;
         if (fuse_qsa_pre_qkv) {
             ScopedProfSink _(pr, l_rope, static_cast<double>(M) * (4.0 * q_dim_loc * 4.0 + kv_dim_loc * 12.0));
             launch_qsa_prep_qkv_f16(q, rk.d_qfull, lw.q_norm, rk.d_q, rk.d_qgate,
                                     rk.d_k, rk.d_v, lw.k_norm, lw.k_f16, lw.v_f16,
                                     M, h_loc, kv_loc, pos0, cfg.rms_eps, cfg.rope_theta, rope_map);
-        } else if (fuse_qsa_pre_q8) {
+        } else if (fuse_qsa_pre_q) {
             ScopedProfSink _(pr, l_rope, static_cast<double>(M) * (4.0 * q_dim_loc * 4.0 + kv_dim_loc * 10.0));
-            launch_qsa_prep_qkv_q8(q, rk.d_qfull, lw.q_norm, rk.d_q, rk.d_qgate,
-                                   rk.d_k, rk.d_v, lw.k_norm, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
-                                   M, h_loc, kv_loc, pos0, cfg.rms_eps, cfg.rope_theta, rope_map);
+            b70::b70_kv_dispatch_q(kv_mode, [&](auto m) {
+                constexpr int MODE = decltype(m)::value;
+                launch_qsa_prep_qkv_qx<b70::b70_kv_mode<MODE>::k, b70::b70_kv_mode<MODE>::v>(
+                    q, rk.d_qfull, lw.q_norm, rk.d_q, rk.d_qgate,
+                    rk.d_k, rk.d_v, lw.k_norm, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                    M, h_loc, kv_loc, pos0, cfg.rms_eps, cfg.rope_theta, rope_map);
+            });
         } else if (fuse_qsa_pre) {
             ScopedProfSink _(pr, l_rope, static_cast<double>(M) * 4.0 * q_dim_loc * 4.0);
             launch_qsa_split_norm_rope_q(q, rk.d_qfull, lw.q_norm, rk.d_q, rk.d_qgate,
@@ -6240,40 +6281,45 @@ private:
             ? static_cast<double>(top_k + kpool)
             : (wide ? (static_cast<double>(pos0) + 1.0)
                     : (static_cast<double>(pos0) + 0.5 * static_cast<double>(M + 1)));
-        const double kv_elem_bytes = q8_kv ? 1.0625 : 2.0;
+        const double kv_elem_bytes = (kv_mode == 0) ? 2.0 : (kv_mode == 1) ? 1.0625 : 0.8125;
         const double attn_kv_bytes = static_cast<double>(M) * 2.0 * avg_ctx * static_cast<double>(kv_dim_loc) * kv_elem_bytes;
 
         if (wide) {
-            if (!q8_kv) {
-                {
-                    ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 12.0);
-                    launch_qsa_kv_write_wide<false>(q, rk.d_k, rk.d_v, lw.k_f16, lw.v_f16,
-                                                    nullptr, nullptr, nullptr, nullptr,
-                                                    M, rk.d_slots, rk.d_pos, slot_ctx, kv_loc, cfg.head_dim);
-                }
-                {
-                    ScopedProfSink _(pr, l_attn, attn_kv_bytes);
-                    launch_qsa_attn_wide<false>(q, rk.d_q, lw.k_f16, lw.v_f16,
-                                                nullptr, nullptr, nullptr, nullptr,
-                                                rk.d_attn, M, rk.d_slots, rk.d_pos, slot_ctx,
-                                                h_loc, kv_loc, attn_scale);
-                }
-            } else {
-                {
-                    ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 10.0);
-                    launch_qsa_kv_write_wide<true>(q, rk.d_k, rk.d_v, nullptr, nullptr,
+            b70::b70_kv_dispatch(kv_mode, [&](auto m) {
+                constexpr int MODE = decltype(m)::value;
+                constexpr int KVK = b70::b70_kv_mode<MODE>::k;
+                constexpr int KVV = b70::b70_kv_mode<MODE>::v;
+                if constexpr (MODE == 0) {
+                    {
+                        ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 12.0);
+                        launch_qsa_kv_write_wide<KVK, KVV>(q, rk.d_k, rk.d_v, lw.k_f16, lw.v_f16,
+                                                           nullptr, nullptr, nullptr, nullptr,
+                                                           M, rk.d_slots, rk.d_pos, slot_ctx, kv_loc, cfg.head_dim);
+                    }
+                    {
+                        ScopedProfSink _(pr, l_attn, attn_kv_bytes);
+                        launch_qsa_attn_wide<MODE>(q, rk.d_q, lw.k_f16, lw.v_f16,
+                                                   nullptr, nullptr, nullptr, nullptr,
+                                                   rk.d_attn, M, rk.d_slots, rk.d_pos, slot_ctx,
+                                                   h_loc, kv_loc, attn_scale);
+                    }
+                } else {
+                    {
+                        ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 10.0);
+                        launch_qsa_kv_write_wide<KVK, KVV>(q, rk.d_k, rk.d_v, nullptr, nullptr,
+                                                           lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                                                           M, rk.d_slots, rk.d_pos, slot_ctx, kv_loc, cfg.head_dim);
+                    }
+                    {
+                        ScopedProfSink _(pr, l_attn, attn_kv_bytes);
+                        launch_qsa_attn_wide<MODE>(q, rk.d_q, nullptr, nullptr,
                                                    lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
-                                                   M, rk.d_slots, rk.d_pos, slot_ctx, kv_loc, cfg.head_dim);
+                                                   rk.d_attn, M, rk.d_slots, rk.d_pos, slot_ctx,
+                                                   h_loc, kv_loc, attn_scale);
+                    }
                 }
-                {
-                    ScopedProfSink _(pr, l_attn, attn_kv_bytes);
-                    launch_qsa_attn_wide<true>(q, rk.d_q, nullptr, nullptr,
-                                               lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
-                                               rk.d_attn, M, rk.d_slots, rk.d_pos, slot_ctx,
-                                               h_loc, kv_loc, attn_scale);
-                }
-            }
-        } else if (!q8_kv) {
+            });
+        } else if (kv_mode == 0) {
             if (!fuse_qsa_pre_qkv) {
                 if (lw.k_norm) {
                     ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 8.0);
@@ -6291,25 +6337,25 @@ private:
             {
                 ScopedProfSink _(pr, l_attn, attn_kv_bytes);
                 if (tree && do_sparse) {
-                    launch_qsa_sparse_attn_256<false, true>(q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
+                    launch_qsa_sparse_attn_256<b70::B70_KV_F16, b70::B70_KV_F16, true>(q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
                                                             rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
                                                             h_loc, kv_loc, attn_scale, rk.tree);
                 } else if (tree) {
-                    launch_gqa_flash_decode_256_tree<false>(q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
+                    launch_gqa_flash_decode_256_tree<b70::B70_KV_F16, b70::B70_KV_F16>(q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
                                                             rk.d_attn, rk.d_qfull, rk.qfull_scratch_floats,
                                                             pos0, h_loc, kv_loc, attn_scale, rk.tree);
                 } else if (do_sparse) {
-                    launch_qsa_sparse_attn_256<false>(q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
+                    launch_qsa_sparse_attn_256<b70::B70_KV_F16, b70::B70_KV_F16>(q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
                                                       rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
                                                       h_loc, kv_loc, attn_scale);
                 } else {
-                    launch_gqa_attn_impl<false>(q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
+                    launch_gqa_attn_impl<0>(q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
                                                 rk.d_attn, M, pos0, h_loc, kv_loc, cfg.head_dim, attn_scale, 0,
                                                 rk.d_qfull, rk.qfull_scratch_floats);
                 }
             }
         } else {
-            if (!fuse_qsa_pre_q8) {
+            if (!fuse_qsa_pre_q) {
                 if (lw.k_norm) {
                     ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 8.0);
                     launch_head_rmsnorm(q, rk.d_k, lw.k_norm, M, kv_loc, cfg.head_dim, cfg.rms_eps);
@@ -6320,31 +6366,40 @@ private:
                 }
                 {
                     ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 10.0);
-                    launch_kv_write_q8(q, rk.d_k, rk.d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, M, pos0, kv_loc, cfg.head_dim);
+                    b70::b70_kv_dispatch_q(kv_mode, [&](auto m) {
+                        constexpr int MODE = decltype(m)::value;
+                        launch_kv_write_qx<b70::b70_kv_mode<MODE>::k, b70::b70_kv_mode<MODE>::v>(
+                            q, rk.d_k, rk.d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, M, pos0, kv_loc, cfg.head_dim);
+                    });
                 }
             }
             {
                 ScopedProfSink _(pr, l_attn, attn_kv_bytes);
-                if (tree && do_sparse) {
-                    launch_qsa_sparse_attn_256<true, true>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
-                                                           rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
-                                                           h_loc, kv_loc, attn_scale, rk.tree);
-                } else if (tree) {
-                    launch_gqa_flash_decode_256_tree<true>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
-                                                           rk.d_attn, rk.d_qfull, rk.qfull_scratch_floats,
-                                                           pos0, h_loc, kv_loc, attn_scale, rk.tree);
-                } else if (do_sparse) {
-                    launch_qsa_sparse_attn_256<true>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
-                                                     rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
-                                                     h_loc, kv_loc, attn_scale, DdTreePlan{},
-                                                     rk.d_qsa_union_g, rk.d_qsa_union_mask, rk.d_qsa_union_cnt,
-                                                     qsa_tile8_union_cap(n_top_pool),
-                                                     rk.d_qfull, rk.qfull_scratch_floats);
-                } else {
-                    launch_gqa_attn_impl<true>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
-                                               rk.d_attn, M, pos0, h_loc, kv_loc, cfg.head_dim, attn_scale, 0,
-                                               rk.d_qfull, rk.qfull_scratch_floats);
-                }
+                b70::b70_kv_dispatch_q(kv_mode, [&](auto m) {
+                    constexpr int MODE = decltype(m)::value;
+                    constexpr int KVK = b70::b70_kv_mode<MODE>::k;
+                    constexpr int KVV = b70::b70_kv_mode<MODE>::v;
+                    if (tree && do_sparse) {
+                        launch_qsa_sparse_attn_256<KVK, KVV, true>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                                                                   rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
+                                                                   h_loc, kv_loc, attn_scale, rk.tree);
+                    } else if (tree) {
+                        launch_gqa_flash_decode_256_tree<KVK, KVV>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                                                                   rk.d_attn, rk.d_qfull, rk.qfull_scratch_floats,
+                                                                   pos0, h_loc, kv_loc, attn_scale, rk.tree);
+                    } else if (do_sparse) {
+                        launch_qsa_sparse_attn_256<KVK, KVV>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                                                             rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
+                                                             h_loc, kv_loc, attn_scale, DdTreePlan{},
+                                                             rk.d_qsa_union_g, rk.d_qsa_union_mask, rk.d_qsa_union_cnt,
+                                                             qsa_tile8_union_cap(n_top_pool),
+                                                             rk.d_qfull, rk.qfull_scratch_floats);
+                    } else {
+                        launch_gqa_attn_impl<MODE>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                                                   rk.d_attn, M, pos0, h_loc, kv_loc, cfg.head_dim, attn_scale, 0,
+                                                   rk.d_qfull, rk.qfull_scratch_floats);
+                    }
+                });
             }
         }
 
@@ -6727,10 +6782,13 @@ private:
             const int kv_loc = (lw.kv_heads > 0) ? lw.kv_heads : kv_local;
             const size_t kv_dim = static_cast<size_t>(kv_loc) * static_cast<size_t>(cfg.head_dim);
             if (moved) {
-                if (!q8_kv) {
+                if (kv_mode == 0) {
                     launch_ddtree_compact_rows<sycl::half>(q, lw.k_f16, lw.v_f16, kv_dim, static_cast<size_t>(pos0), 0, path4, k);
                 } else {
-                    launch_ddtree_compact_rows<int8_t>(q, lw.k_q8, lw.v_q8, kv_dim, static_cast<size_t>(pos0), 0, path4, k);
+                    // A 4-bit V row is (kv_dim / 2) packed bytes, so the copy width follows the codec.
+                    const size_t v_row = (kv_mode == 2) ? kv_dim / 2u : kv_dim;
+                    launch_ddtree_compact_rows<int8_t>(q, lw.k_q8, nullptr, kv_dim, static_cast<size_t>(pos0), 0, path4, k);
+                    launch_ddtree_compact_rows<int8_t>(q, lw.v_q8, nullptr, v_row, static_cast<size_t>(pos0), 0, path4, k);
                     launch_ddtree_compact_rows<sycl::half>(q, lw.k_sc, lw.v_sc, kv_dim / 32u, static_cast<size_t>(pos0), 0, path4, k);
                 }
             }

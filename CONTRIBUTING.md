@@ -128,8 +128,10 @@ Two inputs are supported (`*.gguf` and `*.safetensors` are gitignored):
   (`ngram_int8_row128.bin` / `ngram_lm4_row128.bin`) lives in the directory or
   is passed with `--ple`.
 
-`--kv` accepts only `f16` / `q8_0` on `main`. Context/VRAM limits and the 512K
-target are documented in [README.md](README.md) and
+`--kv` accepts `f16`, `q8_0`, and the opt-in `q4v` / `k8v4` (Qwen4 only, K
+`q8_0` + V block-32 4-bit; lossy on V, PPL/KL gate not yet run); `--kv q4` /
+`q4_0` (4-bit K) are rejected. Context/VRAM limits and the 512K opt-in profile
+are documented in [README.md](README.md) and
 [docs/ctx-memory.md](docs/ctx-memory.md).
 
 ## Upstream

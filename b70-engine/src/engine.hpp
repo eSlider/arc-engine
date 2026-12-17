@@ -80,8 +80,8 @@ public:
     std::vector<int> cards;
     int max_ctx = 8192;
     int wide_slots = 1;
-    bool q8_kv = false;
-    // Wave-8E quality/speed mode (shared/dispatch_m.hpp). The KV format (q8_kv) is fixed at load; the
+    int kv_mode = 1;   // b70_kv_mode: 0 f16, 1 q8_0, 2 q4v (K q8_0 + V 4-bit)
+    // Wave-8E quality/speed mode (shared/dispatch_m.hpp). The KV format (kv_mode) is fixed at load; the
     // ESIMD hc_up toggle, MoE pruning and relaxed speculative acceptance switch at runtime (`O mode`).
     QualityMode mode = QualityMode::Lossless;
     int cur_pos = 0;
@@ -103,7 +103,7 @@ public:
     // dflash_dir (Wave-8B): native Qwen4 DFlash-2 drafter directory; spec_k = max drafts 1..7 (-1 -> 7).
     // Only qwen4exp supports it; any other architecture throws.
     UniversalEngine(const std::string& gguf_path, const std::vector<int>& card_list,
-                    int ctx_limit, bool use_q8_kv, int num_slots = 1,
+                    int ctx_limit, int use_kv_mode, int num_slots = 1,
                     const std::string& ple_path = "", int mtp_draft = -1,
                     const AdaptiveMtpConfig& mtp_adaptive = {},
                     const std::string& dflash_dir = "", int spec_k = -1,
@@ -113,7 +113,7 @@ public:
                     const CvecOptions& cvec = {}, int base_slots = 0, int base_budget_mb = 1536)
         : cards(card_list.empty() ? std::vector<int>{0} : card_list),
           wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))),
-          q8_kv(use_q8_kv) {
+          kv_mode(use_kv_mode) {
         spec_sampling_ = env_flag("B70_SPEC_SAMPLING", true);
         prefill_backend = make_prefill_backend_from_env();
         auto t0 = std::chrono::steady_clock::now();
@@ -131,7 +131,7 @@ public:
             if (!vis_path.empty() && cfg.arch != "qwen4exp")
                 throw std::runtime_error("--vision supports only qwen4exp targets (got arch=" + cfg.arch + ")");
             if (cfg.arch == "qwen4exp") {
-                auto g = std::make_unique<Qwen4Graph>(sf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive,
+                auto g = std::make_unique<Qwen4Graph>(sf, cards, max_ctx, kv_mode, mtp_draft, wide_slots, mtp_adaptive,
                                                       dflash_dir, df2_spec, ckpt_slots, ckpt_budget_mb, cvec,
                                                       base_slots, base_budget_mb);
                 if (!vis_path.empty()) {
@@ -153,19 +153,23 @@ public:
             if (cfg.arch != "qwen4exp") reject_dflash(cfg.arch);
             if (!vis_path.empty() && cfg.arch != "qwen4exp")
                 throw std::runtime_error("--vision supports only qwen4exp targets (got arch=" + cfg.arch + ")");
+            if (use_kv_mode < 0 || use_kv_mode > 2)
+                throw std::runtime_error("--kv: unknown KV mode " + std::to_string(use_kv_mode));
+            if (cfg.arch != "qwen4exp" && use_kv_mode > 1)
+                throw std::runtime_error("--kv q4v (4-bit V) is implemented for qwen4exp only (arch=" + cfg.arch + ")");
 
             if (cfg.arch == "llama" || cfg.arch == "qwen2" || cfg.arch == "qwen3" ||
                 cfg.arch == "phi3"  || cfg.arch == "qwen3moe") {
-                graph = std::make_unique<DenseGraph>(gguf, cards, max_ctx, q8_kv, wide_slots);
+                graph = std::make_unique<DenseGraph>(gguf, cards, max_ctx, kv_mode != 0, wide_slots);
             } else if (cfg.arch == "gemma4") {
                 if (cards.size() != 1) {
                     throw std::runtime_error("gemma4 currently runs on 1 card (got " + std::to_string(cards.size()) + ")");
                 }
-                graph = std::make_unique<Gemma4Graph>(gguf, cards[0], max_ctx, q8_kv, wide_slots);
+                graph = std::make_unique<Gemma4Graph>(gguf, cards[0], max_ctx, kv_mode != 0, wide_slots);
             } else if (cfg.arch == "qwen35" || cfg.arch == "qwen35moe") {
-                graph = std::make_unique<Qwen35Graph>(gguf, cards, max_ctx, q8_kv);
+                graph = std::make_unique<Qwen35Graph>(gguf, cards, max_ctx, kv_mode != 0);
             } else if (cfg.arch == "qwen4exp") {
-                auto g = std::make_unique<Qwen4Graph>(gguf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive,
+                auto g = std::make_unique<Qwen4Graph>(gguf, cards, max_ctx, kv_mode, mtp_draft, wide_slots, mtp_adaptive,
                                                       dflash_dir, df2_spec, ckpt_slots, ckpt_budget_mb, cvec,
                                                       base_slots, base_budget_mb);
                 if (!vis_path.empty()) {
@@ -190,7 +194,7 @@ public:
 
         // Wave-8E: lossless leaves every lever at its default (identical to the pre-mode engine).
         // Q8_0 KV can never be labelled lossless (the CLI already maps it to balanced).
-        if (q8_kv && quality == QualityMode::Lossless) quality = QualityMode::Balanced;
+        if (kv_mode != 0 && quality == QualityMode::Lossless) quality = QualityMode::Balanced;
         if (!apply_quality_mode(quality, speed_topk_cfg, speed_delta_cfg)) {
             std::fprintf(stderr,
                          "[b70_engine] WARN: --mode %s: arch=%s has no MoE pruning / relaxed speculative decoding; "
@@ -253,8 +257,8 @@ public:
         );
     }
 
-    UniversalEngine(const std::string& gguf_path, int card, int ctx_limit, bool use_q8_kv, int num_slots = 1)
-        : UniversalEngine(gguf_path, std::vector<int>{card}, ctx_limit, use_q8_kv, num_slots) {}
+    UniversalEngine(const std::string& gguf_path, int card, int ctx_limit, int use_kv_mode, int num_slots = 1)
+        : UniversalEngine(gguf_path, std::vector<int>{card}, ctx_limit, use_kv_mode, num_slots) {}
 
     int mtp_draft_count() const { return graph ? graph->mtp_draft_count() : 0; }
     bool mtp_is_adaptive() const { return graph && graph->mtp_is_adaptive(); }
@@ -313,7 +317,7 @@ public:
         if (quality_key && (!graph || graph->current_pos() > 0 || cur_pos > 0)) return false;
         if (key == "mode") {
             if (val < 0 || val > 2) return false;
-            if (val == static_cast<int>(QualityMode::Lossless) && q8_kv) return false;
+            if (val == static_cast<int>(QualityMode::Lossless) && kv_mode != 0) return false;
             return apply_quality_mode(static_cast<QualityMode>(val), -1, -1.0f);
         }
         if (key == "esimd_hc_up") {
@@ -343,7 +347,10 @@ public:
         return true;
     }
 
-    const char* kv_name() const { return q8_kv ? "q8_0" : "f16"; }
+    const char* kv_name() const {
+        static const char* names[3] = {"f16", "q8_0", "q4v"};
+        return names[(kv_mode >= 0 && kv_mode <= 2) ? kv_mode : 0];
+    }
     // Wave-8G: "<sep>wire=f32|bf16" (the TP decode allreduce wire in force) on TP > 1, "" on one card.
     const char* decode_wire_active() const { return graph ? graph->decode_wire_active() : "f32"; }
     std::string wire_desc(const char* sep) const {

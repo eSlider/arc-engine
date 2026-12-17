@@ -13,6 +13,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #ifndef B70_SHARED_HOST_ONLY
@@ -1223,7 +1224,191 @@ inline void gdn_wy_seq_step_cpu_ref(
     }
 }
 
+// -----------------------------------------------------------------------------
+// KV cache codecs (block-32): F16, Q8_0 (int8 + FP16 scale) and Q4 (nibbles + FP16 scale).
+// The 4-bit block reuses the q4_0 packing of the weight kernels: 32 values in 16 bytes, byte j holds
+// value j in its low nibble and value j + 16 in its high nibble, value = (nibble - 8) * scale. Its
+// per-32 scale lands in the same k_sc/v_sc array the Q8_0 cache uses, so a 4-bit row keeps the q8
+// scale layout and halves only the value bytes (K q8_0 + V q4 = 832 B/token/layer instead of 1088).
+// Host-safe: the CPU reference test in test_shared_cpu.cpp uses exactly these functions.
+// -----------------------------------------------------------------------------
+constexpr int B70_KV_F16 = 0;
+constexpr int B70_KV_Q8  = 1;   // block-32 int8, scale = amax / 127
+constexpr int B70_KV_Q4  = 2;   // block-32 nibbles, scale = amax / 7
+
+// Engine-level KV mode (the --kv flag): 0 = f16, 1 = q8_0 (both int8), 2 = q4v (K q8_0 + V 4-bit).
+// Kernels take the per-cache codec pair <KVK, KVV>; this maps the mode onto it.
+template <int KVMODE>
+struct b70_kv_mode {
+    static_assert(KVMODE >= 0 && KVMODE <= 2, "b70_kv_mode: expected 0..2");
+    static constexpr int k = (KVMODE == 0) ? B70_KV_F16 : B70_KV_Q8;
+    static constexpr int v = (KVMODE == 0) ? B70_KV_F16 : (KVMODE == 2) ? B70_KV_Q4 : B70_KV_Q8;
+};
+
+// Run fn(std::integral_constant<int, KVMODE>{}) for the runtime KV mode so callers dispatch once.
+template <class Fn>
+inline void b70_kv_dispatch(int mode, Fn&& fn) {
+    switch (mode) {
+        case 0: fn(std::integral_constant<int, 0>{}); break;
+        case 1: fn(std::integral_constant<int, 1>{}); break;
+        case 2: fn(std::integral_constant<int, 2>{}); break;
+        default: throw std::invalid_argument("KV mode must be 0 (f16), 1 (q8_0) or 2 (q4v)");
+    }
+}
+
+inline const char* b70_kv_mode_name(int mode) {
+    switch (mode) {
+        case 0: return "f16";
+        case 1: return "q8_0";
+        case 2: return "q4v";
+        default: return "?";
+    }
+}
+
+// Same as b70_kv_dispatch for the quantised modes only, for call sites whose f16 path is separate.
+template <class Fn>
+inline void b70_kv_dispatch_q(int mode, Fn&& fn) {
+    switch (mode) {
+        case 1: fn(std::integral_constant<int, 1>{}); break;
+        case 2: fn(std::integral_constant<int, 2>{}); break;
+        default: throw std::invalid_argument("quantised KV mode must be 1 (q8_0) or 2 (q4v)");
+    }
+}
+
+// Round half away from zero: identical on host and device, no libm dependency.
+inline int b70_kv_round(float x) {
+    return static_cast<int>((x >= 0.0f) ? (x + 0.5f) : (x - 0.5f));
+}
+
+// One 32-value block -> 16 nibble bytes. Returns the block scale d = amax / 7 (0 for an all-zero block).
+inline float b70_kv_q4_quant32(const float* src, uint8_t* dst) {
+    float amax = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+        const float a = (src[i] < 0.0f) ? -src[i] : src[i];
+        if (a > amax) amax = a;
+    }
+    const float d = amax / 7.0f;
+    const float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+    for (int i = 0; i < 16; ++i) dst[i] = 0;
+    for (int i = 0; i < 32; ++i) {
+        // |src| <= amax => |src * inv| <= 7, so the round needs no clamp. That is deliberate: clamping
+        // the rounded int into the 4-bit range makes the compiler emit a saturating float -> i4
+        // conversion (llvm.fptosi.sat.i4), which drags SPV_INTEL_int4 into the module that the
+        // vendored ocloc and the JIT runtime both reject. The CPU reference test proves the range on
+        // random and extreme blocks.
+        const int q = b70_kv_round(src[i] * inv);
+        const uint8_t n = static_cast<uint8_t>(q + 8);
+        dst[i & 15] = static_cast<uint8_t>(dst[i & 15] | ((i < 16) ? n : static_cast<uint8_t>(n << 4)));
+    }
+    return d;
+}
+
+// Inverse of b70_kv_q4_quant32 (device read staging + CPU reference).
+inline void b70_kv_q4_dequant32(const uint8_t* src, float d, float* out) {
+    for (int i = 0; i < 32; ++i) {
+        const uint8_t b = src[i & 15];
+        out[i] = d * static_cast<float>(static_cast<int>((i < 16) ? (b & 0x0F) : (b >> 4)) - 8);
+    }
+}
+
+// One element of a 4-bit block: `blk` points at the 32-value block base (16 packed bytes), d is the
+// element index whose low 5 bits select the byte (d & 15) and the nibble (d & 16).
+inline float b70_kv_q4_get(const uint8_t* blk, int d, float sc) {
+    const uint8_t b = blk[d & 15];
+    return sc * static_cast<float>(static_cast<int>((d & 16) ? (b >> 4) : (b & 0x0F)) - 8);
+}
+
+// 8 consecutive values starting at an 8-aligned d (the decode lane layout d0 = lane*8, d1 = 128 + lane*8):
+// elements m..m+7 are the same nibble of bytes m..m+7, i.e. two aligned words (sh selects low or high).
+inline void b70_kv_q4_get8(const uint8_t* blk, int d, float sc, float* out) {
+    const int sh = (d & 16) ? 4 : 0;
+    const uint32_t w0 = *reinterpret_cast<const uint32_t*>(blk + (d & 15));
+    const uint32_t w1 = *reinterpret_cast<const uint32_t*>(blk + (d & 15) + 4);
+    out[0] = sc * static_cast<float>(static_cast<int>((w0 >> (sh + 0)) & 0x0Fu) - 8);
+    out[1] = sc * static_cast<float>(static_cast<int>((w0 >> (sh + 8)) & 0x0Fu) - 8);
+    out[2] = sc * static_cast<float>(static_cast<int>((w0 >> (sh + 16)) & 0x0Fu) - 8);
+    out[3] = sc * static_cast<float>(static_cast<int>((w0 >> (sh + 24)) & 0x0Fu) - 8);
+    out[4] = sc * static_cast<float>(static_cast<int>((w1 >> (sh + 0)) & 0x0Fu) - 8);
+    out[5] = sc * static_cast<float>(static_cast<int>((w1 >> (sh + 8)) & 0x0Fu) - 8);
+    out[6] = sc * static_cast<float>(static_cast<int>((w1 >> (sh + 16)) & 0x0Fu) - 8);
+    out[7] = sc * static_cast<float>(static_cast<int>((w1 >> (sh + 24)) & 0x0Fu) - 8);
+}
+
 #ifndef B70_SHARED_HOST_ONLY
+
+// -----------------------------------------------------------------------------
+// KV cache readers shared by every attention kernel: 8 consecutive values (8-aligned d) of one cache
+// row as two float4s, and one whole 32-value block as 32 floats (SLM / fp32 staging). KVMODE is the
+// per-cache codec; the element offset is the q8_0 index math, halved into the nibble buffer for Q4.
+// See b70_kv_q4_get8 / b70_kv_q4_dequant32 for the packing.
+// -----------------------------------------------------------------------------
+template <int KVMODE>
+inline void b70_kv_row8(const int8_t* base, size_t elem_off, const sycl::half* sc_row, int sc_blk, int d,
+                        sycl::vec<float, 4>& lo, sycl::vec<float, 4>& hi) {
+    using f4 = sycl::vec<float, 4>;
+    const float sc = static_cast<float>(sc_row[sc_blk]);
+    if constexpr (KVMODE == B70_KV_Q8) {
+        const auto q = *reinterpret_cast<const sycl::vec<int8_t, 8>*>(base + elem_off + d);
+        lo = f4(sc * static_cast<float>(q.s0()), sc * static_cast<float>(q.s1()),
+                sc * static_cast<float>(q.s2()), sc * static_cast<float>(q.s3()));
+        hi = f4(sc * static_cast<float>(q.s4()), sc * static_cast<float>(q.s5()),
+                sc * static_cast<float>(q.s6()), sc * static_cast<float>(q.s7()));
+    } else {
+        static_assert(KVMODE == B70_KV_Q4, "b70_kv_row8: codec must be B70_KV_Q8 or B70_KV_Q4");
+        const uint8_t* blk = reinterpret_cast<const uint8_t*>(base) +
+                             (((elem_off + static_cast<size_t>(d)) >> 5) * 16u);
+        float t[8];
+        b70_kv_q4_get8(blk, d, sc, t);
+        lo = f4(t[0], t[1], t[2], t[3]);
+        hi = f4(t[4], t[5], t[6], t[7]);
+    }
+}
+
+// One element of a cache row (Q8: int8 * scale, Q4: nibble * scale). Strided d (d = lane + j * SG).
+template <int KVMODE>
+inline float b70_kv_get(const int8_t* base, size_t elem_off, const sycl::half* sc_row, int sc_blk, int d) {
+    if constexpr (KVMODE == B70_KV_Q8) {
+        return static_cast<float>(sc_row[sc_blk]) * static_cast<float>(base[elem_off + d]);
+    } else {
+        static_assert(KVMODE == B70_KV_Q4, "b70_kv_get: codec must be B70_KV_Q8 or B70_KV_Q4");
+        const uint8_t* blk = reinterpret_cast<const uint8_t*>(base) +
+                             (((elem_off + static_cast<size_t>(d)) >> 5) * 16u);
+        return b70_kv_q4_get(blk, d, static_cast<float>(sc_row[sc_blk]));
+    }
+}
+
+// 32-value cache block -> 32 consecutive floats (scalar scale already folded in).
+template <int KVMODE>
+inline void b70_kv_block32(const int8_t* base, size_t elem_off, float sc, float* out) {
+    using f4 = sycl::vec<float, 4>;
+    if constexpr (KVMODE == B70_KV_Q8) {
+        const int8_t* kb = base + elem_off;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const auto q = *reinterpret_cast<const sycl::vec<int8_t, 4>*>(kb + i * 4);
+            *reinterpret_cast<f4*>(out + i * 4) =
+                f4(sc * static_cast<float>(q[0]), sc * static_cast<float>(q[1]),
+                   sc * static_cast<float>(q[2]), sc * static_cast<float>(q[3]));
+        }
+    } else {
+        static_assert(KVMODE == B70_KV_Q4, "b70_kv_block32: codec must be B70_KV_Q8 or B70_KV_Q4");
+        const uint8_t* kb = reinterpret_cast<const uint8_t*>(base) + (elem_off >> 1);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t w = *reinterpret_cast<const uint32_t*>(kb + i * 4);
+            *reinterpret_cast<f4*>(out + i * 4) =
+                f4(sc * static_cast<float>(static_cast<int>((w >> 0) & 0x0Fu) - 8),
+                   sc * static_cast<float>(static_cast<int>((w >> 8) & 0x0Fu) - 8),
+                   sc * static_cast<float>(static_cast<int>((w >> 16) & 0x0Fu) - 8),
+                   sc * static_cast<float>(static_cast<int>((w >> 24) & 0x0Fu) - 8));
+            *reinterpret_cast<f4*>(out + 16 + i * 4) =
+                f4(sc * static_cast<float>(static_cast<int>((w >> 4) & 0x0Fu) - 8),
+                   sc * static_cast<float>(static_cast<int>((w >> 12) & 0x0Fu) - 8),
+                   sc * static_cast<float>(static_cast<int>((w >> 20) & 0x0Fu) - 8),
+                   sc * static_cast<float>(static_cast<int>((w >> 28) & 0x0Fu) - 8));
+        }
+    }
+}
 
 // -----------------------------------------------------------------------------
 // RMSNorm: out[m, i] = x[m, i] * rsqrt(mean(x[m]^2) + eps) * (weight ? weight[i] : 1) * post_scale
@@ -1436,7 +1621,37 @@ inline void launch_kv_write_f16(
     }));
 }
 
-inline void launch_kv_write_q8(
+// One 32-value KV block -> the K/V cache in codec KVK/KVV (B70_KV_Q8 or B70_KV_Q4; F16 has its own
+// kernels). The int8_t* cache pointers carry the nibble buffer for B70_KV_Q4 (half the bytes of int8).
+template <int KVMODE>
+inline void kv_quant_store32(const float* src, int8_t* dst, sycl::half* sc_out) {
+    if constexpr (KVMODE == B70_KV_Q4) {
+        *sc_out = static_cast<sycl::half>(b70_kv_q4_quant32(src, reinterpret_cast<uint8_t*>(dst)));
+    } else {
+        static_assert(KVMODE == B70_KV_Q8, "kv_quant_store32: codec must be B70_KV_Q8 or B70_KV_Q4");
+        float amax = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) { float a = sycl::fabs(src[i]); if (a > amax) amax = a; }
+        float d = amax / 127.0f;
+        float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        *sc_out = static_cast<sycl::half>(d);
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            int qv = static_cast<int>(sycl::round(src[i] * inv));
+            if (qv > 127) qv = 127;
+            if (qv < -127) qv = -127;
+            dst[i] = static_cast<int8_t>(qv);
+        }
+    }
+}
+
+// Byte (element) offset of element `elem` of a cache row: Q8 stores one byte per element, Q4 packs two.
+inline size_t kv_elem_off(int kvmode, size_t elem) {
+    return (kvmode == B70_KV_Q4) ? (elem >> 1) : elem;
+}
+
+template <int KVK, int KVV>
+inline void launch_kv_write_qx(
     sycl::queue& q,
     const float* K, const float* V,
     int8_t* k_q8, sycl::half* k_sc,
@@ -1456,24 +1671,30 @@ inline void launch_kv_write_q8(
         size_t dst0 = static_cast<size_t>(pos0 + m) * kv_dim + b * 32;
         size_t sc_i = static_cast<size_t>(pos0 + m) * n_blks + b;
 
-        auto quant32 = [](const float* src, int8_t* dst, sycl::half* sc_out) {
-            float amax = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 32; ++i) { float a = sycl::fabs(src[i]); if (a > amax) amax = a; }
-            float d = amax / 127.0f;
-            float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
-            *sc_out = static_cast<sycl::half>(d);
-            #pragma unroll
-            for (int i = 0; i < 32; ++i) {
-                int qv = static_cast<int>(sycl::round(src[i] * inv));
-                if (qv > 127) qv = 127;
-                if (qv < -127) qv = -127;
-                dst[i] = static_cast<int8_t>(qv);
-            }
-        };
-        quant32(K + src0, k_q8 + dst0, k_sc + sc_i);
-        quant32(V + src0, v_q8 + dst0, v_sc + sc_i);
+        kv_quant_store32<KVK>(K + src0, k_q8 + kv_elem_off(KVK, dst0), k_sc + sc_i);
+        kv_quant_store32<KVV>(V + src0, v_q8 + kv_elem_off(KVV, dst0), v_sc + sc_i);
     }));
+}
+
+inline void launch_kv_write_q8(
+    sycl::queue& q,
+    const float* K, const float* V,
+    int8_t* k_q8, sycl::half* k_sc,
+    int8_t* v_q8, sycl::half* v_sc,
+    int M, int pos0, int n_kv_heads, int head_dim
+) {
+    launch_kv_write_qx<B70_KV_Q8, B70_KV_Q8>(q, K, V, k_q8, k_sc, v_q8, v_sc, M, pos0, n_kv_heads, head_dim);
+}
+
+// K q8_0 + V 4-bit (q4v).
+inline void launch_kv_write_q4v(
+    sycl::queue& q,
+    const float* K, const float* V,
+    int8_t* k_q8, sycl::half* k_sc,
+    int8_t* v_q4, sycl::half* v_sc,
+    int M, int pos0, int n_kv_heads, int head_dim
+) {
+    launch_kv_write_qx<B70_KV_Q8, B70_KV_Q4>(q, K, V, k_q8, k_sc, v_q4, v_sc, M, pos0, n_kv_heads, head_dim);
 }
 
 // Wide-batch KV write: slot s = d_slot[b] writes to (s * slot_ctx + d_pos[b]) * kv_dim
@@ -1499,7 +1720,8 @@ inline void launch_kv_write_wide_f16(
     }));
 }
 
-inline void launch_kv_write_wide_q8(
+template <int KVK, int KVV>
+inline void launch_kv_write_wide_qx(
     sycl::queue& q,
     const float* K, const float* V,
     int8_t* k_q8, sycl::half* k_sc,
@@ -1521,30 +1743,27 @@ inline void launch_kv_write_wide_q8(
         size_t dst0 = pos_global * kv_dim + blk * 32;
         size_t sc_i = pos_global * n_blks + blk;
 
-        auto quant32 = [](const float* src, int8_t* dst, sycl::half* sc_out) {
-            float amax = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 32; ++i) { float a = sycl::fabs(src[i]); if (a > amax) amax = a; }
-            float d = amax / 127.0f;
-            float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
-            *sc_out = static_cast<sycl::half>(d);
-            #pragma unroll
-            for (int i = 0; i < 32; ++i) {
-                int qv = static_cast<int>(sycl::round(src[i] * inv));
-                if (qv > 127) qv = 127;
-                if (qv < -127) qv = -127;
-                dst[i] = static_cast<int8_t>(qv);
-            }
-        };
-        quant32(K + src0, k_q8 + dst0, k_sc + sc_i);
-        quant32(V + src0, v_q8 + dst0, v_sc + sc_i);
+        kv_quant_store32<KVK>(K + src0, k_q8 + kv_elem_off(KVK, dst0), k_sc + sc_i);
+        kv_quant_store32<KVV>(V + src0, v_q8 + kv_elem_off(KVV, dst0), v_sc + sc_i);
     }));
+}
+
+inline void launch_kv_write_wide_q8(
+    sycl::queue& q,
+    const float* K, const float* V,
+    int8_t* k_q8, sycl::half* k_sc,
+    int8_t* v_q8, sycl::half* v_sc,
+    int B, const int32_t* d_slot, const int32_t* d_pos, int slot_ctx,
+    int n_kv_heads, int head_dim
+) {
+    launch_kv_write_wide_qx<B70_KV_Q8, B70_KV_Q8>(q, K, V, k_q8, k_sc, v_q8, v_sc,
+                                                  B, d_slot, d_pos, slot_ctx, n_kv_heads, head_dim);
 }
 
 // -----------------------------------------------------------------------------
 // Parallel Online-Softmax GQA Attention (Single Sequence & Wide Batch B <= 32)
 // -----------------------------------------------------------------------------
-template <bool Q8_KV, int NSG, bool WIDE>
+template <int KVK, int KVV, int NSG, bool WIDE>
 inline void launch_gqa_attn_kernel(
     sycl::queue& q,
     const float* Q,
@@ -1601,15 +1820,21 @@ inline void launch_gqa_attn_kernel(
                     size_t tg = base_pos + static_cast<size_t>(t);
                     size_t kv_off = tg * kv_dim + static_cast<size_t>(kvh) * head_dim;
                     float dot = 0.0f;
-                    if constexpr (!Q8_KV) {
+                    if constexpr (KVK == B70_KV_F16) {
                         const sycl::half* kp = k_f16 + kv_off;
                         for (int j = 0; j < n_per_lane; ++j) dot += q_reg[j] * static_cast<float>(kp[lane + j * SG]);
-                    } else {
+                    } else if constexpr (KVK == B70_KV_Q8) {
                         const int8_t* kp = k_q8 + kv_off;
                         const sycl::half* ksp = k_sc + tg * kv_blks + static_cast<size_t>(kvh) * hd_blks;
                         for (int j = 0; j < n_per_lane; ++j) {
                             int d = lane + j * SG;
                             dot += q_reg[j] * (static_cast<float>(ksp[d >> 5]) * static_cast<float>(kp[d]));
+                        }
+                    } else {
+                        const sycl::half* ksp = k_sc + tg * kv_blks + static_cast<size_t>(kvh) * hd_blks;
+                        for (int j = 0; j < n_per_lane; ++j) {
+                            int d = lane + j * SG;
+                            dot += q_reg[j] * b70_kv_get<KVK>(k_q8, kv_off, ksp, d >> 5, d);
                         }
                     }
                     float score = sycl::reduce_over_group(sg, dot, sycl::plus<float>()) * scale;
@@ -1620,15 +1845,21 @@ inline void launch_gqa_attn_kernel(
                     sum_e = sum_e * alpha + beta;
                     max_s = new_max;
 
-                    if constexpr (!Q8_KV) {
+                    if constexpr (KVV == B70_KV_F16) {
                         const sycl::half* vp = v_f16 + kv_off;
                         for (int j = 0; j < n_per_lane; ++j) acc[j] = acc[j] * alpha + beta * static_cast<float>(vp[lane + j * SG]);
-                    } else {
+                    } else if constexpr (KVV == B70_KV_Q8) {
                         const int8_t* vp = v_q8 + kv_off;
                         const sycl::half* vsp = v_sc + tg * kv_blks + static_cast<size_t>(kvh) * hd_blks;
                         for (int j = 0; j < n_per_lane; ++j) {
                             int d = lane + j * SG;
                             acc[j] = acc[j] * alpha + beta * (static_cast<float>(vsp[d >> 5]) * static_cast<float>(vp[d]));
+                        }
+                    } else {
+                        const sycl::half* vsp = v_sc + tg * kv_blks + static_cast<size_t>(kvh) * hd_blks;
+                        for (int j = 0; j < n_per_lane; ++j) {
+                            int d = lane + j * SG;
+                            acc[j] = acc[j] * alpha + beta * b70_kv_get<KVV>(v_q8, kv_off, vsp, d >> 5, d);
                         }
                     }
                 }
@@ -1665,10 +1896,10 @@ inline void launch_gqa_attn_kernel(
 // Only 25.7 KB SLM/WG -> 4 WGs x 8 SGs = 32 SGs/Xe2-core (100% occupancy at grf_size<256>, 0 B spill!).
 // Q8_KV = false: FP16 KV (this body, unchanged). Q8_KV = true: Wave-8E Q8_0 KV specialization further below.
 // -----------------------------------------------------------------------------
-template <bool Q8_KV> struct GqaFlashAttn256XmxKernel;
+template <bool Q8_KV, int KVV = B70_KV_Q8> struct GqaFlashAttn256XmxKernel;
 
 template <>
-struct GqaFlashAttn256XmxKernel<false> {
+struct GqaFlashAttn256XmxKernel<false, B70_KV_Q8> {
     static constexpr int SG = 16;
     static constexpr int NSG = 8;        // 2 GQA heads x 4 D-slices (64 dims/SG)
     static constexpr int H_WG = 2;       // 2 GQA heads per WG (sharing same kvh!)
@@ -1935,10 +2166,10 @@ struct GqaFlashAttn256XmxKernel<false> {
 //   - Full tiles use DIRECT global hardware 2D block loads for K^T (col_major) & V (row_major) -> ZERO WG barriers!
 //   - Tail tile (<= 1/WG) falls back to bounds-safe kv_slm -> 100% OOB-safe at any max_ctx!
 // Q8_KV = false: FP16 KV (this body, unchanged). Q8_KV = true: Wave-8E Q8_0 KV specialization below.
-template <bool Q8_KV> struct GqaFlashAttn256Fa2Kernel;
+template <bool Q8_KV, int KVV = B70_KV_Q8> struct GqaFlashAttn256Fa2Kernel;
 
 template <>
-struct GqaFlashAttn256Fa2Kernel<false> {
+struct GqaFlashAttn256Fa2Kernel<false, B70_KV_Q8> {
     static constexpr int SG = 16;
     static constexpr int H_WG = 8;       // All 8 GQA heads per WG (sharing same kvh!)
     static constexpr int NSG = H_WG;     // 8 SGs = 128 threads/WG
@@ -2233,8 +2464,8 @@ struct GqaFlashAttn256Fa2Kernel<false> {
 // int8_t / sycl::half pointers (address_space_cast), never a vec-typed pointer cast (no alignment /
 // strict-aliasing UB).
 // -----------------------------------------------------------------------------
-template <int KV_STRIDE, int BK, int N_THREADS, bool VEC_STORE>
-inline void gqa_fa256_stage_tile_q8(
+template <int KVMODE, int KV_STRIDE, int BK, int N_THREADS, bool VEC_STORE>
+inline void gqa_fa256_stage_tile_qx(
     sycl::half* kv_tile, const int8_t* src_q8, const sycl::half* src_sc,
     int k0, int max_k, int kv_dim, int kvh, int tid
 ) {
@@ -2252,20 +2483,36 @@ inline void gqa_fa256_stage_tile_q8(
         hf h0 = static_cast<hf>(0.0f), h1 = h0, h2 = h0, h3 = h0, h4 = h0, h5 = h0, h6 = h0, h7 = h0;
         if (kt <= max_k) {
             const size_t row = static_cast<size_t>(kt) * static_cast<size_t>(kv_dim) + static_cast<size_t>(kvh) * HD;
-            i8x8 qv;
-            qv.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
-                                                sycl::access::decorated::no>(src_q8 + row + d8));
             const float sc = static_cast<float>(src_sc[static_cast<size_t>(kt) * static_cast<size_t>(kv_blks) +
                                                        static_cast<size_t>(kvh) * (HD / 32) +
                                                        static_cast<size_t>(d8 >> 5)]);
-            h0 = static_cast<hf>(static_cast<float>(qv.s0()) * sc);
-            h1 = static_cast<hf>(static_cast<float>(qv.s1()) * sc);
-            h2 = static_cast<hf>(static_cast<float>(qv.s2()) * sc);
-            h3 = static_cast<hf>(static_cast<float>(qv.s3()) * sc);
-            h4 = static_cast<hf>(static_cast<float>(qv.s4()) * sc);
-            h5 = static_cast<hf>(static_cast<float>(qv.s5()) * sc);
-            h6 = static_cast<hf>(static_cast<float>(qv.s6()) * sc);
-            h7 = static_cast<hf>(static_cast<float>(qv.s7()) * sc);
+            if constexpr (KVMODE == B70_KV_Q4) {
+                const uint8_t* blk = reinterpret_cast<const uint8_t*>(src_q8) +
+                                     (((row + static_cast<size_t>(d8)) >> 5) * 16u);
+                const int sh = (d8 & 16) ? 4 : 0;
+                const uint32_t w0 = *reinterpret_cast<const uint32_t*>(blk + (d8 & 15));
+                const uint32_t w1 = *reinterpret_cast<const uint32_t*>(blk + (d8 & 15) + 4);
+                h0 = static_cast<hf>(static_cast<float>(static_cast<int>((w0 >> (sh + 0)) & 0x0Fu) - 8) * sc);
+                h1 = static_cast<hf>(static_cast<float>(static_cast<int>((w0 >> (sh + 8)) & 0x0Fu) - 8) * sc);
+                h2 = static_cast<hf>(static_cast<float>(static_cast<int>((w0 >> (sh + 16)) & 0x0Fu) - 8) * sc);
+                h3 = static_cast<hf>(static_cast<float>(static_cast<int>((w0 >> (sh + 24)) & 0x0Fu) - 8) * sc);
+                h4 = static_cast<hf>(static_cast<float>(static_cast<int>((w1 >> (sh + 0)) & 0x0Fu) - 8) * sc);
+                h5 = static_cast<hf>(static_cast<float>(static_cast<int>((w1 >> (sh + 8)) & 0x0Fu) - 8) * sc);
+                h6 = static_cast<hf>(static_cast<float>(static_cast<int>((w1 >> (sh + 16)) & 0x0Fu) - 8) * sc);
+                h7 = static_cast<hf>(static_cast<float>(static_cast<int>((w1 >> (sh + 24)) & 0x0Fu) - 8) * sc);
+            } else {
+                i8x8 qv;
+                qv.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
+                                                    sycl::access::decorated::no>(src_q8 + row + d8));
+                h0 = static_cast<hf>(static_cast<float>(qv.s0()) * sc);
+                h1 = static_cast<hf>(static_cast<float>(qv.s1()) * sc);
+                h2 = static_cast<hf>(static_cast<float>(qv.s2()) * sc);
+                h3 = static_cast<hf>(static_cast<float>(qv.s3()) * sc);
+                h4 = static_cast<hf>(static_cast<float>(qv.s4()) * sc);
+                h5 = static_cast<hf>(static_cast<float>(qv.s5()) * sc);
+                h6 = static_cast<hf>(static_cast<float>(qv.s6()) * sc);
+                h7 = static_cast<hf>(static_cast<float>(qv.s7()) * sc);
+            }
         }
         if constexpr (VEC_STORE) {
             const auto dst_lp =
@@ -2279,10 +2526,11 @@ inline void gqa_fa256_stage_tile_q8(
     }
 }
 
-// Q8_0 twin of GqaFlashAttn256XmxKernel<false> (2 GQA heads x 4 D-slices per WG, 25.7 KB SLM, grf_size<256>):
-// identical softmax / DPAS / writeback; only the K and V tile loaders dequantise Q8_0 into kv_slm.
-template <>
-struct GqaFlashAttn256XmxKernel<true> {
+// Quantised twin of GqaFlashAttn256XmxKernel<false> (2 GQA heads x 4 D-slices per WG, 25.7 KB SLM,
+// grf_size<256>): identical softmax / DPAS / writeback; only the K and V tile loaders dequantise the
+// cache into kv_slm, each with its own codec (K q8_0 + V 4-bit = B70_KV_Q8 + B70_KV_Q4).
+template <int KVV>
+struct GqaFlashAttn256XmxKernel<true, KVV> {
     static constexpr int SG = 16;
     static constexpr int NSG = 8;        // 2 GQA heads x 4 D-slices (64 dims/SG)
     static constexpr int H_WG = 2;       // 2 GQA heads per WG (sharing same kvh!)
@@ -2382,7 +2630,7 @@ struct GqaFlashAttn256XmxKernel<true> {
         // 2. Causal FlashAttention K/V tile loop (each iteration ends on a WG barrier -> kv_slm reuse is safe)
         for (int k0 = 0; k0 <= max_k; k0 += BK) {
             // 2a. Cooperative Q8_0 -> FP16 dequant load of K[k0..k0+31, kvh, 0..255] into kv_slm
-            gqa_fa256_stage_tile_q8<KV_STRIDE, BK, NSG * SG, false>(kv_tile, k_q8, k_sc, k0, max_k, kv_dim, kvh, tid);
+            gqa_fa256_stage_tile_qx<B70_KV_Q8, KV_STRIDE, BK, NSG * SG, false>(kv_tile, k_q8, k_sc, k0, max_k, kv_dim, kvh, tid);
             it.barrier(sycl::access::fence_space::local_space);
 
             // 2b. Partial S[8, 32] over this SG's 64 dims via 8 FP16 XMX DPAS
@@ -2456,7 +2704,7 @@ struct GqaFlashAttn256XmxKernel<true> {
                 };
                 rescale(oa0); rescale(oa1); rescale(oa2); rescale(oa3);
             }
-            gqa_fa256_stage_tile_q8<KV_STRIDE, BK, NSG * SG, false>(kv_tile, v_q8, v_sc, k0, max_k, kv_dim, kvh, tid);
+            gqa_fa256_stage_tile_qx<KVV, KV_STRIDE, BK, NSG * SG, false>(kv_tile, v_q8, v_sc, k0, max_k, kv_dim, kvh, tid);
             it.barrier(sycl::access::fence_space::local_space);
 
             // 2e. XMX DPAS: O[8, d_base..d_base+63] += P[8, 32] @ V[32, d_base..d_base+63]
@@ -2520,12 +2768,12 @@ struct GqaFlashAttn256XmxKernel<true> {
     }
 };
 
-// Q8_0 twin of GqaFlashAttn256Fa2Kernel<false> (8 GQA heads/WG, 1 SG per full HD=256 head, 61 KB SLM,
+// Quantised twin of GqaFlashAttn256Fa2Kernel<false> (8 GQA heads/WG, 1 SG per full HD=256 head, 61 KB SLM,
 // grf_size<256>): every tile takes the FP16 kernel's bounds-safe kv_slm path (its tail-tile code), with the
-// loaders dequantising Q8_0. Barriers per 32-key tile: K staged | K reads done -> V staged | V reads done
-// (before the next K overwrites kv_slm). One dequantised tile serves all 8 heads of the WG.
-template <>
-struct GqaFlashAttn256Fa2Kernel<true> {
+// loaders dequantising the cache (K q8_0, V codec KVV). Barriers per 32-key tile: K staged | K reads done ->
+// V staged | V reads done (before the next K overwrites kv_slm). One tile serves all 8 heads of the WG.
+template <int KVV>
+struct GqaFlashAttn256Fa2Kernel<true, KVV> {
     static constexpr int SG = 16;
     static constexpr int H_WG = 8;       // All 8 GQA heads per WG (sharing same kvh!)
     static constexpr int NSG = H_WG;     // 8 SGs = 128 threads/WG
@@ -2632,7 +2880,7 @@ struct GqaFlashAttn256Fa2Kernel<true> {
             if (k0 > 0) it.barrier(sycl::access::fence_space::local_space);
 
             // 2a-b. Dequantise K[k0..k0+31] into kv_slm, then S[8, 32] = Q[8, 256] @ K^T[256, 32]
-            gqa_fa256_stage_tile_q8<KV_STRIDE, BK, NSG * SG, true>(kv_tile, k_q8, k_sc, k0, max_k, kv_dim, kvh, tid);
+            gqa_fa256_stage_tile_qx<B70_KV_Q8, KV_STRIDE, BK, NSG * SG, true>(kv_tile, k_q8, k_sc, k0, max_k, kv_dim, kvh, tid);
             it.barrier(sycl::access::fence_space::local_space);
             MatC sc0, sc1;
             jm::joint_matrix_fill(sg, sc0, 0.0f);
@@ -2703,7 +2951,7 @@ struct GqaFlashAttn256Fa2Kernel<true> {
             jm::joint_matrix_load(sg, pa0, p_sg_mp,      BK);
             jm::joint_matrix_load(sg, pa1, p_sg_mp + 16, BK);
             it.barrier(sycl::access::fence_space::local_space);
-            gqa_fa256_stage_tile_q8<KV_STRIDE, BK, NSG * SG, true>(kv_tile, v_q8, v_sc, k0, max_k, kv_dim, kvh, tid);
+            gqa_fa256_stage_tile_qx<KVV, KV_STRIDE, BK, NSG * SG, true>(kv_tile, v_q8, v_sc, k0, max_k, kv_dim, kvh, tid);
             it.barrier(sycl::access::fence_space::local_space);
             for_const<0, 16>([&](auto ic) {
                 constexpr int d = decltype(ic)::value * 16;
@@ -2753,10 +3001,10 @@ struct GqaFlashAttn256Fa2Kernel<true> {
     }
 };
 
-// Dense GQA XMX FlashAttention prefill (HD = 256, M >= 32). Q8_KV = false reads k_f16/v_f16 exactly as before
-// Wave-8E; Q8_KV = true reads the Q8_0 cache (k_q8/k_sc/v_q8/v_sc) through the dequantising twins above.
-// Same kernel family choice for both: FA2 (8 heads/WG) when gqa == 8, else the 2-head XMX kernel.
-template <bool Q8_KV>
+// Dense GQA XMX FlashAttention prefill (HD = 256, M >= 32). KVMODE = 0 reads k_f16/v_f16 exactly as before
+// Wave-8E; KVMODE = 1 reads the q8_0 cache (k_q8/k_sc/v_q8/v_sc); KVMODE = 2 reads K q8_0 and V 4-bit.
+// Same kernel family choice for all: FA2 (8 heads/WG) when gqa == 8, else the 2-head XMX kernel.
+template <int KVMODE>
 inline void launch_gqa_flash_attn_256_xmx(
     sycl::queue& q,
     const float* Q, const sycl::half* k_f16, const sycl::half* v_f16,
@@ -2764,10 +3012,13 @@ inline void launch_gqa_flash_attn_256_xmx(
     float* out, int M, int pos0, int n_heads, int n_kv_heads, float scale
 ) {
     (void)k_f16; (void)v_f16; (void)k_q8; (void)k_sc; (void)v_q8; (void)v_sc;
+    constexpr bool Q8_KV = (KVMODE != 0);
+    constexpr int KVV = (KVMODE == 0) ? B70_KV_Q8 : b70_kv_mode<KVMODE>::v;
     const int gqa_ratio = n_heads / n_kv_heads;
     static const bool use_fa2 = env_flag("B70_FA2_XMX", true);
+    if constexpr (KVV == B70_KV_Q8) {
     if (use_fa2 && M >= 32 && (gqa_ratio == 8) && (n_heads % 8) == 0) {
-        using KType = GqaFlashAttn256Fa2Kernel<Q8_KV>;
+        using KType = GqaFlashAttn256Fa2Kernel<Q8_KV, KVV>;
         const int n_h_groups = n_heads / KType::H_WG;
         const int n_q_blocks = (M + KType::BQ - 1) / KType::BQ;
         prof_emit(q.submit([&](sycl::handler& h) {
@@ -2788,7 +3039,8 @@ inline void launch_gqa_flash_attn_256_xmx(
         }));
         return;
     }
-    using KType = GqaFlashAttn256XmxKernel<Q8_KV>;
+    }
+    using KType = GqaFlashAttn256XmxKernel<Q8_KV, KVV>;
     const int n_h_groups = n_heads / KType::H_WG;
     const int n_q_blocks = (M + KType::BQ - 1) / KType::BQ;
     prof_emit(q.submit([&](sycl::handler& h) {
@@ -2816,8 +3068,8 @@ inline void launch_gqa_flash_attn_256_xmx(
     const float* Q, const sycl::half* k_f16, const sycl::half* v_f16,
     float* out, int M, int pos0, int n_heads, int n_kv_heads, float scale
 ) {
-    launch_gqa_flash_attn_256_xmx<false>(q, Q, k_f16, v_f16, nullptr, nullptr, nullptr, nullptr,
-                                         out, M, pos0, n_heads, n_kv_heads, scale);
+    launch_gqa_flash_attn_256_xmx<0>(q, Q, k_f16, v_f16, nullptr, nullptr, nullptr, nullptr,
+                                     out, M, pos0, n_heads, n_kv_heads, scale);
 }
 
 // -----------------------------------------------------------------------------
@@ -2843,7 +3095,7 @@ inline int fd256_block_size(int seq_len) noexcept {
 // Wave-8I TREE = true (DDTree verify): row m sits at logical position pos0 + depth(m) (its split grid is the one a
 // serial decode at that position uses) and a key at logical position t >= pos0 is read from the physical slot of
 // m's ancestor at depth t - pos0. Same per-key arithmetic, same split boundaries -> 0 ULP vs serial decode.
-template <bool Q8_KV, int NSG, bool TREE = false>
+template <int KVK, int KVV, int NSG, bool TREE = false>
 struct GqaFlashDecode256SplitKernel {
     static constexpr int SG = 16;
     static constexpr int HD = 256;
@@ -2932,7 +3184,7 @@ struct GqaFlashDecode256SplitKernel {
                 if (t >= pos0) tg = static_cast<size_t>(pos0 + ddt_anc_at_depth(anc_m, t - pos0));
             }
             const size_t kv_off = tg * static_cast<size_t>(kv_dim) + static_cast<size_t>(kvh) * HD;
-            if constexpr (!Q8_KV) {
+            if constexpr (KVK == B70_KV_F16 && KVV == B70_KV_F16) {
                 const sycl::half* kp = k_f16 + kv_off;
                 const h8 k0 = *reinterpret_cast<const h8*>(kp + d0);
                 const h8 k1 = *reinterpret_cast<const h8*>(kp + d1);
@@ -2993,7 +3245,7 @@ struct GqaFlashDecode256SplitKernel {
                     a3[2] += beta * static_cast<float>(v1[6]);
                     a3[3] += beta * static_cast<float>(v1[7]);
                 }
-            } else {
+            } else if constexpr (KVK == B70_KV_Q8 && KVV == B70_KV_Q8) {
                 const int8_t* kp = k_q8 + kv_off;
                 const sycl::half* ksp = k_sc + tg * static_cast<size_t>(kv_blks) + static_cast<size_t>(kvh) * hd_blks;
                 const float ks0 = static_cast<float>(ksp[blk0]);
@@ -3058,6 +3310,40 @@ struct GqaFlashDecode256SplitKernel {
                     a3[2] += beta * (vs1 * static_cast<float>(v1[6]));
                     a3[3] += beta * (vs1 * static_cast<float>(v1[7]));
                 }
+            } else {
+                // Mixed / 4-bit cache: K and V each dequantised with their own codec into float4 pairs.
+                const sycl::half* ksp = k_sc + tg * static_cast<size_t>(kv_blks) + static_cast<size_t>(kvh) * hd_blks;
+                f4 k0a, k0b, k1a, k1b;
+                b70_kv_row8<KVK>(k_q8, kv_off, ksp, blk0, d0, k0a, k0b);
+                b70_kv_row8<KVK>(k_q8, kv_off, ksp, blk1, d1, k1a, k1b);
+                const float dot =
+                    (q0[0] * k0a[0] + q0[1] * k0a[1] + q0[2] * k0a[2] + q0[3] * k0a[3]) +
+                    (q1[0] * k0b[0] + q1[1] * k0b[1] + q1[2] * k0b[2] + q1[3] * k0b[3]) +
+                    (q2[0] * k1a[0] + q2[1] * k1a[1] + q2[2] * k1a[2] + q2[3] * k1a[3]) +
+                    (q3[0] * k1b[0] + q3[1] * k1b[1] + q3[2] * k1b[2] + q3[3] * k1b[3]);
+
+                const sycl::half* vsp = v_sc + tg * static_cast<size_t>(kv_blks) + static_cast<size_t>(kvh) * hd_blks;
+                f4 v0a, v0b, v1a, v1b;
+                b70_kv_row8<KVV>(v_q8, kv_off, vsp, blk0, d0, v0a, v0b);
+                b70_kv_row8<KVV>(v_q8, kv_off, vsp, blk1, d1, v1a, v1b);
+
+                const float score = sycl::reduce_over_group(sg, dot, sycl::plus<float>()) * scale;
+                if (score > max_s) {
+                    const float alpha = (sum_e > 0.0f) ? sycl::exp(max_s - score) : 0.0f;
+                    sum_e = sum_e * alpha + 1.0f;
+                    max_s = score;
+                    a0 = a0 * alpha + v0a;
+                    a1 = a1 * alpha + v0b;
+                    a2 = a2 * alpha + v1a;
+                    a3 = a3 * alpha + v1b;
+                } else {
+                    const float beta = sycl::exp(score - max_s);
+                    sum_e += beta;
+                    a0 += v0a * beta;
+                    a1 += v0b * beta;
+                    a2 += v1a * beta;
+                    a3 += v1b * beta;
+                }
             }
         }
 
@@ -3090,7 +3376,7 @@ struct GqaFlashDecode256SplitKernel {
 // and the NSG subgroups reuse it. The hot-loop arithmetic is the exact expression of the prod
 // kernel (same lane dot reassociation, same V accumulate, same `score > max_s` online softmax),
 // so the result is bit-identical. B70_GQA_DECODE_TILED=1 selects it (GQA ratio from the args).
-template <bool Q8_KV, int NSG, bool TREE = false>
+template <int KVK, int KVV, int NSG, bool TREE = false>
 struct GqaFlashDecode256SplitKTiledKernel {
     static constexpr int SG = 16;
     static constexpr int HD = 256;
@@ -3122,7 +3408,6 @@ struct GqaFlashDecode256SplitKTiledKernel {
     void operator()(sycl::nd_item<1> it) const {
         using f4  = sycl::vec<float, 4>;
         using h4  = sycl::vec<sycl::half, 4>;
-        using c4  = sycl::vec<int8_t, 4>;
 
         auto sg = it.get_sub_group();
         const int wg_id = static_cast<int>(it.get_group(0));
@@ -3182,7 +3467,7 @@ struct GqaFlashDecode256SplitKTiledKernel {
             // q8_0 (the per-32 scale is applied once), one per (row, half4) for f16. The stored
             // float is exactly the value the prod kernel forms per element, so the consumers below
             // keep their arithmetic unchanged.
-            if constexpr (Q8_KV) {
+            if constexpr (KVK != B70_KV_F16 && KVV != B70_KV_F16) {
                 constexpr int BLK32 = HD / 32; // 8
                 for (int e = tid; e < cnt * BLK32; e += NSG * SG) {
                     const int j = e / BLK32;
@@ -3195,23 +3480,10 @@ struct GqaFlashDecode256SplitKTiledKernel {
                                      + static_cast<size_t>(kvh) * HD + static_cast<size_t>(d);
                     const size_t sc  = static_cast<size_t>(t) * static_cast<size_t>(kv_blks)
                                      + static_cast<size_t>(kvh) * hd_blks + static_cast<size_t>(d >> 5);
-                    const float ks = static_cast<float>(k_sc[sc]);
-                    const float vs = static_cast<float>(v_sc[sc]);
-                    const int8_t* kb = k_q8 + row;
-                    const int8_t* vb = v_q8 + row;
                     float* ko = &k_slm[j * HD + d];
                     float* vo = &v_slm[j * HD + d];
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        const c4 kx = *reinterpret_cast<const c4*>(kb + i * 4);
-                        const c4 vx = *reinterpret_cast<const c4*>(vb + i * 4);
-                        *reinterpret_cast<f4*>(ko + i * 4) =
-                            f4(ks * static_cast<float>(kx[0]), ks * static_cast<float>(kx[1]),
-                               ks * static_cast<float>(kx[2]), ks * static_cast<float>(kx[3]));
-                        *reinterpret_cast<f4*>(vo + i * 4) =
-                            f4(vs * static_cast<float>(vx[0]), vs * static_cast<float>(vx[1]),
-                               vs * static_cast<float>(vx[2]), vs * static_cast<float>(vx[3]));
-                    }
+                    b70_kv_block32<KVK>(k_q8, row, static_cast<float>(k_sc[sc]), ko);
+                    b70_kv_block32<KVV>(v_q8, row, static_cast<float>(v_sc[sc]), vo);
                 }
             } else {
                 constexpr int D4 = HD / 4; // 64
@@ -3400,7 +3672,7 @@ struct GqaFlashDecode256ReduceKernel {
     }
 };
 
-template <bool Q8_KV, int NSG, bool TREE = false>
+template <int KVK, int KVV, int NSG, bool TREE = false>
 inline void launch_gqa_flash_decode_256_nsg(
     sycl::queue& q, const float* Q,
     const sycl::half* k_f16, const sycl::half* v_f16,
@@ -3410,7 +3682,7 @@ inline void launch_gqa_flash_decode_256_nsg(
     int M, int pos0, int n_heads, int n_kv_heads, float scale,
     [[maybe_unused]] DdTreePlan tree = DdTreePlan{}
 ) {
-    using SplitK = GqaFlashDecode256SplitKernel<Q8_KV, NSG, TREE>;
+    using SplitK = GqaFlashDecode256SplitKernel<KVK, KVV, NSG, TREE>;
 
     const int gqa_ratio  = n_heads / n_kv_heads;
     const int n_h_groups = n_heads / NSG;
@@ -3446,7 +3718,7 @@ inline void launch_gqa_flash_decode_256_nsg(
     // per-subgroup-read split-K kernel.
     static const bool tiled_kv = env_flag("B70_GQA_DECODE_TILED", false);
     if (tiled_kv && (gqa_ratio % NSG) == 0) {
-        using Tiled = GqaFlashDecode256SplitKTiledKernel<Q8_KV, NSG, TREE>;
+        using Tiled = GqaFlashDecode256SplitKTiledKernel<KVK, KVV, NSG, TREE>;
         prof_emit(q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> k_slm(Tiled::BK * Tiled::HD, h);
             sycl::local_accessor<float, 1> v_slm(Tiled::BK * Tiled::HD, h);
@@ -3480,7 +3752,7 @@ inline void launch_gqa_flash_decode_256_nsg(
     }
 }
 
-template <bool Q8_KV>
+template <int KVK, int KVV>
 inline void launch_gqa_flash_decode_256(
     sycl::queue& q, const float* Q,
     const sycl::half* k_f16, const sycl::half* v_f16,
@@ -3492,11 +3764,11 @@ inline void launch_gqa_flash_decode_256(
     static const bool use_gqa8 = env_flag("B70_FD_GQA8", true);
     const int gqa_ratio = n_heads / n_kv_heads;
     if (use_gqa8 && (gqa_ratio % 8) == 0) {
-        launch_gqa_flash_decode_256_nsg<Q8_KV, 8>(
+        launch_gqa_flash_decode_256_nsg<KVK, KVV, 8>(
             q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
             split_scratch, split_scratch_floats, M, pos0, n_heads, n_kv_heads, scale);
     } else {
-        launch_gqa_flash_decode_256_nsg<Q8_KV, 4>(
+        launch_gqa_flash_decode_256_nsg<KVK, KVV, 4>(
             q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
             split_scratch, split_scratch_floats, M, pos0, n_heads, n_kv_heads, scale);
     }
@@ -3511,7 +3783,7 @@ inline bool gqa_flash_decode_256_tree_usable(int n_heads, int n_kv_heads, int he
            ((n_heads / n_kv_heads) % 4) == 0 && have_split_scratch;
 }
 
-template <bool Q8_KV>
+template <int KVK, int KVV>
 inline void launch_gqa_flash_decode_256_tree(
     sycl::queue& q, const float* Q,
     const sycl::half* k_f16, const sycl::half* v_f16,
@@ -3526,17 +3798,17 @@ inline void launch_gqa_flash_decode_256_tree(
     static const bool use_gqa8 = env_flag("B70_FD_GQA8", true);
     const int gqa_ratio = n_heads / n_kv_heads;
     if (use_gqa8 && (gqa_ratio % 8) == 0) {
-        launch_gqa_flash_decode_256_nsg<Q8_KV, 8, true>(
+        launch_gqa_flash_decode_256_nsg<KVK, KVV, 8, true>(
             q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
             split_scratch, split_scratch_floats, tree.n, pos0, n_heads, n_kv_heads, scale, tree);
     } else {
-        launch_gqa_flash_decode_256_nsg<Q8_KV, 4, true>(
+        launch_gqa_flash_decode_256_nsg<KVK, KVV, 4, true>(
             q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
             split_scratch, split_scratch_floats, tree.n, pos0, n_heads, n_kv_heads, scale, tree);
     }
 }
 
-template <bool Q8_KV>
+template <int KVMODE>
 inline void launch_gqa_attn_impl(
     sycl::queue& q, const float* Q,
     const sycl::half* k_f16, const sycl::half* v_f16,
@@ -3546,7 +3818,9 @@ inline void launch_gqa_attn_impl(
     float scale, int swa_window = 0,
     float* split_scratch = nullptr, size_t split_scratch_floats = 0
 ) {
-    if constexpr (!Q8_KV) {
+    constexpr int KVK = b70_kv_mode<KVMODE>::k;
+    constexpr int KVV = b70_kv_mode<KVMODE>::v;
+    if constexpr (KVMODE == 0) {
         static const bool use_fa_xmx = env_flag("B70_FA_XMX", true);
         if (use_fa_xmx && M >= 32 && head_dim == 256 && swa_window == 0 &&
             (n_heads % n_kv_heads) == 0 && ((n_heads / n_kv_heads) % 2) == 0) {
@@ -3554,13 +3828,13 @@ inline void launch_gqa_attn_impl(
             return;
         }
     } else {
-        // Wave-8E: Q8_0 KV prefill on the same XMX FlashAttention family (dequantised while staging the
-        // K/V tiles in SLM) instead of the SIMD split-K path. B70_FA_XMX_Q8=0 restores the old Q8_0 route.
+        // Wave-8E: quantised KV prefill on the same XMX FlashAttention family (dequantised while staging the
+        // K/V tiles in SLM) instead of the SIMD split-K path. B70_FA_XMX_Q8=0 restores the old route.
         static const bool use_fa_xmx_q8 = env_flag("B70_FA_XMX", true) && env_flag("B70_FA_XMX_Q8", true);
         if (use_fa_xmx_q8 && M >= 32 && head_dim == 256 && swa_window == 0 &&
             (n_heads % n_kv_heads) == 0 && ((n_heads / n_kv_heads) % 2) == 0) {
-            launch_gqa_flash_attn_256_xmx<true>(q, Q, nullptr, nullptr, k_q8, k_sc, v_q8, v_sc,
-                                                out, M, pos0, n_heads, n_kv_heads, scale);
+            launch_gqa_flash_attn_256_xmx<KVMODE>(q, Q, nullptr, nullptr, k_q8, k_sc, v_q8, v_sc,
+                                                 out, M, pos0, n_heads, n_kv_heads, scale);
             return;
         }
     }
@@ -3568,18 +3842,18 @@ inline void launch_gqa_attn_impl(
     if (use_flash_dec && head_dim == 256 && swa_window == 0 &&
         (n_heads % n_kv_heads) == 0 && ((n_heads / n_kv_heads) % 4) == 0 &&
         (split_scratch != nullptr || M * (n_heads / 4) >= 32)) {
-        launch_gqa_flash_decode_256<Q8_KV>(
+        launch_gqa_flash_decode_256<KVK, KVV>(
             q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
             split_scratch, split_scratch_floats, M, pos0, n_heads, n_kv_heads, scale);
         return;
     }
     if (head_dim > 256)
-        launch_gqa_attn_kernel<Q8_KV, 8, false>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out, M, pos0, nullptr, nullptr, 0, n_heads, n_kv_heads, head_dim, scale, swa_window);
+        launch_gqa_attn_kernel<KVK, KVV, 8, false>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out, M, pos0, nullptr, nullptr, 0, n_heads, n_kv_heads, head_dim, scale, swa_window);
     else
-        launch_gqa_attn_kernel<Q8_KV, 16, false>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out, M, pos0, nullptr, nullptr, 0, n_heads, n_kv_heads, head_dim, scale, swa_window);
+        launch_gqa_attn_kernel<KVK, KVV, 16, false>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out, M, pos0, nullptr, nullptr, 0, n_heads, n_kv_heads, head_dim, scale, swa_window);
 }
 
-template <bool Q8_KV>
+template <int KVMODE>
 inline void launch_gqa_attn_wide_impl(
     sycl::queue& q, const float* Q,
     const sycl::half* k_f16, const sycl::half* v_f16,
@@ -3589,10 +3863,12 @@ inline void launch_gqa_attn_wide_impl(
     int n_heads, int n_kv_heads, int head_dim,
     float scale, int swa_window = 0
 ) {
+    constexpr int KVK = b70_kv_mode<KVMODE>::k;
+    constexpr int KVV = b70_kv_mode<KVMODE>::v;
     if (head_dim > 256)
-        launch_gqa_attn_kernel<Q8_KV, 8, true>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out, B, 0, d_slot, d_pos, slot_ctx, n_heads, n_kv_heads, head_dim, scale, swa_window);
+        launch_gqa_attn_kernel<KVK, KVV, 8, true>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out, B, 0, d_slot, d_pos, slot_ctx, n_heads, n_kv_heads, head_dim, scale, swa_window);
     else
-        launch_gqa_attn_kernel<Q8_KV, 16, true>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out, B, 0, d_slot, d_pos, slot_ctx, n_heads, n_kv_heads, head_dim, scale, swa_window);
+        launch_gqa_attn_kernel<KVK, KVV, 16, true>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out, B, 0, d_slot, d_pos, slot_ctx, n_heads, n_kv_heads, head_dim, scale, swa_window);
 }
 
 // -----------------------------------------------------------------------------
@@ -7473,16 +7749,18 @@ inline void launch_qsa_prep_qkv_f16(
     ));
 }
 
-// Wave-8E: single-launch fused QSA prep for the Q8_0 KV cache (HD = 256, rope_dim = 64):
+// Wave-8E: single-launch fused QSA prep for the quantised KV cache (HD = 256, rope_dim = 64):
 //   Q heads (idx <  total_q_heads): split + RMSNorm + NeoX RoPE, exactly QsaPrepQkvF16Kernel's Q path;
 //   K/V heads (idx >= total_q_heads): K RMSNorm + RoPE (QsaPrepQkvF16Kernel's math) and V, each quantised
-//   per 32-element block into k_q8/k_sc and v_q8/v_sc with launch_kv_write_q8's formula:
-//     amax = max |x|, d = amax / 127, inv = d > 0 ? 1 / d : 0, sc = half(d), q = clamp(round(x * inv), +-127)
-//   so the cache bytes are those of head_rmsnorm + rope + launch_kv_write_q8 (the 4-launch path it replaces).
+//   per 32-element block with the per-cache codec (KVK / KVV):
+//     B70_KV_Q8: amax = max |x|, d = amax / 127, sc = half(d), q = clamp(round(x / d), +-127)
+//     B70_KV_Q4: amax = max |x|, d = amax / 7,   sc = half(d), nibble = round(x / d) + 8
+//   so the cache bytes are those of head_rmsnorm + rope + launch_kv_write_qx (the 4-launch path it replaces).
 // Lane l holds element l + 16 p (p = 0..15), so block b (elements 32b..32b+31) is v[2b] and v[2b + 1] across
-// the 16 lanes and its amax is one exact sub-group max. total_q_heads == 0 -> K/V only (kv_only layers).
-// grf_size<128>, 16 floats/lane of live state (0 B spill), no SLM, no WG barriers.
-struct QsaPrepQkvQ8Kernel {
+// the 16 lanes and its amax is one exact sub-group max; that pair is exactly q4_0's byte (low = j, high = j+16).
+// total_q_heads == 0 -> K/V only (kv_only layers). grf_size<128>, 16 floats/lane of live state (0 B spill).
+template <int KVK, int KVV>
+struct QsaPrepQkvQxKernel {
     static constexpr int SG = 16;
     static constexpr int WG_SG = 4;
     const float* q_full;   // nullable when total_q_heads == 0
@@ -7507,22 +7785,36 @@ struct QsaPrepQkvQ8Kernel {
         };
     }
 
-    // One Q8_0 block: x0 = element lane, x1 = element 16 + lane of the block (launch_kv_write_q8's quant32).
+    // One 32-value block: x0 = element lane, x1 = element 16 + lane of the block (launch_kv_write_qx's
+    // quant step), stored with the per-cache codec.
+    template <int KVMODE>
     static inline void quant_block32(const sycl::sub_group& sg, int lane, float x0, float x1,
                                      int8_t* dst, sycl::half* sc_dst) {
         const float a0 = sycl::fabs(x0), a1 = sycl::fabs(x1);
         const float amax = sycl::reduce_over_group(sg, (a1 > a0) ? a1 : a0, sycl::maximum<float>());
-        const float d = amax / 127.0f;
-        const float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
-        int q0 = static_cast<int>(sycl::round(x0 * inv));
-        int q1 = static_cast<int>(sycl::round(x1 * inv));
-        if (q0 > 127) q0 = 127;
-        if (q0 < -127) q0 = -127;
-        if (q1 > 127) q1 = 127;
-        if (q1 < -127) q1 = -127;
-        dst[lane]      = static_cast<int8_t>(q0);
-        dst[16 + lane] = static_cast<int8_t>(q1);
-        if (lane == 0) *sc_dst = static_cast<sycl::half>(d);
+        if constexpr (KVMODE == B70_KV_Q4) {
+            // Same scale bound as b70_kv_q4_quant32: |x| <= amax => |x * inv| <= 7, no clamp needed (a
+            // clamp here would make IGC emit a saturating float -> i4 conversion, i.e. SPV_INTEL_int4).
+            const float d = amax / 7.0f;
+            const float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            const int q0 = static_cast<int>(sycl::round(x0 * inv));
+            const int q1 = static_cast<int>(sycl::round(x1 * inv));
+            reinterpret_cast<uint8_t*>(dst)[lane] =
+                static_cast<uint8_t>((q0 + 8) | static_cast<int>((q1 + 8) << 4));
+            if (lane == 0) *sc_dst = static_cast<sycl::half>(d);
+        } else {
+            const float d = amax / 127.0f;
+            const float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            int q0 = static_cast<int>(sycl::round(x0 * inv));
+            int q1 = static_cast<int>(sycl::round(x1 * inv));
+            if (q0 > 127) q0 = 127;
+            if (q0 < -127) q0 = -127;
+            if (q1 > 127) q1 = 127;
+            if (q1 < -127) q1 = -127;
+            dst[lane]      = static_cast<int8_t>(q0);
+            dst[16 + lane] = static_cast<int8_t>(q1);
+            if (lane == 0) *sc_dst = static_cast<sycl::half>(d);
+        }
     }
 
     void operator()(sycl::nd_item<1> it) const {
@@ -7560,11 +7852,13 @@ struct QsaPrepQkvQ8Kernel {
         } else {
             // V: quantise block by block straight from V_in (2 live values per lane).
             const float* src_v = V_in + static_cast<size_t>(h_idx) * 256;
-            int8_t* dst_v = v_q8 + kv_head * 256;
+            int8_t* dst_v = v_q8 + kv_head * ((KVV == B70_KV_Q4) ? 128u : 256u);
             sycl::half* dst_vs = v_sc + kv_head * 8;
+            constexpr int VB = (KVV == B70_KV_Q4) ? 16 : 32;   // packed bytes per 32-value block
             #pragma unroll
             for (int b = 0; b < 8; ++b) {
-                quant_block32(sg, lane, src_v[32 * b + lane], src_v[32 * b + 16 + lane], dst_v + 32 * b, dst_vs + b);
+                quant_block32<KVV>(sg, lane, src_v[32 * b + lane], src_v[32 * b + 16 + lane],
+                                   dst_v + VB * b, dst_vs + b);
             }
             #pragma unroll
             for (int p = 0; p < 16; ++p) {
@@ -7605,21 +7899,43 @@ struct QsaPrepQkvQ8Kernel {
                 dst_q[lane + p * 16] = v[p];
             }
         } else {
-            int8_t* dst_k = k_q8 + kv_head * 256;
+            int8_t* dst_k = k_q8 + kv_head * ((KVK == B70_KV_Q4) ? 128u : 256u);
             sycl::half* dst_ks = k_sc + kv_head * 8;
-            quant_block32(sg, lane, v[0],  v[1],  dst_k + 0,   dst_ks + 0);
-            quant_block32(sg, lane, v[2],  v[3],  dst_k + 32,  dst_ks + 1);
-            quant_block32(sg, lane, v[4],  v[5],  dst_k + 64,  dst_ks + 2);
-            quant_block32(sg, lane, v[6],  v[7],  dst_k + 96,  dst_ks + 3);
-            quant_block32(sg, lane, v[8],  v[9],  dst_k + 128, dst_ks + 4);
-            quant_block32(sg, lane, v[10], v[11], dst_k + 160, dst_ks + 5);
-            quant_block32(sg, lane, v[12], v[13], dst_k + 192, dst_ks + 6);
-            quant_block32(sg, lane, v[14], v[15], dst_k + 224, dst_ks + 7);
+            constexpr int KB = (KVK == B70_KV_Q4) ? 16 : 32;   // packed bytes per 32-value block
+            quant_block32<KVK>(sg, lane, v[0],  v[1],  dst_k + 0 * KB, dst_ks + 0);
+            quant_block32<KVK>(sg, lane, v[2],  v[3],  dst_k + 1 * KB, dst_ks + 1);
+            quant_block32<KVK>(sg, lane, v[4],  v[5],  dst_k + 2 * KB, dst_ks + 2);
+            quant_block32<KVK>(sg, lane, v[6],  v[7],  dst_k + 3 * KB, dst_ks + 3);
+            quant_block32<KVK>(sg, lane, v[8],  v[9],  dst_k + 4 * KB, dst_ks + 4);
+            quant_block32<KVK>(sg, lane, v[10], v[11], dst_k + 5 * KB, dst_ks + 5);
+            quant_block32<KVK>(sg, lane, v[12], v[13], dst_k + 6 * KB, dst_ks + 6);
+            quant_block32<KVK>(sg, lane, v[14], v[15], dst_k + 7 * KB, dst_ks + 7);
         }
     }
 };
 
-// Q8_0 twin of launch_qsa_prep_qkv_f16 (1 launch instead of split/norm/RoPE(Q) + norm(K) + RoPE(K) + kv_write_q8).
+// Quantised twin of launch_qsa_prep_qkv_f16 (1 launch instead of split/norm/RoPE(Q) + norm(K) + RoPE(K) + kv_write).
+template <int KVK = B70_KV_Q8, int KVV = B70_KV_Q8>
+inline void launch_qsa_prep_qkv_qx(
+    sycl::queue& q,
+    const float* q_full, const float* q_norm, float* Q_out, float* gate_out,
+    const float* K_in, const float* V_in, const float* k_norm,
+    int8_t* k_q8, sycl::half* k_sc, int8_t* v_q8, sycl::half* v_sc,
+    int M, int n_heads, int n_kv_heads, int pos0, float eps, float theta, uint32_t rope_map4 = 0u
+) {
+    if (rope_map4 != 0u && M > 8) throw std::invalid_argument("launch_qsa_prep_qkv_qx: position map needs M <= 8");
+    const int total_q   = M * n_heads;
+    const int total_all = M * (n_heads + n_kv_heads);
+    constexpr int SG    = QsaPrepQkvQxKernel<KVK, KVV>::SG;
+    constexpr int WG_SG = QsaPrepQkvQxKernel<KVK, KVV>::WG_SG;
+    const int num_wgs   = (total_all + WG_SG - 1) / WG_SG;
+    prof_emit(q.parallel_for(
+        sycl::nd_range<1>(static_cast<size_t>(num_wgs) * WG_SG * SG, WG_SG * SG),
+        QsaPrepQkvQxKernel<KVK, KVV>{q_full, q_norm, Q_out, gate_out, K_in, V_in, k_norm, k_q8, k_sc, v_q8, v_sc,
+                                     total_q, total_all, n_heads, n_kv_heads, pos0, eps, theta, rope_map4}
+    ));
+}
+
 inline void launch_qsa_prep_qkv_q8(
     sycl::queue& q,
     const float* q_full, const float* q_norm, float* Q_out, float* gate_out,
@@ -7627,35 +7943,38 @@ inline void launch_qsa_prep_qkv_q8(
     int8_t* k_q8, sycl::half* k_sc, int8_t* v_q8, sycl::half* v_sc,
     int M, int n_heads, int n_kv_heads, int pos0, float eps, float theta, uint32_t rope_map4 = 0u
 ) {
-    if (rope_map4 != 0u && M > 8) throw std::invalid_argument("launch_qsa_prep_qkv_q8: position map needs M <= 8");
-    const int total_q   = M * n_heads;
-    const int total_all = M * (n_heads + n_kv_heads);
-    constexpr int SG    = QsaPrepQkvQ8Kernel::SG;
-    constexpr int WG_SG = QsaPrepQkvQ8Kernel::WG_SG;
-    const int num_wgs   = (total_all + WG_SG - 1) / WG_SG;
-    prof_emit(q.parallel_for(
-        sycl::nd_range<1>(static_cast<size_t>(num_wgs) * WG_SG * SG, WG_SG * SG),
-        QsaPrepQkvQ8Kernel{q_full, q_norm, Q_out, gate_out, K_in, V_in, k_norm, k_q8, k_sc, v_q8, v_sc,
-                           total_q, total_all, n_heads, n_kv_heads, pos0, eps, theta, rope_map4}
-    ));
+    launch_qsa_prep_qkv_qx<B70_KV_Q8, B70_KV_Q8>(q, q_full, q_norm, Q_out, gate_out, K_in, V_in, k_norm,
+                                                 k_q8, k_sc, v_q8, v_sc, M, n_heads, n_kv_heads, pos0, eps, theta,
+                                                 rope_map4);
 }
 
-// Q8_0 twin of launch_qsa_norm_rope_kv_write_f16 (kv_only layers): the same kernel with no Q heads.
-inline void launch_qsa_norm_rope_kv_write_q8(
+// Quantised twin of launch_qsa_norm_rope_kv_write_f16 (kv_only layers): the same kernel with no Q heads.
+template <int KVK = B70_KV_Q8, int KVV = B70_KV_Q8>
+inline void launch_qsa_norm_rope_kv_write_qx(
     sycl::queue& q,
     const float* K_in, const float* V_in, const float* k_norm,
     int8_t* k_q8, sycl::half* k_sc, int8_t* v_q8, sycl::half* v_sc,
     int M, int n_kv_heads, int pos0, float eps, float theta
 ) {
     const int total_all = M * n_kv_heads;
-    constexpr int SG    = QsaPrepQkvQ8Kernel::SG;
-    constexpr int WG_SG = QsaPrepQkvQ8Kernel::WG_SG;
+    constexpr int SG    = QsaPrepQkvQxKernel<KVK, KVV>::SG;
+    constexpr int WG_SG = QsaPrepQkvQxKernel<KVK, KVV>::WG_SG;
     const int num_wgs   = (total_all + WG_SG - 1) / WG_SG;
     prof_emit(q.parallel_for(
         sycl::nd_range<1>(static_cast<size_t>(num_wgs) * WG_SG * SG, WG_SG * SG),
-        QsaPrepQkvQ8Kernel{nullptr, nullptr, nullptr, nullptr, K_in, V_in, k_norm, k_q8, k_sc, v_q8, v_sc,
-                           0, total_all, 1, n_kv_heads, pos0, eps, theta}
+        QsaPrepQkvQxKernel<KVK, KVV>{nullptr, nullptr, nullptr, nullptr, K_in, V_in, k_norm, k_q8, k_sc, v_q8, v_sc,
+                                     0, total_all, 1, n_kv_heads, pos0, eps, theta}
     ));
+}
+
+inline void launch_qsa_norm_rope_kv_write_q8(
+    sycl::queue& q,
+    const float* K_in, const float* V_in, const float* k_norm,
+    int8_t* k_q8, sycl::half* k_sc, int8_t* v_q8, sycl::half* v_sc,
+    int M, int n_kv_heads, int pos0, float eps, float theta
+) {
+    launch_qsa_norm_rope_kv_write_qx<B70_KV_Q8, B70_KV_Q8>(q, K_in, V_in, k_norm, k_q8, k_sc, v_q8, v_sc,
+                                                            M, n_kv_heads, pos0, eps, theta);
 }
 
 // QSA Indexer: store raw un-normed un-rotated indexer keys into circular ring buffer
@@ -9165,7 +9484,7 @@ struct GqaSparseAttn256Gqa8Kernel {
 // per-element math bit-identical to the split-K kernel: dot += q * (sc * int8) both times.
 // The hot loop reads K/V as float4 (one 256 B coalesced SLM transaction per instruction) and
 // writes/accumulates V per dim, so only the QK dot reassociates its 256-term sum.
-template <int BK_>
+template <int BK_, int KVK = B70_KV_Q8, int KVV = B70_KV_Q8>
 struct GqaSparseAttn256Gqa8Q8Kernel {
     static constexpr int BK = BK_;
     static constexpr int SG = 16;
@@ -9193,7 +9512,6 @@ struct GqaSparseAttn256Gqa8Q8Kernel {
     }
 
     void operator()(sycl::nd_item<1> it) const {
-        using c4 = sycl::vec<int8_t, 4>;
         using f4 = sycl::vec<float, 4>;
 
         auto sg = it.get_sub_group();
@@ -9259,21 +9577,10 @@ struct GqaSparseAttn256Gqa8Q8Kernel {
                                          + (d_block >> 5);
                     const float ks = static_cast<float>(k_sc[sc_off]);
                     const float vs = static_cast<float>(v_sc[sc_off]);
-                    const int8_t* kb = k_q8 + row_off;
-                    const int8_t* vb = v_q8 + row_off;
                     float* kout = &k_slm[j_row * HD + d_block];
                     float* vout = &v_slm[j_row * HD + d_block];
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        const c4 kx = *reinterpret_cast<const c4*>(kb + i * 4);
-                        const c4 vx = *reinterpret_cast<const c4*>(vb + i * 4);
-                        *reinterpret_cast<f4*>(kout + i * 4) =
-                            f4(ks * static_cast<float>(kx[0]), ks * static_cast<float>(kx[1]),
-                               ks * static_cast<float>(kx[2]), ks * static_cast<float>(kx[3]));
-                        *reinterpret_cast<f4*>(vout + i * 4) =
-                            f4(vs * static_cast<float>(vx[0]), vs * static_cast<float>(vx[1]),
-                               vs * static_cast<float>(vx[2]), vs * static_cast<float>(vx[3]));
-                    }
+                    b70_kv_block32<KVK>(k_q8, row_off, ks, kout);
+                    b70_kv_block32<KVV>(v_q8, row_off, vs, vout);
                 }
             }
             it.barrier(sycl::access::fence_space::local_space);
@@ -9957,7 +10264,7 @@ inline void launch_qsa_sparse_attn_256_decode_xmx_q8(
 // Attends ONLY over the <= n_top_pool*kpool + n_tail selected positions (no O(n_kv) dense mask!).
 // Wave-8I TREE = true (DDTree verify, M <= 8 -> generic kernel only): row m sits at logical position pos0 + depth(m);
 // a key at logical position t >= pos0 is read from the physical slot of m's ancestor at depth t - pos0.
-template <bool Q8_KV, bool TREE = false>
+template <int KVK, int KVV, bool TREE = false>
 inline void launch_qsa_sparse_attn_256(
     sycl::queue& q,
     const float* Q,
@@ -9979,56 +10286,58 @@ inline void launch_qsa_sparse_attn_256(
     if constexpr (TREE) {
         if (M != tree.n || M < 2 || M > kDdTreeRows) throw std::invalid_argument("launch_qsa_sparse_attn_256: tree rows");
     }
-    if constexpr (Q8_KV && !TREE) {
+    if constexpr (KVK != B70_KV_F16 && KVV != B70_KV_F16 && !TREE) {
         // q8_0 KV used to fall through to the 16-way split-K kernel below, which re-reads every
         // K/V byte once per Q-head: for GQA-8 that is 8x the DRAM traffic of the shared-KV tile.
         // Default on: +5.9 % prefill at 14 256 tok (qsa_attn 267.3 -> 164.3 ms/step), TOKENS md5
         // identical on q8_0 and f16. B70_QSA_TILED=0 restores the split-K path.
         static const bool tiled_q8 = env_flag("B70_QSA_TILED", true);
-        static const bool attn_xmx_q8 = env_flag("B70_QSA_ATTN_XMX", false);
-        static const bool attn_xmx_q8_v2 = env_flag("B70_QSA_ATTN_XMX_V2", false);
-        static const bool attn_decode_xmx_q8 = env_flag("B70_QSA_ATTN_DECODE_XMX", false);
-        static const bool attn_decode_pipe_q8 = env_flag("B70_QSA_ATTN_DECODE_PIPE", false);
-        if constexpr (B70_HAS_XMX) {
-            const bool xmx_ok = tiled_q8 && kpool == 4 && n_heads == n_kv_heads * 8 &&
-                union_g && union_mask && union_cnt &&
-                union_cap >= qsa_tile8_union_cap(n_top_pool);
-            if (xmx_ok && (attn_xmx_q8 || attn_xmx_q8_v2) && M >= 32) {
-                launch_qsa_sparse_attn_256_xmx_q8(
-                    q, Q, k_q8, k_sc, v_q8, v_sc, top_blocks,
-                    union_g, union_mask, union_cnt, union_cap, out,
-                    M, pos0, kpool, n_top_pool, n_heads, n_kv_heads, scale);
-                return;
-            }
-            // M=1 draft/MTP0 stays on the old path: its XMX gain (~0.2 ms/step) is offset by a
-            // 4K accept drop (78.5->74.0 %), and keeping M=1 exact preserves PPL/MTP0 md5.
-            if (xmx_ok && (attn_decode_xmx_q8 || attn_decode_pipe_q8) && M >= 2 && M <= 8 &&
-                split_scratch && split_scratch_floats > 0) {
-                static const int req_splits = env_int("B70_QSA_ATTN_DECODE_SPLIT", 32);
-                int n_splits = std::max(1, std::min(req_splits, 32));
-                const int max_by_pool = std::max(1, (n_top_pool + 7) / 8);
-                if (n_splits > max_by_pool) n_splits = max_by_pool;
-                const size_t need_per_split =
-                    static_cast<size_t>(M) * static_cast<size_t>(n_heads) * 258u;
-                const int max_by_scratch =
-                    static_cast<int>(split_scratch_floats / need_per_split);
-                if (n_splits > max_by_scratch) n_splits = max_by_scratch;
-                if (n_splits >= 1) {
-                    const size_t part_o_floats =
-                        static_cast<size_t>(M) * static_cast<size_t>(n_heads) *
-                        static_cast<size_t>(n_splits) * 256u;
-                    launch_qsa_sparse_attn_256_decode_xmx_q8(
+        if constexpr (KVK == B70_KV_Q8 && KVV == B70_KV_Q8) {
+            static const bool attn_xmx_q8 = env_flag("B70_QSA_ATTN_XMX", false);
+            static const bool attn_xmx_q8_v2 = env_flag("B70_QSA_ATTN_XMX_V2", false);
+            static const bool attn_decode_xmx_q8 = env_flag("B70_QSA_ATTN_DECODE_XMX", false);
+            static const bool attn_decode_pipe_q8 = env_flag("B70_QSA_ATTN_DECODE_PIPE", false);
+            if constexpr (B70_HAS_XMX) {
+                const bool xmx_ok = tiled_q8 && kpool == 4 && n_heads == n_kv_heads * 8 &&
+                    union_g && union_mask && union_cnt &&
+                    union_cap >= qsa_tile8_union_cap(n_top_pool);
+                if (xmx_ok && (attn_xmx_q8 || attn_xmx_q8_v2) && M >= 32) {
+                    launch_qsa_sparse_attn_256_xmx_q8(
                         q, Q, k_q8, k_sc, v_q8, v_sc, top_blocks,
-                        union_g, union_mask, union_cnt, union_cap,
-                        split_scratch, split_scratch + part_o_floats, out,
-                        M, pos0, kpool, n_top_pool, n_heads, n_kv_heads, scale, n_splits,
-                        attn_decode_pipe_q8);
+                        union_g, union_mask, union_cnt, union_cap, out,
+                        M, pos0, kpool, n_top_pool, n_heads, n_kv_heads, scale);
                     return;
+                }
+                // M=1 draft/MTP0 stays on the old path: its XMX gain (~0.2 ms/step) is offset by a
+                // 4K accept drop (78.5->74.0 %), and keeping M=1 exact preserves PPL/MTP0 md5.
+                if (xmx_ok && (attn_decode_xmx_q8 || attn_decode_pipe_q8) && M >= 2 && M <= 8 &&
+                    split_scratch && split_scratch_floats > 0) {
+                    static const int req_splits = env_int("B70_QSA_ATTN_DECODE_SPLIT", 32);
+                    int n_splits = std::max(1, std::min(req_splits, 32));
+                    const int max_by_pool = std::max(1, (n_top_pool + 7) / 8);
+                    if (n_splits > max_by_pool) n_splits = max_by_pool;
+                    const size_t need_per_split =
+                        static_cast<size_t>(M) * static_cast<size_t>(n_heads) * 258u;
+                    const int max_by_scratch =
+                        static_cast<int>(split_scratch_floats / need_per_split);
+                    if (n_splits > max_by_scratch) n_splits = max_by_scratch;
+                    if (n_splits >= 1) {
+                        const size_t part_o_floats =
+                            static_cast<size_t>(M) * static_cast<size_t>(n_heads) *
+                            static_cast<size_t>(n_splits) * 256u;
+                        launch_qsa_sparse_attn_256_decode_xmx_q8(
+                            q, Q, k_q8, k_sc, v_q8, v_sc, top_blocks,
+                            union_g, union_mask, union_cnt, union_cap,
+                            split_scratch, split_scratch + part_o_floats, out,
+                            M, pos0, kpool, n_top_pool, n_heads, n_kv_heads, scale, n_splits,
+                            attn_decode_pipe_q8);
+                        return;
+                    }
                 }
             }
         }
         if (tiled_q8 && M >= 16 && n_kv_heads > 0 && n_heads == n_kv_heads * 8) {
-            using KType = GqaSparseAttn256Gqa8Q8Kernel<16>;
+            using KType = GqaSparseAttn256Gqa8Q8Kernel<16, KVK, KVV>;
             const size_t total_wg = static_cast<size_t>(M) * static_cast<size_t>(n_kv_heads);
             prof_emit(q.submit([&](sycl::handler& h) {
                 sycl::local_accessor<float, 1> k_slm(KType::BK * KType::HD, h);
@@ -10042,7 +10351,7 @@ inline void launch_qsa_sparse_attn_256(
             return;
         }
     }
-    if constexpr (!Q8_KV && !TREE) {
+    if constexpr (KVK == B70_KV_F16 && KVV == B70_KV_F16 && !TREE) {
         if (M >= 16 && n_kv_heads > 0 && (n_heads == n_kv_heads * 8)) {
             static const bool use_xmx_sparse = []() {
                 auto parse_flag = [](const char* s) {
@@ -10155,17 +10464,24 @@ inline void launch_qsa_sparse_attn_256(
                     }
                     size_t kv_off = tg * kv_dim + static_cast<size_t>(kvh) * HD;
                     float dot = 0.0f;
-                    if constexpr (!Q8_KV) {
+                    if constexpr (KVK == B70_KV_F16) {
                         const sycl::half* kp = k_f16 + kv_off;
                         #pragma unroll
                         for (int j = 0; j < N_PER_LANE; ++j) dot += q_reg[j] * static_cast<float>(kp[lane + j * SG]);
-                    } else {
+                    } else if constexpr (KVK == B70_KV_Q8) {
                         const int8_t* kp = k_q8 + kv_off;
                         const sycl::half* ksp = k_sc + tg * kv_blks + static_cast<size_t>(kvh) * hd_blks;
                         #pragma unroll
                         for (int j = 0; j < N_PER_LANE; ++j) {
                             int d = lane + j * SG;
                             dot += q_reg[j] * (static_cast<float>(ksp[d >> 5]) * static_cast<float>(kp[d]));
+                        }
+                    } else {
+                        const sycl::half* ksp = k_sc + tg * kv_blks + static_cast<size_t>(kvh) * hd_blks;
+                        #pragma unroll
+                        for (int j = 0; j < N_PER_LANE; ++j) {
+                            int d = lane + j * SG;
+                            dot += q_reg[j] * b70_kv_get<KVK>(k_q8, kv_off, ksp, d >> 5, d);
                         }
                     }
                     float score = sycl::reduce_over_group(sg, dot, sycl::plus<float>()) * scale;
@@ -10176,17 +10492,24 @@ inline void launch_qsa_sparse_attn_256(
                     sum_e = sum_e * alpha + beta;
                     max_s = new_max;
 
-                    if constexpr (!Q8_KV) {
+                    if constexpr (KVV == B70_KV_F16) {
                         const sycl::half* vp = v_f16 + kv_off;
                         #pragma unroll
                         for (int j = 0; j < N_PER_LANE; ++j) acc[j] = acc[j] * alpha + beta * static_cast<float>(vp[lane + j * SG]);
-                    } else {
+                    } else if constexpr (KVV == B70_KV_Q8) {
                         const int8_t* vp = v_q8 + kv_off;
                         const sycl::half* vsp = v_sc + tg * kv_blks + static_cast<size_t>(kvh) * hd_blks;
                         #pragma unroll
                         for (int j = 0; j < N_PER_LANE; ++j) {
                             int d = lane + j * SG;
                             acc[j] = acc[j] * alpha + beta * (static_cast<float>(vsp[d >> 5]) * static_cast<float>(vp[d]));
+                        }
+                    } else {
+                        const sycl::half* vsp = v_sc + tg * kv_blks + static_cast<size_t>(kvh) * hd_blks;
+                        #pragma unroll
+                        for (int j = 0; j < N_PER_LANE; ++j) {
+                            int d = lane + j * SG;
+                            acc[j] = acc[j] * alpha + beta * b70_kv_get<KVV>(v_q8, kv_off, vsp, d >> 5, d);
                         }
                     }
                 }
@@ -10222,7 +10545,7 @@ inline void launch_qsa_sparse_attn_256(
 }
 
 // Wide-batch QSA KV Cache Write (slot s = d_slot[b] writes to s * slot_ctx + d_pos[b])
-template <bool Q8_KV>
+template <int KVK, int KVV>
 inline void launch_qsa_kv_write_wide(
     sycl::queue& q,
     const float* K, const float* V,
@@ -10232,15 +10555,16 @@ inline void launch_qsa_kv_write_wide(
     int B, const int32_t* d_slot, const int32_t* d_pos, int slot_ctx,
     int n_kv_heads, int head_dim
 ) {
-    if constexpr (!Q8_KV) {
+    if constexpr (KVK == B70_KV_F16 && KVV == B70_KV_F16) {
         launch_kv_write_wide_f16(q, K, V, k_f16, v_f16, B, d_slot, d_pos, slot_ctx, n_kv_heads, head_dim);
     } else {
-        launch_kv_write_wide_q8(q, K, V, k_q8, k_sc, v_q8, v_sc, B, d_slot, d_pos, slot_ctx, n_kv_heads, head_dim);
+        launch_kv_write_wide_qx<KVK, KVV>(q, K, V, k_q8, k_sc, v_q8, v_sc,
+                                          B, d_slot, d_pos, slot_ctx, n_kv_heads, head_dim);
     }
 }
 
 // High-Occupancy GQA-8 / GQA-4 L1-Shared Wide-Batch Attention (HD=256, FP16 & Q8_0 KV, 0 SLM, 0 barriers, 0 B spill!)
-template <bool Q8_KV, int NSG>
+template <int KVK, int KVV, int NSG>
 struct GqaFlashDecode256WideKernel {
     static constexpr int SG = 16;
     static constexpr int HD = 256;
@@ -10306,7 +10630,7 @@ struct GqaFlashDecode256WideKernel {
         for (int t = 0; t < seq_len; ++t) {
             const size_t tg = base_pos + static_cast<size_t>(t);
             const size_t kv_off = tg * static_cast<size_t>(kv_dim) + static_cast<size_t>(kvh) * HD;
-            if constexpr (!Q8_KV) {
+            if constexpr (KVK == B70_KV_F16 && KVV == B70_KV_F16) {
                 const sycl::half* kp = k_f16 + kv_off;
                 const h8 k0 = *reinterpret_cast<const h8*>(kp + d0);
                 const h8 k1 = *reinterpret_cast<const h8*>(kp + d1);
@@ -10365,7 +10689,7 @@ struct GqaFlashDecode256WideKernel {
                     a3[2] += beta * static_cast<float>(v1[6]);
                     a3[3] += beta * static_cast<float>(v1[7]);
                 }
-            } else {
+            } else if constexpr (KVK == B70_KV_Q8 && KVV == B70_KV_Q8) {
                 const int8_t* kp = k_q8 + kv_off;
                 const sycl::half* ksp = k_sc + tg * static_cast<size_t>(kv_blks) + static_cast<size_t>(kvh) * hd_blks;
                 const float ks0 = static_cast<float>(ksp[blk0]);
@@ -10430,6 +10754,40 @@ struct GqaFlashDecode256WideKernel {
                     a3[2] += beta * (vs1 * static_cast<float>(v1[6]));
                     a3[3] += beta * (vs1 * static_cast<float>(v1[7]));
                 }
+            } else {
+                // Mixed / 4-bit cache: K and V each dequantised with their own codec into float4 pairs.
+                const sycl::half* ksp = k_sc + tg * static_cast<size_t>(kv_blks) + static_cast<size_t>(kvh) * hd_blks;
+                f4 k0a, k0b, k1a, k1b;
+                b70_kv_row8<KVK>(k_q8, kv_off, ksp, blk0, d0, k0a, k0b);
+                b70_kv_row8<KVK>(k_q8, kv_off, ksp, blk1, d1, k1a, k1b);
+                const float dot =
+                    (q0[0] * k0a[0] + q0[1] * k0a[1] + q0[2] * k0a[2] + q0[3] * k0a[3]) +
+                    (q1[0] * k0b[0] + q1[1] * k0b[1] + q1[2] * k0b[2] + q1[3] * k0b[3]) +
+                    (q2[0] * k1a[0] + q2[1] * k1a[1] + q2[2] * k1a[2] + q2[3] * k1a[3]) +
+                    (q3[0] * k1b[0] + q3[1] * k1b[1] + q3[2] * k1b[2] + q3[3] * k1b[3]);
+
+                const sycl::half* vsp = v_sc + tg * static_cast<size_t>(kv_blks) + static_cast<size_t>(kvh) * hd_blks;
+                f4 v0a, v0b, v1a, v1b;
+                b70_kv_row8<KVV>(v_q8, kv_off, vsp, blk0, d0, v0a, v0b);
+                b70_kv_row8<KVV>(v_q8, kv_off, vsp, blk1, d1, v1a, v1b);
+
+                const float score = sycl::reduce_over_group(sg, dot, sycl::plus<float>()) * scale;
+                if (score > max_s) {
+                    const float alpha = (sum_e > 0.0f) ? sycl::exp(max_s - score) : 0.0f;
+                    sum_e = sum_e * alpha + 1.0f;
+                    max_s = score;
+                    a0 = a0 * alpha + v0a;
+                    a1 = a1 * alpha + v0b;
+                    a2 = a2 * alpha + v1a;
+                    a3 = a3 * alpha + v1b;
+                } else {
+                    const float beta = sycl::exp(score - max_s);
+                    sum_e += beta;
+                    a0 += v0a * beta;
+                    a1 += v0b * beta;
+                    a2 += v1a * beta;
+                    a3 += v1b * beta;
+                }
             }
         }
 
@@ -10443,8 +10801,8 @@ struct GqaFlashDecode256WideKernel {
 };
 
 // Wide-batch QSA Dense GQA Attention (HD=256 compile-time unrolled, 0 B spill / 0 B private!)
-// Exact match to launch_gqa_attn_impl<Q8_KV> for head_dim == 256 (NSG=16, SG=16) with slot_ctx <= 2051.
-template <bool Q8_KV>
+// Exact match to launch_gqa_attn_impl<KVMODE> for head_dim == 256 (NSG=16, SG=16) with slot_ctx <= 2051.
+template <int KVMODE>
 inline void launch_qsa_attn_wide(
     sycl::queue& q,
     const float* Q,
@@ -10455,11 +10813,13 @@ inline void launch_qsa_attn_wide(
     int B, const int32_t* d_slot, const int32_t* d_pos, int slot_ctx,
     int n_heads, int n_kv_heads, float scale
 ) {
+    constexpr int KVK = b70_kv_mode<KVMODE>::k;
+    constexpr int KVV = b70_kv_mode<KVMODE>::v;
     static const bool use_fd_wide = env_flag("B70_FLASH_DECODE_WIDE", true);
     if (use_fd_wide && (n_heads % n_kv_heads) == 0) {
         const int gqa_ratio = n_heads / n_kv_heads;
         if ((gqa_ratio % 8) == 0 && B * (n_heads / 8) >= 80) {
-            using WideK = GqaFlashDecode256WideKernel<Q8_KV, 8>;
+            using WideK = GqaFlashDecode256WideKernel<KVK, KVV, 8>;
             const int n_h_groups = n_heads / 8;
             const size_t total_wgs = static_cast<size_t>(B) * static_cast<size_t>(n_h_groups);
             constexpr size_t WG_SZ = 8u * 16u;
@@ -10471,7 +10831,7 @@ inline void launch_qsa_attn_wide(
             return;
         }
         if ((gqa_ratio % 4) == 0 && B * (n_heads / 4) >= 40) {
-            using WideK = GqaFlashDecode256WideKernel<Q8_KV, 4>;
+            using WideK = GqaFlashDecode256WideKernel<KVK, KVV, 4>;
             const int n_h_groups = n_heads / 4;
             const size_t total_wgs = static_cast<size_t>(B) * static_cast<size_t>(n_h_groups);
             constexpr size_t WG_SZ = 4u * 16u;
@@ -10529,17 +10889,24 @@ inline void launch_qsa_attn_wide(
                     size_t tg = base_pos + static_cast<size_t>(t);
                     size_t kv_off = tg * kv_dim + static_cast<size_t>(kvh) * HD;
                     float dot = 0.0f;
-                    if constexpr (!Q8_KV) {
+                    if constexpr (KVK == B70_KV_F16) {
                         const sycl::half* kp = k_f16 + kv_off;
                         #pragma unroll
                         for (int j = 0; j < N_PER_LANE; ++j) dot += q_reg[j] * static_cast<float>(kp[lane + j * SG]);
-                    } else {
+                    } else if constexpr (KVK == B70_KV_Q8) {
                         const int8_t* kp = k_q8 + kv_off;
                         const sycl::half* ksp = k_sc + tg * kv_blks + static_cast<size_t>(kvh) * hd_blks;
                         #pragma unroll
                         for (int j = 0; j < N_PER_LANE; ++j) {
                             int d = lane + j * SG;
                             dot += q_reg[j] * (static_cast<float>(ksp[d >> 5]) * static_cast<float>(kp[d]));
+                        }
+                    } else {
+                        const sycl::half* ksp = k_sc + tg * kv_blks + static_cast<size_t>(kvh) * hd_blks;
+                        #pragma unroll
+                        for (int j = 0; j < N_PER_LANE; ++j) {
+                            int d = lane + j * SG;
+                            dot += q_reg[j] * b70_kv_get<KVK>(k_q8, kv_off, ksp, d >> 5, d);
                         }
                     }
                     float score = sycl::reduce_over_group(sg, dot, sycl::plus<float>()) * scale;
@@ -10550,17 +10917,24 @@ inline void launch_qsa_attn_wide(
                     sum_e = sum_e * alpha + beta;
                     max_s = new_max;
 
-                    if constexpr (!Q8_KV) {
+                    if constexpr (KVV == B70_KV_F16) {
                         const sycl::half* vp = v_f16 + kv_off;
                         #pragma unroll
                         for (int j = 0; j < N_PER_LANE; ++j) acc[j] = acc[j] * alpha + beta * static_cast<float>(vp[lane + j * SG]);
-                    } else {
+                    } else if constexpr (KVV == B70_KV_Q8) {
                         const int8_t* vp = v_q8 + kv_off;
                         const sycl::half* vsp = v_sc + tg * kv_blks + static_cast<size_t>(kvh) * hd_blks;
                         #pragma unroll
                         for (int j = 0; j < N_PER_LANE; ++j) {
                             int d = lane + j * SG;
                             acc[j] = acc[j] * alpha + beta * (static_cast<float>(vsp[d >> 5]) * static_cast<float>(vp[d]));
+                        }
+                    } else {
+                        const sycl::half* vsp = v_sc + tg * kv_blks + static_cast<size_t>(kvh) * hd_blks;
+                        #pragma unroll
+                        for (int j = 0; j < N_PER_LANE; ++j) {
+                            int d = lane + j * SG;
+                            acc[j] = acc[j] * alpha + beta * b70_kv_get<KVV>(v_q8, kv_off, vsp, d >> 5, d);
                         }
                     }
                 }

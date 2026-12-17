@@ -825,7 +825,7 @@ static int run_wide_bench(
                 B, P, pref_toks, pref_ms, pref_agg_tps);
     std::printf("WIDE_DECODE  B=%d gen=%d (%d tok) in %.2f ms | %.2f agg tok/s | %.2f tok/s/slot | %.2f ms/step [kv=%s, tp=%zu, slots=%d, ctx=%d]\n",
                 B, gen_n, dec_toks, dec_ms, dec_agg_tps, dec_slot_tps, step_ms,
-                eng.q8_kv ? "q8_0" : "f16", eng.cards.size(), eng.wide_slots, eng.max_ctx);
+                eng.kv_name(), eng.cards.size(), eng.wide_slots, eng.max_ctx);
 
     // Exact parity check of slots 0..B-1 against single-slot forward_chunk
     const int default_parity = (B * gen_n <= 256) ? gen_n : std::min(gen_n, std::max(8, 10 - P));
@@ -1074,7 +1074,7 @@ int main(int argc, char** argv) {
         mtp_drop_tail_explicit = true;
     }
     int wide_bench = 0;
-    bool q8_kv = false;
+    int kv_mode = 1;   // --kv: 0 f16, 1 q8_0, 2 q4v (K q8_0 + V 4-bit)
     bool kv_explicit = false;
     int ckpt_slots = 4;          // #582: --serve running-state checkpoints in host RAM (0 = off)
     int ckpt_budget_mb = 1536;   // #582: byte budget for those checkpoints (0 = only the slot count)
@@ -1183,13 +1183,21 @@ int main(int argc, char** argv) {
         else if (a == "--kv" && i + 1 < argc) {
             std::string kv = argv[++i];
             if (kv == "q8" || kv == "q8_0" || kv == "balanced") {
-                q8_kv = true;
+                kv_mode = 1;
             } else if (kv == "f16" || kv == "fp16") {
-                q8_kv = false;
+                kv_mode = 0;
+            } else if (kv == "q4v" || kv == "k8v4") {
+                kv_mode = 2;   // K q8_0 + V block-32 4-bit: 9.4 KiB/token (512K without offload)
+            } else if (kv == "q4" || kv == "k4v4") {
+                // 4-bit K is not built in this binary (the quantised K kernels spill enough to make
+                // IGC emit SPV_INTEL_int4 on the spill retry, which the vendored ocloc rejects).
+                std::fprintf(stderr, "ERROR: --kv %s: 4-bit K is not built in this binary; "
+                                     "use --kv q4v (K q8_0 + V 4-bit)\n", kv.c_str());
+                return 2;
             } else {
                 // Before the guard, an unknown value (e.g. q4_0) silently meant f16, which
                 // made a memory/context experiment report the wrong KV footprint.
-                std::fprintf(stderr, "ERROR: --kv %s: expected f16 or q8_0 (q4_0 KV is not implemented)\n",
+                std::fprintf(stderr, "ERROR: --kv %s: expected f16, q8_0 or q4v (K q8_0 + V 4-bit)\n",
                              kv.c_str());
                 return 2;
             }
@@ -1397,7 +1405,7 @@ int main(int argc, char** argv) {
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1, no --mtp > 0)\n"
                 "                  [--xedraft <Qwen4-XeDraft dir> [--spec 1..7]]  (qwen4exp only; --slots 1, no --mtp > 0, exclusive with --dflash)\n"
                 "                  [--mtp 0..7] [--mtp-adaptive] [--mtp-min-nd <n>] [--mtp-tau <f>] [--mtp-tau-cum <f>]\n"
-                "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64] [--wide] [--kv f16|q8_0]\n"
+                "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64] [--wide] [--kv f16|q8_0|q4v]\n"
                 "                  [--ckpt-slots 0..16]  --serve: Qwen4 running-state checkpoints kept in host RAM\n"
                 "                                        (default 4, 0 off; the KV stays positional and is not copied)\n"
                 "                  [--ckpt-budget-mb N]  --serve: host RAM cap for those checkpoints (default 1536, 0 off)\n"
@@ -1456,14 +1464,14 @@ int main(int argc, char** argv) {
     // wins; --kv q8_0 without --mode keeps the old meaning (balanced). Explicit lossless + --kv q8_0 cannot be
     // lossless (compressed KV), so it is reported as balanced rather than mislabelled.
     if (kv_explicit) {
-        if (q8_kv && !mode_explicit) quality = b70::QualityMode::Balanced;
-        if (q8_kv && quality == b70::QualityMode::Lossless) {
-            std::fprintf(stderr, "[b70_engine] WARN: --kv q8_0 compresses the KV cache, so the output is not lossless; "
-                                 "running --mode balanced\n");
+        if (kv_mode != 0 && !mode_explicit) quality = b70::QualityMode::Balanced;
+        if (kv_mode != 0 && quality == b70::QualityMode::Lossless) {
+            std::fprintf(stderr, "[b70_engine] WARN: --kv %s compresses the KV cache, so the output is not lossless; "
+                                 "running --mode balanced\n", b70::b70_kv_mode_name(kv_mode));
             quality = b70::QualityMode::Balanced;
         }
     } else {
-        q8_kv = (quality != b70::QualityMode::Lossless);
+        kv_mode = (quality != b70::QualityMode::Lossless) ? 1 : 0;
     }
     // Wave-8J: -1 (no --speed-topk) leaves the graph's automatic default: kSpeedTopKDefault for serial / MTP
     // decode, every expert while a DFlash-2 drafter is active. Any --speed-topk N >= 0 is explicit and always wins.
@@ -1707,7 +1715,7 @@ int main(int argc, char** argv) {
         std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s\n",
                     detected_arch.empty() ? "unknown" : detected_arch.c_str(),
                     model_path.c_str(), cards_joined.c_str(),
-                    max_ctx, slots, q8_kv ? "q8_0" : "f16", serve ? 1 : 0,
+                    max_ctx, slots, b70::b70_kv_mode_name(kv_mode), serve ? 1 : 0,
                     dflash_dir.empty() ? "none" : dflash_dir.c_str(), dflash_dir.empty() ? 0 : spec_k,
                     b70::quality_mode_name(quality), b70::decode_wire_name(decode_wire));
         return 0;
@@ -1769,7 +1777,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        b70::UniversalEngine eng(model_path, cards, max_ctx, q8_kv, slots, ple_path, mtp_draft, mtp_adaptive,
+        b70::UniversalEngine eng(model_path, cards, max_ctx, kv_mode, slots, ple_path, mtp_draft, mtp_adaptive,
                                  dflash_dir, dflash_dir.empty() ? -1 : spec_k,
                                  quality, speed_topk_cfg, speed_delta_cfg, decode_wire, ckpt_slots,
                                  ckpt_budget_mb, cvec_opts, base_slots, base_budget_mb);

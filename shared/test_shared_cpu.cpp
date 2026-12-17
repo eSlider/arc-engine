@@ -8522,7 +8522,125 @@ static void test_serve_warm_state_determinism() {
     std::printf("[PASS] serve warm-state determinism (repeat, A->B->A, reset parity, checkpoint/base prefix restore, adaptive MTP, slot reuse)\n");
 }
 
+// E23a: 4-bit V KV codec reference. The 32-value block is 16 nibble bytes + a scale; dequantised values must
+// match the q4_0 reference (byte j = value j low, value j+16 high) and stay inside half a quantisation step
+// of the f16 source, with the recovered scale within 0.5 % of amax / 7. Also: a full write -> read roundtrip
+// over random vectors (the paths b70_kv_q4_* / b70_kv_row8 / b70_kv_block32 implement on device).
+static void test_kv_q4_codec_and_roundtrip() {
+    using b70::b70_kv_q4_dequant32;
+    using b70::b70_kv_q4_get;
+    using b70::b70_kv_q4_get8;
+    using b70::b70_kv_q4_quant32;
+
+    std::mt19937 rng(1234);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+    // (a) one block against its f16 reference: |err| <= half a step (0.5 * d), scale within 0.5 %.
+    for (int it = 0; it < 300; ++it) {
+        float src[32];
+        std::uniform_real_distribution<float> scale_dist(std::ldexp(1.0f, -8 + (it % 16)), std::ldexp(1.0f, -6 + (it % 16)));
+        const float ampl = scale_dist(rng);
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            src[i] = dist(rng) * ampl;
+            amax = std::max(amax, std::fabs(src[i]));
+        }
+        uint8_t blk[16];
+        const float d = b70_kv_q4_quant32(src, blk);
+        assert(std::fabs(d - amax / 7.0f) <= 1e-6f * std::max(amax, 1e-30f) + 1e-30f);
+
+        float deq[32];
+        b70_kv_q4_dequant32(blk, d, deq);
+        for (int i = 0; i < 32; ++i) {
+            // Half a step + the scale's own rounding to the f16 stored scale.
+            assert(std::fabs(deq[i] - src[i]) <= 0.5f * d + 1e-6f * amax);
+            assert(b70::b70_kv_q4_get(blk, i, d) == deq[i]);
+            const int q = static_cast<int>((i < 16) ? (blk[i] & 0x0F) : (blk[i - 16] >> 4)) - 8;
+            assert(q >= -8 && q <= 7);
+        }
+    }
+
+    // (b) an all-zero block stays exactly zero (scale 0, no NaN).
+    {
+        float zero[32] = {};
+        uint8_t blk[16];
+        const float d = b70_kv_q4_quant32(zero, blk);
+        assert(d == 0.0f);
+        float deq[32];
+        b70_kv_q4_dequant32(blk, d, deq);
+        for (int i = 0; i < 32; ++i) assert(deq[i] == 0.0f);
+    }
+
+    // (c) full-scale values survive the roundtrip within float epsilon (no clipping at +-8).
+    {
+        float src[32];
+        for (int i = 0; i < 32; ++i) src[i] = (i % 2) ? 1.0f : -1.0f;
+        uint8_t blk[16];
+        const float d = b70_kv_q4_quant32(src, blk);
+        assert(d == 1.0f / 7.0f);
+        float deq[32];
+        b70_kv_q4_dequant32(blk, d, deq);
+        for (int i = 0; i < 32; ++i) assert(std::fabs(deq[i] - src[i]) <= 1e-6f);
+    }
+
+    // (d) cache roundtrip: a kv_dim-wide row of several positions quantised with the write helper, then read
+    // back element-wise, 8-at-a-time (decode lane layout) and 32-at-a-time (SLM staging) must all agree.
+    const int kv_dim = 512;                 // 2 KV heads * head_dim 256
+    const int n_pos = 5;
+    const int n_blks = kv_dim / 32;
+    std::vector<float> row(static_cast<size_t>(n_pos) * kv_dim);
+    std::vector<uint8_t> packed(row.size() / 2);
+    std::vector<float> scales(static_cast<size_t>(n_pos) * n_blks);
+    for (float& x : row) x = dist(rng);
+    for (int t = 0; t < n_pos; ++t) {
+        for (int b = 0; b < n_blks; ++b) {
+            scales[static_cast<size_t>(t) * n_blks + b] =
+                b70_kv_q4_quant32(&row[static_cast<size_t>(t) * kv_dim + b * 32],
+                                  &packed[(static_cast<size_t>(t) * kv_dim + b * 32) / 2]);
+        }
+    }
+    for (int t = 0; t < n_pos; ++t) {
+        const size_t row_elems = static_cast<size_t>(t) * kv_dim;
+        const uint8_t* row_base = &packed[row_elems / 2];
+        const float* sc_row = &scales[static_cast<size_t>(t) * n_blks];
+        for (int b = 0; b < n_blks; ++b) {
+            float blk[32];
+            b70_kv_q4_dequant32(row_base + b * 16, sc_row[b], blk);
+            for (int i = 0; i < 32; ++i) {
+                const int d = b * 32 + i;
+                assert(b70_kv_q4_get(row_base + b * 16, d, sc_row[d >> 5]) == blk[i]);
+            }
+        }
+        for (int d0 = 0; d0 < kv_dim; d0 += 8) {
+            float got[8];
+            b70_kv_q4_get8(row_base + (d0 >> 5) * 16, d0, sc_row[d0 >> 5], got);
+            for (int i = 0; i < 8; ++i) {
+                assert(got[i] == b70_kv_q4_get(row_base + (d0 >> 5) * 16, d0 + i,
+                                               sc_row[(d0 + i) >> 5]));
+            }
+        }
+        // Error against the f16 source for the whole row (half a step per element).
+        for (int b = 0; b < n_blks; ++b) {
+            float blk[32];
+            b70_kv_q4_dequant32(row_base + b * 16, sc_row[b], blk);
+            for (int i = 0; i < 32; ++i) {
+                assert(std::fabs(blk[i] - row[row_elems + b * 32 + i]) <= 0.5f * sc_row[b] + 1e-6f);
+            }
+        }
+        (void)row;
+    }
+    // (e) mode mapping: 0 f16, 1 q8_0 (both int8), 2 q4v (K q8_0 + V q4).
+    assert(b70::b70_kv_mode<0>::k == b70::B70_KV_F16 && b70::b70_kv_mode<0>::v == b70::B70_KV_F16);
+    assert(b70::b70_kv_mode<1>::k == b70::B70_KV_Q8 && b70::b70_kv_mode<1>::v == b70::B70_KV_Q8);
+    assert(b70::b70_kv_mode<2>::k == b70::B70_KV_Q8 && b70::b70_kv_mode<2>::v == b70::B70_KV_Q4);
+    assert(std::string(b70::b70_kv_mode_name(0)) == "f16");
+    assert(std::string(b70::b70_kv_mode_name(1)) == "q8_0");
+    assert(std::string(b70::b70_kv_mode_name(2)) == "q4v");
+    std::printf("[PASS] KV q4 block codec, scale accuracy, decode/staging read paths and roundtrip\n");
+}
+
 int main() {
+    test_kv_q4_codec_and_roundtrip();
     test_base_snapshot_crc32c();
     test_sampler_seeded_contract();
     test_sampler_penalty_contract();
