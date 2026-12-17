@@ -1,0 +1,146 @@
+---
+type: reference
+status: current
+subject: engine
+---
+
+# Serve warm-state determinism and reset parity
+
+Status: audited and locked by host-side CPU fixtures and an opt-in live
+`--serve` protocol gate. No engine behavior change was needed: the audited
+paths already reset derived state and verify speculative drafts exactly.
+
+The `--serve` worker is a long-lived process. Consecutive requests share the
+loaded model, KV allocation, device scratch, caches and statistics. A greedy
+request must not silently inherit a previous request's sequence state, and a
+restored checkpoint or prefix base must continue as if the sequence had been
+prefilled continuously.
+
+## Audited paths
+
+- Serve protocol commands and pending token: `run_serve_loop` in
+  `b70-engine/tools/b70_engine.cpp` (`R`, `F`, `G`, `S`/`L`/`U`,
+  `BS`/`BL`/`BU`, `O`, `W`).
+- Request reset and restore: `Qwen4Graph::reset`, `checkpoint_save/restore`,
+  `base_snapshot_save/restore` in `b70-engine/src/models/qwen4_graph.hpp` and
+  `UniversalEngine::reset/checkpoint_restore` in `b70-engine/src/engine.hpp`.
+- Host state helpers: `shared/checkpoint.hpp`, `shared/base_snapshot.hpp`,
+  `PromptLookup`/`LookupShadow`/`Df2DepthPolicy` in
+  `b70-engine/src/models/qwen4_dflash2_host.hpp`, `ple_compute_ngram_rows_wide`
+  in `shared/xe2_ops.hpp`, and `adaptive_mtp_step_decision` / `spec_accept` in
+  `shared/xe2_ops.hpp` and `shared/dispatch_m.hpp`.
+
+## Guaranteed invariants
+
+1. **Reset parity (`R`).** `R` clears the server's pending prediction and calls
+   `UniversalEngine::reset`, then `Qwen4Graph::reset`: `cur_pos`/`mtp_pos`, slot
+   token histories, active conv/SSM/PLE slabs, MTP pending hidden state
+   (`d_last_h`), prompt-lookup index and shadow/yield state, DFlash adaptive
+   depth and shortlist/widen tracking, prefill-total hint, picture-sequence
+   state and structured-output cursor state are reset. A greedy request that
+   starts with `R` is independent of the preceding request.
+2. **Repeated identical and `A -> B -> A`.** For the same prompt tokens,
+   configuration, quality mode and prefill schedule, greedy tokens are
+   identical across repeated requests and after an unrelated request, with or
+   without a `R` between them as long as the client starts the new request
+   with `R`.
+3. **Adaptive MTP is lossless.** Draft depth may vary per step and per request
+   from confidence gating, but `cum_prob` is a per-step local initialized to
+   `1.0` and the acceptance config is immutable unless changed explicitly by
+   `O`. Verification uses exact greedy acceptance (`spec_accept` with
+   `delta == 0`), so the emitted stream equals plain greedy decode at any draft
+   depth, including after prior requests and after `O mtp 0`/restore.
+4. **Checkpoint restore boundary (`S`/`L`).** A checkpoint saved after `F`
+   stores the running state at `P = cur_pos` and a history of length `P`.
+   Restore rewinds `cur_pos`/`mtp_pos` to `P`, copies the running state into
+   the active slab, rebuilds derived state from the restored history and
+   clears the pending token, so the next `F` produces the next token. Positional
+   KV rows and pooled blocks below `P` must still hold the checkpoint's tokens;
+   the server keeps only checkpoints that are prefixes of the current session's
+   tokens. Restoring a checkpoint before feeding the remaining prompt tail
+   matches the same path prefilled from the checkpoint point.
+5. **Prefix/base snapshot boundary (`BS`/`BL`).** A base snapshot validates its
+   80-byte header CRC, declared payload sizes and payload CRC32C, and requires
+   `history.size() == pos`. Restore checks model/geometry compatibility, copies
+   the positional KV rows and pooled indexer blocks plus running state, resets
+   the same derived request state as checkpoint restore and leaves the history
+   equal to the saved prefix. A corrupt, truncated or off-by-one boundary is
+   rejected whole and the caller falls back to cold prefill.
+6. **Wide-slot reuse.** In the wide-batch path a slot started at `pos == 0`
+   ignores the previous sequence's conv/SSM state (the kernels initialize at
+   `pos == 0`) and `ple_compute_ngram_rows_wide` treats `pos == 0` as an empty
+   history. Reusing a slot for `A -> B -> A` therefore matches a fresh slot.
+7. **Node-local caches may persist.** The page cache, `PLERowCache`,
+   GPU module/prewarm buffers and statistics/logging counters persist across
+   requests; they are immutable caches or diagnostics and do not change greedy
+   tokens.
+
+## Non-guaranteed and caller-owned behavior
+
+- **Resume without `R`.** After `G` stops, another `F` without `R` continues
+  the existing sequence (a prefix extension) instead of starting a fresh
+  request. This is the intended session-continuation protocol.
+- **Different arithmetic schedules.** `docs/quality-modes.md` documents the
+  arithmetic-invariance contract: in `balanced`/`q8_0` (and across different
+  prefill chunk/pipeline segmentations) a restart from a checkpoint or base
+  boundary that changes the prefill schedule can change low-order arithmetic.
+  Strict bit-identical warm-vs-cold comparison is guaranteed in the lossless
+  path for the same schedule; compare non-lossless modes as reported-only
+  unless the schedule is unchanged.
+- **Checkpoint token matching is server-owned.** `L` restores the state stored
+  under an id; the engine does not check that the session's current tokens
+  still have that checkpoint's history as a prefix. The server discards
+  non-prefix checkpoints. Base snapshots carry no prompt key beyond the header;
+  the server matches base keys before calling `BL`.
+- **Sampling and lossy modes.** The gate covers greedy decoding. Sampled
+  requests depend on the seed/penalty configuration (`K`), and `speed` mode
+  relaxed acceptance or MoE pruning is lossy by design.
+- **Concurrency/preemption.** Checkpoints and base snapshots require a single
+  sequence (`wide_slots == 1`); simultaneous requests on multiple wide slots
+  are covered only for independent slot reuse, not for concurrent preemption.
+- **Runtime options persist by design.** `O` options (for example `mtp`,
+  `lookup_n`, `mode`, tau) and `K` sampling parameters remain in effect for
+  later requests until changed; they are configuration, not hidden warm state.
+  Quality controls fail closed unless the sequence is empty.
+
+## Regression gates
+
+Host-only C++ fixtures in `shared/test_shared_cpu.cpp` (no GPU/SYCL), run by
+CI with the rest of the host suite:
+
+- `test_serve_warm_state_determinism` — deterministic greedy target over the
+  real host primitives: repeated identical requests, `A -> B -> A` reset
+  parity, prompt-lookup reset parity, adaptive MTP decision isolation,
+  checkpoint and base-snapshot prefix restore boundaries, and wide-slot PLE
+  history reuse.
+
+Live `--serve` protocol gate in `tools/serve-determinism` (Go, no Python):
+
+```sh
+cd tools
+go run ./serve-determinism -bin ../build/b70_engine \
+  -model /path/Qwen4-35B-A3B.gguf -ple /path/ple.bin \
+  -cards 0,1 -ctx 4096 -mode lossless -kv f16 \
+  -mtp 4 -mtp-adaptive
+```
+
+Run it with `--mode lossless --kv f16` for the strict guaranteed gate (default)
+and pass `-strict=false` to record differences without failing. It drives one
+`b70_engine --serve` process through `E`/`R`/`F`/`G`/`S`/`L`/`BS`/`BL`/`W`/`O`
+and compares greedy tokens for: repeat, `A -> B -> A`, checkpoint prefix
+restore (the intervening request shares the saved prefix, because checkpoints
+keep positional KV cells in place), base-snapshot prefix restore (the
+intervening request may diverge because a base copies the KV rows and pooled
+blocks), wide-slot reuse at `pos == 0`, and adaptive MTP vs `O mtp 0` plus MTP
+restore. `--ckpt-slots 0` or
+`--base-slots 0` skips that case; `--slots 1` skips wide reuse. Because Qwen4
+enables MTP, checkpoints and base snapshots only when `wide_slots == 1`
+(`supports_checkpoints`/`supports_base_snapshots`), with `--slots 2` the tool
+runs the single-sequence gate on a `--slots 1` engine and the wide-slot reuse
+cases on a second `--slots 2` engine.
+
+Existing related coverage: `test_checkpoint_store_and_layout`,
+`test_base_snapshot_store_and_integrity`, `test_base_snapshot_aeb1_file`,
+`test_qwen4_ple_wide_slot_history`, `test_w4a_argmax_prob_and_adaptive_mtp`,
+`test_wave8g_prompt_lookup`, `test_wave8k_df2_depth_policy`,
+`test_wave8l_df2_marginal_depth`, and `docs/spec-boundaries.md`.
