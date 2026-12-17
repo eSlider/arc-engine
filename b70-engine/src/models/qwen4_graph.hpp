@@ -4007,8 +4007,6 @@ public:
     void attach_vision(const std::string& mmproj, const std::string& vision_card_selector = "") {
         if (vision_) throw std::logic_error("Qwen4Graph: an image encoder is already attached");
         if (wide_slots != 1) throw std::invalid_argument("Qwen4Graph: --vision requires one slot");
-        if (idx_pool_fp8)
-            throw std::invalid_argument("Qwen4Graph: vision does not support B70_IDX_POOL_FP8");
         if (cfg.rope_dim != 64 || cfg.head_dim < cfg.rope_dim)
             throw std::invalid_argument("Qwen4Graph: vision requires 64 rotary dimensions per head");
         q35_vision::MropeLayout layout;
@@ -5964,10 +5962,14 @@ private:
 
     // Keep the chain indexer's pooling and normalization order. The first physical row of a block
     // selects its rotary coordinates, even when a later chunk supplies the last raw key of the block.
+    // FP8=true stores E4M3 codes plus one f16 row scale with the same codec as the chain launcher.
+    template <bool FP8>
     struct QsaPoolBlocks128MropeKernel : q35_vision::detail::Props {
         const float* raw_ring;
         const float* norm;
         sycl::half* pooled;
+        uint8_t* pooled_q;
+        sycl::half* pooled_sc;
         const int32_t* block_pos;  // [block][t, h, w, e] for staged block starts
         int ring_size, first_block, blocks, pool_size, history_end, rope_delta;
         float inv_pool_size, eps, theta;
@@ -6013,8 +6015,22 @@ private:
                 val[p] = x * c - y * s;
                 val[p + 2] = x * s + y * c;
             }
-            #pragma unroll
-            for (int p = 0; p < dim / lanes; ++p) pooled[size_t(b) * dim + lane + p * lanes] = sycl::half(val[p]);
+            if constexpr (FP8) {
+                float amax = 0.0f;
+                #pragma unroll
+                for (int p = 0; p < dim / lanes; ++p) amax = sycl::max(amax, sycl::fabs(val[p]));
+                amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+                const float scale = amax > 0.0f ? amax * (1.0f / 448.0f) : 1.0f;
+                const float inv = 1.0f / scale;
+                #pragma unroll
+                for (int p = 0; p < dim / lanes; ++p)
+                    pooled_q[size_t(b) * dim + lane + p * lanes] = e4m3_encode(val[p] * inv);
+                if (lane == 0) pooled_sc[b] = static_cast<sycl::half>(scale);
+            } else {
+                #pragma unroll
+                for (int p = 0; p < dim / lanes; ++p)
+                    pooled[size_t(b) * dim + lane + p * lanes] = sycl::half(val[p]);
+            }
         }
     };
 
@@ -6078,10 +6094,19 @@ private:
                     constexpr size_t wg = 256;
                     const size_t global = (size_t(n_new) * 16 + wg - 1) / wg * wg;
                     const int history_end = rope3d ? pos0 + M : mrope_history_end_;
-                    prof_emit(q.parallel_for(sycl::nd_range<1>(global, wg),
-                        QsaPoolBlocks128MropeKernel{{}, lw.idx_k_raw_ring, lw.idx_k_norm, lw.idx_k_pooled,
-                            rk.d_mrope_block_pos, raw_ring_cap, pl.b_first, n_new, kpool, history_end, rope_delta,
-                            1.0f / float(kpool), cfg.rms_eps, cfg.rope_theta, mrope_layout_}));
+                    if (idx_pool_fp8) {
+                        prof_emit(q.parallel_for(sycl::nd_range<1>(global, wg),
+                            QsaPoolBlocks128MropeKernel<true>{{}, lw.idx_k_raw_ring, lw.idx_k_norm, nullptr,
+                                lw.idx_k_pooled_q, lw.idx_k_pooled_sc,
+                                rk.d_mrope_block_pos, raw_ring_cap, pl.b_first, n_new, kpool, history_end, rope_delta,
+                                1.0f / float(kpool), cfg.rms_eps, cfg.rope_theta, mrope_layout_}));
+                    } else {
+                        prof_emit(q.parallel_for(sycl::nd_range<1>(global, wg),
+                            QsaPoolBlocks128MropeKernel<false>{{}, lw.idx_k_raw_ring, lw.idx_k_norm, lw.idx_k_pooled,
+                                nullptr, nullptr, rk.d_mrope_block_pos, raw_ring_cap, pl.b_first, n_new, kpool,
+                                history_end, rope_delta, 1.0f / float(kpool), cfg.rms_eps, cfg.rope_theta,
+                                mrope_layout_}));
+                    }
                 } else {
                     qsa_pool_blocks_rank(r, lw, pl.b_first, n_new);
                 }
