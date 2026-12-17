@@ -1,30 +1,271 @@
-NOTICE — third-party components
-===============================
+NOTICE — third-party components, references and models
+=======================================================
 
-b70_engine control vector (`--cvec`, `--cvec-layers`, project mode)
-------------------------------------------------------------------
-The control-vector kernel, loader shape and `project` mode in
-`shared/cvec.hpp` and `shared/xe2_ops.hpp` (`launch_hc_cvec_project` and the
-control-vector branch of `HcPostCombineAndNorm2048Kernel`) adapt the design of:
+arc-engine is licensed under the MIT License (see LICENSE). This file lists
+third-party source code, designs, reference work and model checkpoints used
+in this repository, with their upstream licenses and links. Third-party
+material remains under its own upstream license; the project's LICENSE does
+not relicense it. This notice is an attribution summary, not legal advice.
+Always check the upstream license files and model cards for the exact terms.
 
-  alesha-pro/Strata
+1. Incorporated and vendored code
+---------------------------------
+
+1.1 b70_engine (vendored)
+-------------------------
+Upstream: Steve Seguin and contributors
+  https://github.com/steveseguin/b70-optimization-lab
+Snapshot: commit f401114fdf09447c74338951a444f638d3df02fd (2026-12-06),
+  see UPSTREAM.md for the vendored tree and local patches.
+License: Unlicense (public domain), upstream root LICENSE:
+  https://github.com/steveseguin/b70-optimization-lab/blob/f401114fdf09447c74338951a444f638d3df02fd/LICENSE
+
+Used: b70-engine/ and shared/ vendor the b70_engine sources; this tree
+retargets the default AOT device from Arc Pro B70 (bmg_g31) to Arc B580
+(bmg_g21) and adds the local patches listed in UPSTREAM.md. The vendored
+DFlash-2 kernels and host walk were ported within the upstream lab from its
+Inkling-2 DFlash-2 work (same upstream repository).
+
+1.2 llama.cpp (IQ tables, GGUF layout and decoders)
+---------------------------------------------------
+Upstream: ggml-org/llama.cpp
+  https://github.com/ggml-org/llama.cpp
+License: MIT License
+  Copyright (c) 2023-2026 The ggml authors
+  https://github.com/ggml-org/llama.cpp/blob/master/LICENSE
+
+Used:
+- shared/iq_tables.hpp is generated from llama.cpp
+  ggml/src/ggml-common.h (IQ grids and sign masks).
+- shared/gguf.hpp transcribes the IQ1/IQ2/IQ3 block decoders from llama.cpp
+  ggml-quants.c and keeps the MIT attribution comment.
+- GGUF type ids, block geometry and tensor layout follow llama.cpp's GGUF
+  format definitions.
+
+No llama.cpp runtime is linked or bundled in the arc-engine binary.
+
+1.3 Strata / alesha-pro (control vectors)
+-----------------------------------------
+Upstream design: alesha-pro/Strata (fork of Niko1221/Strata)
+  https://github.com/alesha-pro/Strata
+  https://github.com/Niko1221/Strata
+Adapted from:
   engine/include/strata/kernels/cvec.hpp
   engine/src/kernels/cuda/cvec.cu
   engine/src/kernels/cuda/cvec.dp.cpp
   engine/src/kernels/cvec_parity.cpp
-  engine/src/program/generate.cpp (`load_control_vectors`)
-  Copyright (c) 2026 Niko1221 and the Strata contributors
-  Licensed under the MIT License.
+  engine/src/program/generate.cpp (load_control_vectors)
+Copyright (c) 2026 Niko1221 and the Strata contributors
+License: MIT License
+  https://github.com/alesha-pro/Strata/blob/main/LICENSE
+
+Used: shared/cvec.hpp, shared/xe2_ops.hpp (launch_hc_cvec_project and the
+control-vector branch of HcPostCombineAndNorm2048Kernel),
+b70-engine/src/models/qwen4_graph.hpp and docs/control-vector.md adapt the
+control-vector design: GGUF direction.<layer> f32 tensors and project mode
+(unit v_l, s_l = coefficient * |d_l|).
 
 Changes for arc-engine:
-  - the host loader lives in `shared/cvec.hpp`: GGUF `direction.<layer>` f32
-    tensors, project mode (unit v_l, s_l = coefficient * |d_l|);
-  - the projection is fused into the Qwen4 hyper-connection combine + norm pass
-    and written for the Xe2 SYCL backend (no CUDA, no dpct runtime);
-  - no per-request switch and no multi-device replicate: the option is fixed at
-    start and the table is mirrored to every TP rank;
-  - the upstream parity test is re-expressed as host CPU tests in
-    `shared/test_shared_cpu.cpp` and a GPU harness
-    (`b70-engine/scripts/parity-cvec.sh`).
+- the host loader lives in shared/cvec.hpp;
+- the projection is fused into the Qwen4 hyper-connection combine + norm pass
+  and written for the Xe2 SYCL backend (no CUDA, no dpct runtime);
+- no per-request switch and no multi-device replicate: the option is fixed at
+  start and the table is mirrored to every TP rank;
+- the upstream parity test is re-expressed as host CPU tests in
+  shared/test_shared_cpu.cpp and a GPU harness
+  (b70-engine/scripts/parity-cvec.sh).
 
-The MIT license text is in LICENSE.
+1.4 xe-serve (SergiioB)
+-----------------------
+Upstream: SergiioB/xe-serve
+  https://github.com/SergiioB/xe-serve
+License: Apache License, Version 2.0
+  https://github.com/SergiioB/xe-serve/blob/main/LICENSE
+
+Attribution notice reproduced from the upstream NOTICE:
+  xe-serve
+  Copyright 2026 SergiioB and xe-serve contributors
+
+  Project home: https://github.com/SergiioB/xe-serve
+
+  This product includes software developed by the xe-serve project and its
+  contributors. It is licensed under the Apache License, Version 2.0. See the
+  LICENSE file.
+
+Adapted portions:
+- shared/xe2_ops.hpp: GDN WY prep/recurrence kernels
+  (qwen4_gdn_wy_prep_c64, qwen4_gdn_wy_recur_c64), QSA XMX FP16 indexer
+  score (qwen4_qsa_indexer_score_xmx_bf16_nb4), QSA tile8-union sparse
+  prefill attention (qwen4_qsa_tile8_union), and the BFloat16 conversion
+  approach from xe-serve PR #101.
+- shared/xe2_gemv.hpp: XeBit3 W3A8 MoE prefill tile128 port
+  (qwen4_moe_w3a8_dpas_tile128_bf16).
+- shared/safetensors.hpp: XeBit3 packing/dequant layout mirrors
+  pack_xebit3_batch / xebit3_kernels.cl; XeDraft contract validation mirrors
+  xe-serve's src/xedraft_contract.hpp and src/xedraft_runtime.hpp.
+- b70-engine/src/models/qwen4_xedraft_ar32.hpp: AR32 host decoder ported
+  from xe-serve src/xedraft_ar32.hpp.
+- b70-engine/src/models/qwen4_xedraft_host.hpp: XeDraft v2 / Glimpse v1 host
+  contract.
+- docs/gdn-fusion.md, docs/moe-w3a8-prefill.md and docs/xe-serve-review.md
+  document the ports and the review of xe-serve's quantization/benchmarks.
+
+Changes for arc-engine:
+- retargeted to the b70:: Xe2/B580 kernels, graph layout and serve protocol;
+- no xe-serve runtime or OpenCL kernels are bundled, and no XeBit/XeDraft
+  model weights are redistributed here.
+
+The upstream NOTICE also covers stb_image and ExLlamaV3 (EXL3) material
+included in xe-serve; those components are not included in this repository.
+The optional add-ons listed in the upstream NOTICE (Looped-Qwen4 drafter,
+RadixArk DFlash2 drafter) are not bundled; the DFlash2 checkpoints evaluated
+here are listed in section 3.
+
+Upstream NOTICE:
+  https://github.com/SergiioB/xe-serve/blob/main/NOTICE
+
+2. Design and evaluation references (no code incorporated unless noted above)
+-----------------------------------------------------------------------------
+
+Listed for transparency: ideas, measurements or behavior references consulted
+in public docs, comments or benchmarks, without copying code unless listed in
+section 1.
+
+- llama.cpp (MIT): in addition to section 1.2, a behavior and math reference
+  for Qwen4 hybrid attention/MTP position pairing and tokenizer/GGUF handling
+  (shared/xe2_ops.hpp, b70-engine/src/models/qwen4_graph.hpp,
+  shared/test_shared_cpu.cpp), the DFlash-2 reference walk in
+  common/speculative.cpp (b70-engine/src/models/qwen4_dflash2_host.hpp), and
+  the Qwen3-VL vision tower in clip.cpp
+  (b70-engine/src/models/qwen35_vision.hpp); docs/patches/ target a separate
+  llama.cpp checkout (not part of this build), and DG2 benchmarks compare
+  against llama.cpp Vulkan/SYCL (docs/llama-*.md).
+- Hugging Face Transformers (Apache-2.0,
+  https://github.com/huggingface/transformers): math and format reference for
+  the Qwen3-VL vision tower, 3D M-RoPE / Qwen2-VL-Qwen3-VL get_rope_index
+  rules (qwen35_vision.hpp, qwen35_mrope_cpu_test.cpp) and tokenizer.json;
+  clean-room implementation, no code copied.
+- Strata ecosystem prior art (MIT): Niko1221/Strata,
+  samsonnguyen/Strata_B70, simplexai-labs/PolyStrata and
+  orca-zhang/Strata-A770 are surveyed in docs/dg2-engine-port-notes.md for
+  DG2 porting notes; no code from those forks is incorporated (the cvec
+  adaptation is from alesha-pro/Strata, section 1.3).
+- dkhaldi/sycl_joint_matrix_kernels: documentation reference for DG2
+  joint_matrix tuning in docs/dg2-engine-port-notes.md; no code used. No
+  license file/SPDX license was detected on the repository at audit time
+  (2026-12-17).
+- Intel oneDNN (Apache-2.0, https://github.com/uxlfoundation/oneDNN) and
+  OpenVINO GenAI (Apache-2.0,
+  https://github.com/openvinotoolkit/openvino.genai): benchmark/comparison
+  references in docs/llama-vulkan-iq-prefill.md, docs/llama-sycl-dg2.md and
+  the standalone tools/dnn_gemm_bench.cpp diagnostic; not part of the engine
+  binary.
+- xe-serve (Apache-2.0): in addition to section 1.4, reviewed/evaluated for
+  XeBit quantization tiers, claimed speeds and DG2 behavior in
+  docs/xe-serve-review.md and docs/llama-sycl-dg2.md (measurement/reference
+  only).
+
+3. Model checkpoints and model families (not redistributed)
+-----------------------------------------------------------
+
+No model weights are redistributed by this repository. Model files (*.gguf,
+*.safetensors) are gitignored and are not part of the source tree, release
+tarballs or container images. Every checkpoint remains under its publisher's
+license and terms; links and license identifiers below were verified from the
+public model cards on 2026-12-17.
+
+Base model:
+- Qwen/Qwen4-35B-A3B — Qwen Team, Alibaba Group
+  https://huggingface.co/Qwen/Qwen4-35B-A3B
+  License: Apache-2.0 (LICENSE in the model repository)
+  Base model for the Qwen4-35B-A3B quantizations, drafters, vision projector
+  references and benchmarks in this repository.
+
+Quantized GGUF checkpoints:
+- ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF
+  https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF
+  License: Apache-2.0 (quantized from Qwen/Qwen4-35B-A3B)
+  GSQ-RCO IQ2_S / IQ3_XXS / IQ3_S reference GGUFs in docs and benchmarks.
+- unsloth/Qwen4-35B-A3B-GGUF
+  https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF
+  License: Apache-2.0
+  Unsloth Dynamic UD-IQ4_XS / UD-IQ2_XXS GGUFs used in early benchmarks and
+  examples.
+- alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF
+  https://huggingface.co/alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF
+  License: Apache-2.0
+  GSQ-RCO quant plus control vector (qwen4-35b-a3b-cvec-nht.gguf) referenced
+  in docs/control-vector.md and control-vector measurements.
+
+XeBit checkpoints and PLE tables by SergiioB (Apache-2.0):
+- SergiioB/Qwen4-35B-A3B-XeBit3
+  https://huggingface.co/SergiioB/Qwen4-35B-A3B-XeBit3
+  Production XeBit3 checkpoint; includes the ngram_int8_row128.bin PLE
+  sidecar.
+- SergiioB/Qwen4-35B-A3B-XeBit4
+  https://huggingface.co/SergiioB/Qwen4-35B-A3B-XeBit4
+  4-bit xebit_qwen4/1 tier used for the expansion/parity path.
+- SergiioB/Qwen4-35B-A3B-PLE
+  https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE
+  PLE sidecars (ngram_int8_row128.bin, ngram_lm4_row128.bin) and MTP
+  weights.
+- SergiioB/Qwen4-35B-A3B-PLE-Table
+  https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE-Table
+  LM4 PLE table.
+
+DFlash2 drafters:
+- RadixArk/Qwen4-35B-A3B-Dflash2
+  https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2
+  License: Apache-2.0
+  DFlash2 block drafter (DFlash2DraftModel, 81 BF16 tensors, 395,158,784
+  parameters) supported by the opt-in DFlash2 path and evaluated in
+  docs/benches.md.
+- omkardamame/Qwen4-35B-A3B-DFlash2-v1
+  https://huggingface.co/omkardamame/Qwen4-35B-A3B-DFlash2-v1
+  License: other (declared on the model card; see the card for terms)
+  Evaluated DFlash2-v1 baseline in docs/benches.md.
+- omkardamame/Qwen4-35B-A3B-DFlash2-v2
+  https://huggingface.co/omkardamame/Qwen4-35B-A3B-DFlash2-v2
+  License: Apache-2.0
+  Evaluated DFlash2-v2 checkpoint in docs/benches.md.
+
+Other checkpoints and families named in docs/examples:
+- Qwen/Qwen2.5-3B-Instruct — Qwen Team, Alibaba Cloud
+  https://huggingface.co/Qwen/Qwen2.5-3B-Instruct
+  License: Qwen Research License (license: other, non-commercial terms; see
+  the model card and LICENSE)
+  Small default GGUF auto-downloaded by the container/install script when no
+  model is supplied.
+- Qwen/Qwen3.8-27B — Qwen Team
+  https://huggingface.co/Qwen/Qwen3.8-27B
+  License: Apache-2.0
+  Named in engine benchmarks/docs.
+- Qwen/Qwen3-8B — Qwen Team
+  https://huggingface.co/Qwen/Qwen3-8B
+  License: Apache-2.0
+  Baseline comparison in DG2 performance docs.
+- Other architecture families named in docs/upstream README (Gemma, Llama,
+  Phi, Inkling-2-Mini) are supported/benchmarked as architectures only; no
+  such weights are redistributed here and their publishers' licenses apply.
+  Vision projectors (mmproj-*.gguf) come from the corresponding model/GGUF
+  repositories under their terms.
+
+4. License texts
+----------------
+
+- Project: MIT, see LICENSE (Copyright (c) 2026 Andriy Oblivantsev).
+  LICENSE covers only this project's own code and documentation.
+- b70_engine: Unlicense (public domain), see upstream LICENSE in section 1.1.
+- llama.cpp: MIT, Copyright (c) 2023-2026 The ggml authors; see upstream
+  LICENSE in section 1.2.
+- Strata: MIT, Copyright (c) 2026 Niko1221 and the Strata contributors; see
+  upstream LICENSE in section 1.3.
+- xe-serve: Apache-2.0, Copyright 2026 SergiioB and xe-serve contributors; see
+  upstream LICENSE and NOTICE in section 1.4.
+- Hugging Face Transformers, Intel oneDNN, OpenVINO GenAI: Apache-2.0; see
+  their upstream LICENSE files linked in section 2.
+- Model checkpoints: see each Hugging Face model card and LICENSE file;
+  model weights are not redistributed by this repository.
+
+This NOTICE is an attribution summary, not legal advice. Upstream license
+files and model cards are authoritative and may change over time.
