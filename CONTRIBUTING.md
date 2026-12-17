@@ -118,8 +118,19 @@ full oneAPI toolkit).
 
 ## Models
 
-GGUF only (`*.gguf` gitignored). Qwen4-35B needs the merged GGUF + PLE shard
-(`--ple`). IQ1/IQ2/IQ3 load on `main`; `--kv` accepts only `f16` / `q8_0`.
+Two inputs are supported (`*.gguf` and `*.safetensors` are gitignored):
+
+- **GGUF**: `--model file.gguf`. Qwen4-35B also needs the PLE shard
+  (`--ple`). IQ1/IQ2/IQ3 load on `main`.
+- **XeBit safetensors directory** (`xebit_qwen4/1`): `--model <dir>`. The
+  4-bit tier loads as-is; the 3-bit tier uses `B70_XEBIT3=1` (native kernels)
+  or `B70_XEBIT3_EXPAND=1` (4-bit expansion). The PLE sidecar
+  (`ngram_int8_row128.bin` / `ngram_lm4_row128.bin`) lives in the directory or
+  is passed with `--ple`.
+
+`--kv` accepts only `f16` / `q8_0` on `main`. Context/VRAM limits and the 512K
+target are documented in [README.md](README.md) and
+[docs/ctx-memory.md](docs/ctx-memory.md).
 
 ## Upstream
 

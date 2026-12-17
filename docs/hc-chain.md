@@ -90,7 +90,7 @@ three serve reps per request; the earlier row (`continuation 256 serve,
 ### Lossless parity
 
 `--kv f16 --mode lossless`, raw `--prompt`, continuation prompt = mtp0 seed turn
-+ echo, gen 128 (`/tmp/e32/parity.sh`):
++ echo, gen 128 (`b70-engine/scripts/parity-lossless.sh`):
 
 | config | continuation `TOKENS` md5 | prose `TOKENS` md5 |
 |---|---|---|

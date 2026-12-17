@@ -21,8 +21,7 @@ with the XeBit3 W8A8 design ported from xe-serve
   32-row geometry is ~1.65× faster on the routed phases than the 64-row one.
 - Decode M=1 and verify M≤8 stay on the existing kernels.
 
-Measured on 2× Arc B580, TP=2, `Qwen4-35B-A3B-XeBit3` (see
-`/tmp/moe-w3a8-prefill.md` for the full gate report):
+Measured on 2× Arc B580, TP=2, `Qwen4-35B-A3B-XeBit3`:
 4K routed MoE 160→90 ms/step, 60K routed MoE 205→115 ms/step;
 PPL Δ +0.084 %; needle 3/3 at 60K and 190K; greedy agreement 3.08 %.
 Flag stays off until promoted after the gates.
