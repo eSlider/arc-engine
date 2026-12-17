@@ -37,6 +37,29 @@ old kernels, so short contexts are untouched). At 1M that is 4 chunks x 11 layer
 
 Saving: 0.50 → 0.13 GiB/rank at 1M, 0.25 → 0.13 GiB/rank at 512K (plus 8 MiB of candidates).
 
+### Prefill launch guard (`-fsycl-id-queries-range=int`)
+
+DPC++ compiles id queries with `-fsycl-id-queries-range=int` by default and aborts at launch once
+the range exceeds `INT_MAX` (llama.cpp #34326: 2^31 work-items at deep prefill). The scalar QSA
+indexer score kernel allocates one 16-lane sub-group per `(row, block)` pair with 16 SGs per
+work-group, so its 1-D range is `ceil(M * scan_w / 16) * 256` work-items (`M * scan_w * 16` on
+aligned sizes). `qsa_score_validate_prefill` checks the worst case at graph init and
+`qsa_score_check_launch` checks every launch before submission; both are overflow-safe `uint64_t`
+guards and fail closed with a `std::length_error` naming `ctx`, `rows`, `scan_w` and the limit.
+
+With `kpool=4`, `max_blocks = ctx/4 + 1`:
+
+| ctx | `prefill_mb_cap` (TP2=512, TP1=1024) | work-items | result |
+|---:|---:|---:|---|
+| 262144 | 512 / 1024 | 536,879,104 / 1,073,758,208 | allowed |
+| 393216 | 512 / 1024 | 805,314,560 / 1,610,629,120 | allowed |
+| 524288 | 512 | 1,073,750,016 | allowed |
+| 524288 | 1024 | 2,147,500,032 (> 2^31) | rejected |
+
+A chunk override (`B70_PREFILL_CHUNK=2048`/`B70_TP_PIPE_MB_CAP=1024`) is rejected if it pushes the
+range over the limit; `B70_QSA_SCORE_CHUNK=65536` (or a smaller cap) keeps `scan_w` bounded and
+brings it back under the limit. The guard does not change the kernel arithmetic or selection.
+
 ## `B70_IDX_POOL_FP8=1` — E4M3 indexer pool
 
 Default **0** (F16). When on, every pooled block row is stored as 128 E4M3 codes plus one `f16` row scale

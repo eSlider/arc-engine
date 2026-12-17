@@ -416,6 +416,99 @@ inline QsaScoreChunkPlan qsa_score_chunk_plan(int max_blocks, int n_top_pool, in
     return p;
 }
 
+// Qwen4 prefill chunk/micro-batch caps (mirrors Qwen4Graph's constructor policy).
+inline constexpr int kQsaPrefillChunkMin = 256;
+inline constexpr int kQsaPrefillChunkTpMbDefault = 512;
+inline constexpr int kQsaPrefillChunkTpMbMax = 1024;
+inline constexpr int kQsaPrefillChunkTpMax = 2048;
+inline constexpr int kQsaPrefillChunk1xMax = 2048;
+
+struct QsaPrefillChunkCaps {
+    int chunk_cap = kQsaPrefillChunkMin;
+    int mb_cap = kQsaPrefillChunkMin;
+};
+
+// Pure host resolution of B70_TP_PREFILL_CHUNK / B70_TP_PIPE_MB_CAP / B70_PREFILL_CHUNK.
+// Keeps the constructor arithmetic unchanged while letting CPU tests cover TP1/TP2 and overrides.
+inline QsaPrefillChunkCaps qsa_prefill_chunk_caps(
+    int tp, int wide_slots, int max_ctx, bool pipelined,
+    int req_tp_chunk, int req_tp_mb_cap, int req_1x_chunk) {
+    QsaPrefillChunkCaps caps;
+    if (pipelined) {
+        const int clamped_tp = std::max(kQsaPrefillChunkMin, std::min(req_tp_chunk, kQsaPrefillChunkTpMax));
+        caps.chunk_cap = std::max(kQsaPrefillChunkMin, std::min(clamped_tp, std::max(kQsaPrefillChunkMin, max_ctx)));
+        caps.mb_cap = std::max(kQsaPrefillChunkMin,
+                               std::min(req_tp_mb_cap, std::min(kQsaPrefillChunkTpMbMax, caps.chunk_cap)));
+    } else if (tp == 1 && wide_slots == 1) {
+        const int clamped = std::max(kQsaPrefillChunkMin, std::min(req_1x_chunk, kQsaPrefillChunk1xMax));
+        caps.chunk_cap = std::max(kQsaPrefillChunkMin, std::min(clamped, std::max(kQsaPrefillChunkMin, max_ctx)));
+        caps.mb_cap = caps.chunk_cap;
+    }
+    return caps;
+}
+
+// Fail-closed guard for the QSA indexer score launch. The scalar score kernel maps one
+// 16-lane sub-group per (row, block) pair and packs 16 SGs per work-group, so the 1-D
+// nd_range carries ceil(M * scan_w / 16) * 256 work-items (= M * scan_w * 16 when aligned).
+// DPC++ compiles id queries with -fsycl-id-queries-range=int by default and aborts at launch
+// once the range exceeds INT_MAX (llama.cpp #34326: 2^31 work-items at deep prefill).
+// All products use uint64_t saturation so INT_MAX inputs cannot overflow the check itself.
+struct QsaScoreLaunchPlan {
+    uint64_t pairs = 0;       // M * scan_w row/block pairs (int * int < 2^62)
+    uint64_t num_wgs = 0;     // work-groups in the 1-D launch
+    uint64_t work_items = 0;  // exact when <= INT_MAX; INT_MAX + 1 sentinel otherwise
+    bool exceeds_int = false;
+};
+
+inline QsaScoreLaunchPlan qsa_score_launch_plan(int M, int scan_w) {
+    QsaScoreLaunchPlan p;
+    if (M <= 0 || scan_w <= 0) return p;
+    constexpr uint64_t kWgSg = 16;
+    constexpr uint64_t kSg = 16;
+    constexpr uint64_t kWorkItemsPerWg = kWgSg * kSg;
+    const uint64_t limit = static_cast<uint64_t>(std::numeric_limits<int>::max());
+    p.pairs = static_cast<uint64_t>(M) * static_cast<uint64_t>(scan_w);
+    p.num_wgs = (p.pairs + kWgSg - 1) / kWgSg;
+    if (p.num_wgs > limit / kWorkItemsPerWg) {
+        p.exceeds_int = true;
+        p.work_items = limit + 1u;
+    } else {
+        p.work_items = p.num_wgs * kWorkItemsPerWg;
+    }
+    return p;
+}
+
+inline void qsa_score_check_launch(int M, int scan_w, const char* what = "Qwen4 QSA indexer score launch") {
+    const QsaScoreLaunchPlan p = qsa_score_launch_plan(M, scan_w);
+    if (!p.exceeds_int) return;
+    const uint64_t limit = static_cast<uint64_t>(std::numeric_limits<int>::max());
+    throw std::length_error(
+        std::string(what) +
+        " exceeds SYCL int id-query range (-fsycl-id-queries-range=int): M=" + std::to_string(M) +
+        " scan_w=" + std::to_string(scan_w) +
+        " work_items > " + std::to_string(limit) +
+        "; reduce ctx or prefill chunk (B70_PREFILL_CHUNK/B70_TP_PREFILL_CHUNK/B70_TP_PIPE_MB_CAP)"
+        " or set B70_QSA_SCORE_CHUNK");
+}
+
+inline void qsa_score_validate_prefill(int max_ctx, int kpool, int prefill_rows, int score_chunk_cap = 0) {
+    if (max_ctx <= 0 || kpool <= 0 || prefill_rows <= 0) return;
+    const int max_blocks = max_ctx / kpool + (max_ctx % kpool != 0 ? 1 : 0) + 1;
+    const int scan_w = (score_chunk_cap > 0 && score_chunk_cap < max_blocks)
+                           ? score_chunk_cap : max_blocks;
+    const QsaScoreLaunchPlan p = qsa_score_launch_plan(prefill_rows, scan_w);
+    if (!p.exceeds_int) return;
+    const uint64_t limit = static_cast<uint64_t>(std::numeric_limits<int>::max());
+    throw std::length_error(
+        "Qwen4 QSA prefill launch exceeds SYCL int id-query range (-fsycl-id-queries-range=int): "
+        "ctx=" + std::to_string(max_ctx) + " kpool=" + std::to_string(kpool) +
+        " rows=" + std::to_string(prefill_rows) + " scan_w=" + std::to_string(scan_w) +
+        (score_chunk_cap > 0 ? " (B70_QSA_SCORE_CHUNK=" + std::to_string(score_chunk_cap) + ")" : "") +
+        " work_items > " + std::to_string(limit) +
+        "; reduce ctx or prefill chunk (B70_PREFILL_CHUNK/B70_TP_PREFILL_CHUNK/B70_TP_PIPE_MB_CAP)"
+        " or set B70_QSA_SCORE_CHUNK");
+}
+
 // Candidate slots row `nv` (visible blocks) spends on chunk c: the chunk's visible blocks, capped at k.
 inline int qsa_chunk_cand_count(int nv, int cap, int c, int k) {
     const int lo = c * cap;
@@ -8091,6 +8184,7 @@ inline void launch_qsa_score_128_impl(
     [[maybe_unused]] DdTreePlan tree, [[maybe_unused]] const sycl::half* tree_pooled,
     [[maybe_unused]] sycl::half* q_f16_scratch
 ) {
+    qsa_score_check_launch(M, scan_w);
     constexpr int SG = 16;
     constexpr int D = 128;
     static const bool use_xmx = env_flag("B70_QSA_IDX_XMX", false);

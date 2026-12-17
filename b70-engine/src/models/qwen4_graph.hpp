@@ -109,11 +109,11 @@ inline void apply_mrope_table(sycl::queue& q, float* x, const sycl::float2* tabl
 
 class Qwen4Graph final : public ModelGraph {
 public:
-    static constexpr int MAX_PREFILL_CHUNK = 256;
-    static constexpr int MAX_PREFILL_CHUNK_MB_TP = 512;       // default TP micro-batch (B70_TP_PIPE_MB_CAP)
-    static constexpr int MAX_PREFILL_CHUNK_MB_TP_CAP = 1024;  // clamp ceiling; every mb scratch scales with prefill_mb_cap
-    static constexpr int MAX_PREFILL_CHUNK_TP = 2048;
-    static constexpr int MAX_PREFILL_CHUNK_1X = 2048;
+    static constexpr int MAX_PREFILL_CHUNK = kQsaPrefillChunkMin;
+    static constexpr int MAX_PREFILL_CHUNK_MB_TP = kQsaPrefillChunkTpMbDefault;       // default TP micro-batch (B70_TP_PIPE_MB_CAP)
+    static constexpr int MAX_PREFILL_CHUNK_MB_TP_CAP = kQsaPrefillChunkTpMbMax;  // clamp ceiling; every mb scratch scales with prefill_mb_cap
+    static constexpr int MAX_PREFILL_CHUNK_TP = kQsaPrefillChunkTpMax;
+    static constexpr int MAX_PREFILL_CHUNK_1X = kQsaPrefillChunk1xMax;
     static constexpr int MAX_MTP_DRAFT = 7;
     static constexpr int MAX_LOGIT_BATCH = MAX_MTP_DRAFT + 1;
     static constexpr int MV_MAX = MAX_MTP_DRAFT + 1;  // max verify rows (anchor + 7 drafts) = DC-GDN replay slice rows
@@ -1329,21 +1329,16 @@ public:
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
         tp_local_mtp = (tp > 1) && (mtp_draft > 0) && has_mtp && env_flag("B70_TP_LOCAL_MTP", true);
         pipelined_prefill_enabled = (tp > 1) && (wide_slots == 1) && env_flag("B70_TP_PIPELINED_PREFILL", true);
-        if (pipelined_prefill_enabled) {
-            const int req_tp = env_int("B70_TP_PREFILL_CHUNK", MAX_PREFILL_CHUNK_TP);
-            const int clamped_tp = std::max(MAX_PREFILL_CHUNK, std::min(req_tp, MAX_PREFILL_CHUNK_TP));
-            prefill_chunk_cap = std::max(MAX_PREFILL_CHUNK, std::min(clamped_tp, std::max(MAX_PREFILL_CHUNK, max_ctx)));
-            const int req_mb_cap = env_int("B70_TP_PIPE_MB_CAP", MAX_PREFILL_CHUNK_MB_TP);
-            prefill_mb_cap = std::max(MAX_PREFILL_CHUNK, std::min(req_mb_cap, std::min(MAX_PREFILL_CHUNK_MB_TP_CAP, prefill_chunk_cap)));
-        } else if (tp == 1 && wide_slots == 1) {
+        {
+            const int req_tp_chunk = env_int("B70_TP_PREFILL_CHUNK", MAX_PREFILL_CHUNK_TP);
+            const int req_tp_mb_cap = env_int("B70_TP_PIPE_MB_CAP", MAX_PREFILL_CHUNK_MB_TP);
             const int def_1x = (max_ctx <= 16384) ? MAX_PREFILL_CHUNK_1X : 1024;
             const int req_1x = env_int("B70_PREFILL_CHUNK", def_1x);
-            const int clamped = std::max(MAX_PREFILL_CHUNK, std::min(req_1x, MAX_PREFILL_CHUNK_1X));
-            prefill_chunk_cap = std::max(MAX_PREFILL_CHUNK, std::min(clamped, std::max(MAX_PREFILL_CHUNK, max_ctx)));
-            prefill_mb_cap = prefill_chunk_cap;
-        } else {
-            prefill_chunk_cap = MAX_PREFILL_CHUNK;
-            prefill_mb_cap = MAX_PREFILL_CHUNK;
+            const QsaPrefillChunkCaps caps = qsa_prefill_chunk_caps(
+                tp, wide_slots, max_ctx, pipelined_prefill_enabled,
+                req_tp_chunk, req_tp_mb_cap, req_1x);
+            prefill_chunk_cap = caps.chunk_cap;
+            prefill_mb_cap = caps.mb_cap;
         }
         if (q8_kv && (cfg.head_dim % 32 != 0)) {
             throw std::runtime_error("Q8 KV cache requires head_dim divisible by 32");
@@ -1453,6 +1448,7 @@ public:
         // When max_ctx <= top_k + kpool - 1 (<= 2051), skip indexer projection/pooling completely!
         qsa_can_trigger = (max_ctx > top_k + kpool - 1);
         qsa_chunk = qsa_score_chunk_plan(max_blocks, n_top_pool, env_int("B70_QSA_SCORE_CHUNK", 0));
+        qsa_score_validate_prefill(max_ctx, kpool, prefill_mb_cap, qsa_chunk.cap);
         idx_pool_fp8 = qsa_can_trigger && env_flag("B70_IDX_POOL_FP8", false);
         raw_ring_cap = std::max(RAW_RING, prefill_mb_cap + kpool + MAX_MTP_DRAFT + 64);
 
@@ -2406,21 +2402,16 @@ public:
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
         tp_local_mtp = (tp > 1) && (mtp_draft > 0) && has_mtp && env_flag("B70_TP_LOCAL_MTP", true);
         pipelined_prefill_enabled = (tp > 1) && (wide_slots == 1) && env_flag("B70_TP_PIPELINED_PREFILL", true);
-        if (pipelined_prefill_enabled) {
-            const int req_tp = env_int("B70_TP_PREFILL_CHUNK", MAX_PREFILL_CHUNK_TP);
-            const int clamped_tp = std::max(MAX_PREFILL_CHUNK, std::min(req_tp, MAX_PREFILL_CHUNK_TP));
-            prefill_chunk_cap = std::max(MAX_PREFILL_CHUNK, std::min(clamped_tp, std::max(MAX_PREFILL_CHUNK, max_ctx)));
-            const int req_mb_cap = env_int("B70_TP_PIPE_MB_CAP", MAX_PREFILL_CHUNK_MB_TP);
-            prefill_mb_cap = std::max(MAX_PREFILL_CHUNK, std::min(req_mb_cap, std::min(MAX_PREFILL_CHUNK_MB_TP_CAP, prefill_chunk_cap)));
-        } else if (tp == 1 && wide_slots == 1) {
+        {
+            const int req_tp_chunk = env_int("B70_TP_PREFILL_CHUNK", MAX_PREFILL_CHUNK_TP);
+            const int req_tp_mb_cap = env_int("B70_TP_PIPE_MB_CAP", MAX_PREFILL_CHUNK_MB_TP);
             const int def_1x = (max_ctx <= 16384) ? MAX_PREFILL_CHUNK_1X : 1024;
             const int req_1x = env_int("B70_PREFILL_CHUNK", def_1x);
-            const int clamped = std::max(MAX_PREFILL_CHUNK, std::min(req_1x, MAX_PREFILL_CHUNK_1X));
-            prefill_chunk_cap = std::max(MAX_PREFILL_CHUNK, std::min(clamped, std::max(MAX_PREFILL_CHUNK, max_ctx)));
-            prefill_mb_cap = prefill_chunk_cap;
-        } else {
-            prefill_chunk_cap = MAX_PREFILL_CHUNK;
-            prefill_mb_cap = MAX_PREFILL_CHUNK;
+            const QsaPrefillChunkCaps caps = qsa_prefill_chunk_caps(
+                tp, wide_slots, max_ctx, pipelined_prefill_enabled,
+                req_tp_chunk, req_tp_mb_cap, req_1x);
+            prefill_chunk_cap = caps.chunk_cap;
+            prefill_mb_cap = caps.mb_cap;
         }
         H_k = cfg.ssm_group_count;
         H_v = cfg.ssm_time_step_rank;
@@ -2475,6 +2466,7 @@ public:
         max_blocks = (max_ctx + kpool - 1) / kpool + 1;
         qsa_can_trigger = (wide_slots == 1) && (max_ctx > top_k + (kpool - 1));
         qsa_chunk = qsa_score_chunk_plan(max_blocks, n_top_pool, env_int("B70_QSA_SCORE_CHUNK", 0));
+        qsa_score_validate_prefill(max_ctx, kpool, prefill_mb_cap, qsa_chunk.cap);
         idx_pool_fp8 = qsa_can_trigger && env_flag("B70_IDX_POOL_FP8", false);
         raw_ring_cap = std::max(RAW_RING, prefill_mb_cap + kpool + MAX_MTP_DRAFT + 64);
 
