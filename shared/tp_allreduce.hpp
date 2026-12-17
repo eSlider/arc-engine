@@ -269,6 +269,16 @@ inline void tp_partition_range_64(size_t total, int rank, int world, size_t& lo,
     hi = (rank + 1 == world) ? total : std::min(total, b_hi * TP_CACHELINE_FLOATS);
 }
 
+// Multiply without FMA contraction so scalar and AVX-512 reductions stay bit-identical
+// regardless of whether the translation unit is built with FMA/baseline ISA flags.
+inline float b70_mul_f32_nc(float a, float b) noexcept {
+    float p = a * b;
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__("" : "+x"(p));
+#endif
+    return p;
+}
+
 // ---- Q16_64 Block-Scaled INT16 Prefill AllReduce Transport (15-bit mantissa, 51.6% of FP32 bytes) ----
 // Contiguous layout for `count` floats (multiple of 64):
 //   [0, 2 * count)                           : int16_t q[count]
@@ -305,7 +315,8 @@ inline void reduce_q16_blocks_scalar(uint8_t* __restrict__ dst_buf,
             const int16_t* q0 = sq[0] + base;
             const int16_t* q1 = sq[1] + base;
             for (size_t k = 0; k < TP_Q16_BLK; ++k) {
-                const float v = static_cast<float>(q0[k]) * s0 + static_cast<float>(q1[k]) * s1;
+                const float v = b70_mul_f32_nc(static_cast<float>(q0[k]), s0) +
+                                b70_mul_f32_nc(static_cast<float>(q1[k]), s1);
                 if (out_f32) dst_f[base + k] = v;
                 else {
                     tmp[k] = std::isfinite(v) ? v : 0.0f;
@@ -319,8 +330,10 @@ inline void reduce_q16_blocks_scalar(uint8_t* __restrict__ dst_buf,
             const int16_t* q2 = sq[2] + base;
             const int16_t* q3 = sq[3] + base;
             for (size_t k = 0; k < TP_Q16_BLK; ++k) {
-                const float v01 = static_cast<float>(q0[k]) * s0 + static_cast<float>(q1[k]) * s1;
-                const float v23 = static_cast<float>(q2[k]) * s2 + static_cast<float>(q3[k]) * s3;
+                const float v01 = b70_mul_f32_nc(static_cast<float>(q0[k]), s0) +
+                                  b70_mul_f32_nc(static_cast<float>(q1[k]), s1);
+                const float v23 = b70_mul_f32_nc(static_cast<float>(q2[k]), s2) +
+                                  b70_mul_f32_nc(static_cast<float>(q3[k]), s3);
                 const float v = v01 + v23;
                 if (out_f32) dst_f[base + k] = v;
                 else {
@@ -331,7 +344,7 @@ inline void reduce_q16_blocks_scalar(uint8_t* __restrict__ dst_buf,
         } else {
             for (size_t k = 0; k < TP_Q16_BLK; ++k) {
                 float v = 0.0f;
-                for (int r = 0; r < tp; ++r) v += static_cast<float>(sq[r][base + k]) * ss[r][b];
+                for (int r = 0; r < tp; ++r) v += b70_mul_f32_nc(static_cast<float>(sq[r][base + k]), ss[r][b]);
                 if (out_f32) dst_f[base + k] = v;
                 else {
                     tmp[k] = std::isfinite(v) ? v : 0.0f;
@@ -519,7 +532,7 @@ inline void reduce_q12_to_f32_scalar(float* __restrict__ dst_f,
     }
     auto dec = [](uint8_t lo_b, uint8_t nib, float sc) noexcept -> float {
         const int q = (static_cast<int>(lo_b) | (static_cast<int>(nib) << 8)) - 2048;
-        return static_cast<float>(q) * sc;
+        return b70_mul_f32_nc(static_cast<float>(q), sc);
     };
     for (size_t b = blk_lo; b < blk_hi; ++b) {
         const size_t base = b * TP_Q12_BLK;
