@@ -57,7 +57,7 @@ jobs:
             b70-engine/tools/b70_engine.cpp b70-engine/src/engine.hpp \
             b70-engine/src/models/qwen4_graph.hpp \
             shared/gguf.hpp shared/device.hpp shared/tokenizer.hpp \
-            shared/xe2_ops.hpp shared/test_shared_cpu.cpp \
+            shared/xe2_ops.hpp shared/xe2_gdn_fused.hpp shared/test_shared_cpu.cpp \
             shared/iq_tables.hpp \
             .github/workflows/ci.yml .github/workflows/release.yml \
             .github/workflows/docker-publish.yml

@@ -24,7 +24,11 @@ Used: b70-engine/ and shared/ vendor the b70_engine sources; this tree
 retargets the default AOT device from Arc Pro B70 (bmg_g31) to Arc B580
 (bmg_g21) and adds the local patches listed in UPSTREAM.md. The vendored
 DFlash-2 kernels and host walk were ported within the upstream lab from its
-Inkling-2 DFlash-2 work (same upstream repository).
+Inkling-2 DFlash-2 work (same upstream repository). Format-independent
+kernels from later public upstream commits are also ported under the same
+Unlicense, including the single-launch fused Qwen4 GDN decode/verify step
+(upstream Wave-8X `xe2_gdn_fused.hpp` and its GPU parity test) in
+`shared/xe2_gdn_fused.hpp` and `b70-engine/tests/gdn_fused_gpu_test.cpp`.
 
 1.2 llama.cpp (IQ tables, GGUF layout and decoders)
 ---------------------------------------------------

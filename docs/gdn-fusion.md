@@ -1,4 +1,14 @@
-# GDN prefill beta/alpha fusion (`B70_GDN_FUSION`)
+# GDN fusion (`B70_GDN_FUSION` prefill, `B70_GDN_FUSED` decode/verify)
+
+Two independent GDN flags:
+
+- `B70_GDN_FUSION` (default off, prefill beta/alpha K-split; described first
+  below). It remains off after the quality rollback and is unrelated to the
+  decode/verify step below.
+- `B70_GDN_FUSED` (default off, single-launch decode/verify/wide GDN step;
+  described in "Single-launch decode/verify step" at the end).
+
+## Prefill beta/alpha fusion (`B70_GDN_FUSION`)
 
 Flag default off. Prefill only (`M >= 33`, Q8_0_P `w_ba`, fused `wqkv_z` model).
 Decode M=1, verify M<=8 and small prefill (`M < 32`) are untouched.
@@ -65,3 +75,72 @@ Tried `GdnWyPrepC64XmxKernel<true>` fusing Conv1d+SiLU+L2norm into WY prep
 (4 ULP diffs in a few entries), but on 60K `gdn_conv1d + gdn_step` went
 28.90 -> 29.49 ms/step (+0.6 ms): fewer workgroups and scalar BF16 writes in the
 prep WG lost more than the eliminated Q/K/V round-trip saved. Removed.
+
+## Single-launch decode/verify step (`B70_GDN_FUSED`)
+
+Opt-in flag, default off (`B70_GDN_FUSED=1` enables it). Ported from the public
+b70-optimization-lab Wave-8X `xe2_gdn_fused.hpp` (Unlicense) to this snapshot's
+XeBit3/q4v layout without changing the GDN weight formats: every GDN operation
+in this path is BF16/FP32-independent and operates on the model's float
+activation buffers.
+
+`shared/xe2_gdn_fused.hpp` fuses, for one GDN layer, the non-wide chain
+
+- `Conv1dSiluL2NormSplitKernel` (conv1d, SiLU, conv-window shift, two-level
+  per-head L2 norm of Q/K, Q/K/V split, ring/conv-state ownership), plus
+- `GdnStepNormSigQwen4Kernel` (Q/K/V in SLM, delta-rule recurrence, gated RMSNorm,
+  sigmoid output gate, optional XeBit4 signed FWHT for M <= 8), or the
+  sequential recurrence + `launch_gated_rmsnorm_sigmoid_strided` for M = 9..15,
+
+into one kernel launch per layer for M = 1..15. It covers decode M=1, MTP ring
+verify, DC-GDN chain/replay, DDTree verify (`TREE = true`, state save/restore
+slots, conv ring, final-only SSM slab) and the wide continuous-batching chain
+(per-slot conv/SSM state, `pos == 0` fresh slots, B = 1..64). The fused wide
+step replaces the wide conv + two per-head L2 norms + wide recurrence + gated
+norm chain and uses its own single-sub-group L2 reduction order.
+
+Design points:
+
+- One work-group per local V head (S/2 sub-groups of 16, two state rows per
+  sub-group). Q/K/V, raw Q/K conv inputs, decay/beta, norm weights, FWHT signs
+  and sigmoid(z) stay in SLM; Q/K conv state is written once per K head by the
+  last of its `readers_per_k` local V-head work-groups via device arrival
+  counters (zero between launches, reset on graph reset). One-reader geometries
+  need no counters.
+- The arithmetic order is the chain's own: conv taps
+  `((s0*w0 + s1*w1) + s2*w2) + cur*w3`, SiLU `y / (1 + exp(-y))`, the conv
+  kernel's two-level L2 reduction, the recurrence's per-lane dot accumulation
+  and sub-group reductions, the gated RMSNorm + sigmoid + signed FWHT. Output,
+  SSM state, conv state, replay rows and DDTree slots are bit-identical
+  (0 ULP) to the unfused chain on the GPU parity gate.
+- Tensor-parallel head geometry is checked once at init (`Plan::make`). If a
+  rank has no uniform readers-per-K-head mapping (e.g. grouped TP without Q/K
+  sharding), the launcher returns false and the legacy chain runs. The fused
+  path is not used for M >= 16 chunked prefill, nor for the XeBit4 FWHT fp16
+  prefill operand (`gdn_xe_fuse_prf`); those keep the existing chain.
+- Arrival counters are allocated only when `B70_GDN_FUSED=1`, zeroed at init
+  and again on `reset()`. No default, production config, unit or dist file is
+  changed by this flag.
+
+Parity/gates:
+
+- GPU gate `b70-engine/tests/gdn_fused_gpu_test.cpp` (adapted from the upstream
+  Wave-8X device gate): 494/494 cases, `total_mismatch=0`, `max_ulp=0`,
+  self-checks ok. Cases cover M = 1..16, plain/ring/DC-GDN/DDTree, XeBit4 FWHT
+  signs on/off, TP = 1/2/4 grouped/tiled geometries, S = 128/64, one-reader
+  layouts, replay rows, wide B = 1..64 with fresh/reused/restarted slots, plus
+  out-of-order queue rejection and repeated-run determinism. Build with the
+  engine's precise FP flags (`-fp-model=precise -ffp-contract=off
+  -foffload-fp32-prec-div -foffload-fp32-prec-sqrt`) or the chain/fused
+  comparison is not meaningful.
+- CPU host suite `shared/test_shared_cpu.cpp` covers the head plan (TP 1/2/4,
+  grouped/tiled, one-reader, overflow-safe head math, rejection of degenerate
+  geometry), launch argument checks (rows, buffers, counters, strides, rings,
+  FWHT sign range, wide batch), and `check_tree_plan` over all 625 DFS
+  pre-order trees of 2..8 nodes plus single-field corruptions.
+- AOT G21 build and spill gate: the six fused kernels add 0 B spill; the
+  pre-existing Fa2/QSA spill images are unchanged (see `docs/benches.md`).
+- End-to-end parity: greedy md5 on 4K/412K/393K fixtures is identical between
+  the legacy chain and `B70_GDN_FUSED=1`; the warm-state determinism gate
+  passes with the flag enabled (repeat, A->B->A, checkpoint/base restore,
+  adaptive MTP vs MTP0, wide-slot reuse).
