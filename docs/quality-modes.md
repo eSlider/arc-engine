@@ -43,6 +43,63 @@ even with FP32 allreduce. Compare exactness against the exact-FP32 reference
 (`parity-lossless.sh`); use `--strict-flat` if a specific fixture must also
 match the non-pipelined 256-row path.
 
+## Arithmetic invariance contract
+
+The same binary, flags, environment, prompt and greedy decoder always repeat
+the same token stream. Where the contract claims invariance, a second slot, a
+wide batch or a different prefill segmentation must leave a request's greedy
+tokens unchanged. `tools/invariance-matrix` runs the deterministic matrix for
+those axes in both quality profiles:
+
+```sh
+cd tools
+go run ./invariance-matrix -bin ../build/b70_engine \
+  -model /path/Qwen4-35B-A3B.gguf -out ../build/invariance-matrix
+```
+
+Profiles are `lossless-f16` (`--mode lossless --kv f16`) and `q8_0`
+(`--mode balanced --kv q8_0`). The tool strips inherited `B70_*` variables so
+every cell is reproducible; pass `-env KEY=VALUE` to exercise an opt-in flag.
+Each case is compared with the single-slot, `--mtp 0` baseline of the same
+profile and fixture. `-only` selects a subset of cases; `-strict` turns
+reported differences into failures, which is the gate for a future consistency
+fix.
+
+| axis | case | lossless f16 | q8_0 |
+|---|---|---|---|
+| determinism | same config repeated (`short`, `nat`) | guaranteed | guaranteed |
+| slot count, one prefill chunk | `--slots 1` vs `--slots 4`, `short` | guaranteed | reported |
+| prefill rows, short prompt | `B70_PREFILL_CHUNK` 1 / 4 / 16 vs default | guaranteed | reported |
+| verify batch | `--mtp 0` vs `--mtp 2`, `short` | guaranteed | reported |
+| wide batch row parity | `--wide-bench` B=1 / 4 / 8 slot 0 and all-slot `WIDE_PARITY`, `short` | guaranteed | reported |
+| multi-chunk prefill | `B70_PREFILL_CHUNK` 64 / 128, flat 256 rows, `--slots 4`, `nat` | reported | reported |
+
+A guaranteed cell must match; a failure is a regression. A reported cell is
+recorded with its first differing token but equality is not promised, so a
+change that makes it match is allowed (and can be gated with `-strict`). The
+measured table is in [docs/benches.md](benches.md).
+
+Not guaranteed:
+
+- **q8_0 across batch or slot count.** q8_0 KV is explicitly non-batch-invariant
+  on prompt-sensitive inputs. Determinism per configuration is guaranteed, but
+  MTP/DFlash verify rows, wide batches above one slot and multi-chunk
+  re-segmentation can produce a different greedy stream. The matrix observes
+  this on `wide-b4` (slot 3 diverges) and `wide-b8` (slot 4 diverges at the first
+  token); single-row cases and the short MTP fixture happen to agree.
+- **multi-chunk prefill re-segmentation, even in lossless f16.** Changing the
+  prefill schedule (smaller `B70_PREFILL_CHUNK`, disabling the TP pipeline, or
+  `--slots 4`, which disables the pipeline) changes batch-size-sensitive
+  low-order arithmetic on a longer natural prompt. On the `nat` fixture every
+  64/128-row or flat 256-row split diverges from the default 512-row pipeline
+  (first difference between tokens 47 and 50). Token exactness is guaranteed for
+  the same schedule and for the short single-chunk cases above, not across
+  arbitrary segmentation; use `--strict-flat` in `parity-lossless.sh` only for a
+  fixture that is known to match the flat schedule.
+- **opt-in WY GDN recurrence (`B70_GDN_WY_XMX=1`).** It is a different BF16
+  chunked recurrence rather than the exact sequential order; it is not part of
+  the lossless exactness guarantee. Cover it with `-env B70_GDN_WY_XMX=1`.
+
 ## Cost
 
 Exact FP32 TP prefill allreduce replaces the Q16_64 D2H+H2D transport that
