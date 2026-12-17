@@ -125,3 +125,14 @@ GGUF only (`*.gguf` gitignored). Qwen4-35B needs the merged GGUF + PLE shard
 
 See [UPSTREAM.md](UPSTREAM.md). Keep the local delta small; send useful fixes
 upstream when possible.
+
+## Public repository hygiene
+
+Keep everything committed here public-safe:
+
+- no credentials, tokens, private keys, or personal data;
+- no local absolute paths, internal hostnames, or private tracker/forge links;
+- no internal-only notes, session logs, or agent/workspace instructions.
+
+Public docs and commit messages are in English. Prefer small, reviewable
+changes that keep the tree buildable.
