@@ -7,6 +7,13 @@
 // top-p (nucleus) and a counter-based deterministic seed. The RNG is keyed by
 // (seed, absolute sample position), so a request + seed reproduces the same
 // text even after checkpoint restore or prefix reuse.
+//
+// Opt-in recent-token penalties (#51) operate on a bounded caller-supplied
+// history (last penalty_last_n committed tokens). Neutral defaults keep the
+// greedy path and the existing temperature sampler bit-identical. Penalized
+// greedy (temperature <= 0) copies the row, applies penalties and takes the
+// host argmax. Speculative verify passes each row the serial chain history so
+// emitted tokens stay bit-identical to non-speculative sampling.
 
 #include <algorithm>
 #include <cmath>
@@ -24,8 +31,87 @@ struct SamplingParams {
     int top_k = 0;            // 0 disables top-k filtering
     uint64_t seed = 0;
 
-    bool enabled() const noexcept { return temperature > 0.0f; }
+    // Opt-in recent-token penalties. Neutral defaults leave greedy and the
+    // existing temperature sampler bit-identical.
+    float repetition_penalty = 1.0f; // >= 1; once per distinct token in window (1 = off)
+    float frequency_penalty = 0.0f;  // subtract penalty * occurrences in window (0 = off)
+    float presence_penalty = 0.0f;   // subtract penalty once per distinct token in window (0 = off)
+    int penalty_last_n = 64;         // bounded recent-token window; 0 = off
+
+    bool penalty_active() const noexcept {
+        return penalty_last_n > 0 && (repetition_penalty != 1.0f || frequency_penalty != 0.0f ||
+                                     presence_penalty != 0.0f);
+    }
+    bool enabled() const noexcept { return temperature > 0.0f || penalty_active(); }
 };
+
+inline constexpr int kMaxPenaltyLastN = 4096;
+
+// Validate sampling parameters. Returns an empty string when valid.
+inline std::string sampling_validation_error(const SamplingParams& p) {
+    if (!std::isfinite(p.temperature) || p.temperature < 0.0f)
+        return "temperature must be >= 0";
+    if (!std::isfinite(p.top_p) || !(p.top_p > 0.0f && p.top_p <= 1.0f))
+        return "top_p must be in (0, 1]";
+    if (p.top_k < 0) return "top_k must be >= 0";
+    if (!std::isfinite(p.repetition_penalty) || p.repetition_penalty < 1.0f)
+        return "repetition_penalty must be >= 1";
+    if (!std::isfinite(p.frequency_penalty)) return "frequency_penalty must be finite";
+    if (!std::isfinite(p.presence_penalty)) return "presence_penalty must be finite";
+    if (p.penalty_last_n < 0 || p.penalty_last_n > kMaxPenaltyLastN)
+        return "penalty_last_n must be in [0, " + std::to_string(kMaxPenaltyLastN) + "]";
+    if (p.penalty_last_n == 0 &&
+        (p.repetition_penalty != 1.0f || p.frequency_penalty != 0.0f || p.presence_penalty != 0.0f))
+        return "penalty_last_n must be > 0 when penalties are enabled";
+    return {};
+}
+
+// Fill `out` with the last `max_n` tokens of base followed by extra. Both
+// inputs are chronological; out is chronological too.
+inline void sampler_penalty_window(std::vector<int32_t>& out, const int32_t* base, size_t base_len,
+                                   const int32_t* extra, size_t extra_len, size_t max_n) {
+    out.clear();
+    if (max_n == 0) return;
+    const size_t extra_take = std::min(extra_len, max_n);
+    const size_t base_take = std::min(base_len, max_n - extra_take);
+    out.reserve(base_take + extra_take);
+    if (base_take > 0 && base != nullptr)
+        out.insert(out.end(), base + (base_len - base_take), base + base_len);
+    if (extra_take > 0 && extra != nullptr)
+        out.insert(out.end(), extra + (extra_len - extra_take), extra + extra_len);
+}
+
+// Apply opt-in penalties in place to the last `penalty_last_n` tokens of
+// `history`. Formula order: repetition_penalty (multiplicative, once per
+// distinct token: positive logits /= r, negative logits *= r), then
+// -frequency_penalty * count - presence_penalty. Non-finite logits are left
+// untouched.
+inline void sampler_apply_penalties(float* logits, size_t n, const SamplingParams& p,
+                                    const int32_t* history, size_t history_len,
+                                    std::vector<int32_t>& scratch) {
+    if (!p.penalty_active() || history == nullptr || history_len == 0 || n == 0) return;
+    const size_t win = std::min(static_cast<size_t>(p.penalty_last_n), history_len);
+    scratch.assign(history + (history_len - win), history + history_len);
+    std::sort(scratch.begin(), scratch.end());
+    for (size_t i = 0; i < scratch.size();) {
+        size_t j = i + 1;
+        while (j < scratch.size() && scratch[j] == scratch[i]) ++j;
+        const int32_t id = scratch[i];
+        const size_t count = j - i;
+        i = j;
+        if (id < 0 || static_cast<size_t>(id) >= n) continue;
+        float v = logits[id];
+        if (!std::isfinite(v)) continue;
+        if (p.repetition_penalty != 1.0f) {
+            if (v > 0.0f) v /= p.repetition_penalty;
+            else if (v < 0.0f) v *= p.repetition_penalty;
+        }
+        if (p.frequency_penalty != 0.0f)
+            v -= p.frequency_penalty * static_cast<float>(count);
+        if (p.presence_penalty != 0.0f) v -= p.presence_penalty;
+        logits[id] = v;
+    }
+}
 
 inline uint64_t sampler_splitmix64(uint64_t x) noexcept {
     x += 0x9E3779B97F4A7C15ULL;
@@ -72,22 +158,34 @@ public:
         return best_i;
     }
 
-    int32_t sample(const std::vector<float>& logits, const SamplingParams& p, uint64_t counter) {
-        return sample(logits.data(), logits.size(), p, counter);
+    int32_t sample(const std::vector<float>& logits, const SamplingParams& p, uint64_t counter,
+                   const int32_t* history = nullptr, size_t history_len = 0) {
+        return sample(logits.data(), logits.size(), p, counter, history, history_len);
     }
 
-    int32_t sample(const float* logits, size_t n, const SamplingParams& p, uint64_t counter) {
-        if (!(p.temperature > 0.0f) || !std::isfinite(p.temperature))
+    int32_t sample(const float* logits, size_t n, const SamplingParams& p, uint64_t counter,
+                   const int32_t* history = nullptr, size_t history_len = 0) {
+        const std::string err = sampling_validation_error(p);
+        if (!err.empty()) throw std::invalid_argument("sampler: " + err);
+        const bool penalized = p.penalty_active();
+        if (!(p.temperature > 0.0f) && !penalized)
             throw std::invalid_argument("sampler: temperature must be > 0");
-        if (!(p.top_p > 0.0f && p.top_p <= 1.0f) || !std::isfinite(p.top_p))
-            throw std::invalid_argument("sampler: top_p must be in (0, 1]");
-        if (p.top_k < 0) throw std::invalid_argument("sampler: top_k must be >= 0");
         if (n == 0) throw std::invalid_argument("sampler: empty logits");
-        if (p.top_k == 1) return greedy(std::vector<float>(logits, logits + n));
+
+        const float* use_logits = logits;
+        if (penalized) {
+            penalty_logits_.assign(logits, logits + n);
+            sampler_apply_penalties(penalty_logits_.data(), n, p, history, history_len, penalty_ids_);
+            use_logits = penalty_logits_.data();
+        }
+        // Penalized greedy keeps the exact argmax path when temperature <= 0.
+        if (!(p.temperature > 0.0f))
+            return greedy(std::vector<float>(use_logits, use_logits + n));
+        if (p.top_k == 1) return greedy(std::vector<float>(use_logits, use_logits + n));
 
         float max_logit = -std::numeric_limits<float>::infinity();
         for (size_t i = 0; i < n; ++i) {
-            const float v = logits[i];
+            const float v = use_logits[i];
             if (std::isfinite(v) && v > max_logit) max_logit = v;
         }
         if (!std::isfinite(max_logit)) throw std::runtime_error("sampler: no finite logits");
@@ -99,7 +197,7 @@ public:
         if (!need_candidates) {
             double sum = 0.0;
             for (size_t i = 0; i < n; ++i) {
-                const float v = logits[i];
+                const float v = use_logits[i];
                 if (!std::isfinite(v)) continue;
                 sum += std::exp((static_cast<double>(v) - max_logit) * inv_t);
             }
@@ -108,7 +206,7 @@ public:
             double acc = 0.0;
             int32_t last = -1;
             for (size_t i = 0; i < n; ++i) {
-                const float v = logits[i];
+                const float v = use_logits[i];
                 if (!std::isfinite(v)) continue;
                 last = static_cast<int32_t>(i);
                 acc += std::exp((static_cast<double>(v) - max_logit) * inv_t);
@@ -119,7 +217,7 @@ public:
 
         cand_.clear();
         for (size_t i = 0; i < n; ++i) {
-            const float v = logits[i];
+            const float v = use_logits[i];
             if (!std::isfinite(v)) continue;
             cand_.push_back(Cand{v, static_cast<int32_t>(i)});
         }
@@ -180,6 +278,8 @@ public:
 private:
     std::vector<Cand> cand_;
     std::vector<double> weights_;
+    std::vector<float> penalty_logits_;
+    std::vector<int32_t> penalty_ids_;
 };
 
 // Deterministic Gumbel-max speculative acceptance (#749).

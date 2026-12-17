@@ -81,6 +81,8 @@ static std::vector<int> parse_csv_cards(const std::string& s) {
 
 static bool parse_sampling_params(const std::string& st, const std::string& sp,
                                   const std::string& sk, const std::string& ss,
+                                  const std::string* srep, const std::string* sfreq,
+                                  const std::string* spres, const std::string* slast,
                                   b70::SamplingParams& out) {
     char* end = nullptr;
     errno = 0;
@@ -106,12 +108,44 @@ static bool parse_sampling_params(const std::string& st, const std::string& sp,
     out.top_p = static_cast<float>(top_p);
     out.top_k = static_cast<int>(top_k);
     out.seed = static_cast<uint64_t>(seed);
-    return true;
+    if (srep != nullptr) {
+        errno = 0;
+        const double rp = std::strtod(srep->c_str(), &end);
+        if (end == srep->c_str() || *end != '\0' || errno != 0 || !std::isfinite(rp) ||
+            rp < 1.0 || !std::isfinite(static_cast<float>(rp)))
+            return false;
+        out.repetition_penalty = static_cast<float>(rp);
+    }
+    if (sfreq != nullptr) {
+        errno = 0;
+        const double v = std::strtod(sfreq->c_str(), &end);
+        if (end == sfreq->c_str() || *end != '\0' || errno != 0 || !std::isfinite(v) ||
+            !std::isfinite(static_cast<float>(v)))
+            return false;
+        out.frequency_penalty = static_cast<float>(v);
+    }
+    if (spres != nullptr) {
+        errno = 0;
+        const double v = std::strtod(spres->c_str(), &end);
+        if (end == spres->c_str() || *end != '\0' || errno != 0 || !std::isfinite(v) ||
+            !std::isfinite(static_cast<float>(v)))
+            return false;
+        out.presence_penalty = static_cast<float>(v);
+    }
+    if (slast != nullptr) {
+        errno = 0;
+        const long long v = std::strtoll(slast->c_str(), &end, 10);
+        if (end == slast->c_str() || *end != '\0' || errno != 0 || v < 0 ||
+            v > b70::kMaxPenaltyLastN)
+            return false;
+        out.penalty_last_n = static_cast<int>(v);
+    }
+    return b70::sampling_validation_error(out).empty();
 }
 
 static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* tok) {
     b70::EngineJson json(*eng.graph, eng.cfg, tok);
-    std::printf("@@CAP g2=1 sampling=1 host_cache=0 vision=%d wide_mask=0 slot_chunk=0 lookup=0 video=0 json_schema=%d ckpt=%d\n",
+    std::printf("@@CAP g2=1 sampling=1 penalties=1 host_cache=0 vision=%d wide_mask=0 slot_chunk=0 lookup=0 video=0 json_schema=%d ckpt=%d\n",
                 eng.graph->supports_vision() ? 1 : 0, json.supported() ? 1 : 0, eng.checkpoint_slots());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
@@ -186,13 +220,34 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
             }
             std::fflush(stdout);
         } else if (cmd == "K") {
-            // K <temperature> <top_p> <top_k> <seed> — per-request sampling (#607).
-            // Temperature 0 is greedy (default) and leaves the engine path unchanged.
+            // K <temperature> <top_p> <top_k> <seed>
+            //   [<repetition_penalty> <frequency_penalty> <presence_penalty> <penalty_last_n>]
+            // per-request sampling (#607) and opt-in recent-token penalties (#51).
+            // Temperature 0 is greedy (default) and leaves the engine path unchanged
+            // unless penalties are enabled.
             std::string st, sp, sk, ss, extra;
+            std::string srep, sfreq, spres, slast;
             b70::SamplingParams params;
-            if (!(iss >> st >> sp >> sk >> ss) || (iss >> extra) ||
-                !parse_sampling_params(st, sp, sk, ss, params)) {
-                std::printf("@@ERR bad_sampling K <temperature> <top_p> <top_k> <seed>\n");
+            bool ok = static_cast<bool>(iss >> st >> sp >> sk >> ss);
+            const std::string* prep = nullptr;
+            const std::string* pfreq = nullptr;
+            const std::string* ppres = nullptr;
+            const std::string* plast = nullptr;
+            if (ok && (iss >> srep)) {
+                if (!(iss >> sfreq >> spres >> slast) || (iss >> extra)) {
+                    ok = false;
+                } else {
+                    prep = &srep;
+                    pfreq = &sfreq;
+                    ppres = &spres;
+                    plast = &slast;
+                }
+            } else if (ok && (iss >> extra)) {
+                ok = false;
+            }
+            if (!ok || !parse_sampling_params(st, sp, sk, ss, prep, pfreq, ppres, plast, params)) {
+                std::printf("@@ERR bad_sampling K <temperature> <top_p> <top_k> <seed> "
+                            "[<repetition_penalty> <frequency_penalty> <presence_penalty> <penalty_last_n>]\n");
             } else {
                 eng.set_sampling(params);
                 std::printf("@@OK\n");
@@ -1258,6 +1313,55 @@ int main(int argc, char** argv) {
             }
             sampling.seed = static_cast<uint64_t>(uv);
         }
+        else if (a == "--repetition-penalty" && i + 1 < argc) {
+            const char* sv = argv[++i];
+            char* end = nullptr;
+            errno = 0;
+            const double rv = std::strtod(sv, &end);
+            if (end == sv || *end != '\0' || errno != 0 || !std::isfinite(rv) || rv < 1.0 ||
+                !std::isfinite(static_cast<float>(rv))) {
+                std::fprintf(stderr, "ERROR: --repetition-penalty %s: expected a finite number >= 1 "
+                                     "(default 1 = off)\n", sv);
+                return 2;
+            }
+            sampling.repetition_penalty = static_cast<float>(rv);
+        }
+        else if (a == "--frequency-penalty" && i + 1 < argc) {
+            const char* sv = argv[++i];
+            char* end = nullptr;
+            errno = 0;
+            const double fv = std::strtod(sv, &end);
+            if (end == sv || *end != '\0' || errno != 0 || !std::isfinite(fv) ||
+                !std::isfinite(static_cast<float>(fv))) {
+                std::fprintf(stderr, "ERROR: --frequency-penalty %s: expected a finite number (default 0 = off)\n", sv);
+                return 2;
+            }
+            sampling.frequency_penalty = static_cast<float>(fv);
+        }
+        else if (a == "--presence-penalty" && i + 1 < argc) {
+            const char* sv = argv[++i];
+            char* end = nullptr;
+            errno = 0;
+            const double pv = std::strtod(sv, &end);
+            if (end == sv || *end != '\0' || errno != 0 || !std::isfinite(pv) ||
+                !std::isfinite(static_cast<float>(pv))) {
+                std::fprintf(stderr, "ERROR: --presence-penalty %s: expected a finite number (default 0 = off)\n", sv);
+                return 2;
+            }
+            sampling.presence_penalty = static_cast<float>(pv);
+        }
+        else if (a == "--penalty-last-n" && i + 1 < argc) {
+            const char* sv = argv[++i];
+            char* end = nullptr;
+            errno = 0;
+            const long long nv = std::strtoll(sv, &end, 10);
+            if (end == sv || *end != '\0' || errno != 0 || nv < 0 || nv > b70::kMaxPenaltyLastN) {
+                std::fprintf(stderr, "ERROR: --penalty-last-n %s: expected an integer in [0, %d]\n",
+                             sv, b70::kMaxPenaltyLastN);
+                return 2;
+            }
+            sampling.penalty_last_n = static_cast<int>(nv);
+        }
         else if ((a == "-p" || a == "--prompt") && i + 1 < argc) { prompt_text = argv[++i]; has_prompt = true; }
         else if (a == "--ppl-file" && i + 1 < argc) ppl_file = argv[++i];
         else if (a == "--ppl-tokens" && i + 1 < argc) ppl_tokens = std::atoi(argv[++i]);
@@ -1324,6 +1428,12 @@ int main(int argc, char** argv) {
                 "                  [--top-k K (0 = off)] [--seed S (default 0; deterministic per sample position)]\n"
                 "                    sampling with temperature > 0 uses deterministic sampled speculative verify\n"
                 "                    (MTP/DFlash, #749); B70_SPEC_SAMPLING=0 restores sampled single-step decode\n"
+                "                  [--repetition-penalty R (default 1 = off; >= 1, once per distinct token)]\n"
+                "                  [--frequency-penalty F (default 0 = off)] [--presence-penalty P (default 0 = off)]\n"
+                "                  [--penalty-last-n N (default 64; 0..4096; bounded recent committed tokens)]\n"
+                "                    opt-in logit penalties over the last N prompt+generated tokens; neutral\n"
+                "                    defaults keep greedy and existing sampling bit-identical; penalized greedy\n"
+                "                    (temperature 0) applies the penalty then picks the host argmax\n"
                 "                  [--ppl-file <text> [--ppl-tokens 8192] [--ppl-prefill 0]]\n"
                 "                    teacher-forced PPL/NLL over a text corpus on the running checkpoint\n"
                 "                    (quality gate: same corpus and chunk for every tier)\n"
@@ -1334,6 +1444,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (const std::string err = b70::sampling_validation_error(sampling); !err.empty()) {
+        std::fprintf(stderr, "ERROR: sampling settings: %s\n", err.c_str());
+        return 2;
+    }
     if (model_path.empty()) {
         std::fprintf(stderr, "ERROR: --model <path.gguf> is required\n");
         return 2;

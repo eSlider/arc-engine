@@ -166,6 +166,10 @@ public:
     // across TP vocab shards. Used by the --ppl quality gate and the #607 sampler; graphs without a full-vocab
     // head report false.
     virtual bool copy_last_logits(std::vector<float>& /*out*/) { return false; }
+    // Optional: tail of the committed token history (prompt + accepted tokens)
+    // for the opt-in recent-token penalty window; false when the graph keeps
+    // no history and the caller must track its own input tokens.
+    virtual bool copy_recent_tokens(std::vector<int32_t>& /*out*/, size_t /*max_n*/) const { return false; }
     virtual size_t total_vram_bytes() const = 0;
     virtual int max_prefill_chunk() const { return 256; }
     // Optional hint: total tokens about to be prefilled. Graphs with a sliding-window drafter use it to skip

@@ -97,6 +97,14 @@ exact medians in [docs/benches.md](docs/benches.md)).
   the sampled verify path and copies/samples verify rows lazily until the first
   rejection; tokens stay bit-identical, MTP4 sampled A/B median +10.6% (144.3 ->
   159.5 tok/s, XeBit3 q8_0 TP2).
+  Opt-in recurrence control adds `--repetition-penalty`, `--frequency-penalty`,
+  `--presence-penalty` and `--penalty-last-n` (default 64, bounded `0..4096`);
+  the serve `K` command accepts the same four penalties as an optional suffix
+  (`@@CAP ... penalties=1`). Neutral defaults keep greedy and existing sampling
+  bit-identical, the window covers the last N committed prompt+generated
+  tokens, and penalized speculative verify stays bit-identical to serial
+  sampling. Semantics, formulas and defaults:
+  [docs/sampling-penalties.md](docs/sampling-penalties.md).
 - **Qwen4 vision.** `--vision <mmproj.gguf>` (`qwen3vl_merger` tower, e.g.
   `mmproj-F16.gguf`) attaches the native Qwen4 ViT on the first main card
   (~1 GiB VRAM + 256 MiB slab) and 3D M-RoPE for picture rows. `--vision-card`
