@@ -82,6 +82,52 @@ the previous binary and to `--mtp 0` on three prompts (natural, repetitive,
 the new kernel at 2.9e-7 relative drift from the SIMD dot it replaces.
 
 
+## DFlash2-v2 checkpoint (opt-in)
+
+Checkpoint `omkardamame/Qwen4-35B-A3B-DFlash2-v2` (HF revision
+`7887737`, `config.json` sha256 `a4c2da2f…`, `model.safetensors` sha256
+`2bf6c0c3…`) was evaluated in the existing opt-in DFlash2 harness on public
+main `7a9dc5d` (AOT G21). On CPU it is byte-identical in config to DFlash2-v1,
+has the same 81-tensor BF16 manifest/geometry (395,158,784 parameters), and
+passes `validate_dflash2_set`. No engine change was needed.
+
+Setup: `Qwen4-35B-A3B` XeBit3, TP=2, ctx 262144, `q8_0`, balanced, cvec,
+vision on card3; isolated serve, prefix/base caches disabled. Sampled workload:
+3 Go coding-agent tasks × 3 seeds (`max_tokens 512`, T=1.0, top_p=0.95, top_k=20)
+plus 2 natural/prose prompts × 3 seeds. Results are medians of two symmetric
+order runs per arm (6 arm runs total) to cancel GPU clock/order drift.
+
+| workload | metric | MTP4 adaptive | DFlash2-v1 (k=7) | DFlash2-v2 (k=7) |
+|---|---|---:|---:|---:|
+| VRAM | GiB | 20.21 | 19.69 | 19.69 |
+| load | s | 14.6 | 15.9 | 15.7 |
+| coding (9 jobs) | decode tok/s | 184.00 | 193.29 | 191.33 |
+| coding | accept / AL | 0.655 / 2.16 | 0.516 / 3.32 | 0.511 / 3.30 |
+| coding | TTFT ms | 92.9 | 97.1 | 99.4 |
+| natural (6 jobs) | decode tok/s | **171.48** | 143.70 | 145.03 |
+| natural | accept / AL | 0.569 / 1.76 | 0.351 / 1.97 | 0.355 / 2.00 |
+| natural | TTFT ms | 70.0 | 70.2 | 70.0 |
+
+DFlash2-v2 is within ±1% of DFlash2-v1 on the sampled workload (coding −1.0%,
+natural +0.9%); vendor +7% mixed coding/reasoning claims were not reproduced
+on B580/XeBit3. Both DFlash2 checkpoints remain ~15% slower than MTP4 adaptive
+on natural/prose and ~4% faster on sampled coding-agent 512-token prompts.
+
+Lossless f16 parity (`mode lossless`, `kv f16`, ctx 8192, gen 128) was exact
+`no-spec == MTP4 == DFlash2-v1 == DFlash2-v2` on 6/6 jobs, including long
+prompts of 5,245 and 6,223 tokens (greedy + sampled seed 1). Production `q8_0`
+greedy text matched DFlash2-v1 vs v2 3/3; MTP4 vs v2 1/3 (known q8_0
+verify-batch non-invariance). Sampled same-seed repeat determinism was exact
+for every arm.
+
+Long-context (`ctx 262144`, `q8_0`, 118,233-token prompt, greedy 256 tokens,
+single run per arm): TTFT ~31.1–31.4 s, VRAM 20.21 / 19.69 / 19.69 GiB;
+decode **161.96 / 139.31 / 139.89 tok/s** (MTP4 / v1 / v2), accept
+0.605 / 0.355 / 0.355, AL 1.99 / 2.38 / 2.36. No long-context memory regression
+and no v2 speed win; filled 262K decode remains `not measured`.
+Production default stays **MTP4 adaptive**; DFlash2 (v1 or v2) stays strictly
+opt-in and off by default.
+
 ## Adaptive draft depth (E16)
 
 `--spec 7` is a cap; default host policy is Wave-8C EWMA of accepted drafts.
@@ -171,6 +217,8 @@ labels name the path taken (`local_*` ≤ `local_max`, `part_*` above it).
 - **DFlash2** bit-exact vs `--mtp 0` on natural/short/64K `q8_0`
   (`parity-df2.sh`), at `--spec 7` and `--spec 3`. Degenerate repeating prompt
   can flip first argmax when the drafter is attached; verify stays exact.
+  Lossless f16 ctx 8192: `--mtp 0`, MTP4, DFlash2-v1 and DFlash2-v2 agreed on
+  6/6 short/long prompts (greedy + sampled seed 1).
 - **`q8_0` KV is not batch-invariant:** E16 prose (256 tok) put
   plain+adaptive on one md5 and fixed-7+window on another (diverge @ token 63).
   Lossless f16: four runs bit-identical. Cross-depth `TOKENS` only meaningful
