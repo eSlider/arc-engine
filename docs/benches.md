@@ -285,6 +285,35 @@ One long-prompt run (not a median): `IQ3_S`, ctx 262144, DFlash2 `--spec 7`,
 (prefill predates E14). Filled 64K/128K/262K natural/agent decode systematically:
 `not measured`.
 
+## 512K long context — opt-in `q4v` KV (2026-12-17)
+
+Setup: Qwen4-35B-A3B XeBit3, TP=2, AOT G21, ctx 524288, `--kv q4v --mode balanced --mtp 0`,
+`B70_MEM_RESERVE_MB=64`, `B70_QSA_SCORE_CHUNK=65536`, `B70_IDX_POOL_FP8=1`, `B70_QSA_IDX_XMX=1`.
+Vision off unless noted. `q4v` is opt-in and lossy on the V side; the default stays `q8_0` MTP4 at 262144.
+
+| measurement | result |
+|---|---:|
+| VRAM banner, static KV (`B70_VMM_KV=0`) | **21.76 GiB** (278 MiB free/card) |
+| VRAM banner, same without chunk/fp8 | 22.27 GiB (16 MiB free/card) |
+| VRAM banner, paged KV (`auto`) at load | 18.01 GiB (KV paged; 2158 MiB free/card) |
+| paged KV committed after 418K prefill | 1560 MiB/card (853 MiB free/card) |
+| 4K prefill / decode (`--gen 64`, static) | 3633.9 tok/s / 86.2 tok/s |
+| 418,452-token needle prefill / TTFT | 2245.2 tok/s / 186.38 s |
+| 418,452-token needle decode / recall | 39.68 tok/s / **3/3** facts |
+| same needle with paged KV | 2243.9 tok/s / 39.64 tok/s / 3/3 |
+| vision on card3 (`/health`, vision+text smoke) | `ok`, ctx 524288, `vision:true`, `restarts:0`; HTTP 200 / 200 |
+
+The 4K greedy stream md5 was `865c992b88a3d1f86d56d8f2825fd644` for `q8_0` and `q4v` under the same paged
+KV/prompt, and for `q4v` static, chunked+fp8 and paged KV (one fixture, not a general parity guarantee).
+Vision smoke: a tiny WebP image returned HTTP 200 (`OK`, prompt_tokens 39); a text-only request also returned
+HTTP 200 (`OK`). With paged KV the vision encoder moved card3 free memory from 11605 to 10421 MiB
+(~1.16 GiB) and left card0/1 at 2155 vs 2158 MiB free without vision, so the main-graph ceiling is unchanged.
+The q8_0-only sparse-attention XMX env flags do not alter q4v output or memory.
+
+Not measured / limits: V is block-32 4-bit (error <= 0.5 quantisation step in the CPU codec test); no PPL/KL
+gate was run for q4v in this measurement, so keep it opt-in/experimental. `--kv q4` / `q4_0` (4-bit K) is
+rejected. See [docs/ctx-memory.md](ctx-memory.md) for the codec and budget details.
+
 ## Agent / checkpoints
 
 ~17.6K system prompt ≈ **~16 s** cold prefill on `IQ3_S` (≈17.6K/1093) or
@@ -306,4 +335,5 @@ Checkpoints (`--ckpt-slots`, default 4; `--ckpt-budget-mb` default **1536**):
 | Unsloth `UD-IQ2_XXS` | 1 | 1K / q8_0 | 11.1 GiB | `not measured` |
 
 Grouped MoE prefill: 0/30720 act + 0/20480 out diffs vs scalar (7 IQ types).
-`UD-IQ2_XXS` needs `B70_MEM_RESERVE_MB=128`, ctx ≤ 1K; `--kv` only `f16`/`q8_0`.
+`UD-IQ2_XXS` needs `B70_MEM_RESERVE_MB=128`, ctx ≤ 1K; non-qwen4exp models support only `--kv f16`/`q8_0`
+(`q4v` is qwen4exp-only).

@@ -20,7 +20,9 @@ the faster modes.
 | `speed` | `q8_0` | `auto` (`f32`) | `Q12_64` (`q16=3`, D2H + FP32 H2D) | balanced + MoE top-k pruning + relaxed acceptance | lossy by design |
 
 - An explicit `--kv q8_0` cannot run `lossless` (the CLI reports it as
-  balanced). An explicit `--decode-wire bf16` is refused with `lossless`.
+  balanced). The opt-in long-context `--kv q4v` (K q8_0 + V block-32 4-bit)
+  is likewise mapped to `balanced` and is documented in
+  [docs/ctx-memory.md](ctx-memory.md). An explicit `--decode-wire bf16` is refused with `lossless`.
 - `B70_TP_PREFILL_Q16=-1|0|1|2|3` (`-1` auto, `0` FP32, `1` Q16 D2H+H2D,
   `2` Q16 D2H+FP32 H2D, `3` Q12_64 D2H+FP32 H2D) is honoured in `balanced` and
   `speed`. In `lossless` the transport always resolves to `0` regardless of an
@@ -99,6 +101,10 @@ Not guaranteed:
 - **opt-in WY GDN recurrence (`B70_GDN_WY_XMX=1`).** It is a different BF16
   chunked recurrence rather than the exact sequential order; it is not part of
   the lossless exactness guarantee. Cover it with `-env B70_GDN_WY_XMX=1`.
+- **opt-in `--kv q4v`.** The V cache is block-32 4-bit (K stays q8_0); output
+  is not promised identical to `q8_0` in general (needle recall 3/3 at 418K and
+  one 4K greedy md5 match were measured; no PPL/KL gate yet). It is not part
+  of the lossless guarantee and `--kv q4`/`q4_0` are rejected.
 
 ## Cost
 

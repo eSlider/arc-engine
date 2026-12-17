@@ -12,7 +12,7 @@
 #   ARC_ENGINE_MODEL_URL  direct URL to a .gguf (default: small Qwen2.5-3B Q4_K_M)
 #   ARC_ENGINE_CARDS    --card / --cards value (default: 0)
 #   ARC_ENGINE_CTX      context length (default: 4096)
-#   ARC_ENGINE_KV        f16|q8_0 (default: q8_0)
+#   ARC_ENGINE_KV        f16|q8_0|q4v (default: q8_0; q4v is qwen4exp-only)
 #   ARC_ENGINE_EXTRA    extra CLI args appended before --serve
 #   ARC_ENGINE_SKIP_RUN set to 1 to install/download only
 set -euo pipefail

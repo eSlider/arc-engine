@@ -13,6 +13,10 @@ The measured slope of the whole engine is 14.0 KiB/token (18.60 GiB @8K → 21.9
 `B70_MEM_RESERVE_MB=128`). The two indexer terms are the ones that do not depend on the KV scheme, so they
 are the cheapest GiBs to remove — and they need no new attention kernel.
 
+With `--kv q4v` (K stays q8_0, V is block-32 4-bit; below) the trunk K/V data bytes drop to 0.75× the q8_0
+figure while the per-32 scale arrays are unchanged. That is an opt-in KV scheme for long contexts, not a
+change to the default `q8_0` (balanced) / `f16` (lossless) profiles.
+
 ## `B70_QSA_SCORE_CHUNK=<blocks>` — chunk the score matrix
 
 Default **0**: the score matrix is `[rows, max_blocks]`, exactly the pre-E28 layout.
@@ -104,23 +108,72 @@ This one **is** lossy: 3 mantissa bits bound the relative error at 2^-4 of the v
 zero), and the score kernel is a dot product of 128 such values. Ship it only with the quality gate
 (prefill-logit KL vs F16 ≤ 0.02, needle at 60K/190K not below the F16 baseline, decode within −2 %).
 
+## `--kv q4v` — V-side 4-bit KV cache (opt-in)
+
+`--kv q4v` (alias `--kv k8v4`) keeps K in the q8_0 block-32 cache (int8 + f16 scale) and stores V as
+block-32 q4_0 nibbles in 16 bytes plus an f16 scale in the same per-32 scale array: 32 values per 16 bytes,
+byte `j` holds value `j` in the low nibble and value `j + 16` in the high nibble,
+`value = (nibble - 8) * scale`, `scale = amax / 7`. A V row is `kv_dim / 2` bytes, so K q8_0 + V 4-bit is
+832 B/token/layer across TP=2 instead of 1088 B/token/layer. It applies to `qwen4exp` only; `--kv q4` /
+`--kv q4_0` (4-bit K) are rejected because that codec is not implemented.
+
+The default stays `--kv q8_0` (balanced/speed) and `--kv f16` (lossless). `q4v` is lossy on the V side and is
+mapped to `balanced` like `q8_0`; do not use it where the V-side 4-bit accuracy is unverified. All attention
+paths (dense XMX prefill, decode/tree/wide, sparse QSA shared-KV and split-K, DDTree compaction, wide write)
+and the paged-KV / base-snapshot layouts take a per-cache codec pair. The CPU reference
+`test_kv_q4_codec_and_roundtrip` (`shared/test_shared_cpu.cpp`) checks the round-trip error against the f16
+source within half a quantisation step, the exact `amax/7` scale, all-zero and full-scale blocks, the
+elementwise / 8-wide / 32-wide read paths, and the mode mapping. AOT G21 builds with no new spilling kernel
+(the three pre-existing Fa2 / QSA-XMX-128 spills are unchanged).
+
+Limits: V-side error is bounded by `0.5 * scale` per element; greedy output is not guaranteed identical to
+`q8_0` in general (on a 4K natural prompt `q8_0` and `q4v` produced the same 65-token greedy stream, md5
+`865c992b88a3d1f86d56d8f2825fd644`, but that is one fixture, not a guarantee). No PPL/KL gate was measured for
+this opt-in codec; treat it as experimental until that gate is run. The q8_0-only sparse-attention XMX flags
+(`B70_QSA_ATTN_XMX`, `B70_QSA_ATTN_XMX_V2`, `B70_QSA_ATTN_DECODE_XMX`) are not used by `q4v`; its sparse
+path uses the shared-KV SIMD kernel, so enabling those flags does not change q4v output.
+
 ## 512K profile
 
 ```sh
-B70_MEM_RESERVE_MB=128 B70_QSA_SCORE_CHUNK=65536 B70_IDX_POOL_FP8=1 \
-  b70_engine ... --ctx 524288 --kv q8_0 --mtp 0
+B70_MEM_RESERVE_MB=64 B70_QSA_SCORE_CHUNK=65536 B70_IDX_POOL_FP8=1 B70_QSA_IDX_XMX=1 \
+  b70_engine ... --ctx 524288 --kv q4v --mode balanced --mtp 0
 ```
 
-Budget at 512K: 25.49 GiB today (q8_0 + MTP4) − 2.37 (MTP off) − 0.25 (chunked scores) − 0.34 (E4M3 pool)
-= 22.53 GiB against the 21.99 GiB wall, so it still needs the V-side 4-bit step (k8v4, −1.25) or ~0.6 GiB of
-expert offload. `lm_head` is already Q8_0_P for XeBit inputs (`B70_XEBIT4_BF16_LMH=0` is the default), so
-that 0.47 GiB is already inside today's numbers.
+Keep `B70_QSA_IDX_XMX=1` with `B70_IDX_POOL_FP8=1`: the E4M3 pool falls back to the scalar score kernel
+without it (2.7× prefill at 262K, see above). `B70_QSA_SCORE_CHUNK=65536` is exact (identical selection) and
+`B70_IDX_POOL_FP8=1` is the lossy E4M3 pool with the quality gate above.
 
-Status on public main: the CLI accepts only `--kv f16|q8_0`. The 512K target
-combining `B70_QSA_SCORE_CHUNK=65536`, `B70_IDX_POOL_FP8=1` (with
-`B70_QSA_IDX_XMX=1` to keep E4M3 prefill at F16 speed), MTP0 and the V-side
-4-bit KV (`q4v`: K q8_0 + V block-32 4-bit) is tracked in issue #66; earlier
-combined measurements were ~21.72 GiB (or ~20.8 GiB depending on
-reserve/settings), needle 3/3, decode ~39 tok/s, and verification on current
-main is in progress. 393,216 q8_0 MTP0 with chunked scores and the F16 indexer
-pool fits at ~21.8 GiB (vision works on the third card; issue #49).
+Measured on 2× Arc B580, Qwen4-35B-A3B XeBit3, TP=2, AOT G21, ctx 524288, `--kv q4v --mode balanced
+--mtp 0`, `B70_MEM_RESERVE_MB=64` (static KV, `B70_VMM_KV=0`):
+
+| run | KV/flags | VRAM banner | free per main card |
+|---|---|---:|---:|
+| q4v, chunk+fp8 off | static | 22.27 GiB | 16 MiB |
+| q4v, chunk 65536 + fp8 + idx XMX | static | **21.76 GiB** | **278 MiB** |
+| q4v, chunk 65536 + fp8 + idx XMX | paged KV (`auto`) | 18.01 GiB (weights+scratch; KV paged) | 2158 MiB at load, 853 MiB after 418K prefill |
+
+The 21.76 GiB static banner is ~40 MiB above the earlier 21.72 GiB combined figure; the XMX E4M3 score path
+adds 16 MiB/rank of F16 scratch, which accounts for most of the difference. The free-VRAM margin at reserve
+64 is still ~278 MiB/card. With the default paged-KV path (`B70_VMM_KV=auto`) the banner excludes paged KV:
+after a 418K-token prefill the pool had 1560 MiB/card committed and 853 MiB/card free. Long-context NIAH at
+418,452 tokens: prefill **2245.2 tok/s** (186.38 s), decode **39.68 tok/s**, facts **3/3** (same 3/3 and md5
+under paged KV). Vision on the third card does not change the main-card ceiling: encoder + slab uses ~1.16 GiB
+on card3, while the main graph keeps `ctx=524288`, `vision=true`, `restarts=0`.
+
+Budget at 512K with `q8_0` remains 25.49 GiB today (q8_0 + MTP4) − 2.37 (MTP off) − 0.25 (chunked scores)
+− 0.34 (E4M3 pool) = 22.53 GiB, which still does not fit the 21.99 GiB wall; the V-side 4-bit step is what
+brings 512K under the wall. `lm_head` is already Q8_0_P for XeBit inputs (`B70_XEBIT4_BF16_LMH=0` is the
+default), so that 0.47 GiB is already inside today's numbers.
+
+The `q8_0` MTP0 profile at 393,216 with chunked scores and the F16 indexer pool still fits at ~21.8 GiB
+(vision works on the third card; issue #49).
+
+## 1M stretch (not implemented)
+
+1M remains a stretch target, not a supported profile. Today's 1M q8_0 KV is ~32.55 GiB, ~10.5 GiB over the
+21.99 GiB wall. Budget sketch with 4-bit K+V (`q4_0` KV, not implemented) + MTP0 + chunked/fp8 + ~5% expert
+tail offload (~0.65 GiB) is ~22.15 GiB, still ~0.16 GiB over the wall. Required work: a 4-bit K codec and
+quality gate (K is currently kept q8_0; the q4v implementation does not build `--kv q4`), a MoE tail
+offload path with its synchronization/prefill cost, and a 1M needle/KL run. The existing Gate 0 H2D
+measurement (~7–14 GB/s per card) is not the blocker. 1M is intentionally out of scope here.
