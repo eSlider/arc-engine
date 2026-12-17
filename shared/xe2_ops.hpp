@@ -620,6 +620,17 @@ inline void qsa_topk_chunked_ref(const float* s, int n, int k, int cap, int n_ch
 // the load is only about staying inside the allocation.
 inline constexpr int qsa_score_xmx_pad_rows = 32;
 
+// Prefill XMX score kernel eligibility: the F16 pool is loaded directly; the E4M3 pool
+// codes are copied into an F16 scratch (with 8-block tile padding) and then use the same
+// kernel. Decode/verify (small M), non-4-head models, DDTree and empty scans stay scalar.
+inline bool qsa_score_xmx_eligible(int M, int idx_n_head, int scan_w,
+                                   bool has_f16_pool, bool has_e4m3_pool,
+                                   bool has_q_f16, bool has_k_f16) {
+    if (M < 32 || idx_n_head != 4 || scan_w <= 0 || !has_q_f16) return false;
+    if (has_f16_pool) return true;
+    return has_e4m3_pool && has_k_f16;
+}
+
 // Host mirror of the decode/verify scalar score kernel: one subgroup owns block column g = b - b_lo
 // and scores all M rows (M <= 8) from a single K read. Row m is visible only when it owns block b
 // (comp = (pos0 + m + 1) / kpool > n_top_pool and b < comp); other cells stay untouched.
@@ -7874,6 +7885,7 @@ struct QsaScore128XmxKernel {
 
     const sycl::half* q_f16;   // [Mpad, 4, 128] F16 (Mpad rounded up to 16)
     const sycl::half* k_pool;  // [rows, 128] F16, already offset by b_lo
+    const sycl::half* k_scale; // [rows] per-block E4M3 row scale after head sum (null for F16)
     float* scores;             // [M, stride] FP32
     int M, pos0, kpool, n_top_pool, b_lo, scan_w, stride;
     sycl::local_accessor<float, 1> st_slm; // [NSG][16][17] coalesced score store transpose
@@ -8012,12 +8024,16 @@ struct QsaScore128XmxKernel {
         auto write_half = [&](int g_base) {
             const int g_col = g_base + lane;
             const bool g_ok = (g_col < scan_w && g_col < stride);
+            // E4M3 rows carry one non-negative scale per block: multiplying after the
+            // ReLU/head sum is the same arithmetic with the scale kept in FP32.
+            const float kscale = (g_ok && k_scale != nullptr)
+                ? static_cast<float>(k_scale[g_col]) : 1.0f;
             for (int rr = 0; rr < r_lim; ++rr) {
                 const int mrow = m_wg + rr;
                 const int ca = (pos0 + mrow + 1) / kpool;
                 const int cr = (ca > n_top_pool) ? (ca - b_lo) : 0;
                 if (g_ok && g_col < cr) {
-                    scores[static_cast<size_t>(mrow) * stride + g_col] = st_sg[rr * 17 + lane];
+                    scores[static_cast<size_t>(mrow) * stride + g_col] = st_sg[rr * 17 + lane] * kscale;
                 }
             }
         };
@@ -8084,12 +8100,46 @@ inline void launch_qsa_q_f16_convert(
     ));
 }
 
+// E4M3 indexer codes -> F16 scratch for the XMX score kernel. Every E4M3 code decodes
+// exactly to F16 (3 mantissa bits), so the scratch holds the code value and the XMX
+// kernel applies the row scale (amax/448) once per block after the ReLU/head sum.
+inline void launch_qsa_e4m3_codes_to_f16(
+    sycl::queue& q,
+    const uint8_t* k_pooled_q,   // [max_blocks, 128] E4M3
+    sycl::half* dst,             // [scan_w + pad, 128] F16
+    int b_lo, int scan_w
+) {
+    if (scan_w <= 0) return;
+    constexpr int SG = 16;
+    constexpr int D = 128;
+    constexpr int N_P = D / SG; // 8
+    constexpr int WG_SG = 16;
+    const int num_wgs = (scan_w + WG_SG - 1) / WG_SG;
+    const uint8_t* src_q = k_pooled_q + static_cast<size_t>(b_lo) * D;
+    prof_emit(q.parallel_for(
+        sycl::nd_range<1>(num_wgs * WG_SG * SG, WG_SG * SG),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            auto sg = it.get_sub_group();
+            const int sg_id = static_cast<int>(sg.get_group_linear_id());
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+            const int bi = static_cast<int>(it.get_group(0)) * WG_SG + sg_id;
+            if (bi >= scan_w) return;
+            const uint8_t* kq = src_q + static_cast<size_t>(bi) * D;
+            sycl::half* out = dst + static_cast<size_t>(bi) * D;
+            #pragma unroll
+            for (int p = 0; p < N_P; ++p)
+                out[lane + p * SG] = static_cast<sycl::half>(e4m3_to_f32(kq[lane + p * SG]));
+        }
+    ));
+}
+
 inline void launch_qsa_score_128_xmx(
     sycl::queue& q,
     const sycl::half* q_f16,   // [Mpad, 4, 128] F16
-    const sycl::half* k_pooled,// [rows, 128] F16 (already offset to b_lo)
+    const sycl::half* k_pooled,// [rows, 128] F16 (pool + b_lo*D or code scratch)
     float* scores,             // [M, stride] FP32
-    int M, int pos0, int kpool, int n_top_pool, int scan_w, int stride, int b_lo
+    int M, int pos0, int kpool, int n_top_pool, int scan_w, int stride, int b_lo,
+    const sycl::half* k_scale = nullptr  // [rows] E4M3 row scale, offset to b_lo (null for F16)
 ) {
     if (M <= 0 || scan_w <= 0) return;
     const int n_gx = (scan_w + QsaScore128XmxKernel::BLOCKS_PER_WG - 1) /
@@ -8102,7 +8152,7 @@ inline void launch_qsa_score_128_xmx(
             sycl::range<2>(static_cast<size_t>(n_gx),
                            static_cast<size_t>(n_qb) * QsaScore128XmxKernel::NSG * QsaScore128XmxKernel::SG),
             sycl::range<2>(1, QsaScore128XmxKernel::NSG * QsaScore128XmxKernel::SG));
-        h.parallel_for(nr, QsaScore128XmxKernel{q_f16, k_pooled, scores, M, pos0, kpool, n_top_pool,
+        h.parallel_for(nr, QsaScore128XmxKernel{q_f16, k_pooled, k_scale, scores, M, pos0, kpool, n_top_pool,
                                                 b_lo, scan_w, stride, st_slm});
     }));
 }
@@ -8182,7 +8232,8 @@ inline void launch_qsa_score_128_impl(
     float* scores,               // [M, stride]
     int M, int pos0, int kpool, int n_top_pool, int scan_w, int stride, int b_lo, int idx_n_head,
     [[maybe_unused]] DdTreePlan tree, [[maybe_unused]] const sycl::half* tree_pooled,
-    [[maybe_unused]] sycl::half* q_f16_scratch
+    [[maybe_unused]] sycl::half* q_f16_scratch,
+    [[maybe_unused]] sycl::half* k_f16_scratch
 ) {
     qsa_score_check_launch(M, scan_w);
     constexpr int SG = 16;
@@ -8199,15 +8250,27 @@ inline void launch_qsa_score_128_impl(
         // Tombstone: small-M (M=1..8) XMX indexer score with two-plane F16 Q (QsaScore128XmxSmallMKernel) was
         // tried 2026-12-14: 60K decode -1.54% ms/step (below 2-3% threshold), 4K slightly worse; quality green
         // (PPL -0.06%, greedy 100%, md5/needle match). Not enabled: decode/verify stays on the bit-exact scalar path.
-        // The XMX path owns prefill-sized batches on the F16 pool (4 heads); decode/verify (M <= 8),
-        // E4M3 pools and the DDTree verify scratch all stay on the scalar kernel.
-        if (use_xmx && M >= 32 &&
-            idx_n_head == 4 && scan_w > 0 &&
-            k_pooled != nullptr && k_pooled_q == nullptr && q_f16_scratch != nullptr) {
+        // The XMX path owns prefill-sized batches (4 heads) for both pool formats; E4M3 is
+        // dequantized into the F16 scratch before the same kernel. Decode/verify (M <= 8) and
+        // the DDTree verify scratch stay on the scalar kernel.
+        if (use_xmx && qsa_score_xmx_eligible(
+                M, idx_n_head, scan_w,
+                k_pooled != nullptr,
+                k_pooled_q != nullptr && k_pooled_sc != nullptr,
+                q_f16_scratch != nullptr, k_f16_scratch != nullptr)) {
             const int mpad = ((M + 15) / 16) * 16;
             launch_qsa_q_f16_convert(q, q_idx, q_f16_scratch, M, mpad);
-            launch_qsa_score_128_xmx(q, q_f16_scratch, k_pooled + static_cast<size_t>(b_lo) * D, scores,
-                                     M, pos0, kpool, n_top_pool, scan_w, stride, b_lo);
+            const sycl::half* k_xmx;
+            const sycl::half* k_scale = nullptr;
+            if (k_pooled != nullptr) {
+                k_xmx = k_pooled + static_cast<size_t>(b_lo) * D;
+            } else {
+                launch_qsa_e4m3_codes_to_f16(q, k_pooled_q, k_f16_scratch, b_lo, scan_w);
+                k_xmx = k_f16_scratch;
+                k_scale = k_pooled_sc + b_lo;
+            }
+            launch_qsa_score_128_xmx(q, q_f16_scratch, k_xmx, scores,
+                                     M, pos0, kpool, n_top_pool, scan_w, stride, b_lo, k_scale);
             return;
         }
     }
@@ -8272,11 +8335,11 @@ inline void launch_qsa_score_128(
     float* scores,              // [M, n_pool_stride]
     int M, int pos0, int kpool, int n_top_pool, int n_pool_stride, int idx_n_head,
     const uint8_t* k_pooled_q = nullptr, const sycl::half* k_pooled_sc = nullptr,
-    sycl::half* q_f16_scratch = nullptr
+    sycl::half* q_f16_scratch = nullptr, sycl::half* k_f16_scratch = nullptr
 ) {
     launch_qsa_score_128_impl<false>(q, q_idx, k_pooled, k_pooled_q, k_pooled_sc, scores, M, pos0, kpool, n_top_pool,
                                      n_pool_stride, n_pool_stride, 0, idx_n_head, DdTreePlan{}, nullptr,
-                                     q_f16_scratch);
+                                     q_f16_scratch, k_f16_scratch);
 }
 
 inline void launch_qsa_score_128_tree(
@@ -8288,7 +8351,7 @@ inline void launch_qsa_score_128_tree(
         throw std::invalid_argument("launch_qsa_score_128_tree: invalid tree launch");
     launch_qsa_score_128_impl<true>(q, q_idx, k_pooled, k_pooled_q, k_pooled_sc, scores, tree.n, pos0, kpool,
                                     n_top_pool, n_pool_stride, n_pool_stride, 0, idx_n_head, tree, tree_pooled,
-                                    nullptr);
+                                    nullptr, nullptr);
 }
 
 // E28 chunked scoring: blocks [b_lo, b_lo + scan_w) into a row of `stride` columns (>= cap block columns).
@@ -8296,11 +8359,12 @@ inline void launch_qsa_score_128_chunk(
     sycl::queue& q, const float* q_idx, const sycl::half* k_pooled, float* scores,
     int M, int pos0, int kpool, int n_top_pool, int scan_w, int stride, int b_lo, int idx_n_head,
     const uint8_t* k_pooled_q = nullptr, const sycl::half* k_pooled_sc = nullptr,
-    sycl::half* q_f16_scratch = nullptr
+    sycl::half* q_f16_scratch = nullptr, sycl::half* k_f16_scratch = nullptr
 ) {
     if (scan_w <= 0) return;
     launch_qsa_score_128_impl<false>(q, q_idx, k_pooled, k_pooled_q, k_pooled_sc, scores, M, pos0, kpool, n_top_pool,
-                                     scan_w, stride, b_lo, idx_n_head, DdTreePlan{}, nullptr, q_f16_scratch);
+                                     scan_w, stride, b_lo, idx_n_head, DdTreePlan{}, nullptr,
+                                     q_f16_scratch, k_f16_scratch);
 }
 
 inline void launch_qsa_score_128_chunk_tree(
@@ -8312,7 +8376,8 @@ inline void launch_qsa_score_128_chunk_tree(
         throw std::invalid_argument("launch_qsa_score_128_chunk_tree: invalid tree launch");
     if (scan_w <= 0) return;
     launch_qsa_score_128_impl<true>(q, q_idx, k_pooled, k_pooled_q, k_pooled_sc, scores, tree.n, pos0, kpool,
-                                    n_top_pool, scan_w, stride, b_lo, idx_n_head, tree, tree_pooled, nullptr);
+                                    n_top_pool, scan_w, stride, b_lo, idx_n_head, tree, tree_pooled,
+                                    nullptr, nullptr);
 }
 
 // Selected threshold of a radix select: the k-th largest score (as raw bits) and how many exact
