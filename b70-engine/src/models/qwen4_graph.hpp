@@ -14,6 +14,7 @@
 #include "model_graph.hpp"
 #include "qwen4_dflash2.hpp"
 #include "qwen35_vision.hpp"
+#include "qwen4_picture_cache_host.hpp"
 #include "../../../shared/cvec.hpp"
 #include "../../../shared/device.hpp"
 #include "../../../shared/dispatch_m.hpp"
@@ -4204,14 +4205,15 @@ public:
             }
             throw;
         }
-        picture_host_cap_ = size_t(host_mb) << 20;
+        pic_cache_.configure(cfg.n_embd, tp, external_vision_, picture_slab_, picture_slab_count_,
+                             size_t(host_mb) << 20);
         mrope_layout_ = layout;
         mrope_on_ = true;
         mrope_.reset();
     }
 
     bool supports_vision() const override { return bool(vision_); }
-    bool is_picture(int32_t id) const noexcept override { return id >= picture_id0 && picture_rows.count(id) != 0; }
+    bool is_picture(int32_t id) const noexcept override { return id >= picture_id0 && pic_cache_.has_row(id); }
 
     void add_picture(int key, int w, int h, const std::string& path, std::string& reply) override {
         if (!vision_) throw NoVisionError();
@@ -4228,16 +4230,11 @@ public:
                           cached ? 0.0 : vision_->last_seconds(), cached ? " cached" : "");
             return std::string(b);
         };
-        const auto it = pics_.find(ukey);
-        Pic* refresh = it == pics_.end() ? nullptr : &it->second;
-        if (refresh) {
-            if (refresh->raw_content != raw_content)
-                throw std::invalid_argument("image-id-collision: key " + std::to_string(key) + " holds another picture");
-            if (refresh->projector_id == projector) {
-                reply = format_reply(*refresh, true);
-                refresh->used = ++picture_clock_;
-                return;
-            }
+        const auto lookup = pic_cache_.lookup(ukey, raw_content, projector, key);
+        Pic* refresh = lookup.pic;
+        if (lookup.kind == PicCache::LookupKind::Cached) {
+            reply = format_reply(*refresh, true);
+            return;
         }
         Pic pic;
         pic.count = geo.rows;
@@ -4247,10 +4244,8 @@ public:
             throw std::logic_error("Qwen4Graph: picture rows do not match its merged grid");
         const size_t elements = size_t(pic.count) * cfg.n_embd;
         const size_t bytes = elements * sizeof(float);
-        if (bytes > picture_host_cap_)
-            throw std::invalid_argument("picture rows exceed B70_QWEN4_VISION_HOST_MB");
-        if (!refresh && int64_t(next_picture_id_) + int64_t(pic.count) > int64_t(std::numeric_limits<int32_t>::max()))
-            throw std::runtime_error("Qwen4Graph: picture ID space exhausted");
+        pic_cache_.validate_host_cap(bytes);
+        pic_cache_.validate_id_space(refresh != nullptr, pic.count);
         std::vector<Pic*> victims;
         if (external_vision_) {
             // The rows must be in host memory: the main graph's rank-0/rank-1 queues
@@ -4262,9 +4257,7 @@ public:
                     throw std::logic_error("Qwen4Graph: encoder row count changed");
                 if (refresh->rows.size() != elements) {
                     refresh->rows.resize(elements);
-                    for (int i = 0; i < refresh->count; ++i)
-                        picture_rows.at(refresh->first_id + i).data =
-                            refresh->rows.data() + size_t(i) * size_t(cfg.n_embd);
+                    pic_cache_.retarget_rows(*refresh);
                 }
                 std::memcpy(refresh->rows.data(), pic.rows.data(), bytes);
                 if (refresh->d_rows) {
@@ -4272,11 +4265,11 @@ public:
                     vision_card_dev_->q.wait_and_throw();
                 }
                 refresh->projector_id = projector;
-                refresh->used = ++picture_clock_;
+                refresh->used = pic_cache_.next_used();
                 reply = format_reply(*refresh, false);
                 return;
             }
-            pic.d_rows = plan_picture_rows(elements, victims);
+            pic.d_rows = pic_cache_.plan_slab(elements, victims);
             if (pic.d_rows) {
                 if (vision_->encode(rgb.data(), rgb.size(), w, h, pic.rows, pic.d_rows) != pic.count)
                     throw std::logic_error("Qwen4Graph: encoder row count changed");
@@ -4287,45 +4280,34 @@ public:
                 if (vision_->encode(rgb.data(), rgb.size(), w, h, pic.rows, nullptr) != pic.count)
                     throw std::logic_error("Qwen4Graph: encoder row count changed");
             }
-            pic.first_id = next_picture_id_;
+            pic.first_id = pic_cache_.next_id;
             pic.raw_content = raw_content;
             pic.projector_id = projector;
             auto result = format_reply(pic, false);
-            const auto entry = pics_.emplace(ukey, std::move(pic)).first;
-            auto& held = entry->second;
-            const int32_t end_id = held.first_id + held.count;
+            auto& held = pic_cache_.emplace_new(ukey, std::move(pic));
             const q35_vision::MropePicture grid{held.first_id, 1, held.grid_h, held.grid_w};
-            const float* base = held.rows.data();
-            int32_t id = held.first_id;
             try {
-                for (; id < end_id; ++id) {
-                    const size_t offset = size_t(id - held.first_id) * size_t(cfg.n_embd);
-                    picture_rows.emplace(id, PictureRow{base + offset, end_id, grid, ukey});
-                }
+                pic_cache_.insert_rows(held, ukey, grid);
                 for (Pic* old : victims) {
-                    for (int i = 0; i < old->count; ++i)
-                        picture_rows.at(old->first_id + i).data = old->rows.data() + size_t(i) * cfg.n_embd;
+                    pic_cache_.retarget_rows(*old);
                     old->d_rows = nullptr;
                 }
             } catch (...) {
-                while (id > held.first_id) picture_rows.erase(--id);
-                pics_.erase(entry);
+                pic_cache_.erase_rows(held);
+                pic_cache_.erase_pic(ukey);
                 throw;
             }
-            held.used = ++picture_clock_;
-            next_picture_id_ = end_id;
-            picture_bytes_ += bytes;
-            trim_picture_host_cache();
+            pic_cache_.finish_new(held, bytes);
             reply = std::move(result);
             return;
         }
-        pic.d_rows = refresh ? refresh->d_rows : plan_picture_rows(elements, victims);
+        pic.d_rows = refresh ? refresh->d_rows : pic_cache_.plan_slab(elements, victims);
         float* encoded = pic.d_rows;
         if ((refresh && pic.d_rows) || !victims.empty())
             encoded = pic.count <= vision_->max_picture_rows() ? vision_->device_output_scratch() : nullptr;
         if (vision_->encode(rgb.data(), rgb.size(), w, h, pic.rows, encoded) != pic.count)
             throw std::logic_error("Qwen4Graph: encoder row count changed");
-        pic.first_id = refresh ? refresh->first_id : next_picture_id_;
+        pic.first_id = refresh ? refresh->first_id : pic_cache_.next_id;
         pic.raw_content = raw_content;
         pic.projector_id = projector;
         auto result = format_reply(pic, false);
@@ -4340,30 +4322,22 @@ public:
                 std::memcpy(refresh->rows.data(), pic.rows.data(), bytes);
             }
             refresh->projector_id = projector;
-            refresh->used = ++picture_clock_;
+            refresh->used = pic_cache_.next_used();
             reply = std::move(result);
             return;
         }
 
         // Publish the whole row range or roll back. Eviction and accounting only follow a successful insertion.
-        const auto entry = pics_.emplace(ukey, std::move(pic)).first;
-        auto& held = entry->second;
-        const int32_t end_id = held.first_id + held.count;
+        auto& held = pic_cache_.emplace_new(ukey, std::move(pic));
         const q35_vision::MropePicture grid{held.first_id, 1, held.grid_h, held.grid_w};
-        const float* base = held.d_rows ? held.d_rows : held.rows.data();
-        int32_t id = held.first_id;
         try {
-            for (; id < end_id; ++id) {
-                const size_t offset = size_t(id - held.first_id) * size_t(cfg.n_embd);
-                picture_rows.emplace(id, PictureRow{base + offset, end_id, grid, ukey});
-            }
+            pic_cache_.insert_rows(held, ukey, grid);
             if (!victims.empty()) {
                 for (Pic* old : victims) materialize_picture(*old);
                 for (Pic* old : victims) {
-                    for (int i = 0; i < old->count; ++i)
-                        picture_rows.at(old->first_id + i).data = old->rows.data() + size_t(i) * cfg.n_embd;
+                    pic_cache_.retarget_rows(*old);
                     old->d_rows = nullptr;
-                    if (tp == 1) picture_bytes_ += old->rows.size() * sizeof(float);
+                    if (tp == 1) pic_cache_.add_host_bytes(old->rows.size() * sizeof(float));
                 }
                 devs[0].q.memcpy(held.d_rows, encoded ? encoded : held.rows.data(), bytes);
                 devs[0].q.wait_and_throw();
@@ -4373,29 +4347,17 @@ public:
             if (tp == 1)
                 for (Pic* old : victims)
                     if (old->d_rows) std::vector<float>().swap(old->rows);
-            while (id > held.first_id) picture_rows.erase(--id);
-            pics_.erase(entry);
+            pic_cache_.erase_rows(held);
+            pic_cache_.erase_pic(ukey);
             throw;
         }
-        held.used = ++picture_clock_;
-        next_picture_id_ = end_id;
-        if (!held.d_rows || tp > 1) picture_bytes_ += bytes;
-        trim_picture_host_cache();
+        pic_cache_.finish_new(held, bytes);
         reply = std::move(result);
     }
 
 private:
-    struct Pic {
-        std::vector<float> rows;   // pageable fallback or lazy TP shadow
-        float* d_rows = nullptr;   // owned by rank zero's slab
-        int32_t first_id = 0;
-        int count = 0;
-        int grid_h = 0, grid_w = 0;   // merged rows per column / per row (count = grid_h * grid_w)
-        std::string raw_content;
-        uint64_t projector_id = 0;
-        uint64_t used = 0;
-    };
-    struct PictureRow { const float* data; int32_t end_id; q35_vision::MropePicture pic; uint32_t key = 0; };
+    using PicCache = b70::PictureCache<q35_vision::MropePicture>;
+    using Pic = PicCache::Pic;
     struct PictureSpan {
         int row, count;
         const q35_vision::MropePicture* pic;
@@ -4406,9 +4368,7 @@ private:
     std::unique_ptr<DeviceContext> vision_card_dev_; // dedicated context when vision runs on another card
     std::unique_ptr<q35_vision::Encoder> vision_;   // device buffers belong to devs[0] or vision_card_dev_
     bool external_vision_ = false;
-    std::unordered_map<uint32_t, Pic> pics_;
-    std::unordered_map<int32_t, PictureRow> picture_rows;
-    int32_t next_picture_id_ = picture_id0;
+    PicCache pic_cache_;
     bool prompt_had_picture_ = false;
     bool mrope_on_ = false;
     q35_vision::MropeLayout mrope_layout_;
@@ -4416,9 +4376,6 @@ private:
     std::vector<int32_t> mrope_host_;
     float* picture_slab_ = nullptr;
     size_t picture_slab_count_ = 0;
-    size_t picture_bytes_ = 0;
-    size_t picture_host_cap_ = size_t(256) << 20;
-    uint64_t picture_clock_ = 0;
 
     void materialize_picture(Pic& pic) {
         if (!pic.rows.empty()) return;
@@ -4427,40 +4384,6 @@ private:
         q.memcpy(shadow.data(), pic.d_rows, shadow.size() * sizeof(float));
         q.wait_and_throw();
         pic.rows.swap(shadow);
-    }
-
-    void trim_picture_host_cache() {
-        while (picture_bytes_ > picture_host_cap_) {
-            auto oldest = pics_.end();
-            for (auto it = pics_.begin(); it != pics_.end(); ++it) {
-                if (!external_vision_ && it->second.d_rows && tp == 1) continue;
-                if (oldest == pics_.end() || it->second.used < oldest->second.used) oldest = it;
-            }
-            const auto& old = oldest->second;
-            for (int i = 0; i < old.count; ++i) picture_rows.erase(old.first_id + i);
-            picture_bytes_ -= size_t(old.count) * cfg.n_embd * sizeof(float);
-            pics_.erase(oldest);
-        }
-    }
-
-    float* plan_picture_rows(size_t elements, std::vector<Pic*>& victims) {
-        if (elements > picture_slab_count_) return nullptr;
-        std::vector<Pic*> residents;
-        for (auto& entry : pics_) if (entry.second.d_rows) residents.push_back(&entry.second);
-        std::sort(residents.begin(), residents.end(), [](const Pic* a, const Pic* b) { return a->d_rows < b->d_rows; });
-        for (;;) {
-            size_t offset = 0;
-            for (const Pic* pic : residents) {
-                const size_t start = size_t(pic->d_rows - picture_slab_);
-                if (start - offset >= elements) return picture_slab_ + offset;
-                offset = start + size_t(pic->count) * cfg.n_embd;
-            }
-            if (picture_slab_count_ - offset >= elements) return picture_slab_ + offset;
-            const auto oldest = std::min_element(residents.begin(), residents.end(),
-                                                 [](const Pic* a, const Pic* b) { return a->used < b->used; });
-            victims.push_back(*oldest);
-            residents.erase(oldest);
-        }
     }
 
     // Resolve row offsets and create at most one pageable shadow per picture on the caller thread.
@@ -4476,15 +4399,15 @@ private:
                 ++row;
                 continue;
             }
-            const auto found = picture_rows.find(id);
-            if (found == picture_rows.end()) throw std::out_of_range("Qwen4Graph: invalid prompt token " + std::to_string(id));
-            const auto& entry = found->second;
-            if (vision_ && pics_.at(entry.key).projector_id != vision_->projector_identity())
+            const auto* found = pic_cache_.find_row(id);
+            if (!found) throw std::out_of_range("Qwen4Graph: invalid prompt token " + std::to_string(id));
+            const auto& entry = *found;
+            if (vision_ && pic_cache_.pic_at(entry.key).projector_id != vision_->projector_identity())
                 throw std::invalid_argument("picture-mode-stale: re-register image after quality mode change");
             int count = 1;
             while (count < M - row && count < entry.end_id - id && tokens[row + count] == id + count) ++count;
-            auto& picture = pics_.at(entry.key);
-            picture.used = ++picture_clock_;
+            auto& picture = pic_cache_.pic_at(entry.key);
+            picture.used = pic_cache_.next_used();
             if (tp > 1 && picture.d_rows) materialize_picture(picture);
             const size_t offset = size_t(id - picture.first_id) * cfg.n_embd;
             const float* peer = tp > 1 ? picture.rows.data() + offset : nullptr;
@@ -4518,10 +4441,10 @@ private:
         bool has_picture = false;
         for (int i = 0; i < count; ++i) {
             if (tokens[i] >= 0 && tokens[i] < cfg.vocab_size) continue;
-            const auto row = picture_rows.find(tokens[i]);
-            if (tokens[i] < picture_id0 || row == picture_rows.end())
+            const auto* row = pic_cache_.find_row(tokens[i]);
+            if (tokens[i] < picture_id0 || !row)
                 throw std::out_of_range("Unregistered Qwen4 prompt ID " + std::to_string(tokens[i]));
-            if (pics_.at(row->second.key).projector_id != vision_->projector_identity())
+            if (pic_cache_.pic_at(row->key).projector_id != vision_->projector_identity())
                 throw std::invalid_argument("picture-mode-stale: re-register image after quality mode change");
             has_picture = true;
         }
