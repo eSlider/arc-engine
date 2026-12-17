@@ -115,3 +115,12 @@ Budget at 512K: 25.49 GiB today (q8_0 + MTP4) − 2.37 (MTP off) − 0.25 (chunk
 = 22.53 GiB against the 21.99 GiB wall, so it still needs the V-side 4-bit step (k8v4, −1.25) or ~0.6 GiB of
 expert offload. `lm_head` is already Q8_0_P for XeBit inputs (`B70_XEBIT4_BF16_LMH=0` is the default), so
 that 0.47 GiB is already inside today's numbers.
+
+Status on public main: the CLI accepts only `--kv f16|q8_0`. The 512K target
+combining `B70_QSA_SCORE_CHUNK=65536`, `B70_IDX_POOL_FP8=1` (with
+`B70_QSA_IDX_XMX=1` to keep E4M3 prefill at F16 speed), MTP0 and the V-side
+4-bit KV (`q4v`: K q8_0 + V block-32 4-bit) is tracked in issue #66; earlier
+combined measurements were ~21.72 GiB (or ~20.8 GiB depending on
+reserve/settings), needle 3/3, decode ~39 tok/s, and verification on current
+main is in progress. 393,216 q8_0 MTP0 with chunked scores and the F16 indexer
+pool fits at ~21.8 GiB (vision works on the third card; issue #49).

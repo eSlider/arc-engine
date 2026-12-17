@@ -4,8 +4,23 @@ Natural / agent text only. An earlier repeating 766-token prompt pushed DFlash2
 acceptance ~96% and overstated throughput by ~2× — those peaks are **not**
 performance claims. Unmeasured cells say `not measured`.
 
-Unless noted: Qwen4-35B-A3B, TP=2, AOT **v0.9.0** (`55.3 MiB`, 17×
-`intel_gpu_bmg_g21`). Dates: 2026-12-06 / 12-07.
+## Current production profile (public main `b236e31` / v0.36.1)
+
+Qwen4-35B-A3B XeBit3, TP=2, ctx 262144, `q8_0`, MTP4 adaptive, balanced, cvec,
+greedy; medians of 3 runs on public main (issue #64, deploy measurement):
+prefill **4,834.9 tok/s** at 3,926 tokens (TTFT 814.7 ms) and **4,197.4 tok/s**
+at 58,191 tokens (TTFT 13,996.8 ms); decode **190.2 tok/s** over 192 tokens;
+cold TTFT 1,652.8 ms vs warm prefix-restore TTFT 57.4 ms (6,743-token prompt).
+AEB1 disk load + CRC32C 124.3 ms, base restore 31.7 ms, total AEB1 restart
+TTFT 220.6 ms. The same profile fits in 21.99 GiB at 262144 (see
+[ctx-memory.md](ctx-memory.md)).
+
+## Historical baseline (2026-12-06 / 12-07)
+
+Unless noted below: Qwen4-35B-A3B, TP=2, legacy AOT **v0.9.0** (`55.3 MiB`,
+17× `intel_gpu_bmg_g21`). These early numbers are historical; the current
+release is v0.36.1 (AOT G21, 18 images / 1,876 kernels). Later dated sections
+in this file are separate measurements on newer binaries.
 
 ## Decode — natural English (`UD-IQ4_XS`, ctx 4096, f16)
 

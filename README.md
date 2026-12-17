@@ -1,4 +1,4 @@
-# arc-engine — Intel Arc B580 GGUF inference
+# arc-engine — Intel Arc B580 inference (GGUF & XeBit)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![C++20 / SYCL](https://img.shields.io/badge/C%2B%2B20-SYCL%20%2F%20ESIMD-00599C.svg)](https://www.intel.com/content/www/us/en/developer/tools/oneapi/dpc-compiler.html)
@@ -10,43 +10,103 @@
 Native inference for Intel Arc B580. **Kernels are compiled ahead of time
 for Battlemage (`intel_gpu_bmg_g21`), not handed to OpenCL or Vulkan.**
 
-`arc-engine` is one C++20 / SYCL binary. It loads a normal GGUF, including the
-IQ1–IQ3 family, **or a Hugging Face safetensors directory in the XeBit
-(`xebit_qwen4/1`) layout, including the native 3-bit tier**, and runs it on Level
-Zero with ESIMD and XMX. It does not wrap llama.cpp. On a pair of B580s that is
-enough for Qwen4-35B: fast speculative decode on natural text, dense IQ weights
-when the context has to be long, and a native `--serve` that can resume a session
-without prefilling it again.
+`arc-engine` is one C++20 / SYCL binary. It loads a normal GGUF (IQ1–IQ3,
+Q4–Q6, Q8_0) **or a Hugging Face safetensors directory in the XeBit
+(`xebit_qwen4/1`) layout, including the native 3-bit tier**, and runs it on
+Level Zero with ESIMD and XMX. It does not wrap llama.cpp. On a pair of B580s
+that is enough for Qwen4-35B: fast speculative decode, long context with dense
+IQ or XeBit weights, and a native `--serve` that can resume a session without
+prefilling it again.
 
-Latest release: **[v0.9.0](https://github.com/eSlider/arc-engine/releases/tag/v0.9.0)**
-(AOT G21, **55.3 MiB**).
+Latest release: **[v0.36.1](https://github.com/eSlider/arc-engine/releases/tag/v0.36.1)**
+(AOT G21; tag `d35bc4b`). Public `main` `b236e31` carries the same runtime plus
+tests and docs.
+
+## Context capacity and VRAM (2× Arc B580 12 GB)
+
+Qwen4-35B-A3B natively supports `max_position_embeddings = 1,048,576` with
+default RoPE and no YaRN. VRAM is the practical ceiling: the measured engine
+slope is **~14.0 KiB/token**, and the practical wall across the two main cards
+is **~21.99 GiB** (measured at 262144, `q8_0`, XeBit3,
+`B70_MEM_RESERVE_MB=128`). The vision encoder runs on a third card
+(`--vision-card 2` / host DRM node `card3`) and does not reduce the main-graph
+ceiling; the old card-0 layout that reduced context to 81920 is no longer
+current.
+
+| Context | KV + speculation | Main settings | VRAM / fit on 2×12 GB | Status |
+|---:|---|---|---|---|
+| **262144** | `q8_0`, MTP4 adaptive | production profile; optional vision on card3 | **~21.99 GiB — fits** | production default |
+| **393216** | `q8_0`, MTP0 | `B70_QSA_SCORE_CHUNK=65536`, F16 indexer pool (`B70_IDX_POOL_FP8=0`); vision on card3 | **~21.8 GiB — fits**; E4M3 pool variant starts lower (~19.0–19.3 GiB in the #50 smoke) | measured, supported opt-in |
+| **524288** | `q4v` (K `q8_0` + V block-32 4-bit), MTP0 | `B70_QSA_SCORE_CHUNK=65536`, `B70_IDX_POOL_FP8=1` (+ `B70_QSA_IDX_XMX=1`), `B70_MEM_RESERVE_MB=128` | expected **~20.8–21.7 GiB**; earlier combined measurements: needle 3/3, decode ~39 tok/s | **target, being verified in [#66](https://github.com/eSlider/arc-engine/issues/66)** — not default, not shipped on `main` yet |
+| **1048576** | exact `q8_0` does not fit | native model max; ~32.55 GiB today; stretch needs `q4_0` KV (not implemented) + tail MoE offload (~5% experts, ~0.65 GiB) + MTP0 + chunked/fp8 pool (~22.15 GiB) | does not fit — no exact `q8_0` 1M profile | stretch / deferred, not supported today |
+
+Current public `main` accepts only `--kv f16` and `--kv q8_0`; `q4v` / `q4_0`
+are not implemented yet, so the 512K and 1M rows above are targets/roadmap,
+not flags you can pass today. Without `--vision`, the text path is identical
+(no 3D M-RoPE buffers, the `--slots 1` restriction is lifted, and serve image
+commands fail with `@@ERR no_vision`); 512K remains the largest practical
+target with margin on 2×12 GB. Details and budget math:
+[docs/ctx-memory.md](docs/ctx-memory.md).
+
+### Indexer pool, chunked scores and prefill
+
+- **F16 vs E4M3 indexer pool.** `B70_IDX_POOL_FP8=0` (default) keeps the F16
+  pool. `B70_IDX_POOL_FP8=1` stores each block as 128 E4M3 codes + one `f16`
+  row scale (130 B instead of 256 B): **0.34 → 0.17 GiB/rank at 512K** and
+  **0.69 → 0.35 GiB/rank at 1M**. It is lossy (3 mantissa bits) and gates on
+  prefill-logit KL vs F16 ≤ 0.02, needle 60K/190K not below F16, and decode
+  within −2 %. Picture chunks work with either pool format.
+- **XMX score path.** Without `B70_QSA_IDX_XMX=1`, the E4M3 score path falls
+  back to the scalar kernel and cost **~2.4–2.7× prefill** at 262K. With the
+  XMX path the E4M3 prefill cost returns to F16 parity:
+
+  | workload | `fp8=0` F16 | `fp8=1` scalar (legacy) | `fp8=1` XMX |
+  |---|---:|---:|---:|
+  | 262K NIAH prefill (239,841 tok) | 84.9 s | 207.4 s | **85.1 s** |
+  | 153K prefill (153,549 tok) | 52.9 s | 103.2 s | **53.1 s** |
+  | 153K decode (128 tok) | 83.3 tok/s | 81.1 tok/s | 81.1 tok/s |
+
+  All three arms had exact needle recall 1/1; decode keeps the scalar E4M3
+  path.
+- **Chunked scores.** `B70_QSA_SCORE_CHUNK=<blocks>` walks the score matrix
+  in block-column chunks and merges candidates; selection is identical, not
+  approximate. It saves 0.25 → 0.13 GiB/rank at 512K and 0.50 → 0.13 GiB/rank
+  at 1M. Oversized prefill scan/chunk combinations fail closed at graph init or
+  launch with a clear `ctx`/`rows`/`scan_w` error.
+- **Vision on card3.** The encoder, scratch, slab and ViT ops move off the
+  main cards with `--vision-card` (engine index `0,1,2`, host DRM node
+  `card3`/`renderD131`, or PCI BDF). Picture rows cross via host memory, so
+  the main-graph context budget is unchanged.
 
 ## Model formats
 
 | input | flag | notes |
 |---|---|---|
-| GGUF (IQ1–IQ3, Q4–Q6, Q8_0) | `--model file.gguf` | GSQ IQ3_S is the reference checkpoint |
-| safetensors, XeBit `xebit_qwen4/1` | `--model <dir>` | 4-bit tier works as-is; 3-bit tier via `B70_XEBIT3=1` (native DPAS kernels), `B70_XEBIT3_EXPAND=1` keeps the old 4-bit expansion |
+| GGUF (IQ1–IQ3, Q4–Q6, Q8_0) | `--model file.gguf` | GSQ IQ3_S is the reference checkpoint; Qwen4-35B also needs `--ple <shard2.gguf>` |
+| safetensors, XeBit `xebit_qwen4/1` | `--model <dir>` | 4-bit tier works as-is; 3-bit tier via `B70_XEBIT3=1` (native DPAS kernels), `B70_XEBIT3_EXPAND=1` keeps the old 4-bit expansion; PLE sidecar `ngram_int8_row128.bin` in the directory or `--ple` |
 
-XeBit3 on 2× B580, lossless: **262144 fits at 21.99 GiB**, prefill **3476 tok/s**
-@4K (GSQ IQ3_S path: ~1200), decode 78/106 tok/s at MTP7, 167/215 at MTP2,
-127–130 at MTP0. Greedy output is byte-identical to the 4-bit expansion.
-Details: [docs/device-isa-audit.md](docs/device-isa-audit.md).
+On 2× B580, XeBit3 is the production checkpoint: **262144 `q8_0` MTP4 fits at
+21.99 GiB**, greedy decode is **190.2 tok/s** and prefill is **4,835 / 4,197
+tok/s** at 3,926 / 58,191 tokens on public `main` `b236e31` ([#64](https://github.com/eSlider/arc-engine/issues/64)).
+Greedy output from the native 3-bit path is byte-identical to the 4-bit
+expansion. Details: [docs/ctx-memory.md](docs/ctx-memory.md) and
+[docs/decode-verify-xmx.md](docs/decode-verify-xmx.md).
 
 ## What you get
 
 | You want | You get |
-|----------|---------|
-| Qwen4-35B on 2× B580, natural English | **147.3 tok/s** decode with `--mtp 1` (`UD-IQ4_XS`, 4K) |
-| The same prompt, but DFlash2 | 110.3 tok/s, bit-exact vs no speculation. Slower here. DFlash2 wins on repetitive text |
-| Code or prose on a smaller `IQ3_S` | 84.5 / 101.9 tok/s (DFlash2, accept 51% / 68%) |
-| A long agent turn (~18K context) | 50–75 tok/s. Honest number, not the 4K peak |
-| 128K–262K on 2×12 GB | fits on `IQ3_S` with `q8_0` KV. 64K fits `IQ4_XS` |
-| Compaction without paying prefill again | checkpoint restore **8 ms** vs **65 s** cold, in one measured session |
+|---|---|
+| Qwen4-35B on 2× B580, production profile (XeBit3, 262K, `q8_0`, MTP4 adaptive) | **190.2 tok/s** greedy decode (192 tok); prefill **4,835 / 4,197 tok/s** at 3,926 / 58,191 tok (#64) |
+| Sampled coding-agent workload (512 tok, T=1.0, top-p 0.95, top-k 20) | MTP4 adaptive **184.0 tok/s** coding / **171.5 tok/s** natural; DFlash2-v1/v2 ~193 coding / ~144 natural, opt-in only |
+| Long context on 2×12 GB | 393,216 `q8_0` MTP0 with chunked scores: ~21.8 GiB; 153K decode **81.1–83.3 tok/s**, 262K NIAH prefill **84.9–85.1 s** with exact recall 1/1 |
+| Warm prefix restore | **57 ms** TTFT vs **1,653 ms** cold (6,743-token prompt, prod profile, #64); checkpoint restore **8 ms** vs **65 s** cold in an earlier compaction test |
+| Compaction without paying prefill again | `--serve` checkpoints (`--ckpt-slots`/`--ckpt-budget-mb`) and opt-in prefix base snapshots (RAM or AEB1 NVMe) |
 
-All of those are measured on natural or agent text, 2026-12-06 / 12-07.
-Repeat-prompt peaks are about 2× too optimistic and are not used as claims.
-The full tables live in [docs/benches.md](docs/benches.md).
+Earlier 2026-12-06 / 12-07 numbers measured on the legacy AOT `v0.9.0` binary
+(`55.3 MiB`, 17× `intel_gpu_bmg_g21`; e.g. `UD-IQ4_XS` 4K MTP1 147.3 tok/s,
+GSQ `IQ3_S` DFlash2 Go/prose 84.5 / 101.9 tok/s, ~18K agent 50–75 tok/s) are
+kept in [docs/benches.md](docs/benches.md) as the historical baseline, not
+current claims. Full current tables are in [docs/benches.md](docs/benches.md).
 
 Arc A770M (DG2) is a different GPU. These Xe2 kernels do not run there. The
 working path is llama.cpp Vulkan: **26–31 tok/s** decode, **400–435 tok/s**
@@ -55,13 +115,14 @@ prefill on Qwen4 `IQ2_S` at 128K. See
 
 ## How it works
 
-- **AOT for G21.** Releases from v0.3.3 ship kernels already compiled for
+- **AOT for G21.** Releases ship kernels already compiled for
   `intel_gpu_bmg_g21`. No oneAPI is required to run the binary or the container.
-- **Standard GGUF.** Tokenizer in-process. KV is `f16` or `q8_0`. IQ1 through
-  IQ4, with a grouped MoE prefill that reads each expert's weights once per
-  batch and an `IQ4_XS` dense path on the same XMX GEMM family as `Q4_K`
-  (E31: 1093 tok/s at 11.5K, 1050 at 30K, 848 at 185K;
-exact medians in [docs/benches.md](docs/benches.md)).
+- **Two model inputs.** Standard GGUF with in-process tokenizer, or native
+  XeBit `/ safetensors` (`xebit_qwen4/1`) with 4-bit and native 3-bit tiers.
+  KV is `f16` or `q8_0`. IQ1 through IQ4 load; grouped MoE prefill reads each
+  expert's weights once per batch and an `IQ4_XS` dense path shares the XMX
+  GEMM family with `Q4_K` (E31: 1093 tok/s at 11.5K, 1050 at 30K, 848 at 185K;
+  exact medians in [docs/benches.md](docs/benches.md)).
 - **Quality modes.** `--mode lossless` (default) uses `f16` KV and exact FP32
   TP allreduce on both decode and prefill (`B70_TP_PREFILL_Q16` forced `0`), with
   identical greedy output for base, MTP and DFlash-2. `balanced` switches to
@@ -69,8 +130,11 @@ exact medians in [docs/benches.md](docs/benches.md)).
   acceptance and Q12_64 prefill allreduce. Exact contract, scope and env
   precedence: [docs/quality-modes.md](docs/quality-modes.md).
 - **Two cards.** `--cards 0,1` splits the model. Four cards work the same way.
-- **Speculation when it pays.** `--mtp 1` is the default on natural English.
-  DFlash2 (`--dflash`, `--spec`) is optional. Draft depth adapts; the default
+- **Speculation when it pays.** `--mtp 0` is the CLI default; MTP is enabled
+  with `--mtp N` (production uses `--mtp 4 --mtp-adaptive`). On the early
+  Dec-6 natural-English benchmark `--mtp 1` was the best depth
+  (legacy baseline, see benches). DFlash2 (`--dflash`, `--spec 2..7`) is
+  optional and mutually exclusive with MTP. Draft depth adapts; the default
   EWMA beat the windowed alternative on long answers, so it stays the default.
   Marginal per-slot depth (`B70_DF2_MARGINAL=1`, `B70_DF2_MARGINAL_MIN=0.50`)
   is opt-in: it cuts depth on prose (+7.5% lossless, +2% q8_0) but gains only
@@ -106,16 +170,19 @@ exact medians in [docs/benches.md](docs/benches.md)).
   sampling. Semantics, formulas and defaults:
   [docs/sampling-penalties.md](docs/sampling-penalties.md).
 - **Qwen4 vision.** `--vision <mmproj.gguf>` (`qwen3vl_merger` tower, e.g.
-  `mmproj-F16.gguf`) attaches the native Qwen4 ViT on the first main card
-  (~1 GiB VRAM + 256 MiB slab) and 3D M-RoPE for picture rows. `--vision-card`
-  (engine index `0,1,2`, host DRM node `card3`/`renderD131`, or PCI BDF
-  `0d:00.0`) moves the encoder, scratch, slab and ViT ops to another card while
-  the Qwen4 graph stays on `--cards 0,1`; picture rows cross via host memory.
-  Default (no flag) is the old card-0 behavior. In `--serve`, `I <key> <w> <h> <rgb file>` encodes
+  `mmproj-F16.gguf`) attaches the native Qwen4 ViT (~1 GiB VRAM + 256 MiB
+  slab) and 3D M-RoPE for picture rows. By default it runs on the first main
+  card; `--vision-card` (engine index `0,1,2`, host DRM node `card3`/
+  `renderD131`, or PCI BDF `0d:00.0`) moves the encoder, scratch, slab and ViT
+  ops to another card while the Qwen4 graph stays on `--cards 0,1`; picture
+  rows cross via host memory. Use `--vision-card 2`/`card3` for long contexts
+  so the encoder does not take main-card KV budget. `--vision` runs one
+  sequence (`--slots 1`). In `--serve`, `I <key> <w> <h> <rgb file>` encodes
   an 8-bit RGB picture and answers `@@IMG <key> <rows> <first id> <seconds>`;
   the prompt uses the contiguous ids `first .. first + rows - 1` between
-  `<|vision_start|>` and `<|vision_end|>`. Text-only prompts without `--vision`
-  take the unchanged path. Picture chunks pool indexer keys with 3D M-RoPE in
+  `<|vision_start|>` and `<|vision_end|>`. Without `--vision`, text-only
+  prompts take the unchanged path and image commands answer
+  `@@ERR no_vision`. Picture chunks pool indexer keys with 3D M-RoPE in
   both F16 and E4M3 (`B70_IDX_POOL_FP8`) pool modes. Picture cache key reuse,
   refresh, eviction and cached-vs-cold invariants are documented in
   [docs/vision-picture-cache.md](docs/vision-picture-cache.md).
@@ -123,6 +190,7 @@ exact medians in [docs/benches.md](docs/benches.md)).
 ```mermaid
 graph LR
     GGUF["GGUF<br/>Qwen4 · IQ1–4 · Gemma · Llama"] --> ENG["b70_engine<br/>C++20 / SYCL"]
+    XEBIT["XeBit safetensors<br/>xebit_qwen4/1 · 4-bit / 3-bit"] --> ENG
     ENG --> AOT["AOT kernels<br/>intel_gpu_bmg_g21"]
     AOT --> GPU["Arc B580<br/>Xe2"]
     ENG --> SPEC["MTP · DFlash2"]
@@ -141,11 +209,12 @@ Linux x86-64, an Arc B580 visible as `/dev/dri`, glibc ≥ 2.43.
 docker run --rm -it --device /dev/dri \
   -v "$PWD/models:/models" \
   -e ARC_ENGINE_CARDS=0 \
-  ghcr.io/eslider/arc-engine:v0.9.0
+  ghcr.io/eslider/arc-engine:v0.36.1
 ```
 
-No model in `/models` downloads Qwen2.5-3B Q4_K_M. Point
-`ARC_ENGINE_MODEL` at your own GGUF. `docker compose up` does the same thing.
+No model in `/models` downloads Qwen2.5-3B Q4_K_M (GGUF). Point
+`ARC_ENGINE_MODEL` at your own GGUF or XeBit safetensors directory.
+`docker compose up` does the same thing.
 
 Or install the release binary and serve:
 
@@ -153,7 +222,17 @@ Or install the release binary and serve:
 curl -fsSL https://raw.githubusercontent.com/eSlider/arc-engine/main/scripts/install-run.sh | bash
 ```
 
-Two-card Qwen4, the measured default for natural text:
+Two-card Qwen4 on the production profile (XeBit3, 262144, `q8_0`, MTP4
+adaptive):
+
+```bash
+B70_XEBIT3=1 b70_engine \
+  --model /path/Qwen4-35B-A3B-XeBit3 \
+  --cards 0,1 --ctx 262144 --mode balanced --mtp 4 --mtp-adaptive \
+  --prompt "Explain what a GPU is in one paragraph."
+```
+
+Two-card Qwen4 from GGUF (the earlier `UD-IQ4_XS` + PLE layout, 4K):
 
 ```bash
 b70_engine \
@@ -165,11 +244,12 @@ b70_engine \
 
 | Env | Default | Meaning |
 |-----|---------|---------|
-| `ARC_ENGINE_MODEL` | auto-download | path to `.gguf` |
-| `ARC_ENGINE_CARDS` | `0` | `0` or `0,1` |
+| `ARC_ENGINE_MODEL` | auto-download GGUF | path to `.gguf` or XeBit safetensors directory |
+| `ARC_ENGINE_MODEL_URL` | Qwen2.5-3B Q4_K_M | GGUF URL used only when the model is missing |
+| `ARC_ENGINE_CARDS` | `0` | `0` or `0,1` (or `0,1,2,3`) |
 | `ARC_ENGINE_CTX` | `4096` | context |
 | `ARC_ENGINE_KV` | `q8_0` | `f16` or `q8_0` |
-| `ARC_ENGINE_EXTRA` | empty | extra args, e.g. `--ckpt-slots 4` |
+| `ARC_ENGINE_EXTRA` | empty | extra args, e.g. `--mtp 4 --mtp-adaptive --ckpt-slots 4` |
 
 Build from source needs oneAPI 2026.2 and the pinned `ocloc` / `libigc2`.
 That is [CONTRIBUTING.md](CONTRIBUTING.md). `--spirv` is a dev JIT path and is
@@ -177,12 +257,15 @@ not what the releases ship.
 
 ## Models
 
-GGUF only. `*.gguf` is gitignored.
+Model files (`*.gguf`, `*.safetensors`) are gitignored.
 
-- **Qwen4-35B-A3B** plus a PLE ngram (`--ple`). `UD-IQ4_XS` (~20.5 GB) wants
-  two cards. `GSQ IQ3_S` is the long-context quant (64K–262K). `IQ2_XXS` can
-  sit on one card.
-- Optional MTP draft or a DFlash2 drafter directory.
+- **Qwen4-35B-A3B GGUF** plus a PLE ngram (`--ple`). `UD-IQ4_XS` (~20.5 GB)
+  wants two cards. `GSQ IQ3_S` is the long-context quant (64K–262K). `IQ2_XXS`
+  can sit on one card.
+- **Qwen4-35B-A3B XeBit safetensors** (`xebit_qwen4/1` directory, 4-bit as-is,
+  3-bit with `B70_XEBIT3=1`). The PLE sidecar (`ngram_int8_row128.bin` or
+  `ngram_lm4_row128.bin`) lives in the directory or is passed with `--ple`.
+- Optional MTP draft or a DFlash2 drafter directory (`--dflash`).
 - Smaller models (Qwen, Gemma, Llama, Phi) fit a single B580.
 
 ## What's inside
@@ -190,16 +273,24 @@ GGUF only. `*.gguf` is gitignored.
 | Path | Role |
 |------|------|
 | `b70-engine/` | the engine, CLI, Qwen4 graph, DFlash2 |
-| `shared/` | SYCL kernels, GGUF, IQ, checkpoints, control vectors |
+| `shared/` | SYCL kernels, GGUF, safetensors/XeBit loader, IQ, checkpoints, control vectors |
 | `scripts/` | build, package, install, AOT check |
 | `docker/` | GHCR image, compose, DG2 helper images |
-| `docs/` | benches, DG2, control vectors |
+| `gateway/` | Go OpenAI-compatible front door (loopback) |
+| `tools/` | Go spill gate, invariance matrix, serve determinism, JSON-schema gate, Zebin extractor |
+| `docs/` | context/VRAM, benches, quality modes, sampling, vision cache, determinism, DG2 |
 
 ## Docs
 
+[context & VRAM](docs/ctx-memory.md) ·
 [benches](docs/benches.md) ·
 [quality modes](docs/quality-modes.md) ·
+[sampling penalties](docs/sampling-penalties.md) ·
+[vision picture cache](docs/vision-picture-cache.md) ·
 [serve warm-state determinism](docs/warm-state-determinism.md) ·
+[speculative stop/base boundaries](docs/spec-boundaries.md) ·
+[device ISA audit](docs/device-isa-audit.md) ·
+[decode/verify XMX](docs/decode-verify-xmx.md) ·
 [launch overhead](docs/launch-overhead.md) ·
 [DG2 / A770M](docs/llama-sycl-dg2.md) ·
 [perf summary](docs/llama-perf-summary.md) ·
