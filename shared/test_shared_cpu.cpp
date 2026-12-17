@@ -8619,6 +8619,28 @@ static void test_kv_q4_codec_and_roundtrip() {
                                                sc_row[(d0 + i) >> 5]));
             }
         }
+        // (d2) 8-value read staging used by the XMX sparse-attention / mixed decode readers:
+        // element d0 (8-aligned) is at row_base + ((d0 >> 5) * 16 + (d0 & 15)), nibble shift (d0 & 16) ? 4 : 0.
+        // The per-lane 32-value block read (one byte per lane) returns dims 32b+lane and 32b+lane+16.
+        for (int d0 = 0; d0 < kv_dim; d0 += 8) {
+            const uint8_t* p = row_base + (d0 >> 5) * 16 + (d0 & 15);
+            const int sh = (d0 & 16) ? 4 : 0;
+            const float sc = sc_row[d0 >> 5];
+            for (int i = 0; i < 8; ++i) {
+                const float got = sc * static_cast<float>(static_cast<int>((p[i] >> sh) & 0x0Fu) - 8);
+                assert(got == b70_kv_q4_get(row_base + (d0 >> 5) * 16, d0 + i, sc));
+            }
+        }
+        for (int b = 0; b < n_blks; ++b) {
+            const float sc = sc_row[b];
+            float deq[32];
+            b70_kv_q4_dequant32(row_base + b * 16, sc, deq);
+            for (int lane = 0; lane < 16; ++lane) {
+                const uint8_t byte = row_base[b * 16 + lane];
+                assert(sc * static_cast<float>(static_cast<int>(byte & 0x0Fu) - 8) == deq[lane]);
+                assert(sc * static_cast<float>(static_cast<int>(byte >> 4) - 8) == deq[lane + 16]);
+            }
+        }
         // Error against the f16 source for the whole row (half a step per element).
         for (int b = 0; b < n_blks; ++b) {
             float blk[32];
