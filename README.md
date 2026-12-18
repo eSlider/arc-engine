@@ -264,28 +264,22 @@ No model in `/models` downloads Qwen2.5-3B Q4_K_M (GGUF). Point
 
 ### Docker Compose and automatic model download
 
-`docker compose up` starts the generic single-card stack from
-[`docker-compose.yml`](docker-compose.yml). On first start, if the model is
-missing, the container entrypoint downloads `ARC_ENGINE_MODEL_URL` (default:
-Qwen2.5-3B-Instruct Q4_K_M GGUF) into `./models` atomically (`.part` + retry,
-then rename); later starts skip existing files. Every compose key and env var
-is commented in the file with its allowed values and what to change.
+`docker compose up` starts the **optimal 2× Arc B580 Qwen4 profile** from the
+annotated [`docker-compose.yml`](docker-compose.yml): XeBit3, 262144 context,
+`q8_0`, balanced, MTP4 adaptive, checkpoints/base snapshots and the fast
+opt-in runtime flags. On first run it automatically downloads
+`SergiioB/Qwen4-35B-A3B-XeBit3` (Apache-2.0; ~39 GB including
+`ngram_int8_row128.bin` PLE) into `./models/Qwen4-35B-A3B-XeBit3` via the
+generic Hugging Face repo download path (`ARC_ENGINE_HF_REPO`: HF API file list,
+atomic per-file `.part` download/resume, existing non-empty files skipped). It
+needs network access and ~40 GB free disk space; set `ARC_ENGINE_HF_REPO=`
+(empty) to disable downloads and provide the model directory manually.
 
-For the **optimal 2× Arc B580 Qwen4 profile** (XeBit3, 262144 context, `q8_0`,
-balanced, MTP4 adaptive, checkpoints/base snapshots and the fast opt-in
-runtime flags), use the annotated two-card file:
-
-```bash
-docker compose -f docker-compose.b580x2.yml up
-```
-
-On first run it automatically downloads `SergiioB/Qwen4-35B-A3B-XeBit3`
-(Apache-2.0; ~39 GB including `ngram_int8_row128.bin` PLE) into
-`./models/Qwen4-35B-A3B-XeBit3` via the generic `ARC_ENGINE_HF_REPO` download
-path (Hugging Face API file list, atomic per-file `.part` download, existing
-non-empty files skipped). It needs network access and ~40 GB free disk space;
-set `ARC_ENGINE_HF_REPO=` (empty) to disable downloads and provide the model
-directory manually. Both compose files document each parameter with comments.
+Every compose key and env var is annotated with what it does, allowed values
+and what to change. Override single-card/small-model use from the shell or
+`.env`, e.g. `ARC_ENGINE_CARDS=0 ARC_ENGINE_CTX=4096 ARC_ENGINE_HF_REPO=
+ARC_ENGINE_MODEL=/models/your.gguf docker compose up` (generic single-file GGUF
+auto-download uses `ARC_ENGINE_MODEL_URL`; default Qwen2.5-3B-Instruct Q4_K_M).
 The public image runs `b70_engine --serve` (the stdio engine protocol); an
 OpenAI-compatible HTTP front such as `arc-engine-serve` is separate.
 
