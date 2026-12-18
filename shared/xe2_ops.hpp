@@ -371,6 +371,28 @@ inline int qsa_first_sparse_pos(int kpool, int top_k) {
     return (top_k / kpool + 1) * kpool - 1;
 }
 
+// Wave-9F TP QSA prefill row sharding: each TP rank scores/top-ks a contiguous slice of the
+// micro-batch rows, then the ranks exchange the sparse rows' top blocks through host staging.
+// Only whole prefill micro-batches (M >= tp*16, >= 32 rows/rank) above the pooled-block threshold
+// shard; decode/verify, DDTree, wide and KV-only/MTP paths keep the full-row path.
+struct QsaTpShardPlan {
+    bool shard = false;
+    int row_off = 0;
+    int rows = 0;
+};
+inline QsaTpShardPlan qsa_tp_shard_plan(int tp, int r, int M, int nv_blocks, int n_top_pool,
+                                        int min_blocks, bool enabled, bool allowed) {
+    QsaTpShardPlan p;
+    if (!enabled || !allowed || tp <= 1 || r < 0 || r >= tp || M < tp * 16 ||
+        (M / tp) < 32 || nv_blocks <= n_top_pool || nv_blocks < std::max(1, min_blocks)) {
+        return p;
+    }
+    p.shard = true;
+    p.row_off = r * (M / tp) + std::min(r, M % tp);
+    p.rows = M / tp + (r < M % tp ? 1 : 0);
+    return p;
+}
+
 // Speculative verify [pos, pos + k] selects one attention path for the whole span from its last
 // row, so a dense span must not cross into sparse QSA (upstream xe-serve PR #152). At the last
 // dense position (first_sparse_pos - 1) this returns k=0: a target-only step, then full drafts
@@ -9187,7 +9209,8 @@ inline void launch_qsa_topk_chunk_impl(
     constexpr int WG = 256;
     if constexpr (!TREE) {
         static const bool use_decode_topk = env_flag("B70_QSA_IDX_DECODE_SCALAR", false);
-        if (use_decode_topk && M >= 1 && M <= 8) {
+        static const bool use_fast_topk = env_flag("B70_QSA_TOPK_FAST", true);
+        if ((use_decode_topk && M >= 1 && M <= 8) || (use_fast_topk && M > 8)) {
             launch_qsa_topk_chunk_decode_persg(q, scores, cand_s, cand_b, M, pos0, kpool, n_top_pool,
                                                cap, cand_w, b_lo);
             return;
@@ -9260,8 +9283,9 @@ inline void launch_qsa_merge_impl(
     int M, int pos0, int kpool, int n_top_pool, int cap, int cand_w, int n_chunks, [[maybe_unused]] DdTreePlan tree
 ) {
     constexpr int WG = 256;
+    const bool fast_merge = (M > 8) && env_flag("B70_QSA_TOPK_FAST", true);
     prof_emit(q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<uint32_t, 1> hist(16, h);
+        sycl::local_accessor<uint32_t, 1> hist(256, h);
         sycl::local_accessor<uint32_t, 1> state(2, h);
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * WG, WG), [=](sycl::nd_item<1> it) {
             int m   = static_cast<int>(it.get_group(0));
@@ -9280,7 +9304,9 @@ inline void launch_qsa_merge_impl(
                 return;
             }
 
-            const QsaRadixSelWg sel = qsa_radix_select_wg(it, hist, state, srow, total, n_top_pool);
+            const QsaRadixSelWg sel = fast_merge
+                ? qsa_radix_select_wg<8>(it, hist, state, srow, total, n_top_pool)
+                : qsa_radix_select_wg<4>(it, hist, state, srow, total, n_top_pool);
             const uint32_t thresh = sel.thresh;
             const uint32_t tie_budget = sel.tie_budget;
             const int whole = total / WG, extra = total % WG;

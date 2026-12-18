@@ -1220,6 +1220,7 @@ public:
     std::vector<PageAlignedBuffer<int32_t>> h_pos_stage;
     std::vector<PageAlignedBuffer<int32_t>> h_mtp_tok_stage;
     PageAlignedBuffer<int32_t> h_draft_stage;
+    PageAlignedBuffer<int32_t> h_qsa_top_blocks;  // shared TP QSA row-shard [prefill_mb_cap, n_top_pool] allgather staging
     PageAlignedBuffer<uint32_t> h_draft_prob;     // [2][tp][DRAFT_PROB_STRIDE]: per-rank (best_id, max_logit, sum_exp)
     PageAlignedBuffer<uint32_t> argmax_pair_host; // [2][tp][ARGMAX_STRIDE]: per-rank [ids, vals] in 1 contiguous D2H!
     // #749 sampled speculative verify: [MAX_LOGIT_BATCH][vocab] host rows assembled from TP shards.
@@ -3757,6 +3758,9 @@ private:
     void finish_init_runtime_buffers(int total_layers_to_load) {
         const int q_dim_loc  = h_local * cfg.head_dim;
         const int kv_dim_loc = kv_local * cfg.head_dim;
+        if (tp > 1 && qsa_can_trigger && env_flag("B70_TP_QSA_SHARD", true)) {
+            h_qsa_top_blocks.resize(static_cast<size_t>(prefill_mb_cap) * static_cast<size_t>(n_top_pool));
+        }
         // --cvec: load the control vector once on the host (fail-closed) and mirror the table to every rank.
         if (cvec_req.enabled()) {
             std::string cvec_err;
@@ -5883,38 +5887,46 @@ private:
     // the merge selects the global top-k out of them. Same blocks, same ascending order, a fraction of VRAM
     // (see qsa_topk_chunked_ref for the exactness argument). Single-chunk launches keep the pre-E28 kernels.
     void qsa_score_topk_rank(int r, const LayerShard& lw, int M, int pos0, bool tree,
-                             const QsaKpoolPlan& pl, const char* prof_label) {
+                             const QsaKpoolPlan& pl, const char* prof_label,
+                             int row_off = 0, int row_count = 0) {
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         ProfAccum* pr = prof_for_rank(r);
-        const int rows = tree ? rk.tree.n : M;
-        const int nv_max = (pos0 + rows) / kpool;   // last row's visible complete blocks
+        const int rows = row_count > 0 ? row_count : (tree ? rk.tree.n : M);
+        const int pos_base = pos0 + row_off;
+        const float* idx_q = rk.d_idx_q + static_cast<size_t>(row_off) * idx_n_head * idx_dim;
+        int32_t* top_ptr = rk.d_top_blocks + static_cast<size_t>(row_off) * n_top_pool;
+        const int nv_max = (pos_base + rows) / kpool;   // last row's visible complete blocks
         const int n_chunks = qsa_chunk.cap > 0
             ? std::min(qsa_chunk.n_chunks, (nv_max + qsa_chunk.cap - 1) / qsa_chunk.cap)
             : 1;
+        const bool idx_detail = rows > 8 && std::strcmp(prof_label, "qsa_indexer") == 0;
+        const char* l_score = idx_detail ? "qsa_idx_score" : prof_label;
+        const char* l_topk  = idx_detail ? "qsa_idx_topk"  : prof_label;
+        const char* l_merge = idx_detail ? "qsa_idx_merge" : prof_label;
         if (n_chunks <= 1) {
             const int stride = pl.nv_blocks;
             {
-                ScopedProfSink _(pr, prof_label, static_cast<double>(M) * stride * idx_dim * 2.0);
+                ScopedProfSink _(pr, l_score, static_cast<double>(rows) * stride * idx_dim * 2.0);
                 if (tree) {
-                    launch_qsa_score_128_tree(q, rk.d_idx_q, lw.idx_k_pooled, rk.d_idx_tree_pooled, rk.d_idx_scores,
-                                              pos0, kpool, n_top_pool, stride, idx_n_head, rk.tree,
+                    launch_qsa_score_128_tree(q, idx_q, lw.idx_k_pooled, rk.d_idx_tree_pooled, rk.d_idx_scores,
+                                              pos_base, kpool, n_top_pool, stride, idx_n_head, rk.tree,
                                               lw.idx_k_pooled_q, lw.idx_k_pooled_sc);
                 } else {
-                    launch_qsa_score_128(q, rk.d_idx_q, lw.idx_k_pooled, rk.d_idx_scores,
-                                         M, pos0, kpool, n_top_pool, stride, idx_n_head,
+                    launch_qsa_score_128(q, idx_q, lw.idx_k_pooled, rk.d_idx_scores,
+                                         rows, pos_base, kpool, n_top_pool, stride, idx_n_head,
                                          lw.idx_k_pooled_q, lw.idx_k_pooled_sc, rk.d_idx_q_f16,
                                          rk.d_idx_k_f16);
                 }
             }
             {
-                ScopedProfSink _(pr, prof_label, static_cast<double>(M) * stride * 4.0);
+                ScopedProfSink _(pr, l_topk, static_cast<double>(rows) * stride * 4.0);
                 if (tree) {
-                    launch_qsa_topk_blocks_tree(q, rk.d_idx_scores, rk.d_top_blocks,
-                                                pos0, kpool, n_top_pool, stride, rk.tree);
+                    launch_qsa_topk_blocks_tree(q, rk.d_idx_scores, top_ptr,
+                                                pos_base, kpool, n_top_pool, stride, rk.tree);
                 } else {
-                    launch_qsa_topk_blocks(q, rk.d_idx_scores, rk.d_top_blocks,
-                                           M, pos0, kpool, n_top_pool, stride);
+                    launch_qsa_topk_blocks(q, rk.d_idx_scores, top_ptr,
+                                           rows, pos_base, kpool, n_top_pool, stride);
                 }
             }
             return;
@@ -5926,38 +5938,38 @@ private:
             const int scan_w = std::min(cap, std::max(0, nv_max - b_lo));
             if (scan_w <= 0) break;
             {
-                ScopedProfSink _(pr, prof_label, static_cast<double>(M) * scan_w * idx_dim * 2.0);
+                ScopedProfSink _(pr, l_score, static_cast<double>(rows) * scan_w * idx_dim * 2.0);
                 if (tree) {
-                    launch_qsa_score_128_chunk_tree(q, rk.d_idx_q, lw.idx_k_pooled, rk.d_idx_tree_pooled,
-                                                    rk.d_idx_scores, pos0, kpool, n_top_pool, scan_w, cap, b_lo,
+                    launch_qsa_score_128_chunk_tree(q, idx_q, lw.idx_k_pooled, rk.d_idx_tree_pooled,
+                                                    rk.d_idx_scores, pos_base, kpool, n_top_pool, scan_w, cap, b_lo,
                                                     idx_n_head, rk.tree,
                                                     lw.idx_k_pooled_q, lw.idx_k_pooled_sc);
                 } else {
-                    launch_qsa_score_128_chunk(q, rk.d_idx_q, lw.idx_k_pooled, rk.d_idx_scores,
-                                               M, pos0, kpool, n_top_pool, scan_w, cap, b_lo, idx_n_head,
+                    launch_qsa_score_128_chunk(q, idx_q, lw.idx_k_pooled, rk.d_idx_scores,
+                                               rows, pos_base, kpool, n_top_pool, scan_w, cap, b_lo, idx_n_head,
                                                lw.idx_k_pooled_q, lw.idx_k_pooled_sc, rk.d_idx_q_f16,
                                                rk.d_idx_k_f16);
                 }
             }
             {
-                ScopedProfSink _(pr, prof_label, static_cast<double>(M) * scan_w * 4.0);
+                ScopedProfSink _(pr, l_topk, static_cast<double>(rows) * scan_w * 4.0);
                 if (tree) {
                     launch_qsa_topk_chunk_tree(q, rk.d_idx_scores, rk.d_idx_cand_s, rk.d_idx_cand_b,
-                                               pos0, kpool, n_top_pool, cap, cand_w, b_lo, rk.tree);
+                                               pos_base, kpool, n_top_pool, cap, cand_w, b_lo, rk.tree);
                 } else {
                     launch_qsa_topk_chunk(q, rk.d_idx_scores, rk.d_idx_cand_s, rk.d_idx_cand_b,
-                                          M, pos0, kpool, n_top_pool, cap, cand_w, b_lo);
+                                          rows, pos_base, kpool, n_top_pool, cap, cand_w, b_lo);
                 }
             }
         }
         {
-            ScopedProfSink _(pr, prof_label, static_cast<double>(M) * cand_w * 4.0);
+            ScopedProfSink _(pr, l_merge, static_cast<double>(rows) * cand_w * 4.0);
             if (tree) {
-                launch_qsa_merge_tree(q, rk.d_idx_cand_s, rk.d_idx_cand_b, rk.d_top_blocks,
-                                      pos0, kpool, n_top_pool, cap, cand_w, n_chunks, rk.tree);
+                launch_qsa_merge_tree(q, rk.d_idx_cand_s, rk.d_idx_cand_b, top_ptr,
+                                      pos_base, kpool, n_top_pool, cap, cand_w, n_chunks, rk.tree);
             } else {
-                launch_qsa_merge(q, rk.d_idx_cand_s, rk.d_idx_cand_b, rk.d_top_blocks,
-                                 M, pos0, kpool, n_top_pool, cap, cand_w, n_chunks);
+                launch_qsa_merge(q, rk.d_idx_cand_s, rk.d_idx_cand_b, top_ptr,
+                                 rows, pos_base, kpool, n_top_pool, cap, cand_w, n_chunks);
             }
         }
     }
@@ -6078,19 +6090,23 @@ private:
         const bool mtp_share_qsa_idx = mtp_share_qsa_index_enabled();
         const int sel_nv_prev = rk.qsa_sel_reuse_nv;
         rk.qsa_sel_reuse_nv = -1;
+        const bool idx_detail = !prof_override && M > 8;
+        const char* l_idx_kproj = idx_detail ? "qsa_idx_kproj" : l_idx;
+        const char* l_idx_pool  = idx_detail ? "qsa_idx_pool"  : l_idx;
+        const char* l_idx_qproj = idx_detail ? "qsa_idx_qproj" : l_idx;
         if (run_indexer) {
             {
-                ScopedProfSink _(pr, l_idx, static_cast<double>(lw.idx_k_proj.nbytes));
+                ScopedProfSink _(pr, l_idx_kproj, static_cast<double>(lw.idx_k_proj.nbytes));
                 launch_gemm(q, lw.idx_k_proj.type, lw.idx_k_proj.ptr, rk.d_cur, rk.d_idx_k_raw, idx_dim, cfg.n_embd, M);
             }
             {
-                ScopedProfSink _(pr, l_idx, static_cast<double>(M) * idx_dim * 8.0);
+                ScopedProfSink _(pr, l_idx_pool, static_cast<double>(M) * idx_dim * 8.0);
                 launch_qsa_store_k_raw(q, rk.d_idx_k_raw, lw.idx_k_raw_ring, M, pos0, raw_ring_cap, idx_dim);
             }
             QsaKpoolPlan pl = qsa_kpool_plan_chunk(pos0, M, kpool, top_k);
             int n_new = pl.b_last_excl - pl.b_first;
             if (n_new > 0 && !tree) {
-                ScopedProfSink _(pr, l_idx, static_cast<double>(n_new) * (kpool * idx_dim * 4.0 + idx_dim * 2.0));
+                ScopedProfSink _(pr, l_idx_pool, static_cast<double>(n_new) * (kpool * idx_dim * 4.0 + idx_dim * 2.0));
                 if (mrope_on_ && (rope3d || rope_delta != 0 || pl.b_first * kpool < mrope_history_end_)) {
                     if (!q.is_in_order()) throw std::logic_error("Qwen4 M-RoPE indexer requires an in-order queue");
                     constexpr size_t wg = 256;
@@ -6125,23 +6141,57 @@ private:
                 if (sel_track) rk.qsa_sel_reuse_nv = pl.nv_blocks;
                 if (tree) {
                     if (!rk.d_idx_tree_pooled) throw std::logic_error("Qwen4: DDTree verify needs the pooled-row scratch");
-                    ScopedProfSink _(pr, l_idx, static_cast<double>(M) * (kpool * idx_dim * 4.0 + idx_dim * 2.0));
+                    ScopedProfSink _(pr, l_idx_pool, static_cast<double>(M) * (kpool * idx_dim * 4.0 + idx_dim * 2.0));
                     launch_qsa_pool_blocks_128_tree(q, lw.idx_k_raw_ring, raw_ring_cap, lw.idx_k_norm, rk.d_idx_tree_pooled,
                                                     pos0, kpool, cfg.rms_eps, cfg.rope_theta, rk.tree);
                 }
                 {
-                    ScopedProfSink _(pr, l_idx, static_cast<double>(lw.idx_q_proj.nbytes));
+                    ScopedProfSink _(pr, l_idx_qproj, static_cast<double>(lw.idx_q_proj.nbytes));
                     launch_gemm(q, lw.idx_q_proj.type, lw.idx_q_proj.ptr, rk.d_cur, rk.d_idx_q, idx_n_head * idx_dim, cfg.n_embd, M);
                 }
                 {
-                    ScopedProfSink _(pr, l_idx, static_cast<double>(M) * idx_n_head * idx_dim * 8.0);
+                    ScopedProfSink _(pr, l_idx_qproj, static_cast<double>(M) * idx_n_head * idx_dim * 8.0);
                     launch_head_rmsnorm(q, rk.d_idx_q, lw.idx_q_norm, M, idx_n_head, idx_dim, cfg.rms_eps);
                 }
                 {
-                    ScopedProfSink _(pr, l_idx, static_cast<double>(M) * idx_n_head * idx_dim * 8.0);
+                    ScopedProfSink _(pr, l_idx_qproj, static_cast<double>(M) * idx_n_head * idx_dim * 8.0);
                     rotate(rk.d_idx_q, idx_n_head, idx_dim);
                 }
-                qsa_score_topk_rank(r, lw, M, pos0, tree, pl, l_idx);
+                static const bool tp_qsa_shard_on = env_flag("B70_TP_QSA_SHARD", true);
+                static const int tp_qsa_shard_min_blocks = std::max(1, env_int("B70_TP_QSA_SHARD_MIN_BLOCKS", 6144));
+                const QsaTpShardPlan shard_plan = qsa_tp_shard_plan(
+                    tp, r, M, pl.nv_blocks, n_top_pool, tp_qsa_shard_min_blocks,
+                    tp_qsa_shard_on && h_qsa_top_blocks.data() != nullptr,
+                    !tree && !kv_only && !wide && prof_override == nullptr && mtp_draft_j < 0);
+                const bool shard = shard_plan.shard;
+                qsa_score_topk_rank(r, lw, M, pos0, tree, pl, l_idx, shard_plan.row_off, shard_plan.rows);
+                if (shard) {
+                    // Wave-9F: each rank scores/top-ks its own row slice, then both ranks exchange the sparse
+                    // rows' top blocks through the shared host staging buffer (bit-exact).
+                    const double gt0 = pr ? now_s() : 0.0;
+                    const int first_sparse = std::min(M, std::max(0, qsa_first_sparse_pos(kpool, top_k) - pos0));
+                    const int owned_lo = shard_plan.row_off;
+                    const int owned_hi = shard_plan.row_off + shard_plan.rows;
+                    const int copy_lo = std::max(owned_lo, first_sparse);
+                    const int copy_hi = std::min(owned_hi, M);
+                    if (copy_lo < copy_hi) {
+                        const size_t off = static_cast<size_t>(copy_lo) * n_top_pool;
+                        const size_t n = static_cast<size_t>(copy_hi - copy_lo) * n_top_pool;
+                        q.memcpy(h_qsa_top_blocks.data() + off, rk.d_top_blocks + off, n * sizeof(int32_t));
+                        q.wait_and_throw();
+                    }
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    allreduce.barrier.arrive("Qwen4: peer aborted gathering QSA top blocks");
+                    const size_t g_off = static_cast<size_t>(first_sparse) * n_top_pool;
+                    const size_t g_n = static_cast<size_t>(M - first_sparse) * n_top_pool;
+                    if (g_n > 0) {
+                        q.memcpy(rk.d_top_blocks + g_off, h_qsa_top_blocks.data() + g_off, g_n * sizeof(int32_t));
+                        q.wait_and_throw();
+                    }
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    allreduce.barrier.arrive("Qwen4: peer aborted before QSA staging reuse");
+                    if (pr) pr->add_host("qsa_idx_gather", (now_s() - gt0) * 1e3);
+                }
             }
         }
 

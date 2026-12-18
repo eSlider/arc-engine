@@ -524,6 +524,96 @@ decoded tokens per request.
   / all-on). 512K q4v MTP0 needle control: 79.05 -> 79.37 tok/s, same md5
   `a3d7633a…`, facts 3/3, prefill 2679.5 vs 2679.4 tok/s, VRAM 21.76 GiB.
 
+## 512K QSA prefill optimization (#80)
+
+Setup: Qwen4-35B-A3B XeBit3, TP=2, 2x Intel Arc B580, AOT G21, `--ctx 524288
+--kv q4v --mode balanced --mtp 0`, `B70_MEM_RESERVE_MB=64
+B70_QSA_SCORE_CHUNK=65536 B70_IDX_POOL_FP8=1 B70_QSA_IDX_XMX=1
+B70_QSA_IDX_DECODE_SCALAR=1` plus the production sparse-attention env flags.
+Baseline is public main `4db9ff7` (`c99e8323…`); the change is bit-exact on
+selection and greedy tokens. Needle prompt is 412,485 tokens (`target=418000`);
+decode is 40 generated tokens.
+
+### Profile (`B70_PROF=1`, 202 prefill steps of 2,048 tokens, ms/step)
+
+| bucket | baseline `4db9ff7` | #80 |
+|---|---:|---:|
+| wall | 887.961 | **721.152** (−18.8 %) |
+| `gpu_busy` | 741.573 | **546.399** (−26.3 %) |
+| `qsa_indexer` (baseline aggregate) | 291.983 (32.9 % wall) | — |
+| — `qsa_idx_score` | — | 26.857 |
+| — `qsa_idx_topk` | — | 62.257 |
+| — `qsa_idx_qproj` | — | 3.725 |
+| — `qsa_idx_merge` | — | 1.466 |
+| — `qsa_idx_kproj` | — | 1.397 |
+| — `qsa_idx_pool` | — | 0.417 |
+| indexer total | 291.983 (32.9 %) | **96.119 (13.3 %)** |
+| `qsa_attn` | 149.707 (16.9 %) | 149.812 (20.8 %) |
+| MoE (gate_up/down/router/shexp) | 107.8 | 107.9 |
+| HC (up/combine/down_inject/norm) | 103.2 | 103.2 |
+| GDN (step/qkv/conv/out/beta/norm) | 67.7 | 67.9 |
+| PLE | 6.3 | 6.3 |
+| launches/step | 6,219.8 | 6,219.8 |
+
+The baseline indexer was dominated by the 4-bit, 8-pass chunk top-k over the
+score row (full-row copy on both TP ranks). Same-shape single-card microbench
+(M=512 rows × 65,536 columns): chunk top-k old 4-bit 8-pass **8.977 ms** →
+per-SG 8-bit **2.807 ms** (3.20x, bit-identical output on random and tie-heavy
+rows); chunk merge 0.004 ms both. E4M3-pool score is already XMX-tiled
+(1.568 ms total at M=512 × 65,536 columns = 43.8 TFLOP/s two-plane; Q-plane
+convert 0.004 ms + E4M3→F16 convert 0.095 ms), so no score-kernel port was
+needed. The sparse prefill fast kernel (F16-only scalar/SG) was not ported:
+upstream's Q8 candidate measured 0.82–0.86x, and q4v/q8_0 prefill already uses
+the tile8-union XMX V2 kernel. The score chunk cap stays 65,536.
+
+Prefill `B70_PROF` now reports the indexer sub-buckets above (decode keeps its
+`qsa_indexer` bucket). TP row-shard host staging shows `qsa_idx_gather`
+204.1 ms/step (37.6 calls × 5.43 ms) on the host bucket; that wall time
+includes waiting for the in-order queue's preceding top-k completion and the
+peer barrier, not pure transfer (512 KiB pageable D2H/H2D microbench: 0.058 /
+0.116 ms). Net measured sharding gain at 412K is 12.6 s.
+
+### A/B (same host / fixture / env, unprofiled)
+
+| measurement | baseline `4db9ff7` | #80 |
+|---|---:|---:|
+| 412,485 needle prefill tok/s (s = TTFT) | 2,678.7 (153.99 s) | **3,489.3 (118.22 s, −23.2 %)** |
+| 412,485 needle decode 40 tok (ms / tok/s) | 504 / 79.37 | 505 / 79.21 (same tokens, noise) |
+| 412,485 facts / greedy md5 | 3/3, `a3d7633a…` | **3/3, `a3d7633a…`** |
+| 412K q4v static banner / total free | 21.76 GiB / 12,149 MiB | 21.76 GiB / 12,149 MiB |
+| 4K q4v prefill tok/s | 5,284.4 | 5,304.5 (repeat; first pair within noise) |
+| 4K q4v decode 32 tok ms / md5 | 266 / `a0b0ad1f…` | 267 / `a0b0ad1f…` |
+| 393K ctx q8_0 needle (296,923 tok) prefill | 3,171.1 | **3,621.2 (+14.2 %)** |
+| 393K ctx q8_0 needle decode 40 tok | 471 ms / 84.93 | 469 ms / 85.29 |
+| 393K facts / greedy md5 | 3/3, `f4e5e8bc…` | **3/3, `f4e5e8bc…`** |
+| 393K q8_0 banner / total free | 21.60 GiB / 12,155 MiB | 21.60 GiB / 12,155 MiB |
+| 60K ctx q8_0 needle (59,467 tok) prefill | 4,315.5 | 4,329.8 (+0.3 %) |
+| 60K facts / md5 | 3/3, `0dee9b1a…` | **3/3, `0dee9b1a…`** |
+| 393K ctx q8_0 needle (384,661 tok) prefill | 2,765.9 | 3,505.7 (+26.8 %) |
+
+Flags / defaults:
+- `B70_QSA_TOPK_FAST` default on: prefill M>8 chunk top-k uses the existing
+  per-SG 8-bit radix kernel and chunk merge uses 4x8-bit radix (same threshold,
+  tie budget and ascending output); `=0` restores the legacy 4-bit 8-pass
+  paths. Decode M<=8 keeps its existing kernels.
+- `B70_TP_QSA_SHARD` default on (<code>TP>1</code>): prefill score/top-k rows
+  are split across TP ranks and sparse top blocks are exchanged through a
+  shared 1 MiB host staging buffer (prefill_mb_cap 512 × 512 × 4 B; host RAM,
+  no VRAM change). `B70_TP_QSA_SHARD_MIN_BLOCKS` default 6144 (~24.5K ctx);
+  requires M >= tp×16 and >= 32 rows/rank, prefill only (decode/verify, DDTree,
+  wide, MTP/KV-only paths stay full-row). `=0` restores duplicate full-row
+  compute. Forced sharding at 4K is slightly slower (772 vs 759 ms), confirming
+  the threshold gate; 60K is neutral (+0.3 %).
+
+Gates: host CPU suite PASS (new shard-plan geometry/threshold test); Go tools
+`go test -race ./...` + `go vet ./...` PASS; AOT G21 build + verify-aot PASS;
+spill gate unchanged vs `4db9ff7` (18 images, 1,909 kernels, 3 spilling,
+63,488 B; 0 new spills); warm-state determinism PASS on lossless f16 ctx8192
+with long ~3K prompts and `B70_TP_QSA_SHARD_MIN_BLOCKS=1` forcing the shard
+path (repeat, A→B→A, checkpoint/base restore, adaptive MTP vs MTP0, MTP
+restore); 60K/393K/4K/412K greedy md5 parity; prod default unit/config
+unchanged.
+
 ## Agent / checkpoints
 
 ~17.6K system prompt ≈ **~16 s** cold prefill on `IQ3_S` (≈17.6K/1093) or

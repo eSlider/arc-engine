@@ -1489,7 +1489,26 @@ static void test_qwen4_qsa_prefill_launch_guard() {
         auto flat_tp2 = b70::qsa_prefill_chunk_caps(2, 1, 524288, false, 2048, 1024, 1024);
         assert(flat_tp2.chunk_cap == 256 && flat_tp2.mb_cap == 256);
     }
+    // TP QSA row-shard plan: slices cover 0..M exactly, only long-context prefill micro-batches shard.
+    {
+        auto p2 = b70::qsa_tp_shard_plan(2, 0, 512, 6144, 512, 6144, true, true);
+        auto p2b = b70::qsa_tp_shard_plan(2, 1, 512, 6144, 512, 6144, true, true);
+        assert(p2.shard && p2.row_off == 0 && p2.rows == 256);
+        assert(p2b.shard && p2b.row_off == 256 && p2b.rows == 256);
+        auto p2_odd = b70::qsa_tp_shard_plan(2, 1, 511, 6144, 512, 6144, true, true);
+        assert(p2_odd.shard && p2_odd.row_off == 256 && p2_odd.rows == 255);
+        auto p4 = b70::qsa_tp_shard_plan(4, 3, 512, 9000, 512, 6144, true, true);
+        assert(p4.shard && p4.row_off == 384 && p4.rows == 128);
+        assert(!b70::qsa_tp_shard_plan(1, 0, 512, 9000, 512, 6144, true, true).shard);
+        assert(!b70::qsa_tp_shard_plan(2, 0, 512, 6144, 512, 6144, false, true).shard);
+        assert(!b70::qsa_tp_shard_plan(2, 0, 512, 6144, 512, 6144, true, false).shard);
+        assert(!b70::qsa_tp_shard_plan(2, 0, 512, 6143, 512, 6144, true, true).shard);
+        assert(!b70::qsa_tp_shard_plan(2, 0, 512, 512, 512, 6144, true, true).shard);
+        assert(!b70::qsa_tp_shard_plan(2, 0, 31, 9000, 512, 6144, true, true).shard);
+        assert(!b70::qsa_tp_shard_plan(2, 0, 512, 9000, 512, 6144, true, false).shard);
+    }
     std::printf("[PASS] QSA prefill launch guard: TP1/TP2 ctx 262K/393K/524K, chunk override, INT_MAX overflow-safe\n");
+    std::printf("[PASS] QSA TP QSA row-shard plan: exact TP1/2/4 slices, threshold and prefill-only gates\n");
 }
 
 static void test_qsa_score_128_xmx_mask_and_index() {
