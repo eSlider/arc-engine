@@ -1081,6 +1081,8 @@ int main(int argc, char** argv) {
     int ckpt_budget_mb = 1536;   // #582: byte budget for those checkpoints (0 = only the slot count)
     int base_slots = 0;          // #760: --serve system-prefix base snapshots in host RAM (0 = off)
     int base_budget_mb = 1536;   // #760: byte budget for those base snapshots (0 = only the slot count)
+    int base_pin_slots = 0;      // #90: --serve pinned system bases (0 = LRU only, default off)
+    std::string base_dir;        // #90: --serve AEB1 directory preloaded in the background before construct
     // E19: --cvec <file>[:coef] residual-stream control vector (opt-in, default off; qwen4exp only).
     b70::CvecOptions cvec_opts;
     // Wave-8E quality/speed mode: --mode/--quality (default lossless, or B70_MODE), --speed-topk, --speed-delta.
@@ -1181,6 +1183,21 @@ int main(int argc, char** argv) {
             if (base_budget_mb < 0) {
                 std::fprintf(stderr, "ERROR: --base-budget-mb %d: expected >= 0 (0 = no byte cap)\n",
                              base_budget_mb);
+                return 2;
+            }
+        }
+        else if (a == "--base-pin" && i + 1 < argc) {
+            base_pin_slots = std::atoi(argv[++i]);
+            if (base_pin_slots < 0 || base_pin_slots > 16) {
+                std::fprintf(stderr, "ERROR: --base-pin %d: expected 0..16 (0 = LRU only)\n", base_pin_slots);
+                return 2;
+            }
+        }
+        else if (a == "--base-dir" && i + 1 < argc) {
+            base_dir = argv[++i];
+            if (base_dir.empty() || base_dir.find('\n') != std::string::npos ||
+                base_dir.find('\r') != std::string::npos) {
+                std::fprintf(stderr, "ERROR: --base-dir expects a non-empty directory path\n");
                 return 2;
             }
         }
@@ -1419,6 +1436,10 @@ int main(int argc, char** argv) {
                 "                  [--base-slots 0..16]  --serve: Qwen4 system-prefix base snapshots (KV+indexer+state) kept in host RAM\n"
                 "                                        (default 0 off; opt-in #760; host RAM only, no disk)\n"
                 "                  [--base-budget-mb N]  --serve: host RAM cap for those base snapshots (default 1536, 0 off)\n"
+                "                  [--base-pin 0..16]    --serve: pin up to N system bases against LRU (default 0 = LRU only;\n"
+                "                                        pinned entries count toward --base-slots/--base-budget-mb)\n"
+                "                  [--base-dir <dir>]    --serve: preload valid AEB1 files from <dir> in the background while the\n"
+                "                                        model constructs (requires --base-slots > 0; default off)\n"
                 "                  [--cvec <cvec.gguf>[:coef]] [--cvec-layers a b]  qwen4exp residual-stream control\n"
                 "                    vector (project mode, opt-in, default off; layers default 1..n_trunk-1)\n"
                 "                  [--mode|--quality lossless|balanced|speed] [--speed-topk <n>] [--speed-delta <nats>]\n"
@@ -1565,6 +1586,24 @@ int main(int argc, char** argv) {
     if (wide_bench > 0) {
         if (slots < wide_bench) slots = wide_bench;
         if (mtp_draft < 0) mtp_draft = 0;
+    }
+
+    // #90: opt-in pinned system-base map / startup AEB1 preload. Fail closed on invalid combos.
+    if (base_pin_slots > 0) {
+        if (base_slots <= 0) {
+            std::fprintf(stderr, "ERROR: --base-pin requires --base-slots > 0\n");
+            return 2;
+        }
+        if (base_pin_slots > base_slots) {
+            std::fprintf(stderr, "ERROR: --base-pin %d exceeds --base-slots %d\n", base_pin_slots, base_slots);
+            return 2;
+        }
+    }
+    if (!base_dir.empty()) {
+        if (!serve || base_slots <= 0) {
+            std::fprintf(stderr, "ERROR: --base-dir requires --serve and --base-slots > 0\n");
+            return 2;
+        }
     }
 
     std::vector<int> cards = cards_csv.empty() ? std::vector<int>{card} : parse_csv_cards(cards_csv);
@@ -1785,10 +1824,22 @@ int main(int argc, char** argv) {
             }
         }
 
+        std::unique_ptr<b70::BaseSnapshotPreloader> base_preload;
+        if (!base_dir.empty()) {
+            std::string why;
+            const int max_files = base_pin_slots > 0 ? base_pin_slots : base_slots;
+            const size_t max_bytes = base_budget_mb > 0 ? (static_cast<size_t>(base_budget_mb) << 20) : 0;
+            base_preload = b70::BaseSnapshotPreloader::start(base_dir, max_files, max_bytes, 2, &why);
+            if (!base_preload) {
+                std::fprintf(stderr, "ERROR: --base-dir %s: %s\n", base_dir.c_str(), why.c_str());
+                return 2;
+            }
+        }
         b70::UniversalEngine eng(model_path, cards, max_ctx, kv_mode, slots, ple_path, mtp_draft, mtp_adaptive,
                                  dflash_dir, dflash_dir.empty() ? -1 : spec_k,
                                  quality, speed_topk_cfg, speed_delta_cfg, decode_wire, ckpt_slots,
-                                 ckpt_budget_mb, cvec_opts, base_slots, base_budget_mb);
+                                 ckpt_budget_mb, cvec_opts, base_slots, base_budget_mb, base_pin_slots);
+        if (base_preload) eng.install_base_preload(std::move(base_preload));
         eng.set_sampling(sampling);
         if (serve) {
             eng.set_spec_stats(true);  // per-request DFlash-2 AL / acceptance lines on stderr

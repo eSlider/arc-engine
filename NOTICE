@@ -179,7 +179,10 @@ section 1.
 - xe-serve (Apache-2.0): in addition to section 1.4, reviewed/evaluated for
   XeBit quantization tiers, claimed speeds and DG2 behavior in
   docs/xe-serve-review.md and docs/llama-sycl-dg2.md (measurement/reference
-  only).
+  only). The system-prefix-map and qwen4-slab-131k branch designs (pinned
+  system-base map, COW 1024-token blocks, background disk-load overlap with
+  engine construction) were consulted for shared/base_snapshot.hpp (#90);
+  the implementation there is clean-room and does not copy xe-serve code.
 
 3. Model checkpoints and model families (not redistributed)
 -----------------------------------------------------------

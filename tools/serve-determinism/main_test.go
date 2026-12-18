@@ -28,12 +28,13 @@ func TestEngineArgsAndEnv(t *testing.T) {
 	s := spec{
 		model: "/m/x", ple: "/m/ple", cards: "0,1", ctx: 4096, mode: "lossless",
 		kv: "f16", mtp: 4, mtpAdapt: true, slots: 2, ckptSlots: 4, baseSlots: 2,
+		basePin: 1, baseDir: "/tmp/base-dir",
 	}
 	got := strings.Join(engineArgs(s), " ")
 	for _, want := range []string{
 		"--model /m/x --ple /m/ple", "--cards 0,1 --ctx 4096",
 		"--mode lossless --kv f16", "--mtp 4 --mtp-adaptive", "--slots 2",
-		"--ckpt-slots 4", "--base-slots 2", "--serve",
+		"--ckpt-slots 4", "--base-slots 2", "--base-pin 1", "--base-dir /tmp/base-dir", "--serve",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("args %q missing %q", got, want)

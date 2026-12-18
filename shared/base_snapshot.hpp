@@ -14,21 +14,30 @@
 // rename + parent fsync); reads prefer O_DIRECT with a buffered fallback. The server owns the
 // directory, quota, TTL and LRU; the engine only reads/writes the path it is given.
 
+#include "safetensors.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <ctime>
+#include <dirent.h>
 #include <fcntl.h>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
+#include <unordered_map>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
@@ -677,12 +686,150 @@ inline bool read_base_snapshot_aeb1(const std::string& path, BaseSnapshot* out,
 // BaseSnapshotStore mirrors CheckpointStore's LRU and byte-budget rules for the larger base
 // snapshots. Unlike checkpoints there is no pinned root: every base rotates, the server owns the
 // pin count and asks for drops explicitly; evicted ids are reported back so both sides agree.
+namespace base_detail {
+struct BaseSnapshotFileIdentity {
+    uint64_t dev = 0;
+    uint64_t ino = 0;
+    uint64_t size = 0;
+    uint64_t mtime_ns = 0;
+    bool operator==(const BaseSnapshotFileIdentity& o) const = default;
+};
+
+inline uint64_t stat_mtime_ns(const struct stat& st) {
+    const uint64_t sec = static_cast<uint64_t>(st.st_mtim.tv_sec);
+    const uint64_t nsec = static_cast<uint64_t>(st.st_mtim.tv_nsec);
+    return sec * 1000000000ull + nsec;
+}
+
+inline bool stat_regular_file(const std::string& path, BaseSnapshotFileIdentity* out,
+                              std::string* why = nullptr) {
+    struct stat st{};
+    if (::lstat(path.c_str(), &st) != 0) {
+        if (why) *why = "stat failed";
+        return false;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        if (why) *why = "not a regular file";
+        return false;
+    }
+    if (out) {
+        out->dev = static_cast<uint64_t>(st.st_dev);
+        out->ino = static_cast<uint64_t>(st.st_ino);
+        out->size = static_cast<uint64_t>(st.st_size);
+        out->mtime_ns = stat_mtime_ns(st);
+    }
+    return true;
+}
+
+inline void put_u32_le(std::vector<uint8_t>& b, uint32_t v) {
+    b.push_back(static_cast<uint8_t>(v));
+    b.push_back(static_cast<uint8_t>(v >> 8));
+    b.push_back(static_cast<uint8_t>(v >> 16));
+    b.push_back(static_cast<uint8_t>(v >> 24));
+}
+} // namespace base_detail
+
+// System-base map key: SHA-256 over a canonical domain tag, the snapshot geometry
+// (ctx/TP/KV tag/layer counts/indexer flags/kpool/pos) and the exact token ids. It is
+// used only as a hash index; every lookup re-checks the full geometry and token bytes
+// (see BaseSnapshotStore::lookup_by_history), so a hash collision can never hit a
+// different snapshot.
+inline bool base_snapshot_same_geometry(const BaseSnapshotHeader& a, const BaseSnapshotHeader& b) {
+    return a.pos == b.pos && a.max_ctx == b.max_ctx && a.tp == b.tp &&
+           a.kv_q8 == b.kv_q8 && a.kv_layers == b.kv_layers &&
+           a.idx_layers == b.idx_layers && a.idx_pool_fp8 == b.idx_pool_fp8 &&
+           a.kpool == b.kpool;
+}
+
+inline std::string base_snapshot_key_hex(const BaseSnapshotHeader& h,
+                                         const std::vector<int32_t>& history) {
+    std::vector<uint8_t> buf;
+    static constexpr char kDomain[] = "b70-base-system-key-v1";
+    buf.insert(buf.end(), kDomain, kDomain + sizeof(kDomain) - 1);
+    base_detail::put_u32_le(buf, BaseSnapshotHeader::kVersion);
+    base_detail::put_u32_le(buf, static_cast<uint32_t>(h.pos));
+    base_detail::put_u32_le(buf, static_cast<uint32_t>(h.max_ctx));
+    base_detail::put_u32_le(buf, static_cast<uint32_t>(h.tp));
+    base_detail::put_u32_le(buf, static_cast<uint32_t>(h.kv_q8));
+    base_detail::put_u32_le(buf, static_cast<uint32_t>(h.kv_layers));
+    base_detail::put_u32_le(buf, static_cast<uint32_t>(h.idx_layers));
+    base_detail::put_u32_le(buf, static_cast<uint32_t>(h.idx_pool_fp8));
+    base_detail::put_u32_le(buf, static_cast<uint32_t>(h.kpool));
+    base_detail::put_u32_le(buf, static_cast<uint32_t>(history.size()));
+    buf.resize(buf.size() + history.size() * sizeof(int32_t));
+    if (!history.empty()) std::memcpy(buf.data() + buf.size() - history.size() * sizeof(int32_t),
+                                      history.data(), history.size() * sizeof(int32_t));
+    return sha256_hex(buf.data(), buf.size());
+}
+
+// Verifies that an AEB1 file still has the exact identity and 512-byte header that was
+// preloaded at startup. Cheap (stat + 512-byte read) and fail-closed: any replacement,
+// truncation, header edit or path swap causes a miss and the caller reloads from disk.
+inline bool verify_aeb1_header_file(const std::string& path,
+                                    const base_detail::BaseSnapshotFileIdentity& ident,
+                                    const Aeb1Header& expected, std::string* why = nullptr) {
+    base_detail::BaseSnapshotFileIdentity now;
+    if (!base_detail::stat_regular_file(path, &now, why)) return false;
+    if (!(now == ident)) {
+        if (why) *why = "file identity changed";
+        return false;
+    }
+    if (now.size < Aeb1Header::kBytes) {
+        if (why) *why = "file too small";
+        return false;
+    }
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (why) *why = "open failed";
+        return false;
+    }
+    std::array<uint8_t, Aeb1Header::kBytes> raw{};
+    std::size_t got = 0;
+    while (got < raw.size()) {
+        const ssize_t r = ::read(fd, raw.data() + got, raw.size() - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            if (why) *why = "header read failed";
+            return false;
+        }
+        if (r == 0) break;
+        got += static_cast<std::size_t>(r);
+    }
+    ::close(fd);
+    if (got != raw.size()) {
+        if (why) *why = "short header";
+        return false;
+    }
+    const auto want = encode_aeb1_header(expected);
+    if (raw != want) {
+        if (why) *why = "header changed";
+        return false;
+    }
+    return true;
+}
+
+// Bounded system-prefix base snapshot store with optional pinned system-base map and
+// preloaded AEB1 entries. Existing callers use slots/budget only (pin_slots == 0 keeps
+// the #760 LRU-only behavior byte-for-byte). With pin_slots > 0, up to N bases are pinned
+// against LRU eviction; pinned entries still count toward the slot and byte budgets, and
+// a new pinned base beyond N releases the oldest pinned entry (which stays resident until
+// LRU picks it). Preloaded disk entries are addressed by a private negative id until the
+// serve protocol promotes one by path to a caller id.
 class BaseSnapshotStore {
 public:
-    BaseSnapshotStore(int slots, std::size_t budget_bytes)
-        : slots_(std::max(0, slots)), budget_(budget_bytes) {}
+    BaseSnapshotStore(int slots, std::size_t budget_bytes, int pin_slots = 0)
+        : slots_(std::max(0, slots)), budget_(budget_bytes),
+          pin_slots_(std::max(0, std::min(pin_slots, std::max(0, slots)))) {}
 
     int slots() const { return slots_; }
+    int pin_slots() const { return pin_slots_; }
+    int pinned_count() const { return pinned_count_; }
+    int preloaded_count() const {
+        int n = 0;
+        for (const Entry& e : entries_) if (e.preloaded) ++n;
+        return n;
+    }
     std::size_t budget_bytes() const { return budget_; }
     int size() const { return static_cast<int>(entries_.size()); }
     std::size_t bytes() const {
@@ -691,15 +838,17 @@ public:
         return n;
     }
 
-    // put reserves (or replaces) id with `need` bytes. When the slot count or byte budget would be
-    // exceeded, the least recently used entries are evicted first and their ids appended to
-    // *evicted. A snapshot that cannot fit even in an empty store is refused.
+    // put reserves (or replaces) id with `need` bytes. Unpinned LRU entries are evicted first;
+    // only when no unpinned entry is left may the oldest pinned entry be evicted. Evicted
+    // caller ids (>= 0) are appended to *evicted; private preload ids are not reported.
     BaseSnapshot* put(int id, std::size_t need, std::vector<int>* evicted = nullptr) {
         if (slots_ <= 0 || id < 0) return nullptr;
         if (budget_ > 0 && need > budget_) return nullptr;
         Entry* existing = find_entry(id);
         if (existing) {
             const std::size_t old = existing->reserved;
+            remove_key_locked(id, existing->key_hex);
+            existing->key_hex.clear();
             if (budget_ == 0 || bytes() - old + need <= budget_) {
                 existing->reserved = need;
                 existing->snap = BaseSnapshot{};
@@ -711,10 +860,9 @@ public:
             existing->reserved = 0;
             existing->snap = BaseSnapshot{};
             while (budget_ > 0 && bytes() + need > budget_) {
-                int victim = lru_victim(id);
+                const int victim = lru_victim(id);
                 if (victim < 0) break;
-                if (evicted) evicted->push_back(entries_[static_cast<std::size_t>(victim)].id);
-                entries_.erase(entries_.begin() + victim);
+                drop_entry_at(static_cast<std::size_t>(victim), evicted, true);
             }
             if (budget_ > 0 && bytes() + need > budget_) {
                 // Only this entry remains and it still does not fit: drop it.
@@ -726,11 +874,11 @@ public:
             existing->reserved = need;
             return &existing->snap;
         }
-        while (static_cast<int>(entries_.size()) >= slots_ || (budget_ > 0 && bytes() + need > budget_)) {
-            int victim = lru_victim(id);
+        while (static_cast<int>(entries_.size()) >= slots_ ||
+               (budget_ > 0 && bytes() + need > budget_)) {
+            const int victim = lru_victim(id);
             if (victim < 0) return nullptr;
-            if (evicted) evicted->push_back(entries_[static_cast<std::size_t>(victim)].id);
-            entries_.erase(entries_.begin() + victim);
+            drop_entry_at(static_cast<std::size_t>(victim), evicted, true);
         }
         entries_.push_back(Entry{});
         Entry& e = entries_.back();
@@ -738,6 +886,44 @@ public:
         e.reserved = need;
         e.used = ++clock_;
         return &e.snap;
+    }
+
+    // Registers the hash-map index for a saved/loaded snapshot and optionally pins it.
+    // Called after the snapshot buffers and encoded header are complete.
+    bool bind_key(int id, bool pin = false) {
+        Entry* e = find_entry(id);
+        if (!e) return false;
+        remove_key_locked(id, e->key_hex);
+        e->key_hex.clear();
+        BaseSnapshotHeader h;
+        if (!decode_base_snapshot_header(e->snap.header.data(), e->snap.header.size(), &h)) return false;
+        if (h.pos != static_cast<int32_t>(e->snap.history.size())) return false;
+        const std::string key = base_snapshot_key_hex(h, e->snap.history);
+        e->key_hex = key;
+        key_ids_[key].push_back(id);
+        if (pin) pin_entry(*e);
+        return true;
+    }
+
+    // Hash lookup with full collision verification: geometry and every token id must match.
+    int lookup_by_history(const BaseSnapshotHeader& query, const std::vector<int32_t>& history) const {
+        if (static_cast<int32_t>(history.size()) != query.pos) return -1;
+        const std::string key = base_snapshot_key_hex(query, history);
+        auto it = key_ids_.find(key);
+        if (it == key_ids_.end()) return -1;
+        for (int id : it->second) {
+            const Entry* e = find_entry_const(id);
+            if (!e) continue;
+            BaseSnapshotHeader h;
+            if (!decode_base_snapshot_header(e->snap.header.data(), e->snap.header.size(), &h)) continue;
+            if (!base_snapshot_same_geometry(h, query)) continue;
+            if (e->snap.history.size() != history.size()) continue;
+            if (!history.empty() &&
+                std::memcmp(e->snap.history.data(), history.data(), history.size() * sizeof(int32_t)) != 0)
+                continue;
+            return id;
+        }
+        return -1;
     }
 
     BaseSnapshot* find(int id) {
@@ -757,21 +943,136 @@ public:
     }
 
     bool drop(int id) {
-        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-            if (it->id != id) continue;
-            entries_.erase(it);
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].id != id) continue;
+            drop_entry_at(i, nullptr, true);
             return true;
         }
         return false;
     }
 
-    void clear() { entries_.clear(); }
+    void clear() {
+        entries_.clear();
+        key_ids_.clear();
+        pinned_count_ = 0;
+        next_preload_id_ = -1;
+    }
+
+    // ---- Preloaded AEB1 entries (startup restore / background disk-load overlap) ----
+    bool add_preloaded(const std::string& path, const base_detail::BaseSnapshotFileIdentity& ident,
+                       const Aeb1Header& ah, BaseSnapshot&& snap,
+                       std::vector<int>* evicted = nullptr) {
+        if (slots_ <= 0 || path.empty()) return false;
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].preloaded && entries_[i].path == path) {
+                drop_entry_at(i, nullptr, false);
+                break;
+            }
+        }
+        const std::size_t need = snap.ram_bytes();
+        if (budget_ > 0 && need > budget_) return false;
+        BaseSnapshotHeader h;
+        if (!decode_base_snapshot_header(snap.header.data(), snap.header.size(), &h)) return false;
+        if (h.pos != static_cast<int32_t>(snap.history.size())) return false;
+        const std::string key = base_snapshot_key_hex(h, snap.history);
+        while (static_cast<int>(entries_.size()) >= slots_ ||
+               (budget_ > 0 && bytes() + need > budget_)) {
+            const int victim = lru_victim(std::numeric_limits<int>::max());
+            if (victim < 0) return false;
+            drop_entry_at(static_cast<std::size_t>(victim), evicted, true);
+        }
+        Entry e;
+        e.id = next_preload_id_--;
+        e.used = ++clock_;
+        e.reserved = need;
+        e.preloaded = true;
+        e.path = path;
+        e.ident = ident;
+        e.header = ah;
+        e.key_hex = key;
+        e.snap = std::move(snap);
+        entries_.push_back(std::move(e));
+        Entry& stored = entries_.back();
+        key_ids_[stored.key_hex].push_back(stored.id);
+        if (pin_slots_ > 0) pin_entry(stored);
+        return true;
+    }
+
+    bool has_preloaded_path(const std::string& path) const {
+        return find_preloaded_index(path) >= 0;
+    }
+
+    const BaseSnapshot* peek_preloaded(const std::string& path, BaseSnapshotHeader* hdr = nullptr) const {
+        const int idx = find_preloaded_index(path);
+        if (idx < 0) return nullptr;
+        if (hdr) {
+            if (!decode_base_snapshot_header(entries_[static_cast<std::size_t>(idx)].snap.header.data(),
+                                             entries_[static_cast<std::size_t>(idx)].snap.header.size(), hdr))
+                return nullptr;
+        }
+        return &entries_[static_cast<std::size_t>(idx)].snap;
+    }
+
+    bool drop_preloaded(const std::string& path) {
+        const int idx = find_preloaded_index(path);
+        if (idx < 0) return false;
+        drop_entry_at(static_cast<std::size_t>(idx), nullptr, false);
+        return true;
+    }
+
+    // Promotes a preloaded entry to a caller id without copying snapshot bytes, after taking
+    // ownership of (not re-reading) the payload. The path is re-stated and its 512-byte header
+    // is re-verified against the preload metadata; a changed file drops the stale entry and
+    // returns false so the caller reloads from disk fail-closed.
+    bool promote_preloaded(int id, const std::string& path, std::vector<int>* evicted,
+                           BaseSnapshot** out = nullptr, std::string* why = nullptr) {
+        if (id < 0) return false;
+        const int idx = find_preloaded_index(path);
+        if (idx < 0) {
+            if (why) *why = "no preloaded entry";
+            return false;
+        }
+        {
+            const Entry& pe = entries_[static_cast<std::size_t>(idx)];
+            if (!verify_aeb1_header_file(path, pe.ident, pe.header, why)) {
+                drop_entry_at(static_cast<std::size_t>(idx), nullptr, false);
+                return false;
+            }
+        }
+        // An existing caller entry under the same id is replaced; this is not an eviction.
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            if (!entries_[i].preloaded && entries_[i].id == id) {
+                drop_entry_at(i, nullptr, false);
+                break;
+            }
+        }
+        const int now_idx = find_preloaded_index(path);
+        if (now_idx < 0) return false;
+        Entry& pe = entries_[static_cast<std::size_t>(now_idx)];
+        remove_key_locked(pe.id, pe.key_hex);
+        pe.id = id;
+        pe.preloaded = false;
+        pe.path.clear();
+        pe.used = ++clock_;
+        key_ids_[pe.key_hex].push_back(id);
+        if (pin_slots_ > 0) pin_entry(pe);
+        if (out) *out = &pe.snap;
+        (void)evicted;
+        return true;
+    }
 
 private:
     struct Entry {
         int id = -1;
         uint64_t used = 0;
+        uint64_t pin_tick = 0;
         std::size_t reserved = 0;
+        bool pinned = false;
+        bool preloaded = false;
+        std::string path;
+        std::string key_hex;
+        base_detail::BaseSnapshotFileIdentity ident;
+        Aeb1Header header;
         BaseSnapshot snap;
     };
 
@@ -782,13 +1083,87 @@ private:
         return nullptr;
     }
 
-    int lru_victim(int keep = -1) const {
+    const Entry* find_entry_const(int id) const {
+        for (const Entry& e : entries_) {
+            if (e.id == id) return &e;
+        }
+        return nullptr;
+    }
+
+    int find_preloaded_index(const std::string& path) const {
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].preloaded && entries_[i].path == path)
+                return static_cast<int>(i);
+        }
+        return -1;
+    }
+
+    void remove_key_locked(int id, const std::string& key) {
+        if (key.empty()) return;
+        auto it = key_ids_.find(key);
+        if (it == key_ids_.end()) return;
+        auto& list = it->second;
+        list.erase(std::remove(list.begin(), list.end(), id), list.end());
+        if (list.empty()) key_ids_.erase(it);
+    }
+
+    void drop_entry_at(std::size_t idx, std::vector<int>* evicted, bool report_server_id) {
+        Entry& e = entries_[idx];
+        if (e.pinned && pinned_count_ > 0) --pinned_count_;
+        remove_key_locked(e.id, e.key_hex);
+        if (report_server_id && e.id >= 0 && evicted) evicted->push_back(e.id);
+        entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(idx));
+    }
+
+    void unpin_entry(Entry& e) {
+        if (!e.pinned) return;
+        e.pinned = false;
+        e.pin_tick = 0;
+        if (pinned_count_ > 0) --pinned_count_;
+    }
+
+    void pin_entry(Entry& target) {
+        if (pin_slots_ <= 0) return;
+        if (target.pinned) {
+            target.pin_tick = ++pin_clock_;
+            return;
+        }
+        while (pinned_count_ >= pin_slots_) {
+            Entry* oldest = nullptr;
+            for (Entry& e : entries_) {
+                if (&e == &target || !e.pinned) continue;
+                if (!oldest || e.pin_tick < oldest->pin_tick) oldest = &e;
+            }
+            if (!oldest) {
+                pinned_count_ = 0;
+                break;
+            }
+            unpin_entry(*oldest);
+        }
+        target.pinned = true;
+        target.pin_tick = ++pin_clock_;
+        ++pinned_count_;
+    }
+
+    // Unpinned LRU first; if every remaining entry is pinned, the oldest pinned entry.
+    int lru_victim(int keep) const {
         int best = -1;
         uint64_t oldest = std::numeric_limits<uint64_t>::max();
         for (std::size_t i = 0; i < entries_.size(); ++i) {
             if (entries_[i].id == keep) continue;
+            if (entries_[i].pinned) continue;
             if (entries_[i].used < oldest) {
                 oldest = entries_[i].used;
+                best = static_cast<int>(i);
+            }
+        }
+        if (best >= 0) return best;
+        uint64_t oldest_pin = std::numeric_limits<uint64_t>::max();
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].id == keep) continue;
+            if (!entries_[i].pinned) continue;
+            if (entries_[i].pin_tick < oldest_pin) {
+                oldest_pin = entries_[i].pin_tick;
                 best = static_cast<int>(i);
             }
         }
@@ -797,8 +1172,162 @@ private:
 
     int slots_ = 0;
     std::size_t budget_ = 0;
+    int pin_slots_ = 0;
+    int pinned_count_ = 0;
     uint64_t clock_ = 0;
+    uint64_t pin_clock_ = 0;
+    int next_preload_id_ = -1;
     std::vector<Entry> entries_;
+    std::unordered_map<std::string, std::vector<int>> key_ids_;
+};
+
+// Startup AEB1 preloader: scans a directory, selects the newest files that fit the
+// slot/byte cap, and reads/validates them on background threads. It is started before
+// the model is constructed so disk I/O + CRC32C overlap engine weight loading; the
+// graph adopts the validated snapshots after construct (fail-closed: corrupt, foreign
+// or geometry-incompatible files are rejected and never offered to restore).
+struct PreloadedBaseFile {
+    std::string path;
+    Aeb1Header header;
+    base_detail::BaseSnapshotFileIdentity ident;
+    BaseSnapshot snap;
+};
+
+class BaseSnapshotPreloader {
+public:
+    BaseSnapshotPreloader() = default;
+    BaseSnapshotPreloader(const BaseSnapshotPreloader&) = delete;
+    BaseSnapshotPreloader& operator=(const BaseSnapshotPreloader&) = delete;
+    ~BaseSnapshotPreloader() { wait(); }
+
+    static std::unique_ptr<BaseSnapshotPreloader> start(const std::string& dir, int max_files,
+                                                        std::size_t max_bytes, int worker_threads,
+                                                        std::string* why = nullptr) {
+        auto out = std::make_unique<BaseSnapshotPreloader>();
+        if (dir.empty()) {
+            if (why) *why = "empty dir";
+            return nullptr;
+        }
+        struct stat st{};
+        if (::lstat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
+            if (why) *why = "base dir is not a directory";
+            return nullptr;
+        }
+        DIR* d = ::opendir(dir.c_str());
+        if (!d) {
+            if (why) *why = "cannot open base dir";
+            return nullptr;
+        }
+        struct Cand {
+            std::string path;
+            base_detail::BaseSnapshotFileIdentity ident;
+        };
+        std::vector<Cand> cands;
+        errno = 0;
+        while (struct dirent* de = ::readdir(d)) {
+            const std::string name = de->d_name;
+            if (name == "." || name == "..") continue;
+            if (name.size() < 5 || name.compare(name.size() - 5, 5, ".aeb1") != 0) continue;
+            std::string path = dir;
+            if (!path.empty() && path.back() != '/') path += '/';
+            path += name;
+            base_detail::BaseSnapshotFileIdentity ident;
+            if (!base_detail::stat_regular_file(path, &ident, nullptr)) continue;
+            if (ident.size < Aeb1Header::kBytes) continue;
+            cands.push_back(Cand{std::move(path), ident});
+        }
+        ::closedir(d);
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+            if (a.ident.mtime_ns != b.ident.mtime_ns) return a.ident.mtime_ns > b.ident.mtime_ns;
+            return a.path < b.path;
+        });
+        auto state = std::make_shared<State>();
+        std::size_t used_bytes = 0;
+        for (const Cand& c : cands) {
+            if (static_cast<int>(state->files.size()) >= std::max(0, max_files)) {
+                ++state->skipped;
+                continue;
+            }
+            if (max_bytes > 0 && c.ident.size > max_bytes - std::min(max_bytes, used_bytes)) {
+                ++state->skipped;
+                continue;
+            }
+            state->files.push_back({c.path, c.ident});
+            used_bytes += static_cast<std::size_t>(c.ident.size);
+        }
+        out->state_ = state;
+        const int threads = std::max(1, std::min(worker_threads, 4));
+        for (int t = 0; t < threads; ++t) {
+            out->workers_.emplace_back([state]() {
+                for (;;) {
+                    const std::size_t i = state->next.fetch_add(1);
+                    if (i >= state->files.size()) break;
+                    const auto& item = state->files[i];
+                    state->scanned.fetch_add(1);
+                    base_detail::BaseSnapshotFileIdentity before;
+                    if (!base_detail::stat_regular_file(item.first, &before, nullptr) ||
+                        !(before == item.second)) {
+                        state->rejected.fetch_add(1);
+                        continue;
+                    }
+                    BaseSnapshot snap;
+                    Aeb1Header ah;
+                    std::string reason;
+                    bool ok = false;
+                    try {
+                        ok = read_base_snapshot_aeb1(item.first, &snap, &ah, &reason);
+                    } catch (...) {
+                        ok = false;
+                    }
+                    base_detail::BaseSnapshotFileIdentity after;
+                    if (!ok || !base_detail::stat_regular_file(item.first, &after, nullptr) ||
+                        !(after == before)) {
+                        state->rejected.fetch_add(1);
+                        continue;
+                    }
+                    PreloadedBaseFile f;
+                    f.path = item.first;
+                    f.header = ah;
+                    f.ident = after;
+                    f.snap = std::move(snap);
+                    std::lock_guard<std::mutex> lk(state->mu);
+                    state->loaded.push_back(std::move(f));
+                }
+            });
+        }
+        return out;
+    }
+
+    bool valid() const { return state_ != nullptr; }
+    void wait() {
+        for (auto& t : workers_) if (t.joinable()) t.join();
+        workers_.clear();
+    }
+    std::vector<PreloadedBaseFile> take_loaded() {
+        wait();
+        std::vector<PreloadedBaseFile> out;
+        if (!state_) return out;
+        std::lock_guard<std::mutex> lk(state_->mu);
+        out = std::move(state_->loaded);
+        return out;
+    }
+    std::size_t planned() const { return state_ ? state_->files.size() : 0; }
+    std::size_t scanned() const { return state_ ? state_->scanned.load() : 0; }
+    std::size_t rejected() const { return state_ ? state_->rejected.load() : 0; }
+    std::size_t skipped() const { return state_ ? state_->skipped.load() : 0; }
+
+private:
+    struct State {
+        std::mutex mu;
+        std::vector<PreloadedBaseFile> loaded;
+        std::vector<std::pair<std::string, base_detail::BaseSnapshotFileIdentity>> files;
+        std::atomic<std::size_t> next{0};
+        std::atomic<std::size_t> scanned{0};
+        std::atomic<std::size_t> rejected{0};
+        std::atomic<std::size_t> skipped{0};
+    };
+    std::shared_ptr<State> state_;
+    std::vector<std::thread> workers_;
 };
 
 } // namespace b70

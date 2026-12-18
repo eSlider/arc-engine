@@ -110,7 +110,8 @@ public:
                     QualityMode quality = QualityMode::Lossless,
                     int speed_topk_cfg = -1, float speed_delta_cfg = kSpeedDeltaDefault,
                     DecodeWire decode_wire = DecodeWire::Auto, int ckpt_slots = 0, int ckpt_budget_mb = 1536,
-                    const CvecOptions& cvec = {}, int base_slots = 0, int base_budget_mb = 1536)
+                    const CvecOptions& cvec = {}, int base_slots = 0, int base_budget_mb = 1536,
+                    int base_pin_slots = 0)
         : cards(card_list.empty() ? std::vector<int>{0} : card_list),
           wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))),
           kv_mode(use_kv_mode) {
@@ -133,7 +134,7 @@ public:
             if (cfg.arch == "qwen4exp") {
                 auto g = std::make_unique<Qwen4Graph>(sf, cards, max_ctx, kv_mode, mtp_draft, wide_slots, mtp_adaptive,
                                                       dflash_dir, df2_spec, ckpt_slots, ckpt_budget_mb, cvec,
-                                                      base_slots, base_budget_mb);
+                                                      base_slots, base_budget_mb, base_pin_slots);
                 if (!vis_path.empty()) {
                     g->cfg.ple_image_token_id = resolve_qwen4_image_token(nullptr, gguf_path, g->cfg,
                                                                            g->cfg.ple_image_token_id);
@@ -171,7 +172,7 @@ public:
             } else if (cfg.arch == "qwen4exp") {
                 auto g = std::make_unique<Qwen4Graph>(gguf, cards, max_ctx, kv_mode, mtp_draft, wide_slots, mtp_adaptive,
                                                       dflash_dir, df2_spec, ckpt_slots, ckpt_budget_mb, cvec,
-                                                      base_slots, base_budget_mb);
+                                                      base_slots, base_budget_mb, base_pin_slots);
                 if (!vis_path.empty()) {
                     g->cfg.ple_image_token_id = resolve_qwen4_image_token(&gguf, gguf_path, g->cfg,
                                                                            g->cfg.ple_image_token_id);
@@ -296,6 +297,11 @@ public:
     bool base_snapshot_load_file(int id, const std::string& path, int* pos, size_t* bytes,
                                  std::vector<int>* evicted, std::string* err) {
         return graph && graph->base_snapshot_load_file(id, path, pos, bytes, evicted, err);
+    }
+    // #90: adopt AEB1 snapshots loaded in the background before model construction.
+    bool install_base_preload(std::unique_ptr<BaseSnapshotPreloader> preloader) {
+        auto* q = dynamic_cast<Qwen4Graph*>(graph.get());
+        return q && q->install_base_preload(std::move(preloader));
     }
     // Server hint: the absolute prompt end of the F sequence now starting. The drafter's tap window is
     // masked from it; chunked prefill (checkpoints split F) must not look like a short prompt.

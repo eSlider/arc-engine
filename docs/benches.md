@@ -928,3 +928,115 @@ images). Verdict: both opt-in flags are exact (0 ULP/md5 identical) and
 combined give +23.1 % decode at 412K q4v (+15.1 % at 393K q8_0, +15.0 % 4K
 q4v) with prefill/VRAM parity and no default/prod-profile regression; keep
 defaults off in this slice. Details: [qsa-decode-pipeline.md](qsa-decode-pipeline.md).
+
+## Serve system-base snapshots: pinned map and startup AEB1 preload (#90, 2026-12-18)
+
+Audit of the existing serve snapshot paths (baseline `3320027`, final binary
+md5 `5a12825597e713d3202bb447fd2cfdae` after the slice):
+
+- `shared/checkpoint.hpp` (`--ckpt-slots`, default 4) stores only the
+  non-positional running state (GDN conv/SSM, PLE conv, QSA raw-key tail,
+  MTP last hidden); positional KV/pooled cells stay in place, so a checkpoint
+  is only valid for a prefix of the current session. Host RAM budget
+  `--ckpt-budget-mb` (default 1536); root id 0 is pinned.
+- `shared/base_snapshot.hpp` (`--base-slots`, default 0/off; AEB1 added in
+  #761) stores full system-prefix bases: token history, running state,
+  per-layer KV rows/scales/sinks (f16 tag 0, q8_0 tag 1, q4v rev1 tag 3) and
+  pooled QSA indexer blocks; `BSN1` 80-byte header CRC32C + payload CRC32C;
+  AEB1 512-byte container with SHA-256 base key/fingerprint, inner header,
+  payload/header CRC32C, atomic tmp+0600+fsync+rename+dir-fsync write,
+  `O_DIRECT` 1 MiB bounce with buffered fallback. Geometry compatibility
+  (max_ctx, TP, KV tag, layer counts, kpool, idx_pool_fp8, running/KV/pooled
+  sizes) is checked fail-closed on restore/load. Server-side keying,
+  fingerprint, LRU/pinning, disk quota/TTL and vision/constrained policy live
+  in the serve process; the engine protocol is `BS`/`BL`/`BU` + `BP`/`BR`.
+- Gap vs public xe-serve `feat/system-prefix-map` and
+  `feat/qwen4-slab-131k` branches: the engine had no token/geometry hash map
+  or pinned protection (any base was plain LRU), no startup/background disk
+  load (each `BR` read+CRC32C'd synchronously after model construct), and no
+  COW 1024-token block dedup. This slice adds the first two, clean-room and
+  opt-in; COW/dedup is deferred (our canonical snapshot layout is per-layer
+  P-dependent and the server already keys whole system bases by token hash, so
+  different bases share little and a chunked representation would touch the
+  save/restore hot path).
+
+New opt-in flags (defaults unchanged: off / LRU only):
+
+- `--base-pin 0..16` (requires `--base-slots > 0`, `<= --base-slots`): up to N
+  bases are pinned against LRU. Pinned entries still count toward
+  `--base-slots`/`--base-budget-mb`; a new pinned base beyond N releases the
+  oldest pinned entry (stays resident, becomes LRU-evictable). Eviction picks
+  unpinned LRU first, then the oldest pinned only if nothing else remains.
+- `--base-dir <dir>` (requires `--serve` and `--base-slots > 0`): scans
+  `<dir>/*.aeb1` (regular files only, no symlinks; newest mtime first, bounded
+  by `--base-pin`/`--base-slots` and `--base-budget-mb`) and starts background
+  reader/CRC threads **before** model construction. After construct the graph
+  adopts only geometry-compatible snapshots fail-closed; a later `BR <id>
+  <path>` promotes the preloaded entry without copying or re-reading payload
+  when the file identity (dev/ino/size/mtime) and 512-byte header are
+  unchanged, then re-pins it under the pin limit. A changed, corrupt, truncated,
+  foreign-version or geometry-mismatched file is dropped and `BR` falls back to
+  the strict disk read (or the caller falls back to cold prefill).
+- Hash map key: SHA-256 over a domain tag, snapshot geometry (ctx/TP/KV tag/
+  layers/indexer flags/kpool/pos) and token ids; every lookup re-verifies
+  geometry and full token bytes, so collisions cannot hit another snapshot.
+
+Gates (all PASS): CPU host suite (`test_base_snapshot_pinned_map_and_preload`
+plus existing CRC/AEB1/store tests; `ALL SHARED CPU UNIT TESTS PASSED`);
+Go `tools` `go test -race ./...` + `go vet ./...`; warm-state determinism
+`tools/serve-determinism` 12/12 OK with `--base-pin 0` and `--base-pin 1`
+(lossless f16 ctx 4096, MTP4 adaptive, slots 2); AOT G21 `scripts/build.sh` +
+`scripts/verify-aot.sh` (`intel_gpu_bmg_g21`); spill gate 18 images / 1995
+kernels / 3 spilling / 63,488 B = unchanged vs `3320027` -> 0 new spills
+(no device kernel changed).
+
+GPU measurements (2x Arc B580, AOT G21 TP=2, prod env flags, XeBit3 GSQ
+262144 q8_0 balanced MTP4 adaptive + cvec, and opt-in 524288 q4v MTP0; prompt
+was a synthetic tokenized public docs text; `4096`/`60k` system tokens plus a
+64-token suffix, greedy 32 tokens; base budget 4096 MiB; `save` = `BS`,
+`write` = `BP`, `restore` = `BL`, disk BR = `BR` in a fresh engine, preload BR
+= `BR` after `--base-dir` startup preload; RSS from `/proc/status`):
+
+| measurement | 4K q8_0 (4096) | 60K q8_0 (60000) | 190K q4v (190000) |
+|---|---:|---:|---:|
+| cold prefill ms | 3,171.1 | 48,522.9 | 158,384.3 |
+| base save ms / bytes | 73.5 / 125,813,840 | 517.4 / 934,632,912 | 968.3 / 1,771,626,224 |
+| AEB1 write ms / disk bytes | 38.0 / 125,814,272 | 286.9 / 934,633,344 | 568.5 / 1,771,626,656 |
+| disk BR ms (cold engine) | 94.1 | 697.3 | not measured |
+| preload BR ms (startup preloaded) | **9.0** | **64.5** | **121.9** |
+| BL restore ms | 23.3 (preload 23.5) | 169.8 (preload 191.6) | 469.0 (preload 363.2) |
+| suffix prefill ms | 96.1 | 116.0 | 120.1 |
+| warm TTFT ms (BL + suffix) | **119.4** | **285.8** | **589.1** |
+| cold / warm md5 parity | true (`cb4e1eb8…`) | true (`a207c875…`) | true (`131ec14a…`) |
+| RSS cold / saved / restored (MB) | 935 / 1060 / 1072 | 1229 / 2276 / 2286 | 1340 / 3483 / 3947 |
+| preload startup adopt ms / bytes | 73.5 / 1,060,446,752 (both files) | — | 123.4 / 1,771,626,224 |
+
+Preload startup logs: `base preload: planned=2 scanned=2 loaded=2 rejected=0
+skipped=0 bytes=1060446752 pinned=2 adopt_ms=73.48` (ready 13.29 s vs 14.29 s
+without preload; the 1.06 GiB disk read+CRC overlapped model construct and
+only 73 ms adoption remained after construct). Disk BR vs preload BR saved
+85.1 ms at 4K and 632.7 ms at 60K; total warm TTFT was 96.2 % / 99.4 % below
+the same-process cold prefill at 4K/60K and 589 ms at 190K q4v. Greedy token
+md5 matched cold prefill for every base restore and preload promotion
+(4K, 60K, 190K), including after a 4K distractor overwrote the KV prefix.
+The 190K q4v snapshot was 1.77 GB and restored in 0.59 s (preload BR 0.12 s +
+BL 0.36 s + suffix 0.12 s). 393K/512K q4v restore was not measured in this
+timebox (190K q4v is the long-profile representative; the same layout covers
+all P <= max_ctx and is geometry-checked fail-closed). Vision/constrained
+behavior was not changed: the engine snapshot path is only invoked by
+explicit `BS`/`BL`/`BR` commands and the server keeps its existing
+vision-reset/no-base policy; no vision code or snapshot layout was modified.
+The synthetic-token cold prefill is slower than prose benchmarks on this
+host; warm-vs-cold comparisons are within the same process/prompt.
+
+Windows: `snap90-gpu1` (202 s), `snap90-gpu-q4v` (511 s), `snap90-gpu-disk`
+(17 s), all via `arc-window.sh`, prod restored healthy after each (active,
+`/health` ok, ctx 262144, q8_0, MTP4, vision true, restarts 0).
+
+Limitations / follow-ups: engine preload has no disk quota/TTL/LRU of its own
+(server owns the AEB1 directory; engine preload is bounded by slots/budget and
+scans `.aeb1` regular files); promotion is by path + header identity, so a
+renamed or concurrently rewritten file misses and loads strictly; COW 1024-
+token dedup was not implemented (documented above); pinned map is engine-side
+and independent of the server's own base cache; default production schema
+remains opt-in off.
