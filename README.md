@@ -18,34 +18,45 @@ that is enough for Qwen4-35B: fast speculative decode, long context with dense
 IQ or XeBit weights, and a native `--serve` that can resume a session without
 prefilling it again.
 
-Latest release: **[v0.36.1](https://github.com/eSlider/arc-engine/releases/tag/v0.36.1)**
-(AOT G21; tag `d35bc4b`). Public `main` `b236e31` carries the same runtime plus
-tests and docs.
+Latest release: **[v0.38.4](https://github.com/eSlider/arc-engine/releases/tag/v0.38.4)**
+(AOT G21; tag `b297887`). Public `main` `b297887` carries the same runtime.
 
 ## Context capacity and VRAM (2× Arc B580 12 GB)
 
 Qwen4-35B-A3B natively supports `max_position_embeddings = 1,048,576` with
 default RoPE and no YaRN. VRAM is the practical ceiling: the measured engine
 slope is **~14.0 KiB/token**, and the practical wall across the two main cards
-is **~21.99 GiB** (measured at 262144, `q8_0`, XeBit3,
-`B70_MEM_RESERVE_MB=128`). The vision encoder runs on a third card
+is **~21.99 GiB** (measured at 262144, `q8_0`, XeBit3; production uses
+`B70_MEM_RESERVE_MB=64`, with 58 MiB/card free at 262144). The vision encoder runs on a third card
 (`--vision-card 2` / host DRM node `card3`) and does not reduce the main-graph
 ceiling; the old card-0 layout that reduced context to 81920 is no longer
 current.
 
 | Context | KV + speculation | Main settings | VRAM / fit on 2×12 GB | Status |
 |---:|---|---|---|---|
-| **262144** | `q8_0`, MTP4 adaptive | production profile; optional vision on card3 | **~21.99 GiB — fits** | production default |
-| **393216** | `q8_0`, MTP0 | `B70_QSA_SCORE_CHUNK=65536`, F16 indexer pool (`B70_IDX_POOL_FP8=0`); vision on card3 | **~21.8 GiB — fits**; E4M3 pool variant starts lower (~19.0–19.3 GiB in the #50 smoke) | measured, supported opt-in |
-| **524288** | `q4v` (K `q8_0` + V block-32 4-bit), MTP0 | `B70_QSA_SCORE_CHUNK=65536`, `B70_IDX_POOL_FP8=1`, `B70_QSA_IDX_XMX=1`, `B70_MEM_RESERVE_MB=64` | **21.76 GiB static banner** (278 MiB/card free); paged KV load banner **18.01 GiB**; 418,452-token needle **3/3**, prefill **2245 tok/s**, decode **39.68 tok/s**; vision on card3 works | supported opt-in / experimental — lossy on V, PPL/KL gate not yet run |
-| **1048576** | exact `q8_0` does not fit | native model max; ~32.55 GiB today; stretch needs `q4_0` KV (not implemented) + tail MoE offload (~5% experts, ~0.65 GiB) + MTP0 + chunked/fp8 pool (~22.15 GiB) | does not fit — no exact `q8_0` 1M profile | stretch / deferred, not supported today |
+| **262144** | `q8_0`, MTP4 adaptive | production profile; optional vision on card3 | **~21.99 GiB — fits** (58 MiB/card free) | production default |
+| **393216** | `q8_0`, MTP0 | `B70_QSA_SCORE_CHUNK=65536`, F16 indexer pool (`B70_IDX_POOL_FP8=0`); vision on card3; opt-in `B70_QSA_FAST=1` | **~21.8 GiB — fits**; 296,923-token needle **3/3**, prefill **3621 tok/s** (#80), decode **106.1 tok/s** with fast flags (#88) | measured, supported opt-in |
+| **524288** | `q4v` rev1 (K `q8_0` + V block-32 4-bit, FWHT-256 rotation + 4 exact BF16 sinks), MTP0 | `B70_QSA_SCORE_CHUNK=65536`, `B70_IDX_POOL_FP8=1`, `B70_QSA_IDX_XMX=1`, `B70_MEM_RESERVE_MB=64`; opt-in `B70_QSA_FAST=1`, `B70_QSA_IDX_TP_SPLIT=1` (+ optional `B70_QSA_IDX_TP_P2P=1`) | **21.76 GiB static** (272–278 MiB/card free); paged KV **18.01 GiB**; 412,485-token needle **3/3**, prefill **3426 tok/s** (~118 s), decode **97.3 tok/s** with fast flags (79.1 tok/s baseline); vision on card3 works | supported opt-in / experimental — lossy V; 4K PPL gate passes, long-tier 256-row upper95 > +1% |
+| **1048576** | exact `q8_0` does not fit | native model max; ~32.55 GiB today; stretch needs 4-bit K (rotated/manifold; plain `q4_0` K rejected by upstream quality data) + tail MoE offload (~5% experts, ~0.65 GiB) + MTP0 + chunked/fp8 pool (~22.15 GiB) | does not fit — no exact `q8_0` 1M profile | stretch / deferred, not supported today |
 
 `--kv` accepts `f16`, `q8_0`, and the opt-in `q4v` (alias `k8v4`, K `q8_0` +
 V block-32 4-bit, `qwen4exp` only); `--kv q4` / `q4_0` (4-bit K) are still
-rejected. The 512K row above is supported opt-in/experimental and lossy on V
-(no PPL/KL gate yet); the production default stays `262144 / q8_0 / MTP4`.
-The 1M row remains a stretch/roadmap target (`q4_0` K and MoE tail offload are
-not implemented). Without `--vision`, the text path is identical
+rejected. q4v revision 1 adds V FWHT-256 rotation and four exact BF16 attention
+sinks for positions 0..3; old q4v snapshots fail closed (tag 3), while
+`q8_0`/`f16` are unchanged. The 512K row is supported opt-in/experimental and
+lossy on V: the 4K cached-position PPL/KL gate passes, and mean KL improves
+over old q4v at every tier, but the 256-row 60K/190K upper95 bound is still
+above +1%, so q4v stays experimental. The production default stays
+`262144 / q8_0 / MTP4`.
+
+Measured MTP4 max static context (reserve 64, 2×B580): `q4v` **401,408**
+tokens (22.50 GiB, ~5 MiB/card free) and `q8_0` **294,912** tokens (22.46 GiB,
+~5 MiB/card free); both are too thin for production, so 262,144 stays the MTP4
+production profile. MTP1 q4v reaches 409,600; reduced-state MTP4
+(`B70_TP_LOCAL_MTP=0 B70_MTP_SHORTLIST=0`) reaches 458,752. Paged KV starts at
+401,408/524,288 in startup probes only; full-fill was not verified. The 1M row
+remains a stretch/roadmap target (4-bit K and MoE tail offload are not
+implemented). Without `--vision`, the text path is identical
 (no 3D M-RoPE buffers, the `--slots 1` restriction is lifted, and serve image
 commands fail with `@@ERR no_vision`); 512K remains the largest practical
 context with margin on 2×12 GB. Details and budget math:
@@ -81,6 +92,31 @@ context with margin on 2×12 GB. Details and budget math:
   `card3`/`renderD131`, or PCI BDF). Picture rows cross via host memory, so
   the main-graph context budget is unchanged.
 
+### Opt-in fast decode and prefill paths (2026-12-18)
+
+- **`B70_QSA_FAST=1`** — tiled QSA decode/verify attention plus a
+  register-resident radix top-512 selector. Dense rows are capped at 131,072
+  tokens; sparse rows work up to 524,288 tokens, with legacy fallback beyond
+  and for dense q4v/DDTree. Bit-identical (0-ULP GPU parity, md5-identical on
+  production-profile 4K/60K cells): +4.1% 4K / +10.9% 60K adaptive decode
+  (#82), sparse q4v attention included (#88).
+- **`B70_QSA_IDX_TP_SPLIT=1`** — for M=1 non-tree long-context chunked
+  indexer, splits score/top-k work across TP ranks and exchanges exact
+  candidate slices; the unchanged merge is bit-exact. **`B70_QSA_IDX_TP_P2P=1`**
+  (requires the split flag and `B70_TP_P2P=1`) exchanges the 24 KiB/rank
+  candidate stage over peer VRAM instead of host staging. Together with
+  `B70_QSA_FAST=1` at 412,485 tokens: decode 79.05 -> 97.32 tok/s (+23.1%)
+  (#88); the P2P exchange adds a further ~+1.2-1.6% (#92), with prefill parity,
+  facts 3/3 and md5 identical.
+- **Bit-exact prefill top-k + TP QSA row sharding** — prefill chunk top-k uses
+  the per-subgroup 8-bit radix kernel and rows are split across TP ranks with a
+  bounded host staging buffer (#80): 412,485-token prefill 2679 -> 3489 tok/s
+  (154.0 -> 118.2 s) and 393K q8_0 prefill +14.2%.
+- **`B70_GDN_FUSED=1`** — single-launch fused GDN decode/verify step, 0-ULP
+  (494/494 GPU cases), about 30 fewer launches/step, +0.4-1.3% decode (#76).
+  **`B70_PLE_ASYNC_TP=1`** — deferred Layer-0 TP PLE staging, md5-identical,
+  +0.4-1.1% decode (#86). Both are default off.
+
 ## Model formats
 
 | input | flag | notes |
@@ -90,20 +126,21 @@ context with margin on 2×12 GB. Details and budget math:
 
 On 2× B580, XeBit3 is the production checkpoint: **262144 `q8_0` MTP4 fits at
 21.99 GiB**, greedy decode is **190.2 tok/s** and prefill is **4,835 / 4,197
-tok/s** at 3,926 / 58,191 tokens on public `main` `b236e31` ([#64](https://github.com/eSlider/arc-engine/issues/64)).
-Greedy output from the native 3-bit path is byte-identical to the 4-bit
-expansion. Details: [docs/ctx-memory.md](docs/ctx-memory.md) and
+tok/s** at 3,926 / 58,191 tokens ([#64](https://github.com/eSlider/arc-engine/issues/64)).
+Opt-in `B70_QSA_FAST=1` adds +4.1% 4K / +10.9% 60K adaptive decode with
+identical output (#82). Greedy output from the native 3-bit path is
+byte-identical to the 4-bit expansion. Details: [docs/ctx-memory.md](docs/ctx-memory.md) and
 [docs/decode-verify-xmx.md](docs/decode-verify-xmx.md).
 
 ## What you get
 
 | You want | You get |
 |---|---|
-| Qwen4-35B on 2× B580, production profile (XeBit3, 262K, `q8_0`, MTP4 adaptive) | **190.2 tok/s** greedy decode (192 tok); prefill **4,835 / 4,197 tok/s** at 3,926 / 58,191 tok (#64) |
+| Qwen4-35B on 2× B580, production profile (XeBit3, 262K, `q8_0`, MTP4 adaptive) | **190.2 tok/s** greedy decode (192 tok); prefill **4,835 / 4,197 tok/s** at 3,926 / 58,191 tok (#64); opt-in `B70_QSA_FAST=1` measured **+4.1% 4K / +10.9% 60K** adaptive decode with identical md5 (#82) |
 | Sampled coding-agent workload (512 tok, T=1.0, top-p 0.95, top-k 20) | MTP4 adaptive **184.0 tok/s** coding / **171.5 tok/s** natural; DFlash2-v1/v2 ~193 coding / ~144 natural, opt-in only |
-| Long context on 2×12 GB | 393,216 `q8_0` MTP0 with chunked scores: ~21.8 GiB; 153K decode **81.1–83.3 tok/s**, 262K NIAH prefill **84.9–85.1 s** with exact recall 1/1. Opt-in 524,288 `q4v` MTP0: 21.76 GiB static, 418,452-token needle 3/3, prefill **2245 tok/s**, decode **39.68 tok/s** (lossy on V, PPL/KL gate pending) |
-| Warm prefix restore | **57 ms** TTFT vs **1,653 ms** cold (6,743-token prompt, prod profile, #64); checkpoint restore **8 ms** vs **65 s** cold in an earlier compaction test |
-| Compaction without paying prefill again | `--serve` checkpoints (`--ckpt-slots`/`--ckpt-budget-mb`) and opt-in prefix base snapshots (RAM or AEB1 NVMe) |
+| Long context on 2×12 GB | 393,216 `q8_0` MTP0 with chunked scores: ~21.8 GiB; 296,923-token needle prefill **3621 tok/s**, decode **106.1 tok/s** with opt-in fast flags (#80/#88). Opt-in 524,288 `q4v` rev1 MTP0: 21.76 GiB static; 412,485-token needle **3/3**, prefill **3426 tok/s** (~118 s), decode **97.3 tok/s** with `B70_QSA_FAST=1 B70_QSA_IDX_TP_SPLIT=1` (79.1 tok/s baseline); experimental — lossy V, long-tier quality gate open (#88/#90) |
+| Warm prefix restore | **119 ms** / **286 ms** / **589 ms** TTFT (restore + suffix) for 4K / 60K / 190K q4v base snapshots vs **3.2 s / 48.5 s / 158.4 s** cold (#90); AEB1 preload overlaps model construct (`--base-dir`), md5 parity; earlier prod-profile warm TTFT **57 ms** vs **1,653 ms** cold (#64) |
+| Compaction without paying prefill again | `--serve` checkpoints (`--ckpt-slots`/`--ckpt-budget-mb`) and opt-in prefix base snapshots (`--base-slots`/`--base-budget-mb`, AEB1 NVMe tier, `--base-pin` pinned system bases, `--base-dir` background preload) |
 
 Earlier 2026-12-06 / 12-07 numbers measured on the legacy AOT `v0.9.0` binary
 (`55.3 MiB`, 17× `intel_gpu_bmg_g21`; e.g. `UD-IQ4_XS` 4K MTP1 147.3 tok/s,
@@ -122,8 +159,8 @@ prefill on Qwen4 `IQ2_S` at 128K. See
   `intel_gpu_bmg_g21`. No oneAPI is required to run the binary or the container.
 - **Two model inputs.** Standard GGUF with in-process tokenizer, or native
   XeBit `/ safetensors` (`xebit_qwen4/1`) with 4-bit and native 3-bit tiers.
-  KV is `f16`, `q8_0`, or opt-in `q4v` (Qwen4 only; K `q8_0` + V block-32
-  4-bit). IQ1 through IQ4 load; grouped MoE prefill reads each
+  KV is `f16`, `q8_0`, or opt-in `q4v` (Qwen4 only; rev1 K `q8_0` + V
+  block-32 4-bit with FWHT-256 rotation and exact BF16 attention sinks). IQ1 through IQ4 load; grouped MoE prefill reads each
   expert's weights once per batch and an `IQ4_XS` dense path shares the XMX
   GEMM family with `Q4_K` (E31: 1093 tok/s at 11.5K, 1050 at 30K, 848 at 185K;
   exact medians in [docs/benches.md](docs/benches.md)).
@@ -219,7 +256,7 @@ Linux x86-64, an Arc B580 visible as `/dev/dri`, glibc ≥ 2.43.
 docker run --rm -it --device /dev/dri \
   -v "$PWD/models:/models" \
   -e ARC_ENGINE_CARDS=0 \
-  ghcr.io/eslider/arc-engine:v0.36.1
+  ghcr.io/eslider/arc-engine:v0.38.4
 ```
 
 No model in `/models` downloads Qwen2.5-3B Q4_K_M (GGUF). Point
@@ -297,6 +334,9 @@ Model files (`*.gguf`, `*.safetensors`) are gitignored.
 [quality modes](docs/quality-modes.md) ·
 [sampling penalties](docs/sampling-penalties.md) ·
 [vision picture cache](docs/vision-picture-cache.md) ·
+[QSA decode pipeline](docs/qsa-decode-pipeline.md) ·
+[GDN fusion](docs/gdn-fusion.md) ·
+[MTP dead-work flags](docs/mtp-deadwork.md) ·
 [serve warm-state determinism](docs/warm-state-determinism.md) ·
 [speculative stop/base boundaries](docs/spec-boundaries.md) ·
 [device ISA audit](docs/device-isa-audit.md) ·
