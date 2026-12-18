@@ -43,6 +43,8 @@ type spec struct {
 	slots     int
 	ckptSlots int
 	baseSlots int
+	basePin   int
+	baseDir   string
 	gen       int
 	timeout   time.Duration
 	promptA   string
@@ -139,6 +141,12 @@ func engineArgs(s spec) []string {
 	}
 	if s.baseSlots > 0 {
 		args = append(args, "--base-slots", strconv.Itoa(s.baseSlots))
+	}
+	if s.basePin > 0 {
+		args = append(args, "--base-pin", strconv.Itoa(s.basePin))
+	}
+	if s.baseDir != "" {
+		args = append(args, "--base-dir", s.baseDir)
 	}
 	args = append(args, "--serve")
 	return args
@@ -699,6 +707,8 @@ func run(ctx context.Context) error {
 	fs.IntVar(&s.slots, "slots", 2, "wide slots")
 	fs.IntVar(&s.ckptSlots, "ckpt-slots", 4, "serve checkpoint slots (0 disables)")
 	fs.IntVar(&s.baseSlots, "base-slots", 2, "serve base snapshot slots (0 disables)")
+	fs.IntVar(&s.basePin, "base-pin", 0, "serve pinned system bases (0 = LRU only)")
+	fs.StringVar(&s.baseDir, "base-dir", "", "serve AEB1 preload directory (optional)")
 	fs.IntVar(&s.gen, "gen", 24, "generated tokens per request")
 	fs.DurationVar(&s.timeout, "timeout", 10*time.Minute, "engine start/read timeout")
 	fs.StringVar(&s.promptA, "prompt-a", "The quick brown fox jumps over the lazy dog.", "first greedy prompt")
@@ -735,6 +745,8 @@ func run(ctx context.Context) error {
 		wide := s
 		wide.ckptSlots = 0
 		wide.baseSlots = 0
+		wide.basePin = 0
+		wide.baseDir = ""
 		wide.mtp = 0
 		wide.mtpAdapt = false
 		sessions = []spec{primary, wide}

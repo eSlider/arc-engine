@@ -754,6 +754,7 @@ public:
 
     // #760: optional host-RAM system-prefix snapshots (KV + indexer pool + running state).
     int base_slots_req = 0;
+    int base_pin_slots_req = 0;   // #90: pinned system-base limit (0 = LRU only, default off)
     size_t base_budget_bytes = 0;
     std::unique_ptr<BaseSnapshotStore> bases;
     RunningStateLayout state_layout_;
@@ -1293,11 +1294,12 @@ public:
                int req_mtp_draft = -1, int num_slots = 1, const AdaptiveMtpConfig& req_mtp_adaptive = {},
                const std::string& req_dflash_dir = "", int req_spec_k = -1, int req_ckpt_slots = 0,
                int req_ckpt_budget_mb = 1536, const CvecOptions& req_cvec = {},
-               int req_base_slots = 0, int req_base_budget_mb = 1536)
+               int req_base_slots = 0, int req_base_budget_mb = 1536, int req_base_pin_slots = 0)
         : cfg(gguf.cfg), kv_mode(use_kv_mode), cvec_req(req_cvec), tp(static_cast<int>(cards.size())),
           ckpt_slots_req(req_ckpt_slots),
           ckpt_budget_bytes(req_ckpt_budget_mb > 0 ? static_cast<size_t>(req_ckpt_budget_mb) << 20 : 0),
           base_slots_req(req_base_slots),
+          base_pin_slots_req(req_base_pin_slots),
           base_budget_bytes(req_base_budget_mb > 0 ? static_cast<size_t>(req_base_budget_mb) << 20 : 0),
           prof_on(b70_prof_enabled()),
           prof_prefill("prefill", prof_on),
@@ -2384,11 +2386,12 @@ public:
                int req_mtp_draft = -1, int num_slots = 1, const AdaptiveMtpConfig& req_mtp_adaptive = {},
                const std::string& req_dflash_dir = "", int req_spec_k = -1, int req_ckpt_slots = 0,
                int req_ckpt_budget_mb = 1536, const CvecOptions& req_cvec = {},
-               int req_base_slots = 0, int req_base_budget_mb = 1536)
+               int req_base_slots = 0, int req_base_budget_mb = 1536, int req_base_pin_slots = 0)
         : cfg(sf.cfg), kv_mode(use_kv_mode), cvec_req(req_cvec), tp(static_cast<int>(cards.size())),
           ckpt_slots_req(req_ckpt_slots),
           ckpt_budget_bytes(req_ckpt_budget_mb > 0 ? static_cast<size_t>(req_ckpt_budget_mb) << 20 : 0),
           base_slots_req(req_base_slots),
+          base_pin_slots_req(req_base_pin_slots),
           base_budget_bytes(req_base_budget_mb > 0 ? static_cast<size_t>(req_base_budget_mb) << 20 : 0),
           prof_on(b70_prof_enabled()),
           prof_prefill("prefill", prof_on),
@@ -4747,17 +4750,71 @@ public:
         return base_slots_req > 0 && wide_slots == 1 && n_rec_layers > 0;
     }
     int base_snapshot_slots() const override { return supports_base_snapshots() ? base_slots_req : 0; }
+    int base_snapshot_pin_slots() const { return supports_base_snapshots() ? base_pin_slots_req : 0; }
+
+    bool base_snapshot_geometry_ok(const BaseSnapshotHeader& h) const {
+        return h.pos > 0 && h.pos <= max_ctx && h.max_ctx == max_ctx && h.tp == tp &&
+               h.kv_q8 == b70_base_snapshot_kv_tag(kv_mode) && h.kpool == kpool &&
+               h.idx_pool_fp8 == (idx_pool_fp8 ? 1 : 0) &&
+               h.kv_layers == base_kv_layers() && h.idx_layers == base_idx_layers() &&
+               h.running_bytes == state_layout_.total() &&
+               h.kv_bytes == base_kv_bytes(h.pos) && h.pooled_bytes == base_pooled_bytes(h.pos);
+    }
+
+    void ensure_base_store() {
+        if (bases) return;
+        bases = std::make_unique<BaseSnapshotStore>(base_slots_req, base_budget_bytes, base_pin_slots_req);
+        std::fprintf(stderr,
+                     "[b70_engine] base snapshots: slots=%d budget=%.0f MiB pin_slots=%d running=%.1f MiB/base\n",
+                     base_slots_req, static_cast<double>(base_budget_bytes) / 1048576.0,
+                     base_pin_slots_req, static_cast<double>(state_layout_.total()) / 1048576.0);
+    }
+
+    // #90: adopts background-loaded AEB1 snapshots started before model construction. Each file is
+    // validated against the live model geometry fail-closed, indexed by token hash and pinned (up to
+    // --base-pin) so the first BR after an engine restart promotes it without disk I/O or CRC.
+    bool install_base_preload(std::unique_ptr<BaseSnapshotPreloader> preloader) {
+        if (!supports_base_snapshots() || !preloader || !preloader->valid()) return false;
+        init_state_layout();
+        ensure_base_store();
+        const auto t0 = std::chrono::steady_clock::now();
+        auto loaded = preloader->take_loaded();
+        std::sort(loaded.begin(), loaded.end(), [](const PreloadedBaseFile& a, const PreloadedBaseFile& b) {
+            if (a.ident.mtime_ns != b.ident.mtime_ns) return a.ident.mtime_ns > b.ident.mtime_ns;
+            return a.path < b.path;
+        });
+        const std::size_t planned = preloader->planned();
+        const std::size_t scanned = preloader->scanned();
+        const std::size_t pre_rejected = preloader->rejected();
+        const std::size_t skipped = preloader->skipped();
+        std::size_t ok = 0, rejected = 0;
+        for (auto& f : loaded) {
+            BaseSnapshotHeader h;
+            std::string why;
+            if (!validate_base_snapshot(f.snap, &h, &why) || !base_snapshot_geometry_ok(h)) {
+                ++rejected;
+                continue;
+            }
+            if (!bases->add_preloaded(f.path, f.ident, f.header, std::move(f.snap), nullptr)) {
+                ++rejected;
+                continue;
+            }
+            ++ok;
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        std::fprintf(stderr,
+                     "[b70_engine] base preload: planned=%zu scanned=%zu loaded=%zu rejected=%zu skipped=%zu "
+                     "bytes=%zu pinned=%d adopt_ms=%.2f\n",
+                     planned, scanned, ok, rejected + pre_rejected, skipped,
+                     bases ? bases->bytes() : 0, bases ? bases->pinned_count() : 0, ms);
+        return true;
+    }
 
     bool base_snapshot_save(int id, int* pos, size_t* bytes, std::vector<int>* evicted) override {
         if (!supports_base_snapshots() || cur_pos <= 0 || id < 0) return false;
         init_state_layout();
-        if (!bases) {
-            bases = std::make_unique<BaseSnapshotStore>(base_slots_req, base_budget_bytes);
-            std::fprintf(stderr,
-                         "[b70_engine] base snapshots: slots=%d budget=%.0f MiB running=%.1f MiB/base\n",
-                         base_slots_req, static_cast<double>(base_budget_bytes) / 1048576.0,
-                         static_cast<double>(state_layout_.total()) / 1048576.0);
-        }
+        ensure_base_store();
         const int P = cur_pos;
         if (P > max_ctx) return false;
         const size_t running_need = state_layout_.total();
@@ -4888,6 +4945,10 @@ public:
             h.payload_crc32c = base_snapshot_payload_crc(*snap);
             const auto enc = encode_base_snapshot_header(h);
             snap->header.assign(enc.begin(), enc.end());
+            if (!bases->bind_key(id, true)) {
+                bases->drop(id);
+                return false;
+            }
         } catch (const std::exception&) {
             bases->drop(id);
             return false;
@@ -4903,18 +4964,9 @@ public:
         BaseSnapshotHeader h;
         std::string why;
         if (!validate_base_snapshot(*snap, &h, &why)) return false;
-        if (h.pos <= 0 || h.pos > max_ctx) return false;
-        if (h.max_ctx != max_ctx || h.tp != tp || h.kv_q8 != b70_base_snapshot_kv_tag(kv_mode) ||
-            h.kpool != kpool || h.idx_pool_fp8 != (idx_pool_fp8 ? 1 : 0) ||
-            h.kv_layers != base_kv_layers() || h.idx_layers != base_idx_layers()) {
-            return false;
-        }
         init_state_layout();
+        if (!base_snapshot_geometry_ok(h)) return false;
         const int P = h.pos;
-        if (h.running_bytes != state_layout_.total() ||
-            h.kv_bytes != base_kv_bytes(P) || h.pooled_bytes != base_pooled_bytes(P)) {
-            return false;
-        }
         const RunningStateLayout& L = state_layout_;
         const int tail_rows = (kpool > 1) ? (kpool - 1) : 1;
         const size_t ple_layer_bytes = static_cast<size_t>(hc_dim) * 9u * sizeof(float);
@@ -5052,12 +5104,24 @@ public:
             return false;
         }
         init_state_layout();
-        if (!bases) {
-            bases = std::make_unique<BaseSnapshotStore>(base_slots_req, base_budget_bytes);
-            std::fprintf(stderr,
-                         "[b70_engine] base snapshots: slots=%d budget=%.0f MiB running=%.1f MiB/base\n",
-                         base_slots_req, static_cast<double>(base_budget_bytes) / 1048576.0,
-                         static_cast<double>(state_layout_.total()) / 1048576.0);
+        ensure_base_store();
+        // #90: a startup-preloaded snapshot whose file is unchanged promotes without re-reading
+        // the payload or recomputing CRC32C. Any change, corrupt header or geometry mismatch falls
+        // back to the strict disk path below (and the stale preload entry is dropped).
+        if (bases && bases->has_preloaded_path(path)) {
+            BaseSnapshotHeader ph;
+            const BaseSnapshot* ps = bases->peek_preloaded(path, &ph);
+            std::string pwhy;
+            if (ps && validate_base_snapshot(*ps, &ph, &pwhy) && base_snapshot_geometry_ok(ph)) {
+                BaseSnapshot* promoted = nullptr;
+                if (bases->promote_preloaded(id, path, evicted, &promoted, &pwhy) && promoted) {
+                    if (pos) *pos = ph.pos;
+                    if (bytes) *bytes = promoted->ram_bytes();
+                    return true;
+                }
+            } else {
+                bases->drop_preloaded(path);
+            }
         }
         BaseSnapshot snap;
         Aeb1Header ah;
@@ -5072,12 +5136,7 @@ public:
             if (err) *err = "base_bad_file";
             return false;
         }
-        if (h.pos <= 0 || h.pos > max_ctx || h.max_ctx != max_ctx || h.tp != tp ||
-            h.kv_q8 != b70_base_snapshot_kv_tag(kv_mode) || h.kpool != kpool ||
-            h.idx_pool_fp8 != (idx_pool_fp8 ? 1 : 0) ||
-            h.kv_layers != base_kv_layers() || h.idx_layers != base_idx_layers() ||
-            h.running_bytes != state_layout_.total() ||
-            h.kv_bytes != base_kv_bytes(h.pos) || h.pooled_bytes != base_pooled_bytes(h.pos)) {
+        if (!base_snapshot_geometry_ok(h)) {
             std::fprintf(stderr, "[b70_engine] base load %d rejected: incompatible geometry\n", id);
             if (err) *err = "base_bad_file";
             return false;
@@ -5089,6 +5148,11 @@ public:
             return false;
         }
         *slot = std::move(snap);
+        if (!bases->bind_key(id, true)) {
+            bases->drop(id);
+            if (err) *err = "base_bad_file";
+            return false;
+        }
         if (pos) *pos = h.pos;
         if (bytes) *bytes = need;
         return true;

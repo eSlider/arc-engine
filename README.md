@@ -151,6 +151,12 @@ prefill on Qwen4 `IQ2_S` at 128K. See
   KV+indexer+running state of the leading system block so A→B→A restores
   without a cold prefill and survives a restart from an AEB1 file
   (header/fingerprint CRC32C, atomic write, O_DIRECT/fallback read).
+  Optional `--base-pin N` pins up to N system bases against LRU (pinned
+  entries count toward the slot/byte budget); `--base-dir <dir>` preloads
+  valid AEB1 files in the background while the model constructs, so the
+  first `BR` after a restart promotes an already-validated snapshot without
+  repeated disk I/O or CRC32C (default off; corrupt/changed files fail
+  closed).
 - **Optional sampling.** Greedy is the default and leaves the
   bit-identical argmax path untouched. `--temperature`, `--top-p`, `--top-k`,
   `--seed` (or the serve command `K <temperature> <top_p> <top_k> <seed>`,

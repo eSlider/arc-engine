@@ -24,8 +24,9 @@ prefilled continuously.
 - Request reset and restore: `Qwen4Graph::reset`, `checkpoint_save/restore`,
   `base_snapshot_save/restore` in `b70-engine/src/models/qwen4_graph.hpp` and
   `UniversalEngine::reset/checkpoint_restore` in `b70-engine/src/engine.hpp`.
-- Host state helpers: `shared/checkpoint.hpp`, `shared/base_snapshot.hpp`,
-  `PromptLookup`/`LookupShadow`/`Df2DepthPolicy` in
+- Host state helpers: `shared/checkpoint.hpp`, `shared/base_snapshot.hpp`
+  (`BaseSnapshotStore` pinned map / preload/promotion and
+  `BaseSnapshotPreloader`), `PromptLookup`/`LookupShadow`/`Df2DepthPolicy` in
   `b70-engine/src/models/qwen4_dflash2_host.hpp`, `ple_compute_ngram_rows_wide`
   in `shared/xe2_ops.hpp`, and `adaptive_mtp_step_decision` / `spec_accept` in
   `shared/xe2_ops.hpp` and `shared/dispatch_m.hpp`.
@@ -66,6 +67,19 @@ prefilled continuously.
    the same derived request state as checkpoint restore and leaves the history
    equal to the saved prefix. A corrupt, truncated or off-by-one boundary is
    rejected whole and the caller falls back to cold prefill.
+   **Pinned map / startup preload (#90).** `--base-pin N` pins up to N bases
+   against LRU eviction without changing the restored bytes (pinned entries
+   still count toward `--base-slots` / `--base-budget-mb`; a new pinned base
+   beyond N releases the oldest pinned entry, which becomes LRU-evictable).
+   The hash index is keyed by SHA-256 of geometry + token ids and every lookup
+   re-checks the geometry and exact token bytes. `--base-dir` loads valid
+   `.aeb1` files in background threads started before engine construction; a
+   file is promoted on `BR` only when its path identity (dev/ino/size/mtime)
+   and 512-byte header are unchanged, and only after the live model geometry
+   matches; changed/corrupt/foreign files are dropped fail-closed and the
+   request reloads from disk or falls back to cold prefill. Promotion does not
+   copy or reinterpret snapshot bytes, so restored continuity is identical to
+   `BS`/`BL`.
 6. **Wide-slot reuse.** In the wide-batch path a slot started at `pos == 0`
    ignores the previous sequence's conv/SSM state (the kernels initialize at
    `pos == 0`) and `ple_compute_ngram_rows_wide` treats `pos == 0` as an empty
@@ -133,7 +147,9 @@ keep positional KV cells in place), base-snapshot prefix restore (the
 intervening request may diverge because a base copies the KV rows and pooled
 blocks), wide-slot reuse at `pos == 0`, and adaptive MTP vs `O mtp 0` plus MTP
 restore. `--ckpt-slots 0` or
-`--base-slots 0` skips that case; `--slots 1` skips wide reuse. Because Qwen4
+`--base-slots 0` skips that case; `--base-pin N` enables the pinned map,
+`--base-dir <dir>` enables the startup AEB1 preloader; `--slots 1` skips wide
+reuse. Because Qwen4
 enables MTP, checkpoints and base snapshots only when `wide_slots == 1`
 (`supports_checkpoints`/`supports_base_snapshots`), with `--slots 2` the tool
 runs the single-sequence gate on a `--slots 1` engine and the wide-slot reuse
@@ -141,6 +157,7 @@ cases on a second `--slots 2` engine.
 
 Existing related coverage: `test_checkpoint_store_and_layout`,
 `test_base_snapshot_store_and_integrity`, `test_base_snapshot_aeb1_file`,
+`test_base_snapshot_pinned_map_and_preload`,
 `test_qwen4_ple_wide_slot_history`, `test_w4a_argmax_prob_and_adaptive_mtp`,
 `test_wave8g_prompt_lookup`, `test_wave8k_df2_depth_policy`,
 `test_wave8l_df2_marginal_depth`, and `docs/spec-boundaries.md`.

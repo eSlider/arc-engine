@@ -5029,6 +5029,272 @@ static void test_base_snapshot_aeb1_file() {
     std::printf("[PASS] AEB1 container header/payload CRC, atomic 0600 write, O_DIRECT/fallback read and corruption rejection\n");
 }
 
+// #90: pinned system-base map (hash + full collision verification), pinned budget/LRU eviction
+// and background AEB1 preload/promotion with fail-closed corruption/version/identity checks.
+static void test_base_snapshot_pinned_map_and_preload() {
+    auto make_snap = [](int pos, uint8_t seed, int32_t hist_off, int kpool = 4, int kv_tag = 1) {
+        b70::BaseSnapshot s;
+        s.history.resize(static_cast<std::size_t>(pos));
+        for (int i = 0; i < pos; ++i) s.history[static_cast<std::size_t>(i)] = hist_off + i;
+        s.running.assign(64, 1);
+        s.kv.assign(128, seed);
+        s.pooled.assign(32, static_cast<uint8_t>(seed + 1));
+        b70::BaseSnapshotHeader h;
+        h.pos = pos;
+        h.max_ctx = 4096;
+        h.tp = 2;
+        h.kv_q8 = kv_tag;
+        h.kv_layers = 11;
+        h.idx_layers = 11;
+        h.idx_pool_fp8 = 0;
+        h.kpool = kpool;
+        h.running_bytes = s.running.size();
+        h.kv_bytes = s.kv.size();
+        h.pooled_bytes = s.pooled.size();
+        h.payload_crc32c = b70::base_snapshot_payload_crc(s);
+        const auto enc = b70::encode_base_snapshot_header(h);
+        s.header.assign(enc.begin(), enc.end());
+        return s;
+    };
+
+    // Key: deterministic; sensitive to token ids and every geometry field.
+    auto sA = make_snap(128, 0x41, 1000);
+    b70::BaseSnapshotHeader hA;
+    std::string why;
+    assert(b70::validate_base_snapshot(sA, &hA, &why));
+    const std::string kA = b70::base_snapshot_key_hex(hA, sA.history);
+    assert(kA.size() == 64 && kA == b70::base_snapshot_key_hex(hA, sA.history));
+    auto sTok = make_snap(128, 0x41, 2000);
+    b70::BaseSnapshotHeader hTok;
+    assert(b70::validate_base_snapshot(sTok, &hTok, &why));
+    assert(kA != b70::base_snapshot_key_hex(hTok, sTok.history));
+    auto sGeo = make_snap(128, 0x41, 1000, 8, 1);
+    b70::BaseSnapshotHeader hGeo;
+    assert(b70::validate_base_snapshot(sGeo, &hGeo, &why));
+    assert(kA != b70::base_snapshot_key_hex(hGeo, sGeo.history));
+    auto sKv = make_snap(128, 0x41, 1000, 4, 0);
+    b70::BaseSnapshotHeader hKv;
+    assert(b70::validate_base_snapshot(sKv, &hKv, &why));
+    assert(kA != b70::base_snapshot_key_hex(hKv, sKv.history));
+
+    // Hash lookup verifies geometry and full token bytes on collision buckets.
+    {
+        b70::BaseSnapshotStore ls(4, 0, 0);
+        std::vector<int> ev;
+        for (int id : {1, 2}) {
+            auto s = make_snap(128, static_cast<uint8_t>(id), 1000);
+            assert(ls.put(id, s.ram_bytes(), &ev) != nullptr);
+            *ls.find(id) = std::move(s);
+            assert(ls.bind_key(id, false));
+        }
+        assert(ls.lookup_by_history(hA, sA.history) == 1);
+        ls.find(1)->history[3] ^= 0x7f;   // stale/colliding bucket entry must not match
+        assert(ls.lookup_by_history(hA, sA.history) == 2);
+        auto other = sA.history;
+        other[7] ^= 1;
+        assert(ls.lookup_by_history(hA, other) == -1);
+        auto hGeom = hA;
+        hGeom.kpool = 8;
+        assert(ls.lookup_by_history(hGeom, sA.history) == -1);
+        auto missing = sA.history;
+        missing.pop_back();
+        assert(ls.lookup_by_history(hA, missing) == -1);
+    }
+
+    // Pinning: pinned entries resist LRU; N pins evict/unpin the oldest pinned; pinned count in budget.
+    {
+        b70::BaseSnapshotStore ps(3, 0, 2);
+        std::vector<int> ev;
+        auto add = [&](int id, bool pin) {
+            auto s = make_snap(64, static_cast<uint8_t>(id), 5000 + id * 1000);
+            assert(ps.put(id, s.ram_bytes(), &ev) != nullptr);
+            *ps.find(id) = std::move(s);
+            assert(ps.bind_key(id, pin));
+        };
+        add(1, true);
+        add(2, true);
+        assert(ps.pinned_count() == 2);
+        add(3, false);
+        assert(ev.empty());
+        add(4, false);   // slot full: evicts unpinned 3, keeps pinned 1/2
+        assert(ev.size() == 1 && ev[0] == 3);
+        assert(ps.peek(1) != nullptr && ps.peek(2) != nullptr && ps.peek(4) != nullptr);
+        ev.clear();
+        add(5, true);    // evicts unpinned 4; pin cap releases oldest pinned 1 (still resident)
+        assert(ev.size() == 1 && ev[0] == 4);
+        assert(ps.pinned_count() == 2 && ps.peek(1) != nullptr && ps.peek(2) != nullptr && ps.peek(5) != nullptr);
+        ev.clear();
+        add(6, false);   // unpinned 1 is the LRU victim; pinned 2/5 survive
+        assert(ev.size() == 1 && ev[0] == 1);
+        assert(ps.peek(2) != nullptr && ps.peek(5) != nullptr && ps.peek(6) != nullptr);
+
+        b70::BaseSnapshotStore bs(4, 300, 1);
+        auto addb = [&](int id, std::size_t need, bool pin) {
+            if (need < b70::BaseSnapshotHeader::kEncodedBytes + 4u * sizeof(int32_t)) return false;
+            auto* slot = bs.put(id, need, &ev);
+            if (!slot) return false;
+            // Minimal snapshot with exact accounting size: header(80) + 4 tokens(16) + running(need-96).
+            b70::BaseSnapshot s;
+            s.history.assign(4, id);
+            s.running.assign(need - b70::BaseSnapshotHeader::kEncodedBytes - 4u * sizeof(int32_t), 2);
+            b70::BaseSnapshotHeader h;
+            h.pos = 4; h.max_ctx = 4096; h.tp = 2; h.kv_q8 = 1;
+            h.kv_layers = 11; h.idx_layers = 11; h.idx_pool_fp8 = 0; h.kpool = 4;
+            h.running_bytes = s.running.size();
+            h.kv_bytes = 0; h.pooled_bytes = 0;
+            h.payload_crc32c = b70::base_snapshot_payload_crc(s);
+            const auto enc = b70::encode_base_snapshot_header(h);
+            s.header.assign(enc.begin(), enc.end());
+            *slot = std::move(s);
+            return bs.bind_key(id, pin);
+        };
+        ev.clear();
+        assert(addb(1, 150, true));
+        assert(addb(2, 150, false));
+        assert(bs.bytes() == 300 && bs.pinned_count() == 1);
+        ev.clear();
+        assert(addb(3, 100, false));   // evicts unpinned 2; pinned 1 stays
+        assert(ev.size() == 1 && ev[0] == 2 && bs.bytes() == 250);
+        ev.clear();
+        assert(addb(4, 250, false));   // evicts unpinned 3, then oldest pinned 1 once nothing else remains
+        assert(ev.size() == 2 && ev[0] == 3 && ev[1] == 1 && bs.bytes() == 250);
+        ev.clear();
+        assert(!addb(5, 301, false) && ev.empty() && bs.size() == 1);
+    }
+
+    // Startup preloader: select valid AEB1 files, reject corrupt/truncated/foreign/symlink entries,
+    // overlap load, promote by path without re-reading, and fail closed on changed files.
+    const std::string dir = "/tmp/b70_base_preload_test_" + std::to_string(static_cast<long long>(::getpid()));
+    const std::string dir_link = dir + "_link";
+    ::unlink(dir_link.c_str());
+    ::rmdir(dir.c_str());
+    assert(::mkdir(dir.c_str(), 0700) == 0);
+    auto path_of = [&](const std::string& name) { return dir + "/" + name; };
+    auto write_snap = [&](const std::string& path, const b70::BaseSnapshot& s) {
+        std::array<uint8_t, 32> key{}, fp{};
+        for (int i = 0; i < 32; ++i) { key[i] = static_cast<uint8_t>(i + 1); fp[i] = static_cast<uint8_t>(0x80 + i); }
+        assert(b70::write_base_snapshot_aeb1(path, s, key, fp, &why));
+    };
+    const auto p1 = path_of("base1.aeb1");
+    const auto p2 = path_of("base2.aeb1");
+    const auto pbad = path_of("corrupt.aeb1");
+    const auto ptrunc = path_of("trunc.aeb1");
+    const auto pver = path_of("version.aeb1");
+    const auto plink = path_of("link.aeb1");
+    const auto pforeign = path_of("foreign.txt");
+    const auto p3 = path_of("base3.aeb1");
+    auto snap1 = make_snap(128, 0x11, 1000);
+    auto snap2 = make_snap(128, 0x22, 2000);
+    auto snap3 = make_snap(128, 0x33, 3000);
+    write_snap(p1, snap1);
+    write_snap(p2, snap2);
+    write_snap(p3, snap3);
+    write_snap(pbad, make_snap(128, 0x44, 4000));
+    write_snap(ptrunc, make_snap(128, 0x55, 5000));
+    write_snap(pver, make_snap(128, 0x66, 6000));
+    write_snap(pforeign, make_snap(128, 0x77, 7000));
+    auto read_file = [](const std::string& p) {
+        std::ifstream in(p, std::ios::binary);
+        return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    auto write_file = [](const std::string& p, const std::vector<uint8_t>& b) {
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+    };
+    {
+        auto b = read_file(pbad);
+        b[b.size() - 7] ^= 0x20;
+        write_file(pbad, b);
+        auto t = read_file(ptrunc);
+        t.resize(t.size() - 5);
+        write_file(ptrunc, t);
+        auto v = read_file(pver);
+        b70::base_detail::put_u32(v.data() + 4, 2);   // unsupported AEB1 version
+        write_file(pver, v);
+        assert(::symlink(p1.c_str(), plink.c_str()) == 0);
+        assert(::symlink(dir.c_str(), dir_link.c_str()) == 0);
+    }
+
+    // Invalid combinations fail closed.
+    {
+        std::string e;
+        assert(!b70::BaseSnapshotPreloader::start("/tmp/b70_no_such_base_dir_90", 2, 0, 1, &e));
+        assert(!b70::BaseSnapshotPreloader::start(dir_link, 2, 0, 1, &e));
+    }
+    {
+        std::string e;
+        auto one = b70::BaseSnapshotPreloader::start(dir, 1, 0, 1, &e);
+        assert(one && e.empty());
+        assert(one->planned() == 1);
+        (void)one->take_loaded();
+        auto too_small = b70::BaseSnapshotPreloader::start(dir, 8, 100, 2, &e);
+        assert(too_small && too_small->planned() == 0 && too_small->take_loaded().empty());
+    }
+    auto pre = b70::BaseSnapshotPreloader::start(dir, 8, 0, 2, &why);
+    assert(pre && pre->valid());
+    pre->wait();
+    assert(pre->planned() == 6 && pre->scanned() == 6 && pre->rejected() == 3);   // 3 valid; corrupt/trunc/version rejected
+    auto loaded = pre->take_loaded();
+    assert(loaded.size() == 3);
+    for (const auto& f : loaded) {
+        assert(f.path != pbad && f.path != ptrunc && f.path != pver && f.path != plink && f.path != pforeign);
+    }
+
+    b70::BaseSnapshotStore ps(4, 1ULL << 20, 1);
+    std::vector<int> ev;
+    std::string pwhy;
+    // Preload entries are pinned up to N and count toward the store budget.
+    for (auto& f : loaded) {
+        auto s = f.snap;   // keep a copy for later assertions
+        assert(ps.add_preloaded(f.path, f.ident, f.header, std::move(f.snap), &ev));
+        (void)s;
+    }
+    assert(ps.preloaded_count() == 3 && ps.pinned_count() == 1);
+    assert(ps.bytes() == snap1.ram_bytes() + snap2.ram_bytes() + snap3.ram_bytes());
+    const std::size_t bytes_before = ps.bytes();
+    // Promotion by path + id reuses the bytes (no copy), preserves the key index and re-pins.
+    b70::BaseSnapshot* promoted = nullptr;
+    assert(ps.promote_preloaded(7, p2, &ev, &promoted, &pwhy) && promoted);
+    assert(ps.peek(7) == promoted && ps.preloaded_count() == 2 && ps.pinned_count() == 1);
+    assert(ps.bytes() == bytes_before);
+    b70::BaseSnapshotHeader hp2;
+    assert(b70::validate_base_snapshot(*ps.peek(7), &hp2, &pwhy) && hp2.pos == 128);
+    assert(ps.lookup_by_history(hp2, snap2.history) == 7);
+    // Replacing a preloaded file after startup makes promotion fail closed and drop the stale entry.
+    write_snap(p1, make_snap(128, 0x99, 9000));
+    assert(!ps.promote_preloaded(8, p1, &ev, &promoted, &pwhy));
+    assert(!ps.has_preloaded_path(p1));
+    b70::BaseSnapshot fresh;
+    assert(b70::read_base_snapshot_aeb1(p1, &fresh, nullptr, &pwhy) && fresh.history[0] == 9000);
+    // Paths are not confused: a non-preloaded path fails promotion without dropping others.
+    assert(!ps.promote_preloaded(9, p2, &ev, &promoted, &pwhy));   // p2 is already promoted -> no preload record
+    assert(ps.has_preloaded_path(p3));
+
+    // Active-entry eviction reports server ids; private preload ids are never reported.
+    {
+        b70::BaseSnapshotStore es(1, 0, 0);
+        auto s = make_snap(32, 1, 100);
+        assert(es.put(5, s.ram_bytes(), &ev) != nullptr);
+        *es.find(5) = s;
+        assert(es.bind_key(5, false));
+        auto f = loaded[0];   // already moved out; build a fresh preload from p3
+        b70::BaseSnapshot fs;
+        b70::Aeb1Header fh;
+        b70::base_detail::BaseSnapshotFileIdentity fi;
+        assert(b70::read_base_snapshot_aeb1(p3, &fs, &fh, &pwhy));
+        assert(b70::base_detail::stat_regular_file(p3, &fi, &pwhy));
+        ev.clear();
+        assert(es.add_preloaded(p3, fi, fh, std::move(fs), &ev));
+        assert(ev.size() == 1 && ev[0] == 5 && es.preloaded_count() == 1);
+        (void)f;
+    }
+
+    for (const auto& p : {p1, p2, p3, pbad, ptrunc, pver, plink, pforeign}) ::unlink(p.c_str());
+    ::unlink(dir_link.c_str());
+    ::rmdir(dir.c_str());
+    std::printf("[PASS] #90 pinned system-base map (hash/geometry/memcmp collision), pin/LRU budget and background AEB1 preload/promotion\n");
+}
+
 static int lookup_brute_force(const std::vector<int32_t>& hist, int len, int32_t cur, int n, int max_out,
                               int32_t* out) {
     if (n <= 0 || max_out <= 0 || len < n - 1) return 0;
@@ -9510,6 +9776,7 @@ int main() {
     test_checkpoint_store_and_layout();
     test_base_snapshot_store_and_integrity();
     test_base_snapshot_aeb1_file();
+    test_base_snapshot_pinned_map_and_preload();
     test_moe_router_determinism();
     test_moe_grouping_tile_bounds();
     test_qwen4_ple_ngram_hash();
