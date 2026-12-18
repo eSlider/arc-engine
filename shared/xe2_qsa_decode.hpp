@@ -31,11 +31,14 @@
 // they now equal the legacy M = 1 result.
 //
 // No #include from inkling2/. 128-GRF, SIMD16 kernels. Opt-in `B70_QSA_FAST=1` (default off) enables this path;
-// unset/`=0` keeps the existing dense/sparse/XMX dispatch. The fast path covers F16/F16 and Q8_0/Q8_0 only and
-// refuses rows above the caps (<=131072 tokens attention / <=32768 pooled blocks top-k); q4v stays on its
-// templated XMX/legacy route. The graph caller also leaves a launch to B70_QSA_ATTN_DECODE_XMX/_PIPE when that
-// flag selects the small-M sparse XMX kernel, so the opt-in flag preserves prod-env tokens while replacing the
-// remaining legacy dense/sparse kernels.
+// unset/`=0` keeps the existing dense/sparse/XMX dispatch. The fast path covers F16/F16, Q8_0/Q8_0 and sparse
+// Q8_0/q4v (K q8_0 + V 4-bit + BF16 sinks, output left rotated for the existing unrotation pass). Dense rows keep
+// the <=131072-token cap; sparse rows attend only n_top_pool*kpool + tail keys, so they are allowed up to
+// kMaxFastSparseTokens (524288) using the top blocks supplied by the existing selector. The fast top-k selector
+// keeps its <=32768 pooled-block cap; the chunked legacy selector supplies long sparse rows. q4v fast attention is
+// sparse-only (dense q4v and DDTree stay on the legacy/XMX route). The graph caller also leaves a launch to
+// B70_QSA_ATTN_DECODE_XMX/_PIPE when that flag selects the small-M sparse XMX kernel, so the opt-in flag preserves
+// prod-env tokens while replacing the remaining legacy dense/sparse kernels.
 #include "platform.hpp"
 #include "xe2_ops.hpp"
 
@@ -59,12 +62,13 @@ inline constexpr int kHD = 256;
 inline constexpr int kMaxChains = 32;  // partial-result slots per (row, head): fd256 splits <= 32, sparse streams 16
 inline constexpr int kStreams = 16;    // legacy sparse kernel sub-groups (stream s takes idx = s + 16 k)
 inline constexpr int kMaxRows = 15;    // rows per launch (the legacy routes for M <= 15 are the two kernels above)
-// Fast-path length cap. The unit is POOLED BLOCKS: the fast top-k handles at most 32768 visible blocks per row
-// (= 131072 tokens at kpool 4, so 131K fast top-512 stays on the fast path). The fast attention path takes rows of
-// at most kMaxFastTokens logical positions (pos0 + depth/row offset + 1, checked in 64-bit). Longer rows return
-// false and the caller runs the legacy kernels.
+// Fast-path length caps. The top-k selector handles at most kMaxFastBlocks visible pooled blocks per row
+// (32768 = 131072 tokens at kpool 4, so 131K fast top-512 stays on the fast path). Dense attention rows keep the
+// same kMaxFastTokens cap; sparse rows attend only the selected top blocks + tail and are allowed up to
+// kMaxFastSparseTokens logical positions (checked in 64-bit). Longer rows return false and use the legacy kernels.
 inline constexpr int64_t kMaxFastBlocks = 32768;
 inline constexpr int64_t kMaxFastTokens = kMaxFastBlocks * 4;
+inline constexpr int64_t kMaxFastSparseTokens = 524288;
 
 // Scratch floats the launcher needs (partial O + (max, sum) per chain).
 inline size_t scratch_floats_needed(int M, int n_heads) {
@@ -154,11 +158,34 @@ inline int64_t max_row_len64(int rows, int pos0, const DdTreePlan* tree) {
     return static_cast<int64_t>(pos0) + static_cast<int64_t>(max_off) + 1;
 }
 
-// Host-testable fast-path eligibility boundaries. Attention: <= kMaxFastTokens logical positions
-// (131072 at kpool 4); top-k: <= kMaxFastBlocks visible pooled blocks (32768 at kpool 4) and within
-// the caller's score-row stride. Longer or unsupported cases fall back to the legacy kernels.
+// Host-testable fast-path eligibility boundaries. Dense attention: <= kMaxFastTokens logical positions
+// (131072 at kpool 4). Sparse attention: <= kMaxFastSparseTokens logical positions (524288), independent of the
+// visible-block count; top-k: <= kMaxFastBlocks visible pooled blocks (32768 at kpool 4) and within the caller's
+// score-row stride. Longer or unsupported cases fall back to the legacy kernels.
 inline bool fast_attn_eligible(int rows, int pos0, const DdTreePlan* tree = nullptr) {
     return max_row_len64(rows, pos0, tree) <= kMaxFastTokens;
+}
+inline bool fast_attn_row_eligible(int64_t seq_len, bool sparse_ok, int kpool, int n_top_pool) noexcept {
+    if (seq_len <= 0) return false;
+    if (sparse_ok && kpool > 0 && n_top_pool > 0) {
+        const int64_t nv = seq_len / kpool;
+        if (nv > n_top_pool) return seq_len <= kMaxFastSparseTokens;
+    }
+    return seq_len <= kMaxFastTokens;
+}
+// Mixed dense/sparse launch plan: each row is checked against the cap of the path its own position selects.
+// q4v_sparse_only refuses any launch with a dense row (dense q4v stays legacy).
+inline bool fast_attn_eligible_plan(int rows, int pos0, int kpool, int n_top_pool, bool sparse_ok,
+                                    const DdTreePlan* tree = nullptr, bool q4v_sparse_only = false) {
+    if (rows <= 0 || pos0 < 0) return false;
+    for (int r = 0; r < rows; ++r) {
+        const int row_off = tree ? ddt_depth(*tree, r) : r;
+        const int64_t len = static_cast<int64_t>(pos0) + static_cast<int64_t>(row_off) + 1;
+        const bool sparse = sparse_ok && kpool > 0 && n_top_pool > 0 && (len / kpool) > n_top_pool;
+        if (q4v_sparse_only && !sparse) return false;
+        if (!fast_attn_row_eligible(len, sparse_ok, kpool, n_top_pool)) return false;
+    }
+    return true;
 }
 inline bool fast_topk_eligible(int rows, int pos0, int kpool, int n_pool_stride,
                                const DdTreePlan* tree = nullptr) {
@@ -224,7 +251,7 @@ inline void lblk_st(E* p, V v, int lane) {   // p in shared local memory
 // part p = s % P); T = 2 G keys per tile. Part p computes the scores of keys [p T/P, (p+1) T/P) of a tile (whole
 // 256-dim dot products, shared through SLM when P > 1) and owns accumulator elements [p 16/P, (p+1) 16/P) of each
 // lane. The running max and sum are evaluated identically by all P parts of a head.
-template <bool Q8, bool SPARSE, int G, int P, bool TREE>
+template <int KVK, int KVV, bool SPARSE, int G, int P, bool TREE>
 struct QsaChainKernel {
     static constexpr int SG = kSG;
     static constexpr int HD = kHD;
@@ -234,14 +261,27 @@ struct QsaChainKernel {
     static constexpr int IPS = ITEMS / NSG;      // staged rows per sub-group per tile
     static constexpr int EPS = 16 / P;           // accumulator elements per lane per part
     static constexpr int KPS = T / P;            // scores per part per tile
-    static constexpr int ROWB = Q8 ? HD : 2 * HD;     // payload bytes per staged row
-    static constexpr int SCB = Q8 ? 16 : 0;           // Q8_0 scale bytes per staged row (8 halfs)
-    static constexpr int BUFB = ITEMS * (ROWB + SCB); // bytes per tile buffer
+    static constexpr bool KQ8 = (KVK == B70_KV_Q8);
+    static constexpr bool KQ4 = (KVK == B70_KV_Q4);
+    static constexpr bool VQ8 = (KVV == B70_KV_Q8);
+    static constexpr bool VQ4 = (KVV == B70_KV_Q4);
+    static_assert((KVK == B70_KV_F16 && KVV == B70_KV_F16) || (KQ8 && VQ8) || (KQ8 && VQ4),
+                  "qsa_decode fast path supports F16/F16, Q8_0/Q8_0 and Q8_0/q4v");
+    static_assert(!VQ4 || SPARSE, "q4v fast path is sparse-only");
+    static constexpr int KROWB = KQ8 ? HD : 2 * HD;             // K payload bytes per row
+    static constexpr int VROWB = VQ4 ? (HD / 2) : (VQ8 ? HD : 2 * HD);  // V payload bytes per row
+    static constexpr int KSCB = KQ8 ? 16 : 0;                   // Q8_0 scale bytes per K row (8 halfs)
+    static constexpr int VSCB = (VQ8 || VQ4) ? 16 : 0;          // scale bytes per V row (8 halfs)
+    static constexpr int KSC_OFF = T * KROWB;
+    static constexpr int VOFF = T * (KROWB + KSCB);
+    static constexpr int VSC_OFF = VOFF + T * VROWB;
+    static constexpr int BUFB = T * (KROWB + KSCB + VROWB + VSCB);  // bytes per tile buffer
     static constexpr int SC_OFF = 2 * BUFB;           // shared scores [G][T] (P > 1)
     static constexpr int SLM_BYTES = 2 * BUFB + (P > 1 ? G * T * 4 : 0);
     // SLM is allocated in 16-byte units (sycl::uint4) so the 16-byte row / vector accesses below are aligned.
     static constexpr int SLM_U4 = (SLM_BYTES + 15) / 16;
-    static_assert(BUFB % 16 == 0 && ROWB % 16 == 0 && SC_OFF % 16 == 0, "16-byte aligned SLM sub-buffers");
+    static_assert(BUFB % 16 == 0 && KROWB % 16 == 0 && VROWB % 16 == 0 && SC_OFF % 16 == 0,
+                  "16-byte aligned SLM sub-buffers");
     static_assert(G == 4 || G == 8, "GQA group size");
     static_assert(P == 1 || P == 2 || P == 4, "parts per head");
     static_assert(IPS >= 1 && IPS * NSG == ITEMS, "tile geometry");
@@ -253,6 +293,8 @@ struct QsaChainKernel {
     const sycl::half* k_sc;
     const int8_t* v_q8;
     const sycl::half* v_sc;
+    const uint16_t* k_sink;      // q4v rev1: exact BF16 K sinks (positions 0..3)
+    const uint16_t* v_sink;      // q4v rev1: exact rotated V sinks
     const int32_t* top_blocks;   // [M, n_top_pool]; nullptr = no row is sparse
     float* part_o;               // [M * n_heads, kMaxChains, HD]
     float* part_ms;              // [M * n_heads, kMaxChains, 2]
@@ -264,8 +306,11 @@ struct QsaChainKernel {
     sycl::local_accessor<sycl::uint4, 1> slm;   // SLM_U4 16-byte units
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        // Sparse q4v adds the V nibble staging, sinks and scale decode; 256 GRF keeps it spill-free
+        // (matching the q4v XMX kernels), while F16/Q8_0 keep the 128-GRF profile unchanged.
+        static constexpr int GRF = VQ4 ? 256 : 128;
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::intel::experimental::grf_size<GRF>,
             sycl::ext::oneapi::experimental::sub_group_size<16>
         };
     }
@@ -317,17 +362,23 @@ struct QsaChainKernel {
         if (rp.sparse != SPARSE) return;           // the other kernel owns this row
         if (c >= rp.n_chains) return;
 
+        const int n_top_toks = n_top_pool * kpool;
+        const int32_t* tb = SPARSE ? (top_blocks + static_cast<size_t>(m) * n_top_pool) : nullptr;
+        // q4v rev1: exact BF16 sinks for positions 0..3 run at the start of stream 0 (legacy sparse order) when
+        // the selected top blocks include block 0; those four tokens are skipped in the selected-key streams.
+        const bool q4v_sinks = SPARSE && VQ4 && k_sink != nullptr && v_sink != nullptr && tb != nullptr && tb[0] == 0;
+        const bool drop_first = q4v_sinks && c < B70_KV_SINK_POS;
+        const int idx_base = c + (drop_first ? kStreams : 0);
         // Keys of this chain, in chain order: dense split [t_lo, t_lo + n_tok); sparse stream idx = c + 16 k.
         int t_lo = 0, n_tok = 0;
         if constexpr (SPARSE) {
-            n_tok = (rp.n_attend - c + kStreams - 1) / kStreams;
+            n_tok = (rp.n_attend - c + kStreams - 1) / kStreams - (drop_first ? 1 : 0);
+            if (n_tok < 0) n_tok = 0;
         } else {
             t_lo = c * rp.blk;
             const int t_hi = (t_lo + rp.blk < seq_len) ? (t_lo + rp.blk) : seq_len;
             n_tok = t_hi - t_lo;
         }
-        const int n_top_toks = n_top_pool * kpool;
-        const int32_t* tb = SPARSE ? (top_blocks + static_cast<size_t>(m) * n_top_pool) : nullptr;
 
         const int qh = kvh * G + g;
         const size_t head_idx = static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(qh);
@@ -366,6 +417,7 @@ struct QsaChainKernel {
         us8 st_b[IPS][2];
         u2 st_q[IPS][2];
         uc16 st_c[IPS];
+        uc8 st_v4[IPS];
         uint32_t st_s[IPS];
         #pragma unroll
         for (int i = 0; i < IPS; ++i) {
@@ -373,6 +425,7 @@ struct QsaChainKernel {
             st_b[i][0] = us8(0); st_b[i][1] = us8(0);
             st_q[i][0] = u2(0u); st_q[i][1] = u2(0u);
             st_c[i] = uc16(0);
+            st_v4[i] = uc8(0);
             st_s[i] = 0u;
         }
 
@@ -385,7 +438,7 @@ struct QsaChainKernel {
             if constexpr (SPARSE) {
                 const int k = tile * T + lane;
                 if (lane >= T || k >= n_tok) return 0;
-                const int idx = c + kStreams * k;
+                const int idx = idx_base + kStreams * k;
                 return (idx < n_top_toks) ? tb[idx / kpool] : 0;
             } else {
                 (void)tile;
@@ -397,7 +450,7 @@ struct QsaChainKernel {
             if (lane >= T || k >= n_tok) return 0;
             int t;
             if constexpr (SPARSE) {
-                const int idx = c + kStreams * k;
+                const int idx = idx_base + kStreams * k;
                 t = (idx < n_top_toks) ? (raw * kpool + (idx % kpool)) : (rp.nv * kpool + (idx - n_top_toks));
             } else {
                 (void)raw;
@@ -414,7 +467,7 @@ struct QsaChainKernel {
             if (base + j < n_tok) {   // uniform per sub-group
                 const int tg = sycl::select_from_group(sg, slot_lane, static_cast<uint32_t>(j));
                 const size_t row = static_cast<size_t>(tg) * static_cast<size_t>(kv_dim) + static_cast<size_t>(kvh) * HD;
-                if constexpr (!Q8) {
+                if constexpr (!KQ8) {
                     const sycl::half* src = (is_v ? v_f16 : k_f16) + row;
                     if constexpr (SPARSE) {
                         const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src);
@@ -424,6 +477,18 @@ struct QsaChainKernel {
                         st_w[i][0] = *reinterpret_cast<const u4*>(src + d0);
                         st_w[i][1] = *reinterpret_cast<const u4*>(src + d1);
                     }
+                } else if constexpr (VQ4) {
+                    if (!is_v) {
+                        const int8_t* src = k_q8 + row;
+                        st_c[i] = detail::gblk<uc16>(reinterpret_cast<const uint8_t*>(src), lane);
+                    } else {
+                        const uint8_t* src = reinterpret_cast<const uint8_t*>(v_q8) + (row >> 1);
+                        st_v4[i] = detail::gblk<uc8>(src, lane);
+                    }
+                    const uint32_t* ssrc = reinterpret_cast<const uint32_t*>(
+                        (is_v ? v_sc : k_sc) + static_cast<size_t>(tg) * static_cast<size_t>(kv_blks) +
+                        static_cast<size_t>(kvh) * hd_blks);
+                    st_s[i] = ssrc[lane & 3];
                 } else {
                     const int8_t* src = (is_v ? v_q8 : k_q8) + row;
                     if constexpr (SPARSE) {
@@ -451,10 +516,11 @@ struct QsaChainKernel {
         auto store_item = [&](auto I, int base, uint8_t* B) {
             constexpr int i = decltype(I)::value;
             const int r = s + NSG * i;   // K rows 0..T-1, V rows T..2T-1
-            const int j = (r >= T) ? (r - T) : r;
+            const bool is_v = (r >= T);
+            const int j = is_v ? (r - T) : r;
             if (base + j < n_tok) {
-                uint8_t* rowp = B + static_cast<size_t>(r) * ROWB;
-                if constexpr (!Q8) {
+                if constexpr (!KQ8) {
+                    uint8_t* rowp = B + static_cast<size_t>(is_v ? (VOFF + j * VROWB) : (j * KROWB));
                     if constexpr (SPARSE) {
                         uint16_t* r16 = reinterpret_cast<uint16_t*>(rowp);
                         detail::lblk_st(r16, st_b[i][0], lane);
@@ -464,14 +530,27 @@ struct QsaChainKernel {
                         *reinterpret_cast<u4*>(rowp + 2 * d1) = st_w[i][1];
                     }
                 } else {
-                    if constexpr (SPARSE) {
-                        detail::lblk_st(rowp, st_c[i], lane);
+                    uint8_t* rowp;
+                    if constexpr (VQ4) {
+                        if (is_v) {
+                            rowp = B + VOFF + static_cast<size_t>(j) * VROWB;
+                            detail::lblk_st(rowp, st_v4[i], lane);
+                        } else {
+                            rowp = B + static_cast<size_t>(j) * KROWB;
+                            detail::lblk_st(rowp, st_c[i], lane);
+                        }
                     } else {
-                        *reinterpret_cast<u2*>(rowp + d0) = st_q[i][0];
-                        *reinterpret_cast<u2*>(rowp + d1) = st_q[i][1];
+                        rowp = B + static_cast<size_t>(is_v ? (VOFF + j * VROWB) : (j * KROWB));
+                        if constexpr (SPARSE) {
+                            detail::lblk_st(rowp, st_c[i], lane);
+                        } else {
+                            *reinterpret_cast<u2*>(rowp + d0) = st_q[i][0];
+                            *reinterpret_cast<u2*>(rowp + d1) = st_q[i][1];
+                        }
                     }
-                    uint32_t* sc = reinterpret_cast<uint32_t*>(B + static_cast<size_t>(ITEMS) * ROWB +
-                                                               static_cast<size_t>(r) * SCB);
+                    uint32_t* sc = reinterpret_cast<uint32_t*>(
+                        B + (is_v ? (VSC_OFF + static_cast<size_t>(j) * VSCB)
+                                  : (KSC_OFF + static_cast<size_t>(j) * KSCB)));
                     if (lane < 4) sc[lane] = st_s[i];
                 }
             }
@@ -487,12 +566,15 @@ struct QsaChainKernel {
             }
         };
 
-        auto scale_row = [&](const uint8_t* B, int r) {
-            return reinterpret_cast<const uint32_t*>(B + static_cast<size_t>(ITEMS) * ROWB + static_cast<size_t>(r) * SCB);
+        auto k_scale_row = [&](const uint8_t* B, int j) {
+            return reinterpret_cast<const uint32_t*>(B + KSC_OFF + static_cast<size_t>(j) * KSCB);
+        };
+        auto v_scale_row = [&](const uint8_t* B, int j) {
+            return reinterpret_cast<const uint32_t*>(B + VSC_OFF + static_cast<size_t>(j) * VSCB);
         };
         // Q8_0 dense: lane scales lane>>2 (dims [d0, d0+8)) and 4 + (lane>>2) ([d1, d1+8)).
-        auto lane_scales = [&](const uint8_t* B, int r, float& s0, float& s1) {
-            const u4 sw = *reinterpret_cast<const u4*>(scale_row(B, r));
+        auto lane_scales = [&](const uint32_t* swp, float& s0, float& s1) {
+            const u4 sw = *reinterpret_cast<const u4*>(swp);
             const bool hw = (lane >> 3) != 0;
             const bool hh = ((lane >> 2) & 1) != 0;
             const uint32_t w0 = hw ? sw[1] : sw[0];
@@ -503,8 +585,8 @@ struct QsaChainKernel {
 
         // This lane's partial dot product for key j (the legacy expression, element for element).
         auto k_dot = [&](const uint8_t* B, int j) -> float {
-            const uint8_t* kp = B + static_cast<size_t>(j) * ROWB;
-            if constexpr (!Q8) {
+            const uint8_t* kp = B + static_cast<size_t>(j) * KROWB;
+            if constexpr (!KQ8) {
                 if constexpr (SPARSE) {
                     const us8 ka = lblk<us8>(reinterpret_cast<const uint16_t*>(kp), lane);
                     const us8 kb = lblk<us8>(reinterpret_cast<const uint16_t*>(kp) + 128, lane);
@@ -529,7 +611,7 @@ struct QsaChainKernel {
                 }
             } else {
                 if constexpr (SPARSE) {
-                    const u4 sw = *reinterpret_cast<const u4*>(scale_row(B, j));
+                    const u4 sw = *reinterpret_cast<const u4*>(k_scale_row(B, j));
                     float sc[8];
                     #pragma unroll
                     for (int w = 0; w < 4; ++w) {
@@ -545,7 +627,7 @@ struct QsaChainKernel {
                     return dot;
                 } else {
                     float ks0, ks1;
-                    lane_scales(B, j, ks0, ks1);
+                    lane_scales(k_scale_row(B, j), ks0, ks1);
                     const u2 k0 = *reinterpret_cast<const u2*>(kp + d0);
                     const u2 k1 = *reinterpret_cast<const u2*>(kp + d1);
                     auto b = [](uint32_t w, int sh) { return i8f(static_cast<uint8_t>(w >> (8 * sh))); };
@@ -563,9 +645,8 @@ struct QsaChainKernel {
         // This part's value terms of key j as the legacy update used them (FP16: v; Q8_0: scale * v), in accumulator
         // order (dense element e: dim e < 8 ? d0 + e : d1 + e - 8; sparse element e: dim lane + 16 e).
         auto v_vals = [&](const uint8_t* B, int j, float (&vv)[EPS]) {
-            const int r = T + j;
-            const uint8_t* vp = B + static_cast<size_t>(r) * ROWB;
-            if constexpr (!Q8) {
+            const uint8_t* vp = B + VOFF + static_cast<size_t>(j) * VROWB;
+            if constexpr (!KQ8) {
                 const uint16_t* v16 = reinterpret_cast<const uint16_t*>(vp);
                 if constexpr (SPARSE) {
                     if constexpr (EPS == 16) {
@@ -601,10 +682,24 @@ struct QsaChainKernel {
                         for (int e = 0; e < 4; ++e) vv[e] = static_cast<float>(v0[e]);
                     }
                 }
+            } else if constexpr (VQ4) {
+                // q4v sparse: packed nibble blocks (byte b*16 + lane, low = dim lane + 16*(2b), high = +16)
+                // with one f16 scale per 32-dim block; expression matches the legacy sparse q4v update.
+                const uint32_t* sw = v_scale_row(B, j);
+                const uc8 vb = lblk<uc8>(vp, lane);
+                #pragma unroll
+                for (int e = 0; e < EPS; ++e) {
+                    const int ee = e0 + e;
+                    const uint32_t w = sw[ee >> 2];
+                    const float vs = h2f(((ee >> 1) & 1) ? (w >> 16) : (w & 0xFFFFu));
+                    const uint8_t byte = vb[ee >> 1];
+                    const int nib = (ee & 1) ? static_cast<int>(byte >> 4) : static_cast<int>(byte & 0x0Fu);
+                    vv[e] = vs * static_cast<float>(nib - 8);
+                }
             } else {
                 if constexpr (SPARSE) {
                     // element e uses scale (e0 + e) >> 1: word (e0 + e) >> 2 of the row's scales, half ((e0 + e) >> 1) & 1
-                    const uint32_t* sw = scale_row(B, r);
+                    const uint32_t* sw = v_scale_row(B, j);
                     if constexpr (EPS == 16) {
                         const u4 w4 = *reinterpret_cast<const u4*>(sw);
                         const uc16 vc = lblk<uc16>(vp, lane);
@@ -629,7 +724,7 @@ struct QsaChainKernel {
                     }
                 } else {
                     float vs0, vs1;
-                    lane_scales(B, r, vs0, vs1);
+                    lane_scales(v_scale_row(B, j), vs0, vs1);
                     if constexpr (EPS == 16) {
                         const u2 v0 = *reinterpret_cast<const u2*>(vp + d0);
                         const u2 v1 = *reinterpret_cast<const u2*>(vp + d1);
@@ -664,6 +759,34 @@ struct QsaChainKernel {
         for (int k = 0; k < EPS; ++k) acc[k] = 0.0f;
         float max_s = -1e38f;
         float sum_e = 0.0f;
+
+        // q4v rev1 sinks: stream 0 evaluates the four exact BF16 sink positions before its selected keys,
+        // expression for expression as the legacy sparse kernel's stream 0 pre-loop.
+        if constexpr (SPARSE && VQ4) {
+            if (q4v_sinks && c == 0) {
+                #pragma unroll
+                for (int t = 0; t < B70_KV_SINK_POS; ++t) {
+                    float dot_s = 0.0f;
+                    #pragma unroll
+                    for (int j = 0; j < 16; ++j) {
+                        const int d = lane + j * SG;
+                        dot_s += q_reg[j] * b70_kv_sink_read(k_sink, 0, t, kvh, n_kv_heads, d);
+                    }
+                    const float score_s = sycl::reduce_over_group(sg, dot_s, sycl::plus<float>()) * scale;
+                    const float new_max = (score_s > max_s) ? score_s : max_s;
+                    const float alpha_s = (sum_e > 0.0f) ? sycl::exp(max_s - new_max) : 0.0f;
+                    const float beta_s = sycl::exp(score_s - new_max);
+                    sum_e = sum_e * alpha_s + beta_s;
+                    max_s = new_max;
+                    #pragma unroll
+                    for (int k = 0; k < EPS; ++k) {
+                        const int d = lane + (e0 + k) * SG;
+                        acc[k] = acc[k] * alpha_s +
+                                 beta_s * b70_kv_sink_read(v_sink, 0, t, kvh, n_kv_heads, d);
+                    }
+                }
+            }
+        }
 
         // One tile of the chain. Every legacy per-key update is written as sum = sum * x + y, acc = acc * x + y * v:
         //   dense taken     (score > max): x = (sum > 0 ? exp(max - score) : 0), y = 1   (legacy: sum*alpha + 1, a*alpha + v)
@@ -1310,40 +1433,45 @@ inline bool launch_qsa_topk_fast(sycl::queue& q, const float* scores, int32_t* t
 }
 
 // ---------------------------------------------------------------------------------------------- launcher
-template <bool Q8, bool SPARSE, int G, int P, bool TREE>
+template <int KVK, int KVV, bool SPARSE, int G, int P, bool TREE>
 inline void submit_chains(sycl::queue& q, const float* Q,
                           const sycl::half* k_f16, const sycl::half* v_f16,
                           const int8_t* k_q8, const sycl::half* k_sc, const int8_t* v_q8, const sycl::half* v_sc,
+                          const uint16_t* k_sink, const uint16_t* v_sink,
                           const int32_t* top_blocks, float* part_o, float* part_ms, float* out,
                           int M, int pos0, int n_heads, int n_kv_heads, int kpool, int n_top_pool, int n_ch_grid,
                           float scale, const DdTreePlan& tree) {
-    using K = QsaChainKernel<Q8, SPARSE, G, P, TREE>;
+    using K = QsaChainKernel<KVK, KVV, SPARSE, G, P, TREE>;
     const size_t n_wg = static_cast<size_t>(M) * static_cast<size_t>(n_kv_heads) * static_cast<size_t>(n_ch_grid);
     constexpr size_t WG = static_cast<size_t>(K::NSG) * kSG;
     prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<sycl::uint4, 1> slm(static_cast<size_t>(K::SLM_U4), h);
         h.parallel_for(sycl::nd_range<1>(n_wg * WG, WG),
-                       K{Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, top_blocks, part_o, part_ms, out,
+                       K{Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, k_sink, v_sink, top_blocks, part_o, part_ms, out,
                          M, pos0, n_heads, n_kv_heads, kpool, n_top_pool, n_ch_grid, scale, tree, slm});
     }));
 }
 
-template <bool Q8, bool SPARSE, int G, bool TREE>
+template <int KVK, int KVV, bool SPARSE, int G, bool TREE>
 inline void submit_chains_p(int P, sycl::queue& q, const float* Q,
                             const sycl::half* k_f16, const sycl::half* v_f16,
                             const int8_t* k_q8, const sycl::half* k_sc, const int8_t* v_q8, const sycl::half* v_sc,
+                            const uint16_t* k_sink, const uint16_t* v_sink,
                             const int32_t* top_blocks, float* part_o, float* part_ms, float* out,
                             int M, int pos0, int n_heads, int n_kv_heads, int kpool, int n_top_pool, int n_ch_grid,
                             float scale, const DdTreePlan& tree) {
     if (P == 4)
-        submit_chains<Q8, SPARSE, G, 4, TREE>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, top_blocks, part_o, part_ms,
-                                              out, M, pos0, n_heads, n_kv_heads, kpool, n_top_pool, n_ch_grid, scale, tree);
+        submit_chains<KVK, KVV, SPARSE, G, 4, TREE>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, k_sink, v_sink,
+                                                    top_blocks, part_o, part_ms, out, M, pos0, n_heads, n_kv_heads,
+                                                    kpool, n_top_pool, n_ch_grid, scale, tree);
     else if (P == 2)
-        submit_chains<Q8, SPARSE, G, 2, TREE>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, top_blocks, part_o, part_ms,
-                                              out, M, pos0, n_heads, n_kv_heads, kpool, n_top_pool, n_ch_grid, scale, tree);
+        submit_chains<KVK, KVV, SPARSE, G, 2, TREE>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, k_sink, v_sink,
+                                                    top_blocks, part_o, part_ms, out, M, pos0, n_heads, n_kv_heads,
+                                                    kpool, n_top_pool, n_ch_grid, scale, tree);
     else
-        submit_chains<Q8, SPARSE, G, 1, TREE>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, top_blocks, part_o, part_ms,
-                                              out, M, pos0, n_heads, n_kv_heads, kpool, n_top_pool, n_ch_grid, scale, tree);
+        submit_chains<KVK, KVV, SPARSE, G, 1, TREE>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, k_sink, v_sink,
+                                                    top_blocks, part_o, part_ms, out, M, pos0, n_heads, n_kv_heads,
+                                                    kpool, n_top_pool, n_ch_grid, scale, tree);
 }
 
 // Dense rows: FP16 launches that already give the direct kernel half the machine (>= 1024 sub-groups) over splits of
@@ -1361,35 +1489,41 @@ inline bool use_dense_direct(bool q8, long dense_chains, int G, int dense_blk) {
     return !q8 && dense_chains * G >= kDirectMinSubgroups && dense_blk >= kDirectMinBlk;
 }
 
-template <bool Q8, int G, bool TREE>
+template <int KVK, int KVV, int G, bool TREE>
 inline void launch_g(sycl::queue& q, const float* Q,
                      const sycl::half* k_f16, const sycl::half* v_f16,
                      const int8_t* k_q8, const sycl::half* k_sc, const int8_t* v_q8, const sycl::half* v_sc,
+                     const uint16_t* k_sink, const uint16_t* v_sink,
                      const int32_t* top_blocks, float* out, float* scratch,
                      int M, int pos0, int n_heads, int n_kv_heads, int kpool, int n_top_pool, float scale,
                      const DdTreePlan& tree, long dense_chains, long sparse_chains, int dense_grid, int dense_blk,
                      bool need_merge) {
+    constexpr bool Q8 = (KVK == B70_KV_Q8);
+    constexpr bool VQ4 = (KVV == B70_KV_Q4);
     float* part_o = scratch;
     float* part_ms = scratch + static_cast<size_t>(M) * static_cast<size_t>(n_heads) * kMaxChains * kHD;
     if (dense_chains > 0) {
-        if (use_dense_direct(Q8, dense_chains, G, dense_blk)) {
-            const size_t n_wg = static_cast<size_t>(M) * static_cast<size_t>(n_kv_heads) * static_cast<size_t>(dense_grid);
-            constexpr size_t WG = static_cast<size_t>(G) * kSG;
-            prof_emit(q.parallel_for(sycl::nd_range<1>(n_wg * WG, WG),
-                                     QsaDenseDirectKernel<Q8, G, TREE>{Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, part_o,
-                                                                       part_ms, out, M, pos0, n_heads, n_kv_heads, kpool,
-                                                                       n_top_pool, dense_grid, top_blocks != nullptr,
-                                                                       scale, tree}));
-        } else {
-            submit_chains_p<Q8, false, G, TREE>(pick_parts(dense_chains, G), q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, top_blocks, part_o,
-                                                part_ms, out, M, pos0, n_heads, n_kv_heads, kpool, n_top_pool,
-                                                dense_grid, scale, tree);
+        if constexpr (!VQ4) {
+            if (use_dense_direct(Q8, dense_chains, G, dense_blk)) {
+                const size_t n_wg = static_cast<size_t>(M) * static_cast<size_t>(n_kv_heads) * static_cast<size_t>(dense_grid);
+                constexpr size_t WG = static_cast<size_t>(G) * kSG;
+                prof_emit(q.parallel_for(sycl::nd_range<1>(n_wg * WG, WG),
+                                         QsaDenseDirectKernel<Q8, G, TREE>{Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, part_o,
+                                                                           part_ms, out, M, pos0, n_heads, n_kv_heads, kpool,
+                                                                           n_top_pool, dense_grid, top_blocks != nullptr,
+                                                                           scale, tree}));
+            } else {
+                submit_chains_p<KVK, KVV, false, G, TREE>(pick_parts(dense_chains, G), q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
+                                                          k_sink, v_sink, top_blocks, part_o,
+                                                          part_ms, out, M, pos0, n_heads, n_kv_heads, kpool, n_top_pool,
+                                                          dense_grid, scale, tree);
+            }
         }
     }
     if (sparse_chains > 0)
-        submit_chains_p<Q8, true, G, TREE>(pick_parts(sparse_chains, G), q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
-                                           top_blocks, part_o, part_ms, out, M, pos0, n_heads, n_kv_heads, kpool,
-                                           n_top_pool, kStreams, scale, tree);
+        submit_chains_p<KVK, KVV, true, G, TREE>(pick_parts(sparse_chains, G), q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
+                                                 k_sink, v_sink, top_blocks, part_o, part_ms, out, M, pos0, n_heads, n_kv_heads, kpool,
+                                                 n_top_pool, kStreams, scale, tree);
     if (need_merge) {
         const size_t heads = static_cast<size_t>(M) * static_cast<size_t>(n_heads);
         constexpr size_t WG = static_cast<size_t>(kMergeParts) * kSG;
@@ -1415,10 +1549,13 @@ inline bool launch_qsa_decode_attn_impl(sycl::queue& q, const float* Q,
                                         float* scratch, size_t scratch_floats,
                                         int M, int pos0, int kpool, int n_top_pool,
                                         int n_heads, int n_kv_heads, float scale,
-                                        const DdTreePlan* tree = nullptr) {
-    static_assert((KVK == B70_KV_F16 && KVV == B70_KV_F16) || (KVK == B70_KV_Q8 && KVV == B70_KV_Q8),
-                  "qsa_decode fast path supports F16/F16 and Q8_0/Q8_0 only");
+                                        const DdTreePlan* tree = nullptr,
+                                        const uint16_t* k_sink = nullptr, const uint16_t* v_sink = nullptr) {
+    static_assert((KVK == B70_KV_F16 && KVV == B70_KV_F16) || (KVK == B70_KV_Q8 && KVV == B70_KV_Q8) ||
+                  (KVK == B70_KV_Q8 && KVV == B70_KV_Q4),
+                  "qsa_decode fast path supports F16/F16, Q8_0/Q8_0 and Q8_0/q4v only");
     constexpr bool Q8 = (KVK == B70_KV_Q8);
+    constexpr bool VQ4 = (KVV == B70_KV_Q4);
     if (!fast_on()) return false;
     static const bool flash_dec = env_flag("B70_FLASH_DECODE", true);
     if (!flash_dec) return false;
@@ -1432,27 +1569,29 @@ inline bool launch_qsa_decode_attn_impl(sycl::queue& q, const float* Q,
     if (top_blocks != nullptr && (kpool <= 0 || n_top_pool <= 0)) return false;
     if (tree != nullptr && (tree->n != M || M < 2 || M > kDdTreeRows))
         throw std::invalid_argument("qsa_decode: tree rows");
-    // 64-bit length bound (TREE: deepest node): rows longer than kMaxFastTokens, or with more than kMaxFastBlocks
-    // pooled blocks when sparse, run the legacy kernels.
-    if (!fast_attn_eligible(M, pos0, tree)) return false;
-    const int64_t len_max = max_row_len64(M, pos0, tree);
-    if (top_blocks != nullptr && len_max / kpool > kMaxFastBlocks) return false;
+    // q4v fast attention is sparse-only and non-tree: dense q4v / DDTree stay on the legacy/XMX route.
+    if constexpr (VQ4) {
+        if (top_blocks == nullptr || tree != nullptr || kpool <= 0 || n_top_pool <= 0) return false;
+    }
+    // Dense rows keep the 131K cap; sparse rows are capped at kMaxFastSparseTokens and use the caller's top blocks
+    // (single-shot or chunked selector). Mixed dense/sparse launches are checked row by row.
+    if (!fast_attn_eligible_plan(M, pos0, kpool, n_top_pool, top_blocks != nullptr, tree, VQ4)) return false;
     // The chain / merge kernels communicate through scratch with no producer events: in-order queues only.
     if (!q.is_in_order()) return false;
     const RowsPlan pl = plan_rows(M, pos0, top_blocks != nullptr, kpool, n_top_pool, n_kv_heads, tree);
     const DdTreePlan tp = tree ? *tree : DdTreePlan{};
     if (G == 8) {
-        if (tree) launch_g<Q8, 8, true>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, top_blocks, out, scratch, M, pos0,
+        if (tree) launch_g<KVK, KVV, 8, true>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, k_sink, v_sink, top_blocks, out, scratch, M, pos0,
                                         n_heads, n_kv_heads, kpool, n_top_pool, scale, tp, pl.dense_chains, pl.sparse_chains, pl.dense_grid, pl.dense_blk,
                                         pl.need_merge);
-        else launch_g<Q8, 8, false>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, top_blocks, out, scratch, M, pos0,
+        else launch_g<KVK, KVV, 8, false>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, k_sink, v_sink, top_blocks, out, scratch, M, pos0,
                                     n_heads, n_kv_heads, kpool, n_top_pool, scale, tp, pl.dense_chains, pl.sparse_chains, pl.dense_grid, pl.dense_blk,
                                         pl.need_merge);
     } else {
-        if (tree) launch_g<Q8, 4, true>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, top_blocks, out, scratch, M, pos0,
+        if (tree) launch_g<KVK, KVV, 4, true>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, k_sink, v_sink, top_blocks, out, scratch, M, pos0,
                                         n_heads, n_kv_heads, kpool, n_top_pool, scale, tp, pl.dense_chains, pl.sparse_chains, pl.dense_grid, pl.dense_blk,
                                         pl.need_merge);
-        else launch_g<Q8, 4, false>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, top_blocks, out, scratch, M, pos0,
+        else launch_g<KVK, KVV, 4, false>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, k_sink, v_sink, top_blocks, out, scratch, M, pos0,
                                     n_heads, n_kv_heads, kpool, n_top_pool, scale, tp, pl.dense_chains, pl.sparse_chains, pl.dense_grid, pl.dense_blk,
                                         pl.need_merge);
     }
@@ -1468,13 +1607,15 @@ inline bool launch_qsa_decode_attn(sycl::queue& q, const float* Q,
                                    float* scratch, size_t scratch_floats,
                                    int M, int pos0, int kpool, int n_top_pool,
                                    int n_heads, int n_kv_heads, float scale,
-                                   const DdTreePlan* tree = nullptr) {
-    if constexpr (!((KVK == B70_KV_F16 && KVV == B70_KV_F16) || (KVK == B70_KV_Q8 && KVV == B70_KV_Q8))) {
-        return false;   // q4v keeps the existing templated XMX/legacy route
+                                   const DdTreePlan* tree = nullptr,
+                                   const uint16_t* k_sink = nullptr, const uint16_t* v_sink = nullptr) {
+    if constexpr (!((KVK == B70_KV_F16 && KVV == B70_KV_F16) || (KVK == B70_KV_Q8 && KVV == B70_KV_Q8) ||
+                    (KVK == B70_KV_Q8 && KVV == B70_KV_Q4))) {
+        return false;
     } else {
         return launch_qsa_decode_attn_impl<KVK, KVV>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, top_blocks,
                                                       out, scratch, scratch_floats, M, pos0, kpool, n_top_pool,
-                                                      n_heads, n_kv_heads, scale, tree);
+                                                      n_heads, n_kv_heads, scale, tree, k_sink, v_sink);
     }
 }
 

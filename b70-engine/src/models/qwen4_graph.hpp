@@ -1240,6 +1240,8 @@ public:
     std::vector<PageAlignedBuffer<int32_t>> h_mtp_tok_stage;
     PageAlignedBuffer<int32_t> h_draft_stage;
     PageAlignedBuffer<int32_t> h_qsa_top_blocks;  // shared TP QSA row-shard [prefill_mb_cap, n_top_pool] allgather staging
+    PageAlignedBuffer<float> h_qsa_chunk_s;       // shared TP QSA decode chunk-split candidates [plan chunks, n_top_pool]
+    PageAlignedBuffer<int32_t> h_qsa_chunk_b;     // shared TP QSA decode chunk-split block ids [plan chunks, n_top_pool]
     PageAlignedBuffer<uint32_t> h_draft_prob;     // [2][tp][DRAFT_PROB_STRIDE]: per-rank (best_id, max_logit, sum_exp)
     PageAlignedBuffer<uint32_t> argmax_pair_host; // [2][tp][ARGMAX_STRIDE]: per-rank [ids, vals] in 1 contiguous D2H!
     // #749 sampled speculative verify: [MAX_LOGIT_BATCH][vocab] host rows assembled from TP shards.
@@ -3793,6 +3795,11 @@ private:
         if (tp > 1 && qsa_can_trigger && env_flag("B70_TP_QSA_SHARD", true)) {
             h_qsa_top_blocks.resize(static_cast<size_t>(prefill_mb_cap) * static_cast<size_t>(n_top_pool));
         }
+        if (tp > 1 && qsa_can_trigger && qsa_chunk.cap > 0 && qsa_chunk.n_chunks > 1) {
+            const size_t n = static_cast<size_t>(qsa_chunk.n_chunks) * static_cast<size_t>(n_top_pool);
+            h_qsa_chunk_s.resize(n);
+            h_qsa_chunk_b.resize(n);
+        }
         // --cvec: load the control vector once on the host (fail-closed) and mirror the table to every rank.
         if (cvec_req.enabled()) {
             std::string cvec_err;
@@ -6013,7 +6020,12 @@ private:
         }
         const int cap = qsa_chunk.cap;
         const int cand_w = qsa_chunk.cand_w;
+        static const bool idx_tp_split_on = env_flag("B70_QSA_IDX_TP_SPLIT", false);
+        const bool decode_split = qsa_idx_decode_chunk_shard(
+            tp, r, M, tree, n_chunks, nv_max, n_top_pool, cap, idx_tp_split_on,
+            h_qsa_chunk_s.data() != nullptr && h_qsa_chunk_b.data() != nullptr);
         for (int c = 0; c < n_chunks; ++c) {
+            if (decode_split && qsa_decode_chunk_owner(c, tp) != r) continue;
             const int b_lo = c * cap;
             const int scan_w = std::min(cap, std::max(0, nv_max - b_lo));
             if (scan_w <= 0) break;
@@ -6041,6 +6053,34 @@ private:
                                           rows, pos_base, kpool, n_top_pool, cap, cand_w, b_lo);
                 }
             }
+        }
+        if (decode_split) {
+            // #88: M=1 long-context decode chunk split. Each rank publishes its owned chunks' exact
+            // candidate slices through shared host staging; both ranks then run the unchanged merge.
+            for (int c = 0; c < n_chunks; ++c) {
+                if (qsa_decode_chunk_owner(c, tp) != r) continue;
+                const int cnt = qsa_chunk_cand_count(nv_max, cap, c, n_top_pool);
+                if (cnt <= 0) continue;
+                const size_t local_off = static_cast<size_t>(qsa_chunk_cand_offset(nv_max, cap, c, n_top_pool));
+                const size_t host_off = static_cast<size_t>(c) * static_cast<size_t>(n_top_pool);
+                q.memcpy(h_qsa_chunk_s.data() + host_off, rk.d_idx_cand_s + local_off, static_cast<size_t>(cnt) * sizeof(float));
+                q.memcpy(h_qsa_chunk_b.data() + host_off, rk.d_idx_cand_b + local_off, static_cast<size_t>(cnt) * sizeof(int32_t));
+            }
+            q.wait_and_throw();
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            allreduce.barrier.arrive("Qwen4: peer aborted gathering QSA decode chunk candidates");
+            for (int c = 0; c < n_chunks; ++c) {
+                if (qsa_decode_chunk_owner(c, tp) == r) continue;
+                const int cnt = qsa_chunk_cand_count(nv_max, cap, c, n_top_pool);
+                if (cnt <= 0) continue;
+                const size_t local_off = static_cast<size_t>(qsa_chunk_cand_offset(nv_max, cap, c, n_top_pool));
+                const size_t host_off = static_cast<size_t>(c) * static_cast<size_t>(n_top_pool);
+                q.memcpy(rk.d_idx_cand_s + local_off, h_qsa_chunk_s.data() + host_off, static_cast<size_t>(cnt) * sizeof(float));
+                q.memcpy(rk.d_idx_cand_b + local_off, h_qsa_chunk_b.data() + host_off, static_cast<size_t>(cnt) * sizeof(int32_t));
+            }
+            q.wait_and_throw();
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            allreduce.barrier.arrive("Qwen4: peer aborted before QSA decode chunk staging reuse");
         }
         {
             ScopedProfSink _(pr, l_merge, static_cast<double>(rows) * cand_w * 4.0);
@@ -6523,7 +6563,8 @@ private:
             {
                 ScopedProfSink _(pr, l_attn, attn_kv_bytes);
                 // Wave-8Y opt-in (B70_QSA_FAST=1, default off): tiled QSA decode/verify attention for HD=256,
-                // rows <= 131072 tokens, per-row dense/sparse selection; returns false (legacy below) otherwise.
+                // dense rows <= 131072 tokens, sparse rows <= 524288, per-row dense/sparse selection; returns
+                // false (legacy below) otherwise.
                 const bool qsa_fast = (cfg.head_dim == ::b70::qsa_decode::kHD) &&
                     ::b70::qsa_decode::launch_qsa_decode_attn<b70::B70_KV_F16, b70::B70_KV_F16>(
                         q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
@@ -6578,11 +6619,11 @@ private:
                     constexpr int MODE = decltype(m)::value;
                     constexpr int KVK = b70::b70_kv_mode<MODE>::k;
                     constexpr int KVV = b70::b70_kv_mode<MODE>::v;
-                    // Wave-8Y opt-in (B70_QSA_FAST=1, default off): q8_0 uses the tiled exact fast path
-                    // when the current selector would run the legacy scalar/flash-decode kernels. If the
-                    // production XMX decode flags select the small-M sparse XMX kernel for this launch
-                    // (M=2..8, non-tree, q8_0/q4v), leave it to XMX so prod-env outputs stay identical;
-                    // q4v attention also returns false and keeps its templated XMX/legacy route.
+                    // Wave-8Y opt-in (B70_QSA_FAST=1, default off): q8_0/q4v sparse rows use the tiled exact fast
+                    // path (long sparse rows up to 524288 via the existing top-block selector; dense rows keep
+                    // the 131K cap; q4v fast attention is sparse-only and leaves unrotation to the pass below).
+                    // If the production XMX decode flags select the small-M sparse XMX kernel for this launch
+                    // (M=2..8, non-tree, q8_0/q4v), leave it to XMX so prod-env outputs stay identical.
                     const bool xmx_decode = do_sparse && (KVK == b70::B70_KV_Q8) &&
                         qsa_sparse_decode_xmx_selected(
                             B70_HAS_XMX, env_flag("B70_QSA_TILED", true), tree, M, kpool,
@@ -6597,7 +6638,7 @@ private:
                             q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
                             do_sparse ? rk.d_top_blocks : nullptr, rk.d_attn, rk.d_qfull,
                             rk.qfull_scratch_floats, M, pos0, kpool, n_top_pool, h_loc, kv_loc,
-                            attn_scale, tree ? &rk.tree : nullptr);
+                            attn_scale, tree ? &rk.tree : nullptr, lw.k_sink, lw.v_sink);
                     if (qsa_fast) {
                     } else if (tree && do_sparse) {
                         attn_unrotated = launch_qsa_sparse_attn_256<KVK, KVV, true>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,

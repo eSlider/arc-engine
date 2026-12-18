@@ -46,7 +46,7 @@ namespace {
 constexpr int kHD = 256;
 constexpr int kPool = 4;
 constexpr int kTopPool = 512;          // top_k 2048 / kpool 4
-constexpr int kMaxCtx = 131200;
+constexpr int kMaxCtx = 524320;        // long sparse rows up to the 524288-token cap
 constexpr int kMaxKv = 2;
 constexpr int kMaxM = 15;
 constexpr int kMaxH = 16;
@@ -147,9 +147,13 @@ struct World {
     std::mt19937 rng{20261208};
     Dev<sycl::half> k16, v16, ksc, vsc;
     Dev<int8_t> k8, v8;
+    Dev<uint8_t> v4;
+    Dev<uint16_t> ks, vs;
     // DDTree serial oracle: one node's ancestor KV gathered into a contiguous history (same layout as above).
     Dev<sycl::half> gk16, gv16, gksc, gvsc;
     Dev<int8_t> gk8, gv8;
+    Dev<uint8_t> gv4;
+    Dev<uint16_t> gks, gvs;
     Dev<float> Q, out_d, out_s, out_n, out_n2, out_1, scr_old, scr_new;
     Dev<int32_t> tb, tb1;
     explicit World(sycl::queue& qq)
@@ -157,9 +161,13 @@ struct World {
           k16(qq, static_cast<size_t>(kMaxCtx) * kMaxKv * kHD), v16(qq, static_cast<size_t>(kMaxCtx) * kMaxKv * kHD),
           ksc(qq, static_cast<size_t>(kMaxCtx) * kMaxKv * kHD / 32), vsc(qq, static_cast<size_t>(kMaxCtx) * kMaxKv * kHD / 32),
           k8(qq, static_cast<size_t>(kMaxCtx) * kMaxKv * kHD), v8(qq, static_cast<size_t>(kMaxCtx) * kMaxKv * kHD),
+          v4(qq, static_cast<size_t>(kMaxCtx) * kMaxKv * kHD / 2),
+          ks(qq, b70_kv_sink_elems(1, kMaxKv)), vs(qq, b70_kv_sink_elems(1, kMaxKv)),
           gk16(qq, static_cast<size_t>(kMaxCtx) * kMaxKv * kHD), gv16(qq, static_cast<size_t>(kMaxCtx) * kMaxKv * kHD),
           gksc(qq, static_cast<size_t>(kMaxCtx) * kMaxKv * kHD / 32), gvsc(qq, static_cast<size_t>(kMaxCtx) * kMaxKv * kHD / 32),
           gk8(qq, static_cast<size_t>(kMaxCtx) * kMaxKv * kHD), gv8(qq, static_cast<size_t>(kMaxCtx) * kMaxKv * kHD),
+          gv4(qq, static_cast<size_t>(kMaxCtx) * kMaxKv * kHD / 2),
+          gks(qq, b70_kv_sink_elems(1, kMaxKv)), gvs(qq, b70_kv_sink_elems(1, kMaxKv)),
           Q(qq, static_cast<size_t>(kMaxM) * kMaxH * kHD), out_d(qq, static_cast<size_t>(kMaxM) * kMaxH * kHD),
           out_s(qq, static_cast<size_t>(kMaxM) * kMaxH * kHD), out_n(qq, static_cast<size_t>(kMaxM) * kMaxH * kHD),
           out_n2(qq, static_cast<size_t>(kMaxM) * kMaxH * kHD), out_1(qq, static_cast<size_t>(kMaxH) * kHD),
@@ -177,6 +185,15 @@ struct World {
         k8.up(b);
         for (auto& x : b) x = static_cast<int8_t>(static_cast<int>(rng() % 255u) - 127);
         v8.up(b);
+        std::vector<uint8_t> q4(n / 2);
+        for (auto& x : q4) x = static_cast<uint8_t>(rng() & 0xFFu);
+        v4.up(q4);
+        const size_t nsink = b70_kv_sink_elems(1, kMaxKv);
+        std::vector<uint16_t> hsink(nsink);
+        for (auto& x : hsink) x = b70_kv_f32_to_bf16(0.25f * U(rng));
+        ks.up(hsink);
+        for (auto& x : hsink) x = b70_kv_f32_to_bf16(0.25f * U(rng));
+        vs.up(hsink);
         std::vector<sycl::half> s(n / 32);
         for (auto& x : s) x = sycl::half(0.004f + 0.006f * (1.f + U(rng)));
         ksc.up(s);
@@ -324,7 +341,7 @@ bool run_case(World& w, const Case& c) {
     }
     const int32_t* tbp = do_sparse ? w.tb.p : nullptr;
     const DdTreePlan* tpp = c.tree ? &tp : nullptr;
-    const bool eligible = qd::fast_attn_eligible(M, c.pos0, tpp);
+    const bool eligible = qd::fast_attn_eligible_plan(M, c.pos0, kPool, kTopPool, do_sparse, tpp, false);
     if (!new_attn(w, c, w.Q.p, tbp, w.out_n.p, M, c.pos0, tpp, scale)) {
         if (!eligible) {
             // Boundary fallback: the launcher refuses without launching; out stays at the sentinel.
@@ -751,6 +768,137 @@ bool topk_gate(sycl::queue& q) {
     return ok && g_k.failed == 0 && g_k.bad == 0;
 }
 
+// q4v rev1 sparse fast path: K q8_0 + V 4-bit + exact BF16 sinks, parity vs the legacy generic sparse
+// kernel (which fuses unrotation) after the graph's external unrotation pass.
+std::vector<int32_t> selection_with_zero(std::mt19937& rng, int nv, bool include0) {
+    std::vector<int32_t> all(static_cast<size_t>(nv));
+    std::iota(all.begin(), all.end(), 0);
+    std::shuffle(all.begin(), all.end(), rng);
+    all.resize(kTopPool);
+    std::sort(all.begin(), all.end());
+    if (include0) {
+        if (all[0] != 0) {
+            all[0] = 0;
+            std::sort(all.begin(), all.end());
+        }
+    } else if (all[0] == 0) {
+        int32_t cand = 1;
+        while (std::find(all.begin(), all.end(), cand) != all.end()) ++cand;
+        all[0] = cand;
+        std::sort(all.begin(), all.end());
+    }
+    return all;
+}
+
+bool q4v_gate(World& w) {
+    const float scale = 1.0f / 16.0f;
+    int cases = 0, failed = 0, refused_ok = 0;
+    long long rows = 0, bad_total = 0, inv_bad = 0, det_bad = 0, nonfin = 0;
+    uint32_t max_ulp = 0;
+    const int positions[] = {2051, 4096, 131072, 200000, 412484, 524287};
+    for (const Geo& g : kGeos) {
+        for (int pos0 : positions) {
+            for (int M : {1, 4, 8}) {
+                if (static_cast<int64_t>(pos0) + M + 1 > qd::kMaxFastSparseTokens) continue;
+                for (int include0 = 0; include0 <= 1; ++include0) {
+                    const int H = g.H, KV = g.KV;
+                    const size_t row_n = static_cast<size_t>(H) * kHD;
+                    std::uniform_real_distribution<float> U(-1.f, 1.f);
+                    std::vector<float> hq(static_cast<size_t>(M) * row_n);
+                    for (auto& x : hq) x = U(w.rng);
+                    w.Q.up(hq);
+                    std::vector<int32_t> htb(static_cast<size_t>(M) * kTopPool, 0);
+                    for (int m = 0; m < M; ++m) {
+                        const int nv = (pos0 + m + 1) / kPool;
+                        const auto sel = selection_with_zero(w.rng, nv, include0 != 0);
+                        std::copy(sel.begin(), sel.end(), htb.begin() + static_cast<size_t>(m) * kTopPool);
+                    }
+                    w.tb.up(htb);
+                    w.out_s.fill_bytes(0x7f);
+                    w.out_n.fill_bytes(0x7f);
+                    w.out_n2.fill_bytes(0x7f);
+                    launch_qsa_sparse_attn_256<b70::B70_KV_Q8, b70::B70_KV_Q4>(
+                        w.q, w.Q.p, nullptr, nullptr, w.k8.p, w.ksc.p, reinterpret_cast<int8_t*>(w.v4.p), w.vsc.p,
+                        w.tb.p, w.out_s.p, M, pos0, kPool, kTopPool, H, KV, scale,
+                        DdTreePlan{}, nullptr, nullptr, nullptr, 0, nullptr, 0, w.ks.p, w.vs.p);
+                    const bool fired = qd::launch_qsa_decode_attn<b70::B70_KV_Q8, b70::B70_KV_Q4>(
+                        w.q, w.Q.p, nullptr, nullptr, w.k8.p, w.ksc.p, reinterpret_cast<int8_t*>(w.v4.p), w.vsc.p,
+                        w.tb.p, w.out_n.p, w.scr_new.p, w.scr_new.n, M, pos0, kPool, kTopPool, H, KV, scale,
+                        nullptr, w.ks.p, w.vs.p);
+                    ++cases;
+                    if (!fired) {
+                        ++failed;
+                        std::printf("FAIL q4v launcher refused sparse %s pos0=%d M=%d include0=%d\n", g.name, pos0, M, include0);
+                        continue;
+                    }
+                    b70::launch_kv_q4v_unrotate_out(w.q, w.out_n.p, M, H);
+                    qd::launch_qsa_decode_attn<b70::B70_KV_Q8, b70::B70_KV_Q4>(
+                        w.q, w.Q.p, nullptr, nullptr, w.k8.p, w.ksc.p, reinterpret_cast<int8_t*>(w.v4.p), w.vsc.p,
+                        w.tb.p, w.out_n2.p, w.scr_new.p, w.scr_new.n, M, pos0, kPool, kTopPool, H, KV, scale,
+                        nullptr, w.ks.p, w.vs.p);
+                    b70::launch_kv_q4v_unrotate_out(w.q, w.out_n2.p, M, H);
+                    w.q.wait_and_throw();
+                    const size_t n_out = static_cast<size_t>(M) * row_n;
+                    const auto os = w.out_s.down(n_out), on = w.out_n.down(n_out), on2 = w.out_n2.down(n_out);
+                    uint32_t mu = 0;
+                    const long long bad = mismatches(os, on, 0, n_out, &mu);
+                    const long long det = mismatches(on, on2, 0, n_out, nullptr);
+                    long long nf = 0;
+                    for (size_t i = 0; i < n_out; ++i) if (!std::isfinite(on[i])) ++nf;
+                    rows += M;
+                    bad_total += bad;
+                    det_bad += det;
+                    nonfin += nf;
+                    if (mu > max_ulp) max_ulp = mu;
+                    if (bad || det || nf) {
+                        ++failed;
+                        std::printf("FAIL q4v %s pos0=%d M=%d include0=%d bad=%lld ulp=%u det=%lld nonfinite=%lld\n",
+                                    g.name, pos0, M, include0, bad, mu, det, nf);
+                    }
+                }
+            }
+        }
+        // Fallback boundaries: dense row (2048 len 2049 / 2050 len 2051 -> nv 512) and >524288 token cap.
+        for (int pos0 : {2049, 524288}) {
+            w.out_n.fill_bytes(0x7f);
+            const bool fired = qd::launch_qsa_decode_attn<b70::B70_KV_Q8, b70::B70_KV_Q4>(
+                w.q, w.Q.p, nullptr, nullptr, w.k8.p, w.ksc.p, reinterpret_cast<int8_t*>(w.v4.p), w.vsc.p,
+                w.tb.p, w.out_n.p, w.scr_new.p, w.scr_new.n, 1, pos0, kPool, kTopPool, g.H, g.KV, scale,
+                nullptr, w.ks.p, w.vs.p);
+            w.q.wait_and_throw();
+            const auto on = w.out_n.down(1);
+            uint32_t bits = 0;
+            std::memcpy(&bits, &on[0], 4);
+            if (fired || bits != 0x7f7f7f7fu) {
+                ++failed;
+                std::printf("FAIL q4v boundary %s pos0=%d fired=%d bits=%08x\n", g.name, pos0, fired ? 1 : 0, bits);
+            } else {
+                ++refused_ok;
+            }
+        }
+        // Dense q4v with top_blocks=nullptr, and tree rows, must refuse the fast path.
+        for (int tree_case = 0; tree_case < 2; ++tree_case) {
+            const TreeShape& ts = kTrees[0];
+            DdTreePlan tp = make_tree(ts);
+            const bool fired = qd::launch_qsa_decode_attn<b70::B70_KV_Q8, b70::B70_KV_Q4>(
+                w.q, w.Q.p, nullptr, nullptr, w.k8.p, w.ksc.p, reinterpret_cast<int8_t*>(w.v4.p), w.vsc.p,
+                tree_case ? w.tb.p : nullptr, w.out_n.p, w.scr_new.p, w.scr_new.n,
+                tree_case ? ts.n : 1, tree_case ? 4096 : 4096, kPool, kTopPool, g.H, g.KV, scale,
+                tree_case ? &tp : nullptr, w.ks.p, w.vs.p);
+            if (fired) {
+                ++failed;
+                std::printf("FAIL q4v refused-case fired %s case=%d\n", g.name, tree_case);
+            } else {
+                ++refused_ok;
+            }
+        }
+    }
+    const bool ok = failed == 0 && bad_total == 0 && det_bad == 0 && nonfin == 0;
+    std::printf("Q4V cases=%d failed=%d refused=%d rows=%lld mismatch=%lld max_ulp=%u inv=%lld det=%lld nonfinite=%lld => %s\n",
+                cases, failed, refused_ok, rows, bad_total, max_ulp, inv_bad, det_bad, nonfin, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 void topk_bench(sycl::queue& q0, int iters) {
     if (iters < 1) {
         std::fprintf(stderr, "topkbench: iters must be >= 1\n");
@@ -843,7 +991,7 @@ int main(int argc, char** argv) {
         bool ok = self_check();
         const int positions[] = {0, 1, 7, 15, 16, 100, 127, 128, 129, 255, 256, 511, 512, 777, 1024, 2040, 2044, 2045,
                                  2046, 2047, 2048, 2049, 2050, 2051, 2052, 2100, 3000, 4095, 4096, 5000, 8192, 12345, 16384,
-                                 131067, 131070, 131071, 131072, 131073};
+                                 131067, 131070, 131071, 131072, 131073, 200000, 412485, 524287, 524288};
         for (const Geo& g : kGeos) {
             for (int q8 = 0; q8 <= 1; ++q8) {
                 for (int pos0 : positions) {
@@ -863,14 +1011,20 @@ int main(int argc, char** argv) {
                     }
                     ok = run_case(w, Case{&g, q8 != 0, 9000, ts.n, &ts, true, 6.0f}) && ok;
                 }
-                // DDTree boundary: br5 max depth 2; pos0=131069 -> len 131072 eligible, pos0=131070 refused.
+                // DDTree boundaries: sparse rows at 131K are now eligible; upper sparse cap 524288 / 524289.
                 ok = run_case(w, Case{&g, q8 != 0, 131069, kTrees[0].n, &kTrees[0], true, 1.0f}) && ok;
                 ok = run_case(w, Case{&g, q8 != 0, 131070, kTrees[0].n, &kTrees[0], true, 1.0f}) && ok;
+                ok = run_case(w, Case{&g, q8 != 0, 524285, kTrees[0].n, &kTrees[0], true, 1.0f}) && ok;
+                ok = run_case(w, Case{&g, q8 != 0, 524286, kTrees[0].n, &kTrees[0], true, 1.0f}) && ok;
+                // Dense rows keep the <=131072-token cap (indexer off -> dense path).
+                ok = run_case(w, Case{&g, q8 != 0, 131071, 1, nullptr, false, 1.0f}) && ok;
+                ok = run_case(w, Case{&g, q8 != 0, 131072, 1, nullptr, false, 1.0f}) && ok;
             }
         }
         const bool topk_ok = topk_gate(q);
+        const bool q4v_ok = q4v_gate(w);
         const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        const bool pass = topk_ok && ok && g_t.bad == 0 && g_t.inv_bad == 0 && g_t.det_bad == 0 && g_t.nonfinite == 0 &&
+        const bool pass = topk_ok && q4v_ok && ok && g_t.bad == 0 && g_t.inv_bad == 0 && g_t.det_bad == 0 && g_t.nonfinite == 0 &&
                           g_t.failed_cases == 0 && g_t.tree_serial_rows == g_t.tree_rows;
         std::printf("rows=%lld (dense %lld, sparse %lld, tree %lld, tree vs serial ancestor-KV oracle %lld) | straddle rows (legacy launch used the sparse kernel's "
                     "dense mode) %lld, of which differ from the M=1 reference %lld | boundary_refused=%d\n",
