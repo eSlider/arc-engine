@@ -135,6 +135,21 @@ tree, MTP verify rows and the single-chunk path are unchanged). Pure host
 plan/ownership helpers are covered by the CPU suite; GPU parity is proven by
 the identical 412K/393K needle md5 and GPU gate outputs.
 
+Opt-in `B70_QSA_IDX_TP_P2P=1` (default off; requires `B70_QSA_IDX_TP_SPLIT=1`
+and `B70_TP_P2P=1` on TP=2) replaces that host staging copy and its two host
+barriers with one in-order GPU mailbox kernel (`TpP2PQsaIdxExchangeKernel` in
+`shared/tp_allreduce.hpp`): each rank publishes its owned chunk candidate
+slices (float scores + int32 block ids) into its own ping-pong peer-VRAM stage,
+signals with a system-scope release store, waits for the peer's epoch on an
+acquire load, then copies the peer-owned slices into its local candidate
+buffers; the unchanged exact merge follows. The stage is 24 KiB per rank at
+the default 3 chunks x 512 candidates (`tp_p2p_qsa_stage_bytes`), allocated
+only when both flags are set; flag off or any initialization failure falls
+back to the host staging path bit-for-bit. The kernel is byte-exact (same
+candidate values, 0-ULP) and adds one launch per QSA layer; the CPU host test
+covers the stage geometry and the TP P2P GPU test covers 8 rounds plus 64
+queue-ahead exchanges.
+
 ### Gates
 
 - **CPU host suite** (`g++ -std=c++20 -O2 -DB70_SHARED_HOST_ONLY
