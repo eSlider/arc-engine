@@ -261,7 +261,33 @@ docker run --rm -it --device /dev/dri \
 
 No model in `/models` downloads Qwen2.5-3B Q4_K_M (GGUF). Point
 `ARC_ENGINE_MODEL` at your own GGUF or XeBit safetensors directory.
-`docker compose up` does the same thing.
+
+### Docker Compose and automatic model download
+
+`docker compose up` starts the generic single-card stack from
+[`docker-compose.yml`](docker-compose.yml). On first start, if the model is
+missing, the container entrypoint downloads `ARC_ENGINE_MODEL_URL` (default:
+Qwen2.5-3B-Instruct Q4_K_M GGUF) into `./models` atomically (`.part` + retry,
+then rename); later starts skip existing files. Every compose key and env var
+is commented in the file with its allowed values and what to change.
+
+For the **optimal 2× Arc B580 Qwen4 profile** (XeBit3, 262144 context, `q8_0`,
+balanced, MTP4 adaptive, checkpoints/base snapshots and the fast opt-in
+runtime flags), use the annotated two-card file:
+
+```bash
+docker compose -f docker-compose.b580x2.yml up
+```
+
+On first run it automatically downloads `SergiioB/Qwen4-35B-A3B-XeBit3`
+(Apache-2.0; ~39 GB including `ngram_int8_row128.bin` PLE) into
+`./models/Qwen4-35B-A3B-XeBit3` via the generic `ARC_ENGINE_HF_REPO` download
+path (Hugging Face API file list, atomic per-file `.part` download, existing
+non-empty files skipped). It needs network access and ~40 GB free disk space;
+set `ARC_ENGINE_HF_REPO=` (empty) to disable downloads and provide the model
+directory manually. Both compose files document each parameter with comments.
+The public image runs `b70_engine --serve` (the stdio engine protocol); an
+OpenAI-compatible HTTP front such as `arc-engine-serve` is separate.
 
 Or install the release binary and serve:
 
@@ -292,11 +318,13 @@ b70_engine \
 | Env | Default | Meaning |
 |-----|---------|---------|
 | `ARC_ENGINE_MODEL` | auto-download GGUF | path to `.gguf` or XeBit safetensors directory |
-| `ARC_ENGINE_MODEL_URL` | Qwen2.5-3B Q4_K_M | GGUF URL used only when the model is missing |
+| `ARC_ENGINE_MODEL_URL` | Qwen2.5-3B Q4_K_M | GGUF URL used only when a single-file model is missing |
+| `ARC_ENGINE_HF_REPO` | empty | Hugging Face repo id auto-downloaded into `ARC_ENGINE_MODEL` when files are missing (e.g. `SergiioB/Qwen4-35B-A3B-XeBit3`) |
 | `ARC_ENGINE_CARDS` | `0` | `0` or `0,1` (or `0,1,2,3`) |
 | `ARC_ENGINE_CTX` | `4096` | context |
 | `ARC_ENGINE_KV` | `q8_0` | `f16`, `q8_0`, or opt-in `q4v` (Qwen4 only) |
 | `ARC_ENGINE_EXTRA` | empty | extra args, e.g. `--mtp 4 --mtp-adaptive --ckpt-slots 4` |
+| `ARC_ENGINE_PLE` / `ARC_ENGINE_PLE_URL` | empty | optional PLE sidecar path and download URL; `--ple` is appended automatically when configured |
 
 Build from source needs oneAPI 2026.2 and the pinned `ocloc` / `libigc2`.
 That is [CONTRIBUTING.md](CONTRIBUTING.md). `--spirv` is a dev JIT path and is

@@ -1,30 +1,87 @@
-# Consumer stack — Arc GPU via /dev/dri, weights in ./models
+# arc-engine — Docker Compose consumer stack (generic single-card default).
 #
 #   docker compose up
 #
-# First start downloads a small default GGUF into ./models if empty.
-# Override with ARC_ENGINE_MODEL=/models/your.gguf or drop a .gguf into ./models.
-
+# First start auto-downloads a small default GGUF into ./models if no model is
+# present (see ARC_ENGINE_MODEL_URL below); later starts reuse the local file.
+# Put a .gguf in ./models or set ARC_ENGINE_MODEL to use your own model.
+#
+# For the optimal 2x Arc B580 Qwen4-35B-A3B XeBit3 profile with automatic
+# Hugging Face model download, use the dedicated annotated file:
+#
+#   docker compose -f docker-compose.b580x2.yml up
+#
+# Every value below can be overridden from the shell or a local `.env` file.
 services:
   arc-engine:
-    image: ghcr.io/eslider/arc-engine:latest
-    # build:  # local rebuild from a staged release tree
+    # Runtime image (AOT G21 kernels; no oneAPI/toolchain needed at run time).
+    # Change to a pinned release such as ghcr.io/eslider/arc-engine:v0.38.4 for
+    # reproducible deployments, or keep :latest to follow releases.
+    image: ${ARC_ENGINE_IMAGE:-ghcr.io/eslider/arc-engine:latest}
+    # Optional local build instead of pulling the image (uncomment both lines):
+    # build:
     #   context: .
     #   dockerfile: Dockerfile
+    # Intel GPU device nodes exposed to the container. Keep /dev/dri for Arc
+    # B580/B570/B50 and other Level Zero GPUs; change only if your DRI path differs.
     devices:
       - /dev/dri
+    # Supplementary groups needed to open /dev/dri/renderD* and /dev/dri/card*.
+    # Values can be group names (video, render) or numeric GIDs; adjust if your
+    # host uses different render/video group IDs.
     group_add:
       - video
       - render
+    # Model cache directory: downloaded models and user-provided weights live
+    # under ./models on the host and appear as /models in the container.
     volumes:
       - ./models:/models
+    # Environment consumed by docker/entrypoint.sh and the engine. All keys are
+    # optional; remove or override any of them in .env or the shell.
     environment:
+      # Model path inside the container: a .gguf file or an XeBit/safetensors
+      # directory (e.g. /models/your-model.gguf or /models/Qwen4-35B-A3B-XeBit3).
+      # Leave empty to auto-pick an existing /models/*.gguf or download
+      # ARC_ENGINE_MODEL_URL. Change this to point at your own mounted model.
+      ARC_ENGINE_MODEL: ${ARC_ENGINE_MODEL:-}
+      # Direct URL for a single-file GGUF, used only when the model file is
+      # missing. Default is the small Qwen2.5-3B-Instruct Q4_K_M GGUF. Change it
+      # to any direct GGUF URL; downloads are written atomically to ./models
+      # (`.part` + retry/resume, then rename) and skipped when already present.
+      ARC_ENGINE_MODEL_URL: ${ARC_ENGINE_MODEL_URL:-https://huggingface.co/ggml-org/Qwen2.5-3B-Instruct-GGUF/resolve/main/Qwen2.5-3B-Instruct-Q4_K_M.gguf}
+      # Optional Hugging Face repo id for multi-file model directories (XeBit
+      # safetensors, tokenizer, config, PLE sidecar). When set, the entrypoint
+      # lists the repo and downloads missing files into ARC_ENGINE_MODEL
+      # (default /models/<repo-name>), skipping existing non-empty files.
+      # Leave empty to use single-file ARC_ENGINE_MODEL_URL downloads.
+      # Example: SergiioB/Qwen4-35B-A3B-XeBit3 (~39 GB with PLE table).
+      ARC_ENGINE_HF_REPO: ${ARC_ENGINE_HF_REPO:-}
+      # GPU selector passed to --card/--cards: "0" (one card), "0,1" (two
+      # B580s, TP=2), or "0,1,2,3" (four cards). Change to match the GPUs you
+      # want the engine to use.
       ARC_ENGINE_CARDS: ${ARC_ENGINE_CARDS:-0}
+      # Context window in tokens: 4096 is a small default; 262144 is the Qwen4
+      # production profile on 2x12 GB cards. Change per model/VRAM budget.
       ARC_ENGINE_CTX: ${ARC_ENGINE_CTX:-4096}
+      # KV cache type: f16 (lossless reference), q8_0 (default balanced), or
+      # q4v (Qwen4-only opt-in/experimental, lossy V, lower VRAM). Change to
+      # f16 for exact FP32 lossless runs or q4v for 512K long-context profiles.
       ARC_ENGINE_KV: ${ARC_ENGINE_KV:-q8_0}
-      # Uncomment / set as needed:
-      # ARC_ENGINE_MODEL: /models/your.gguf
-      # ARC_ENGINE_MODEL_URL: https://...
-      # ARC_ENGINE_EXTRA: --mtp 1
+      # Extra engine CLI arguments appended before --serve. Empty by default.
+      # Examples: "--mtp 4 --mtp-adaptive --mode balanced" for Qwen4 MTP4;
+      # "--slots 1 --ckpt-slots 4 --base-slots 4" for serve checkpoints.
+      # Change freely; values are passed verbatim to b70_engine.
+      ARC_ENGINE_EXTRA: ${ARC_ENGINE_EXTRA:-}
+      # Optional PLE sidecar path inside /models (GGUF path or directory) when
+      # it is not auto-discovered next to the model. Leave empty for no extra
+      # --ple (Qwen4 XeBit/GGUF models usually carry or reference it).
+      ARC_ENGINE_PLE: ${ARC_ENGINE_PLE:-}
+      # Direct URL to download ARC_ENGINE_PLE when that file is missing
+      # (atomic download, skipped when present). Empty = no PLE download.
+      ARC_ENGINE_PLE_URL: ${ARC_ENGINE_PLE_URL:-}
+    # Share the host IPC namespace; SYCL/Level Zero USM and shared memory
+    # mappings need it. Keep host unless you know the runtime works with a
+    # private IPC namespace.
     ipc: host
+    # Restart policy: unless-stopped (default), on-failure, or "no".
     restart: unless-stopped

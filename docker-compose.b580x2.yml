@@ -1,0 +1,149 @@
+# arc-engine — optimal 2x Arc B580 profile (Qwen4-35B-A3B XeBit3).
+#
+#   docker compose -f docker-compose.b580x2.yml up
+#
+# First start automatically downloads the Qwen4-35B-A3B XeBit3 safetensors
+# directory from Hugging Face into ./models/Qwen4-35B-A3B-XeBit3 (about 39 GB,
+# including ngram_int8_row128.bin PLE). Existing non-empty files are skipped;
+# interrupted downloads keep a .part file and resume on the next start.
+# Requires network access on first run and at least ~40 GB free disk space.
+#
+# The public image runs b70_engine --serve (stdio protocol); use arc-engine-serve
+# or your own OpenAI-compatible front in front of the container for HTTP /v1.
+#
+# Every value below can be overridden from the shell or a local `.env` file.
+services:
+  arc-engine:
+    # AOT G21 runtime image with all Qwen4/B580 kernels. Pin the release tag for
+    # reproducible deployments (e.g. ghcr.io/eslider/arc-engine:v0.39.0) or keep
+    # :latest to follow releases. The image must include the HF auto-download
+    # entrypoint (first release after issue #97).
+    image: ${ARC_ENGINE_IMAGE:-ghcr.io/eslider/arc-engine:latest}
+    # Intel GPU device nodes for the two B580 cards (and optional third card
+    # for vision). Keep /dev/dri unless your host exposes different DRI paths.
+    devices:
+      - /dev/dri
+    # Supplementary groups to access /dev/dri/card* and renderD*. Use group
+    # names or numeric GIDs; adjust to the host's video/render groups.
+    group_add:
+      - video
+      - render
+    # Host model cache directory mounted at /models. The auto-downloaded
+    # Qwen4-35B-A3B-XeBit3 directory and PLE table land in ./models on the
+    # host. Change only the left-hand host path if you keep models elsewhere.
+    volumes:
+      - ./models:/models
+    # Environment variables for the entrypoint and engine. Everything is
+    # optional and can be overridden in .env or the shell.
+    environment:
+      # XeBit3 safetensors directory inside the container (auto-download
+      # target). Change to another model directory if you use a different
+      # checkpoint; keep it under /models so it persists on the host.
+      ARC_ENGINE_MODEL: ${ARC_ENGINE_MODEL:-/models/Qwen4-35B-A3B-XeBit3}
+      # Hugging Face repo auto-downloaded into ARC_ENGINE_MODEL when files are
+      # missing. Default: SergiioB/Qwen4-35B-A3B-XeBit3 (Apache-2.0; includes
+      # config, tokenizer, 5 safetensors shards and ngram_int8_row128.bin PLE).
+      # Set to empty to require manual model provisioning (no downloads).
+      ARC_ENGINE_HF_REPO: ${ARC_ENGINE_HF_REPO:-SergiioB/Qwen4-35B-A3B-XeBit3}
+      # Direct single-file GGUF URL fallback; leave empty here because the
+      # two-card profile uses ARC_ENGINE_HF_REPO (directory download) instead.
+      ARC_ENGINE_MODEL_URL: ${ARC_ENGINE_MODEL_URL:-}
+      # Cards passed to --cards: 0,1 = two Arc B580s (TP=2, optimal); change
+      # to "0" for a single-card smoke test or "0,1,2" for three cards.
+      ARC_ENGINE_CARDS: ${ARC_ENGINE_CARDS:-0,1}
+      # Context window in tokens: 262144 is the optimal Qwen4 profile on
+      # 2x12 GB cards (q8_0 + MTP4, ~21.99 GiB, 58 MiB/card free). Lower it to
+      # 131072/65536 for more VRAM headroom; >262144 with MTP4 is thin
+      # (q8_0 max measured 294912) and not recommended for production.
+      ARC_ENGINE_CTX: ${ARC_ENGINE_CTX:-262144}
+      # KV cache codec: q8_0 is the balanced production default; f16 is the
+      # exact lossless reference (slower/larger); q4v is Qwen4-only opt-in and
+      # experimental (lossy V, needed for 512K with MTP0, lower VRAM).
+      ARC_ENGINE_KV: ${ARC_ENGINE_KV:-q8_0}
+      # Engine CLI flags: balanced mode + MTP4 adaptive + serve checkpoints and
+      # system-prefix base snapshots (host RAM). Remove "--mtp 4 --mtp-adaptive"
+      # for MTP0; add "--base-pin N --base-dir /models/prefix-cache" to pin
+      # system bases and preload AEB1 snapshots; add "--vision /models/.../
+      # mmproj-F16.gguf --vision-card card3" only when a third Arc card exists.
+      # For 512K experimental q4v use "--mode balanced --mtp 0" instead.
+      ARC_ENGINE_EXTRA: ${ARC_ENGINE_EXTRA:---mode balanced --mtp 4 --mtp-adaptive --mtp-depth-decay 0.95 --mtp-tau-cum 0.10 --mtp-tau 0.9 --ckpt-slots 4 --ckpt-budget-mb 1536 --base-slots 4 --base-budget-mb 1536}
+      # Optional PLE sidecar path inside /models. Leave empty for the XeBit3
+      # profile: ngram_int8_row128.bin is downloaded into the model directory
+      # and auto-discovered by the engine. Set it for a separate PLE file.
+      ARC_ENGINE_PLE: ${ARC_ENGINE_PLE:-}
+      # Direct URL to download ARC_ENGINE_PLE if ARC_ENGINE_PLE is set and the
+      # file is missing (atomic, skipped when present). Empty = no download.
+      ARC_ENGINE_PLE_URL: ${ARC_ENGINE_PLE_URL:-}
+      # --- XeBit3/B580 runtime flags (booleans 1=on, 0=off; values below are
+      # --- the measured production-optimal set; keep them unless debugging) ---
+      # Native 3-bit XeBit tier loader. Required (1) for Qwen4-35B-A3B-XeBit3;
+      # set 0 only for 4-bit XeBit/GGUF models that do not need native 3-bit.
+      B70_XEBIT3: "1"
+      # Prefetch two output rows per subgroup in scalar IQ MoE kernels; bit-
+      # identical, useful for IQ/GGUF MoE decode; set 0 for non-IQ models/debug.
+      B70_MOE_PREFETCH: "1"
+      # Exact IEEE sign-bit XOR in scalar IQ decode (bit-identical, +2.3%
+      # decode); set 0 only to compare the legacy decode path.
+      B70_IQ_SIGN_XOR: "1"
+      # XeBit IQ3 MoE decode DPAS kernels; 1 for XeBit/IQ3 checkpoints, 0 to
+      # disable DPAS decode for debugging.
+      B70_IQ3_MOE_DPAS: "1"
+      # XMX FP16 indexer score kernel for QSA prefill (also used with E4M3
+      # pool); 1 = fast XMX score, 0 = scalar fallback (much slower prefill).
+      B70_QSA_IDX_XMX: "1"
+      # XeBit3 W3A8 MoE prefill (tile128 INT8 DPAS); 1 for XeBit3 prefill
+      # speed, 0 = legacy prefill path.
+      B70_MOE_W3A8_PREFILL: "1"
+      # Q8_0_P ESIMD GEMV rows 5..8 in verify/MTP batches; 1 = faster sampled/
+      # verify decode, 0 = legacy rows.
+      B70_Q8P_ESIMD_M8: "1"
+      # Bit-exact scalar decode/verify QSA indexer score + per-subgroup top-k;
+      # 1 = fast long-context decode, 0 = legacy path.
+      B70_QSA_IDX_DECODE_SCALAR: "1"
+      # Tile8-union XMX FP16 sparse attention prefill; 1 = fast prefill, 0 =
+      # generic sparse attention.
+      B70_QSA_ATTN_XMX: "1"
+      # V2 sparse attention prefill kernel (bit-identical to V1); 1 with
+      # B70_QSA_ATTN_XMX=1, 0 = V1 only.
+      B70_QSA_ATTN_XMX_V2: "1"
+      # Small-M M=2..8 sparse attention XMX decode/verify kernel; 1 =
+      # faster MTP/verify decode, 0 = generic sparse decode.
+      B70_QSA_ATTN_DECODE_XMX: "1"
+      # GDN WY XMX chunked prefill; 1 = faster prefill, 0 = legacy GDN prefill.
+      B70_GDN_WY_XMX: "1"
+      # HC prefill traffic reduction (bit-identical); 1 = faster prefill, 0 =
+      # legacy HC combine/up paths.
+      B70_HC_TRAFFIC: "1"
+      # XeBit3 W3A8 MoE prefill optimizations (actq8 dedup + vectorized reduce);
+      # 1 = faster prefill, 0 = legacy W3A8 prefill.
+      B70_MOE_W3A8_OPT: "1"
+      # Bit-exact XeBit3 MoE decode row reuse; 1 = faster decode, 0 = legacy.
+      B70_MOE_DECODE_EXACT: "1"
+      # Direct peer-VRAM TP=2 decode allreduce over P2P; 1 for two cards with
+      # TP=2, 0 = pageable host-staged allreduce fallback.
+      B70_TP_P2P: "1"
+      # Sampled verify fast path (skips unused GPU argmax, lazy verify rows);
+      # 1 = faster sampling/MTP, 0 = legacy sampled verify. Greedy unchanged.
+      B70_SPEC_VERIFY_FAST: "1"
+      # VRAM reserve kept free on each main card (MiB). 64 is the validated
+      # value at 262144 on 2x12 GB; increase if startup hits VRAM guard/OOM.
+      B70_MEM_RESERVE_MB: "64"
+      # Opt-in tiled QSA decode/verify attention + register radix top-512
+      # selector (#82/#88; 0-ULP, md5-identical; dense <=131K, sparse <=524K);
+      # 1 = faster 4K/60K decode, 0 = legacy kernels.
+      B70_QSA_FAST: "1"
+      # Opt-in single-launch fused GDN decode/verify step (#76; 0-ULP 494/494);
+      # 1 = about 30 fewer launches/step, 0 = legacy GDN chain.
+      B70_GDN_FUSED: "1"
+      # Opt-in deferred Layer-0 TP PLE staging with io_uring (#86; md5-identical);
+      # 1 = slightly faster TP decode, 0 = legacy synchronous staging.
+      B70_PLE_ASYNC_TP: "1"
+      # Optional 512K/experimental flags (commented; uncomment for q4v 512K):
+      # B70_QSA_SCORE_CHUNK: "65536"     # chunked score matrix cap; lower VRAM
+      # B70_IDX_POOL_FP8: "1"            # E4M3 indexer pool; lower VRAM (lossy)
+      # B70_QSA_IDX_TP_SPLIT: "1"        # M=1 long indexer split across TP ranks
+      # B70_QSA_IDX_TP_P2P: "1"          # P2P exchange for the split (needs TP_P2P)
+    # Share host IPC for SYCL/Level Zero USM mappings. Keep host.
+    ipc: host
+    # Restart policy: unless-stopped (default), on-failure, or "no".
+    restart: unless-stopped
