@@ -296,6 +296,7 @@ Model files (`*.gguf`, `*.safetensors`) are gitignored.
 [device ISA audit](docs/device-isa-audit.md) ·
 [decode/verify XMX](docs/decode-verify-xmx.md) ·
 [launch overhead](docs/launch-overhead.md) ·
+[async TP PLE](docs/async-ple.md) ·
 [DG2 / A770M](docs/llama-sycl-dg2.md) ·
 [perf summary](docs/llama-perf-summary.md) ·
 [IQ-MMQ patch](docs/llama-vulkan-iq-mmq-patch.md) ·

@@ -801,3 +801,51 @@ capture/address, fused prep, dense decode/prefill, split-K, sparse generic/XMX V
 0..4, repeat determinism); AOT G21 `scripts/build.sh` + `scripts/verify-aot.sh` PASS; spill gate vs
 `ae25db7`: 18 images, **1983** kernels (+4), 3 spilling, 63,488 B total — same three pre-existing
 spills, **0 new spills**.
+
+## Async TP PLE staging (#86, 2026-12-18)
+
+Audit (`B70_PROF=1`, prod env, 2x Arc B580 TP=2): the XeBit3 model uses the
+separate host ngram int8 PLE table (`ngram_int8_row128.bin`, 130 B/row,
+16 heads x 128 values, layer index 2), decoded into pageable host staging and
+uploaded to `d_ple_emb`. PLE GPU work is `ple_key_val` + `ple_gate_norm` +
+`ple_conv_add`: ~5.2 ms/step at 4K prefill (0.98 % wall), ~5.0 at 60K (0.84 %),
+~5.1 at 412K (0.71 %), and ~0.12-0.13 ms/step on decode (0.7-1.4 % wall/busy).
+Legacy TP>1 already overlapped PLE slices inside Layer-0 attention allreduce,
+MTP draft callbacks, and the prefill async pool; io_uring existed only on TP=1.
+PLE is therefore small and already mostly hidden, not the 412K bottleneck.
+
+Opt-in `B70_PLE_ASYNC_TP=1` (default **off**) ports the adapted Wave-9N/9O/16J
+idea: for TP>1 small-M decode (`forward_chunk` M<=8) and MTP verify suffix, rank
+0 submits the remaining rows to `PLEUringReader` after `embed_init` while both
+ranks queue Layer 0, finishes after Layer 0, synchronizes, and uploads the
+shared host buffer with tracked completion. Legacy sync overlap is the fallback
+(flag off, TP=1, wide slots, prefill pipeline, M>8, `B70_PLE_URING=0`). Pure
+host plan/slice helpers are covered by the CPU suite; no VRAM or snapshot
+format change.
+
+A/B (same host, baseline `8c81250` vs new with `B70_PLE_ASYNC_TP=1`, unprofiled;
+4K = 4096 and 60K = 60000 prompt tokens, 128 generated; sampling T=1.0 top_p=0.95
+top_k=20 seed=12345):
+
+| cell (262K q8_0 MTP4) | base decode ms (tok/s) | new decode ms (tok/s) | delta | base -> new prefill tok/s |
+|---|---:|---:|---:|---:|
+| 4K adaptive greedy | 609 (210.18) | **604 (211.92)** | -0.8 % / +0.8 % | 4885 -> 4900 |
+| 4K adaptive sampling | 748 (171.12) | **745 (171.81)** | -0.4 % / +0.4 % | 4875 -> 4884 |
+| 4K fixed greedy | 784 (163.27) | **778 (164.52)** | -0.8 % / +0.8 % | 4897 -> 4897 |
+| 4K fixed sampling | 1160 (110.34) | **1147 (111.60)** | -1.1 % / +1.1 % | 4882 -> 4887 |
+| 60K adaptive greedy | 650 (196.92) | **645 (198.45)** | -0.8 % / +0.8 % | 4276 -> 4272 |
+| 60K adaptive sampling | 733 (174.62) | **727 (176.07)** | -0.8 % / +0.8 % | 4275 -> 4283 |
+| 60K fixed greedy | 756 (169.31) | **751 (170.44)** | -0.7 % / +0.7 % | 4236 -> 4278 |
+| 60K fixed sampling | 828 (154.59) | 829 (154.40) | +0.1 % / -0.1 % | 4268 -> 4266 |
+
+512K q4v MTP0 / 393K q8_0 control: 4K q4v decode 552 -> 546 ms (115.94 ->
+117.22 tok/s), prefill 5188.2 -> 5187.8 tok/s; 412,485-token q4v needle
+prefill 3416.5 -> 3414.7 tok/s, decode 506 ms / 79.05 tok/s both, facts 3/3,
+md5 `1be5b9db671f47351f73c4fe200fcea8` identical; 296,923-token q8_0 needle
+prefill 3622.3 -> 3623.4 tok/s, decode 470 -> 469 ms, facts 3/3, md5
+`f4e5e8bc25f62addb0d4bb915db82b8d` identical. All 8 prod-profile cells md5
+identical; warm-state determinism 12/12 OK; AOT G21 + verify-aot PASS; spill
+gate 18 images / 1983 kernels / 3 spilling / 63,488 B both -> 0 new spills.
+Verdict: small consistent ~0.4-1.1 % decode gain on 4K/60K prod and 4K q4v;
+412K/393K parity (PLE not bottleneck); keep opt-in default off. Details:
+[async-ple.md](async-ple.md).
