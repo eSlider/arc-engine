@@ -31,8 +31,8 @@ Unlicense, including the single-launch fused Qwen4 GDN decode/verify step
 `shared/xe2_gdn_fused.hpp` and `b70-engine/tests/gdn_fused_gpu_test.cpp`,
 and the tiled QSA decode/verify attention and register-resident radix
 top-512 selector (upstream Wave-8Y `xe2_qsa_decode.hpp` and its GPU parity
-test, adapted to the B580/XeBit3/q8_0/f16/q4v paths) in
-`shared/xe2_qsa_decode.hpp` and
+test, adapted to the B580/XeBit3 F16/Q8_0 paths; q4v keeps the existing
+XMX/legacy route) in `shared/xe2_qsa_decode.hpp` and
 `b70-engine/tests/qsa_decode_gpu_test.cpp`.
 
 1.2 llama.cpp (IQ tables, GGUF layout and decoders)

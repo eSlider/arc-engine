@@ -52,8 +52,9 @@ Opt-in `B70_QSA_FAST=1` (default off) enables the Wave-8Y tiled QSA
 decode/verify attention and register-resident radix top-512 selector, ported
 from public `steveseguin/b70-optimization-lab` commit `7018787e5` (Unlicense;
 `xe2_qsa_decode.hpp` + its GPU parity test) and adapted to this tree: B580
-AOT G21, TP=1/2/4 local head layouts, XeBit3, F16/Q8_0/q4v KV, DDTree verify
-and the existing QSA env flags. Unset or `=0` keeps the previous dense
+AOT G21, TP=1/2/4 local head layouts, XeBit3, F16/Q8_0 KV fast attention,
+DDTree verify and the existing QSA env flags (q4v keeps its existing
+XMX/legacy attention route). Unset or `=0` keeps the previous dense
 flash-decode, 16-stream sparse, XMX decode and legacy top-k dispatch
 unchanged; production defaults/units/configs are not changed.
 
