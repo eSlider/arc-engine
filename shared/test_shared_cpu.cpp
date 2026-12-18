@@ -16,6 +16,7 @@
 #include "tp_allreduce.hpp"
 #include "xe2_ops.hpp"
 #include "xe2_gdn_fused.hpp"
+#include "xe2_qsa_decode.hpp"
 #include "dispatch_m.hpp"
 #include "hc_plan.hpp"
 #include "checkpoint.hpp"
@@ -9057,6 +9058,177 @@ static void test_wave16l_mtp_deadwork_conditions() {
     std::printf("[PASS] Wave-16L MTP dead-work conditions (QSA index reuse/adaptive boundaries, dead argmax, split inject)\n");
 }
 
+// ================================================================================================================
+// Wave-8Y: QSA decode / verify attention (shared/xe2_qsa_decode.hpp) host plan + unified update exactness.
+// ================================================================================================================
+namespace wave8y {
+namespace qd = b70::qsa_decode;
+
+static uint32_t f2u(float x) { uint32_t u; std::memcpy(&u, &x, 4); return u; }
+static bool same_bits(float a, float b) { return (std::isnan(a) && std::isnan(b)) || f2u(a) == f2u(b); }
+
+static void test_row_plan() {
+    const int kpool = 4, n_top_pool = 512, top_k = kpool * n_top_pool;
+    long rows = 0, sparse_rows = 0;
+    for (int seq = 1; seq <= (1 << 20); ++seq) {
+        for (int ok = 0; ok <= 1; ++ok) {
+            const qd::RowPlan rp = qd::row_plan(seq, ok != 0, kpool, n_top_pool);
+            const bool want_sparse = ok && b70::qsa_kpool_plan_chunk(seq - 1, 1, kpool, top_k).needs_sparse;
+            assert(rp.sparse == want_sparse);
+            if (rp.sparse) {
+                ++sparse_rows;
+                assert(rp.n_chains == qd::kStreams && rp.n_attend == top_k + seq % kpool && rp.nv == seq / kpool);
+                int sum = 0;
+                for (int c = 0; c < qd::kStreams; ++c) {
+                    const int n_tok = (rp.n_attend - c + qd::kStreams - 1) / qd::kStreams;
+                    assert(n_tok >= 1);
+                    sum += n_tok;
+                }
+                assert(sum == rp.n_attend);
+            } else {
+                const int b = b70::fd256_block_size(seq);
+                const int need = (seq + b - 1) / b;
+                assert(need >= 1 && need <= qd::kMaxChains);
+                assert(rp.n_chains == need && rp.n_attend == seq);
+                if (rp.n_chains == 1) assert(rp.blk == seq);
+                else assert(rp.blk == b && (rp.n_chains - 1) * rp.blk < seq && rp.n_chains * rp.blk >= seq);
+            }
+            ++rows;
+        }
+    }
+    std::printf("[PASS] Wave-8Y QSA row plan: %ld rows (seq 1..2^20, indexer on/off): dense grid covers every key "
+                "with <= 32 splits, sparse choice == M=1 decode choice (%ld sparse), 16 streams partition the keys\n",
+                rows, sparse_rows);
+}
+
+static void test_plan_rows_and_boundaries() {
+    const int kpool = 4, n_top_pool = 512;
+    // pos0 = 2046, M = 8: rows 0..4 dense, rows 5..7 sparse (per-row selection across the boundary).
+    const qd::RowsPlan a = qd::plan_rows(8, 2046, true, kpool, n_top_pool, 2, nullptr);
+    long dense = 0;
+    int grid = 1, blk = 0;
+    for (int m = 0; m < 5; ++m) {
+        const qd::RowPlan rp = qd::row_plan(2046 + m + 1, true, kpool, n_top_pool);
+        assert(!rp.sparse);
+        dense += rp.n_chains * 2;
+        grid = std::max(grid, rp.n_chains);
+        blk = std::max(blk, rp.blk);
+    }
+    assert(a.sparse_chains == 3L * 16 * 2 && a.dense_chains == dense && a.dense_grid == grid && a.need_merge);
+    assert(a.dense_blk == blk && blk >= 64);
+    const qd::RowsPlan b = qd::plan_rows(8, 2046, false, kpool, n_top_pool, 2, nullptr);
+    assert(b.sparse_chains == 0 && b.dense_chains > 0);
+    const qd::RowsPlan c = qd::plan_rows(1, 3, true, kpool, n_top_pool, 1, nullptr);
+    assert(c.dense_chains == 1 && c.dense_grid == 1 && c.dense_blk == 4 && !c.need_merge);
+    // DDTree verify depths {0,1,1,2} at pos0=2049: seq 2050, 2051, 2051, 2052 -> only the depth-2 row sparse.
+    const int8_t parent[] = {-1, 0, 0, 1}, depth[] = {0, 1, 1, 2};
+    const uint8_t anc[] = {0x1, 0x3, 0x5, 0xB};
+    const int8_t save[] = {-1, -1, -1, -1}, restore[] = {-1, -1, -1, -1};
+    const b70::DdTreePlan t = b70::ddtree_pack(parent, depth, anc, save, restore, 4, 3);
+    const qd::RowsPlan d = qd::plan_rows(4, 2049, true, kpool, n_top_pool, 1, &t);
+    assert(d.sparse_chains == 16 &&
+           d.dense_chains == qd::row_plan(2050, true, kpool, n_top_pool).n_chains +
+                                 2L * qd::row_plan(2051, true, kpool, n_top_pool).n_chains);
+    // Fast-path boundary: attention <= 131072 logical positions, top-k <= 32768 pooled blocks.
+    assert(qd::kMaxFastBlocks == 32768 && qd::kMaxFastTokens == 131072);
+    assert(qd::fast_attn_eligible(1, 131071));
+    assert(!qd::fast_attn_eligible(1, 131072));
+    assert(!qd::fast_attn_eligible(1, 131073));
+    assert(qd::fast_attn_eligible(8, 131064));
+    assert(!qd::fast_attn_eligible(8, 131065));
+    assert(qd::fast_topk_eligible(1, 131071, kpool, 32768));
+    assert(qd::fast_topk_eligible(1, 131074, kpool, 32768));   // len 131075 -> 32768 complete blocks
+    assert(!qd::fast_topk_eligible(1, 131075, kpool, 32768));  // len 131076 -> 32769 complete blocks
+    assert(!qd::fast_topk_eligible(8, 131068, kpool, 32768));
+    assert(qd::fast_topk_eligible(8, 131067, kpool, 32768));
+    assert(!qd::fast_topk_eligible(1, 131071, kpool, 32767));  // narrower caller stride
+    // Tree depth extends the longest row: depths {0,1,2} at pos0=131069 -> len 131072 (eligible);
+    // at pos0=131070 -> len 131073 (legacy fallback).
+    const int8_t tp[] = {-1, 0, 1}, td[] = {0, 1, 2}; const uint8_t ta[] = {1, 3, 7};
+    const int8_t ts[] = {-1, -1, -1}, tr[] = {-1, -1, -1};
+    const b70::DdTreePlan tt = b70::ddtree_pack(tp, td, ta, ts, tr, 3, 2);
+    assert(qd::fast_attn_eligible(3, 131069, &tt));
+    assert(!qd::fast_attn_eligible(3, 131070, &tt));
+    // parts per head
+    assert(qd::pick_parts_for(1000000, 8, 4) == 4 && qd::pick_parts_for(1, 8, 1) == 1 && qd::pick_parts_for(1, 8, 2) == 2);
+    for (long ch = 1; ch <= 4096; ch += 7) {
+        for (int G : {4, 8}) {
+            const int P = qd::pick_parts_for(ch, G, 0);
+            assert(P == 1 || P == 2 || P == 4);
+            if (P > 1) assert(ch * G * P <= qd::kThreadBudget);
+            if (P < 4) assert(ch * G * (2 * P) > qd::kThreadBudget);
+        }
+    }
+    assert(qd::scratch_floats_needed(15, 16) == 15u * 16u * 32u * 258u);
+    // Composition with the prod XMX sparse decode flags: M=2..8 non-tree q8/q4v with union+
+    // split scratch and the decode flag on selects XMX (fast stays out); M=1, tree, M=9..15 or
+    // flags off leave the fast path eligible.
+    const size_t scr = 2u << 20;
+    assert(b70::qsa_sparse_decode_xmx_selected(true, true, false, 4, 4, 512, 8, 1, true, 8 * 512, true, scr, true, false, 32));
+    assert(b70::qsa_sparse_decode_xmx_selected(true, true, false, 2, 4, 512, 8, 1, true, 8 * 512, true, scr, false, true, 32));
+    assert(!b70::qsa_sparse_decode_xmx_selected(true, true, false, 1, 4, 512, 8, 1, true, 8 * 512, true, scr, true, false, 32));
+    assert(!b70::qsa_sparse_decode_xmx_selected(true, true, false, 9, 4, 512, 8, 1, true, 8 * 512, true, scr, true, false, 32));
+    assert(!b70::qsa_sparse_decode_xmx_selected(true, true, true, 4, 4, 512, 8, 1, true, 8 * 512, true, scr, true, false, 32));
+    assert(!b70::qsa_sparse_decode_xmx_selected(true, true, false, 4, 4, 512, 8, 1, true, 8 * 512, true, scr, false, false, 32));
+    assert(!b70::qsa_sparse_decode_xmx_selected(true, true, false, 4, 4, 512, 8, 2, true, 8 * 512, true, scr, true, false, 32));
+    assert(!b70::qsa_sparse_decode_xmx_selected(false, true, false, 4, 4, 512, 8, 1, true, 8 * 512, true, scr, true, false, 32));
+    assert(!b70::qsa_sparse_decode_xmx_selected(true, true, false, 4, 4, 512, 8, 1, true, 8 * 512, true, 0, true, false, 32));
+    std::printf("[PASS] Wave-8Y QSA launch plan + 131K boundary: straddling rows planned per position, DDTree depths, "
+                "attention <=131072 tokens, top-k <=32768 blocks, parts budget, scratch, XMX decode composition\n");
+}
+
+static void test_unified_update_bits() {
+    std::mt19937 rng(8);
+    const float specials[] = {0.0f, -0.0f, 1.0f, -1.0f, 1e-45f, -1e-45f, 1e-38f, 3e38f, -3e38f,
+                              std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
+                              std::numeric_limits<float>::quiet_NaN(), 0.5f, 2.0f, 1e-20f, 1e20f};
+    auto pick = [&](std::uniform_real_distribution<float>& U) -> float {
+        const uint32_t r = rng() % 8;
+        if (r == 0) return specials[rng() % (sizeof(specials) / sizeof(specials[0]))];
+        if (r == 1) { const uint32_t u = rng(); float f; std::memcpy(&f, &u, 4); return f; }
+        return U(rng);
+    };
+    std::uniform_real_distribution<float> U(-4.0f, 4.0f), E(0.0f, 1.0f);
+    long n = 0;
+    for (int it = 0; it < 1000000; ++it) {
+        const float sum = (it & 3) ? std::fabs(pick(U)) : pick(U);
+        const float acc = pick(U), v = pick(U), e = (it & 1) ? E(rng) : pick(E);
+        {
+            const float alpha = (sum > 0.0f) ? e : 0.0f;
+            const float ls = sum * alpha + 1.0f, la = acc * alpha + v;
+            const float x = alpha, y = 1.0f;
+            assert(same_bits(sum * x + y, ls) && same_bits(acc * x + y * v, la));
+        }
+        {
+            const float ls = sum + e, la = acc + e * v;
+            const float x = 1.0f, y = e;
+            assert(same_bits(sum * x + y, ls) && same_bits(acc * x + y * v, la));
+        }
+        {
+            const float eb = pick(E);
+            const float alpha = (sum > 0.0f) ? e : 0.0f, beta = eb;
+            const float ls = sum * alpha + beta, la = acc * alpha + beta * v;
+            const float x = alpha, y = beta;
+            assert(same_bits(sum * x + y, ls) && same_bits(acc * x + y * v, la));
+        }
+        {
+            const float ws = (it % 5 == 0) ? 0.0f : e;
+            const float legacy = (ws == 0.0f) ? acc : (acc + v * ws);
+            const float t = acc + v * ws;
+            assert(same_bits((ws == 0.0f) ? acc : t, legacy));
+        }
+        ++n;
+    }
+    std::printf("[PASS] Wave-8Y unified softmax update bit-exact vs legacy branches (%ld cases)\n", n);
+}
+} // namespace wave8y
+
+static void test_wave8y_qsa_decode() {
+    wave8y::test_row_plan();
+    wave8y::test_plan_rows_and_boundaries();
+    wave8y::test_unified_update_bits();
+}
+
 int main() {
     test_kv_q4_codec_and_roundtrip();
     test_base_snapshot_crc32c();
@@ -9098,6 +9270,7 @@ int main() {
     test_gdn_wy_prep_recur_host_ref();
     test_gdn_beta_alpha_fusion_host_ref();
     wave8x::run();
+    test_wave8y_qsa_decode();
     test_wave16l_mtp_deadwork_conditions();
     test_e28_e4m3_pool_codec();
     test_qwen4_split_gguf_autodiscovery();

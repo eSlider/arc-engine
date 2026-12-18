@@ -27,6 +27,7 @@
 #include "../../../shared/xe2_q8p_dpas_m8.hpp"
 #include "../../../shared/xe2_ops.hpp"
 #include "../../../shared/xe2_gdn_fused.hpp"
+#include "../../../shared/xe2_qsa_decode.hpp"
 #include "../../../shared/checkpoint.hpp"
 #include "../../../shared/base_snapshot.hpp"
 #include "../../../shared/deadwork.hpp"
@@ -5921,12 +5922,18 @@ private:
             }
             {
                 ScopedProfSink _(pr, l_topk, static_cast<double>(rows) * stride * 4.0);
-                if (tree) {
-                    launch_qsa_topk_blocks_tree(q, rk.d_idx_scores, top_ptr,
-                                                pos_base, kpool, n_top_pool, stride, rk.tree);
-                } else {
-                    launch_qsa_topk_blocks(q, rk.d_idx_scores, top_ptr,
-                                           rows, pos_base, kpool, n_top_pool, stride);
+                // Wave-8Y opt-in (B70_QSA_FAST=1, default off): register-resident radix top-k for rows
+                // <= 32768 visible pooled blocks (131072 tokens at kpool 4); legacy kernels beyond the cap.
+                if (!::b70::qsa_decode::launch_qsa_topk_fast(q, rk.d_idx_scores, top_ptr, rows, pos_base,
+                                                             kpool, n_top_pool, stride,
+                                                             tree ? &rk.tree : nullptr)) {
+                    if (tree) {
+                        launch_qsa_topk_blocks_tree(q, rk.d_idx_scores, top_ptr,
+                                                    pos_base, kpool, n_top_pool, stride, rk.tree);
+                    } else {
+                        launch_qsa_topk_blocks(q, rk.d_idx_scores, top_ptr,
+                                               rows, pos_base, kpool, n_top_pool, stride);
+                    }
                 }
             }
             return;
@@ -6429,7 +6436,15 @@ private:
             }
             {
                 ScopedProfSink _(pr, l_attn, attn_kv_bytes);
-                if (tree && do_sparse) {
+                // Wave-8Y opt-in (B70_QSA_FAST=1, default off): tiled QSA decode/verify attention for HD=256,
+                // rows <= 131072 tokens, per-row dense/sparse selection; returns false (legacy below) otherwise.
+                const bool qsa_fast = (cfg.head_dim == ::b70::qsa_decode::kHD) &&
+                    ::b70::qsa_decode::launch_qsa_decode_attn<b70::B70_KV_F16, b70::B70_KV_F16>(
+                        q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
+                        do_sparse ? rk.d_top_blocks : nullptr, rk.d_attn, rk.d_qfull, rk.qfull_scratch_floats,
+                        M, pos0, kpool, n_top_pool, h_loc, kv_loc, attn_scale, tree ? &rk.tree : nullptr);
+                if (qsa_fast) {
+                } else if (tree && do_sparse) {
                     launch_qsa_sparse_attn_256<b70::B70_KV_F16, b70::B70_KV_F16, true>(q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
                                                             rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
                                                             h_loc, kv_loc, attn_scale, rk.tree);
@@ -6472,7 +6487,28 @@ private:
                     constexpr int MODE = decltype(m)::value;
                     constexpr int KVK = b70::b70_kv_mode<MODE>::k;
                     constexpr int KVV = b70::b70_kv_mode<MODE>::v;
-                    if (tree && do_sparse) {
+                    // Wave-8Y opt-in (B70_QSA_FAST=1, default off): q8_0 uses the tiled exact fast path
+                    // when the current selector would run the legacy scalar/flash-decode kernels. If the
+                    // production XMX decode flags select the small-M sparse XMX kernel for this launch
+                    // (M=2..8, non-tree, q8_0/q4v), leave it to XMX so prod-env outputs stay identical;
+                    // q4v attention also returns false and keeps its templated XMX/legacy route.
+                    const bool xmx_decode = do_sparse && (KVK == b70::B70_KV_Q8) &&
+                        qsa_sparse_decode_xmx_selected(
+                            B70_HAS_XMX, env_flag("B70_QSA_TILED", true), tree, M, kpool,
+                            n_top_pool, h_loc, kv_loc,
+                            rk.d_qsa_union_g && rk.d_qsa_union_mask && rk.d_qsa_union_cnt,
+                            qsa_tile8_union_cap(n_top_pool), rk.d_qfull != nullptr,
+                            rk.qfull_scratch_floats, env_flag("B70_QSA_ATTN_DECODE_XMX", false),
+                            env_flag("B70_QSA_ATTN_DECODE_PIPE", false),
+                            env_int("B70_QSA_ATTN_DECODE_SPLIT", 32));
+                    const bool qsa_fast = !xmx_decode && (cfg.head_dim == ::b70::qsa_decode::kHD) &&
+                        ::b70::qsa_decode::launch_qsa_decode_attn<KVK, KVV>(
+                            q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                            do_sparse ? rk.d_top_blocks : nullptr, rk.d_attn, rk.d_qfull,
+                            rk.qfull_scratch_floats, M, pos0, kpool, n_top_pool, h_loc, kv_loc,
+                            attn_scale, tree ? &rk.tree : nullptr);
+                    if (qsa_fast) {
+                    } else if (tree && do_sparse) {
                         launch_qsa_sparse_attn_256<KVK, KVV, true>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
                                                                    rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
                                                                    h_loc, kv_loc, attn_scale, rk.tree);
