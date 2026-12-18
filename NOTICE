@@ -33,7 +33,10 @@ and the tiled QSA decode/verify attention and register-resident radix
 top-512 selector (upstream Wave-8Y `xe2_qsa_decode.hpp` and its GPU parity
 test, adapted to the B580/XeBit3 F16/Q8_0 paths; q4v keeps the existing
 XMX/legacy route) in `shared/xe2_qsa_decode.hpp` and
-`b70-engine/tests/qsa_decode_gpu_test.cpp`.
+`b70-engine/tests/qsa_decode_gpu_test.cpp`. The opt-in TP async PLE staging
+in `b70-engine/src/models/qwen4_graph.hpp` adapts the deferred Layer-0
+io_uring overlap ideas from upstream Wave-9N/9O/16J to this engine's XeBit3
+and host ngram int8 PLE table.
 
 1.2 llama.cpp (IQ tables, GGUF layout and decoders)
 ---------------------------------------------------

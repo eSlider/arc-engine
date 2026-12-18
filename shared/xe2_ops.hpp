@@ -478,6 +478,48 @@ inline QsaTpShardPlan qsa_tp_shard_plan(int tp, int r, int M, int nv_blocks, int
     return p;
 }
 
+// Opt-in async TP PLE staging plan (B70_PLE_ASYNC_TP): on TP>1 small-M decode/verify
+// launches, rank 0 gathers the remaining rows [row_start, n_rows) of the shared host PLE
+// staging buffer with io_uring after embed_init while both ranks queue all of Layer 0.
+// After Layer 0 the ranks synchronize before uploading the shared buffer, removing the
+// per-rank synchronous slice from the Layer-0 attention allreduce. Legacy sync path is
+// used when disabled, on TP=1, wide slots, prefill pipeline, M > 8, or io_uring absent.
+struct PleAsyncTpPlan {
+    bool active = false;
+    bool deferred_upload = false;
+    bool uring_rows = false;
+    int row_start = 0;
+    int row_end = 0;
+};
+inline PleAsyncTpPlan ple_async_tp_plan(bool opt_in, bool has_ple, bool defer_to_l0, int tp,
+                                        int m, bool wide, bool pipeline, bool uring_enabled,
+                                        int row_start, int n_rows) noexcept {
+    PleAsyncTpPlan p;
+    if (!opt_in || !has_ple || !defer_to_l0 || tp <= 1 || wide || pipeline || !uring_enabled ||
+        m <= 0 || m > 8 || n_rows <= 0) {
+        return p;
+    }
+    p.row_start = std::clamp(row_start, 0, n_rows);
+    p.row_end = n_rows;
+    p.active = true;
+    p.deferred_upload = true;
+    p.uring_rows = p.row_start < n_rows;
+    return p;
+}
+
+// Disjoint contiguous rank slice of PLE staging rows [row_start, n_rows_total). Legacy
+// synchronous TP>1 PLE gather keeps this exact partition; async TP uses rank 0 for the suffix.
+inline void ple_rank_slice(int r, int tp, int n_rows_total, int row_start, int& i0, int& i1) noexcept {
+    row_start = std::clamp(row_start, 0, std::max(0, n_rows_total));
+    const int span = n_rows_total - row_start;
+    if (span <= 0 || tp <= 0 || r < 0 || r >= tp) {
+        i0 = i1 = row_start;
+        return;
+    }
+    i0 = row_start + (span * r) / tp;
+    i1 = row_start + (span * (r + 1)) / tp;
+}
+
 // Speculative verify [pos, pos + k] selects one attention path for the whole span from its last
 // row, so a dense span must not cross into sparse QSA (upstream xe-serve PR #152). At the last
 // dense position (first_sparse_pos - 1) this returns k=0: a target-only step, then full drafts
