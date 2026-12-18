@@ -849,3 +849,82 @@ gate 18 images / 1983 kernels / 3 spilling / 63,488 B both -> 0 new spills.
 Verdict: small consistent ~0.4-1.1 % decode gain on 4K/60K prod and 4K q4v;
 412K/393K parity (PLE not bottleneck); keep opt-in default off. Details:
 [async-ple.md](async-ple.md).
+
+## QSA long sparse decode attention and M=1 chunked indexer TP split (#88, 2026-12-18)
+
+Baseline `d0602f4` (md5 `f64a0c8f4d67f6ef21f05940447ebb4f`) vs new binary
+(md5 `9061470646f4aae2900e56372416b7f0`). Two opt-in changes, both default
+**off**; production config/unit/etc are unchanged:
+
+- `B70_QSA_FAST=1` (existing flag, default off) now also covers sparse rows
+  longer than 131K up to 524288 tokens (top blocks come from the existing
+  single-shot/chunked selector; top-k fast cap stays 32768 pooled blocks) and
+  sparse q4v attention (K q8_0 + V 4-bit + exact BF16 sinks, output left
+  rotated for the existing unrotation pass; 256 GRF, 0 new spills). Dense rows
+  keep the 131K cap; dense q4v and q4v DDTree stay legacy/XMX; legacy fallback
+  is unchanged.
+- `B70_QSA_IDX_TP_SPLIT=1` (new, default off) splits M=1 non-tree chunked
+  indexer score + chunk top-k chunks across TP ranks, exchanges the exact
+  candidate slices through shared host staging and runs the unchanged exact
+  merge (bit-identical top blocks).
+
+512K q4v MTP0, 412,485-token needle (ctx 524288, prod env + 512K flags,
+2x Arc B580 AOT G21 TP=2, unprofiled):
+
+| measurement | base `d0602f4` | new + fast attn | new + index split | new + both |
+|---|---:|---:|---:|---:|
+| prefill ms / tok/s | 120,700.6 / 3417.4 | 120,453.1 / 3424.4 | 120,679.0 / 3418.0 | 120,409.7 / 3425.7 |
+| decode 40 tok ms / tok/s | 506.0 / 79.05 | 465.0 / 86.02 (+8.8 %) | 453.0 / 88.30 (+11.7 %) | **411.0 / 97.32 (+23.1 %)** |
+| facts / md5 | 3/3 / `1be5b9db671f47351f73c4fe200fcea8` | 3/3 / identical | 3/3 / identical | **3/3 / identical** |
+| static VRAM banner | 21.76 GiB | 21.76 GiB | 21.76 GiB | 21.76 GiB |
+
+`B70_PROF=1` decode at 412,485 tokens (profiled, same env; base and new profiled
+needle md5 both `9cb2f2c4bc2a471a1e544498fb8ef12e`, facts 3/3):
+
+| bucket (ms/step) | base | new + both | delta |
+|---|---:|---:|---:|
+| `qsa_indexer` | 4.632 | **3.074** | −33.6 % |
+| `qsa_attn` | 1.569 | **0.341** | −78.3 % |
+| `gpu_busy` | 13.094 | **11.133** | −15.0 % |
+| launches/step | 998.6 | 998.6 | unchanged |
+
+Controls (same host/env):
+
+| control | base `d0602f4` | new default | new + both |
+|---|---:|---:|---:|
+| 393K ctx q8_0 needle 296,923 tok prefill tok/s | 3622.2 | — | 3637.7 |
+| 393K q8_0 needle decode 40 tok ms / tok/s | 434.0 / 92.17 | — | **377.0 / 106.10 (+15.1 %)** |
+| 393K q8_0 facts / md5 | 3/3 / `d10c60feab5f4e8eec0028c2e26906e3` | — | 3/3 / identical |
+| 4K q4v static (ctx 524288, 6,342-token docs prompt, 64 tok) prefill tok/s | 4829.1 | 4826.0 | 4837.2 |
+| 4K q4v decode ms / tok/s | 545.0 / 117.43 | 544.0 / 117.65 | **474.0 / 135.02 (+15.0 %)** |
+| 4K q4v md5 | `2240f8c77a2b37aac0a5eb5bfd1affd8` | identical | identical |
+
+Prod-profile 262144 q8_0 balanced MTP4 adaptive greedy, 128 generated tokens
+(4K docs prompt 6,342 tok; 60K docs prompt 89,525 tok), same flags/env:
+
+| cell | base ms (tok/s) | new default ms (tok/s) | new + both ms (tok/s) |
+|---|---:|---:|---:|
+| 4K prefill tok/s | 4659.1 | 4659.4 | 4676.2 |
+| 4K adaptive greedy | 586 (218.43) | 586 (218.43) | **565 (226.55)** (+3.7 %) |
+| 60K prefill tok/s | 4126.0 | 4121.6 | 4140.8 |
+| 60K adaptive greedy | 654 (195.72) | 653 (196.02) | **632 (202.53)** (+3.5 %) |
+
+Token md5 identical across all three arms: 4K
+`a99c63ceec91143a0bb49bdee3d7e6eb`, 60K
+`75308427679225fe95d0238f862ab4f6`.
+
+Gates: CPU host suite PASS (row plans, dense 131K / sparse 524288 bounds,
+q4v sparse-only eligibility, chunk-split plan); Go `tools` tests `-race` +
+`vet` PASS; GPU parity gate `GATE cases=2676 failed_cases=0 total_mismatch=0
+max_ulp=0 row_invariance_mismatch=0 determinism_mismatch=0 nonfinite=0`
+(rows=13536 dense/sparse/tree, boundary_refused=102), `Q4V cases=90 failed=0
+refused=12 rows=390 mismatch=0 max_ulp=0 det=0 nonfinite=0`, `TOPK
+cases=1656 failed=0 refused_over_cap=183 mismatching_entries=0`; warm-state
+determinism 12/12 OK with both flags; AOT G21 `scripts/build.sh` +
+`scripts/verify-aot.sh` PASS; spill gate vs `d0602f4`: 18 images, 1983 -> 1995
+kernels, 3 spilling, 63,488 B both -> **0 new spills** (same pre-existing
+`GqaFlashAttn256Fa2Kernel` f16/q8 and 128-GRF `QsaSparseAttn256XmxQ8Kernel`
+images). Verdict: both opt-in flags are exact (0 ULP/md5 identical) and
+combined give +23.1 % decode at 412K q4v (+15.1 % at 393K q8_0, +15.0 % 4K
+q4v) with prefill/VRAM parity and no default/prod-profile regression; keep
+defaults off in this slice. Details: [qsa-decode-pipeline.md](qsa-decode-pipeline.md).
