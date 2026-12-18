@@ -36,6 +36,13 @@ The selection is **identical**, not approximate:
 suite compares over random, tie-heavy, all-zero and non-positive score rows; the GPU path is gated by
 `TOKENS` md5 parity (`cap=0` vs `cap>0`).
 
+Prefill fast paths (#80) do not add VRAM: `B70_QSA_TOPK_FAST` (default on, bit-exact) uses the
+per-SG 8-bit chunk top-k and 4x8-bit merge for M>8 prefill; `B70_TP_QSA_SHARD` (default on, TP>1,
+`B70_TP_QSA_SHARD_MIN_BLOCKS=6144` ≈24.5K ctx, prefill-only) splits score/top-k rows across ranks
+and exchanges sparse top blocks through a shared host staging buffer (`prefill_mb_cap × n_top_pool
+× 4 B` = 1 MiB at 512 rows × 512 top blocks; host RAM only). See
+[benches.md](benches.md#512k-qsa-prefill-optimization-80).
+
 Cost: one extra score + top-k launch per chunk and one merge launch per layer (`n_chunks == 1` keeps the
 old kernels, so short contexts are untouched). At 1M that is 4 chunks x 11 layers.
 
