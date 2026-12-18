@@ -878,6 +878,66 @@ static void test_qwen4_ple_wide_slot_history() {
     std::printf("[PASS] Qwen4 wide-slot PLE history (32 slots, heterogeneous pos, shuffled order, pos=0 reuse)\n");
 }
 
+static void test_ple_async_tp_plan_and_slices() {
+    // Opt-in async TP PLE staging plan: only TP>1 small-M non-wide non-pipeline launches with
+    // io_uring enabled take the rank-0 deferred gather/upload path; legacy sync path otherwise.
+    auto p = b70::ple_async_tp_plan(true, true, true, 2, 1, false, false, true, 0, 16);
+    assert(p.active && p.deferred_upload && p.uring_rows && p.row_start == 0 && p.row_end == 16);
+    auto suffix = b70::ple_async_tp_plan(true, true, true, 2, 5, false, false, true, 64, 80);
+    assert(suffix.active && suffix.deferred_upload && suffix.uring_rows);
+    assert(suffix.row_start == 64 && suffix.row_end == 80);
+    auto zero_suffix = b70::ple_async_tp_plan(true, true, true, 2, 5, false, false, true, 80, 80);
+    assert(zero_suffix.active && zero_suffix.deferred_upload && !zero_suffix.uring_rows);
+    auto clamp = b70::ple_async_tp_plan(true, true, true, 4, 8, false, false, true, 100, 80);
+    assert(clamp.active && !clamp.uring_rows && clamp.row_start == 80 && clamp.row_end == 80);
+    assert(!b70::ple_async_tp_plan(false, true, true, 2, 1, false, false, true, 0, 16).active);
+    assert(!b70::ple_async_tp_plan(true, false, true, 2, 1, false, false, true, 0, 16).active);
+    assert(!b70::ple_async_tp_plan(true, true, false, 2, 1, false, false, true, 0, 16).active);
+    assert(!b70::ple_async_tp_plan(true, true, true, 1, 1, false, false, true, 0, 16).active);
+    assert(!b70::ple_async_tp_plan(true, true, true, 2, 1, true, false, true, 0, 16).active);
+    assert(!b70::ple_async_tp_plan(true, true, true, 2, 1, false, true, true, 0, 16).active);
+    assert(!b70::ple_async_tp_plan(true, true, true, 2, 1, false, false, false, 0, 16).active);
+    assert(!b70::ple_async_tp_plan(true, true, true, 2, 9, false, false, true, 0, 144).active);
+
+    // Legacy per-rank slices must partition [row_start, n_rows) disjointly and contiguously for
+    // TP=1/2/4, full batches and partial MTP suffix row_start values (including empty suffix).
+    for (int tp : {1, 2, 4}) {
+        for (int n : {16, 5, 17, 80}) {
+            for (int rs : {0, 8, n}) {
+                int next = std::min(rs, n);
+                for (int r = 0; r < tp; ++r) {
+                    int i0 = -1, i1 = -1;
+                    b70::ple_rank_slice(r, tp, n, rs, i0, i1);
+                    assert(i0 == next);
+                    assert(i1 >= i0);
+                    if (r == tp - 1) assert(i1 == n);
+                    next = i1;
+                }
+                int bi0 = -1, bi1 = -1;
+                b70::ple_rank_slice(-1, tp, n, rs, bi0, bi1);
+                assert(bi0 == bi1 && bi0 == std::min(rs, n));
+                b70::ple_rank_slice(tp, tp, n, rs, bi0, bi1);
+                assert(bi0 == bi1 && bi0 == std::min(rs, n));
+            }
+        }
+    }
+    // Async verify suffix behavior: rows [0, ple_start_row) were staged by the draft loop;
+    // rank 0 gathers only [ple_start_row, n_rows), or nothing when the suffix is empty.
+    {
+        const int n_heads = 16;
+        const int m_ver = 5;
+        const int n_rows = m_ver * n_heads;
+        const int draft_rows = 4 * n_heads;
+        auto plan = b70::ple_async_tp_plan(true, true, true, 2, m_ver, false, false, true,
+                                           draft_rows, n_rows);
+        assert(plan.active && plan.uring_rows && plan.row_start == draft_rows && plan.row_end == n_rows);
+        auto none = b70::ple_async_tp_plan(true, true, true, 2, m_ver, false, false, true,
+                                           n_rows, n_rows);
+        assert(none.active && !none.uring_rows && none.deferred_upload);
+    }
+    std::printf("[PASS] async TP PLE staging plan and rank-slice coverage (gates, MTP suffix, TP1/2/4)\n");
+}
+
 static void test_qwen4_iq4_nl_dequant() {
     // 128 elements = 4 IQ4_NL blocks (4 * 18 = 72 bytes, exact PLE head_dim=128 row size!)
     uint8_t raw[4 * 18] = {};
@@ -9407,6 +9467,7 @@ int main() {
     test_moe_grouping_tile_bounds();
     test_qwen4_ple_ngram_hash();
     test_qwen4_ple_wide_slot_history();
+    test_ple_async_tp_plan_and_slices();
     test_qwen4_iq4_nl_dequant();
     test_qwen4_hc_mix_and_combine();
     test_qwen4_hc_chain_plan();
