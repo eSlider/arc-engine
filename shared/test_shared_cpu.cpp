@@ -1568,6 +1568,33 @@ static void test_qwen4_qsa_prefill_launch_guard() {
         assert(!b70::qsa_tp_shard_plan(2, 0, 31, 9000, 512, 6144, true, true).shard);
         assert(!b70::qsa_tp_shard_plan(2, 0, 512, 9000, 512, 6144, true, false).shard);
     }
+    // M=1 long-context chunked decode split plan (B70_QSA_IDX_TP_SPLIT): decode only, exact chunk ownership.
+    {
+        const int kpool = 4, k = 512, n_top_pool = 512, cap = 65536, nv = 103121;
+        const auto plan = b70::qsa_score_chunk_plan(131073, n_top_pool, cap);
+        assert(plan.cap == cap && plan.n_chunks == 3);
+        const int n_chunks = std::min(plan.n_chunks, (nv + cap - 1) / cap);
+        assert(n_chunks == 2);
+        for (int r = 0; r < 2; ++r)
+            assert(b70::qsa_idx_decode_chunk_shard(2, r, 1, false, n_chunks, nv, n_top_pool, cap, true, true));
+        assert(!b70::qsa_idx_decode_chunk_shard(1, 0, 1, false, n_chunks, nv, n_top_pool, cap, true, true));
+        assert(!b70::qsa_idx_decode_chunk_shard(2, 0, 2, false, n_chunks, nv, n_top_pool, cap, true, true));
+        assert(!b70::qsa_idx_decode_chunk_shard(2, 0, 1, true, n_chunks, nv, n_top_pool, cap, true, true));
+        assert(!b70::qsa_idx_decode_chunk_shard(2, 0, 1, false, n_chunks, nv, n_top_pool, cap, false, true));
+        assert(!b70::qsa_idx_decode_chunk_shard(2, 0, 1, false, n_chunks, nv, n_top_pool, cap, true, false));
+        assert(!b70::qsa_idx_decode_chunk_shard(2, 0, 1, false, n_chunks, n_top_pool, n_top_pool, cap, true, true));
+        assert(!b70::qsa_idx_decode_chunk_shard(2, 0, 1, false, 1, nv, n_top_pool, cap, true, true));
+        assert(!b70::qsa_idx_decode_chunk_shard(2, 0, 1, false, n_chunks, nv, n_top_pool, 0, true, true));
+        for (int tp : {2, 4}) {
+            std::vector<int> owners(n_chunks, 0);
+            for (int c = 0; c < n_chunks; ++c) owners[c] = b70::qsa_decode_chunk_owner(c, tp);
+            for (int c = 0; c < n_chunks; ++c) {
+                assert(owners[c] >= 0 && owners[c] < tp);
+                assert(b70::qsa_decode_chunk_owner(c, tp) == owners[c]);
+            }
+        }
+        (void)kpool;
+    }
     std::printf("[PASS] QSA prefill launch guard: TP1/TP2 ctx 262K/393K/524K, chunk override, INT_MAX overflow-safe\n");
     std::printf("[PASS] QSA TP QSA row-shard plan: exact TP1/2/4 slices, threshold and prefill-only gates\n");
 }
@@ -9340,13 +9367,33 @@ static void test_plan_rows_and_boundaries() {
     assert(d.sparse_chains == 16 &&
            d.dense_chains == qd::row_plan(2050, true, kpool, n_top_pool).n_chains +
                                  2L * qd::row_plan(2051, true, kpool, n_top_pool).n_chains);
-    // Fast-path boundary: attention <= 131072 logical positions, top-k <= 32768 pooled blocks.
-    assert(qd::kMaxFastBlocks == 32768 && qd::kMaxFastTokens == 131072);
+    // Fast-path boundary: dense attention <= 131072 logical positions; sparse rows <= 524288 independent
+    // of the visible block count (top blocks come from the existing single-shot/chunked selector); top-k
+    // keeps its <= 32768 pooled-block cap.
+    assert(qd::kMaxFastBlocks == 32768 && qd::kMaxFastTokens == 131072 &&
+           qd::kMaxFastSparseTokens == 524288);
     assert(qd::fast_attn_eligible(1, 131071));
     assert(!qd::fast_attn_eligible(1, 131072));
     assert(!qd::fast_attn_eligible(1, 131073));
     assert(qd::fast_attn_eligible(8, 131064));
     assert(!qd::fast_attn_eligible(8, 131065));
+    // Row-plan bounds: dense rows keep <=131072; sparse rows (nv > n_top_pool) are allowed to 524288.
+    assert(qd::fast_attn_eligible_plan(1, 131071, kpool, n_top_pool, false));
+    assert(!qd::fast_attn_eligible_plan(1, 131072, kpool, n_top_pool, false));
+    assert(qd::fast_attn_eligible_plan(1, 131071, kpool, n_top_pool, true));   // sparse at 131K
+    assert(qd::fast_attn_eligible_plan(1, 524287, kpool, n_top_pool, true));
+    assert(!qd::fast_attn_eligible_plan(1, 524288, kpool, n_top_pool, true));
+    assert(!qd::fast_attn_eligible_plan(1, 412485, kpool, n_top_pool, false));
+    assert(qd::fast_attn_eligible_plan(8, 412485, kpool, n_top_pool, true));
+    assert(qd::fast_attn_eligible_plan(8, 2046, kpool, n_top_pool, true));     // straddling dense/sparse rows
+    // q4v fast attention is sparse-only: dense rows in the launch refuse the fast path; sparse rows pass.
+    assert(qd::fast_attn_eligible_plan(1, 412485, kpool, n_top_pool, true, nullptr, true));
+    assert(qd::fast_attn_eligible_plan(1, 2051, kpool, n_top_pool, true, nullptr, true));
+    assert(!qd::fast_attn_eligible_plan(1, 2050, kpool, n_top_pool, true, nullptr, true));
+    assert(!qd::fast_attn_eligible_plan(1, 3, kpool, n_top_pool, true, nullptr, true));
+    assert(!qd::fast_attn_eligible_plan(8, 2046, kpool, n_top_pool, true, nullptr, true));
+    // Top-k fast cap is unchanged at 32768 blocks even though sparse attention now accepts longer rows.
+    assert(!qd::fast_topk_eligible(1, 412485, kpool, 65536));
     assert(qd::fast_topk_eligible(1, 131071, kpool, 32768));
     assert(qd::fast_topk_eligible(1, 131074, kpool, 32768));   // len 131075 -> 32768 complete blocks
     assert(!qd::fast_topk_eligible(1, 131075, kpool, 32768));  // len 131076 -> 32769 complete blocks

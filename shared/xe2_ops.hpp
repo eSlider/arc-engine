@@ -699,6 +699,24 @@ inline int qsa_chunk_cand_total(int nv, int cap, int n_chunks, int k) {
     return total;
 }
 
+// Opt-in M=1 long-context (chunked) QSA indexer decode split across TP ranks: each rank scores/top-ks
+// the chunks it owns (c % tp == rank), the chunk candidate slices are exchanged through shared host
+// staging and both ranks run the unchanged exact merge (bit-identical top blocks). Decode only:
+// M=1, non-tree, more than one active score chunk. Default off (B70_QSA_IDX_TP_SPLIT=1).
+inline int qsa_decode_chunk_owner(int chunk, int tp) noexcept {
+    return (tp > 0) ? (chunk % tp) : 0;
+}
+inline bool qsa_idx_decode_chunk_shard(int tp, int r, int M, bool tree, int n_chunks, int nv,
+                                       int n_top_pool, int cap, bool enabled, bool staging_ready) noexcept {
+    if (!enabled || !staging_ready || tp <= 1 || r < 0 || r >= tp || tree || M != 1) return false;
+    if (cap <= 0 || n_chunks <= 1 || nv <= n_top_pool || n_top_pool <= 0) return false;
+    for (int c = 0; c < n_chunks; ++c) {
+        const int cnt = qsa_chunk_cand_count(nv, cap, c, n_top_pool);
+        if (cnt <= 0 || cnt > n_top_pool) return false;
+    }
+    return true;
+}
+
 // Deterministic host reference of the GPU 8-pass 4-bit MSB radix select (launch_qsa_topk_blocks):
 // non-positive scores rank as 0u, ties are settled by the lowest block index.
 struct QsaRadixSel {
