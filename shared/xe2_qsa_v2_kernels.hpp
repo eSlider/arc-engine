@@ -44,6 +44,8 @@ struct QsaSparseAttn256XmxQ8V2Kernel {
     float* out;
     int M, pos0, n_heads, n_kv_heads, union_cap;
     float scale;
+    const uint16_t* k_sink;
+    const uint16_t* v_sink;
     sycl::local_accessor<sycl::half, 1> k_slm;    // BK * KV_STRIDE (also Q staging)
     sycl::local_accessor<sycl::half, 1> v_slm;    // BK * KV_STRIDE
     sycl::local_accessor<float, 1> s_slm;         // NSG * BQ * BK floats
@@ -84,6 +86,7 @@ struct QsaSparseAttn256XmxQ8V2Kernel {
         if (q_cnt <= 0) return;
 
         const int kv_dim = n_kv_heads * HD;
+        const bool have_sink = (KVV == B70_KV_Q4) && k_sink && v_sink;
         const int kv_blks = kv_dim >> 5;
         const int n_union = union_cnt[q_tile];
         const int n_main = (n_union + 7) >> 3;
@@ -155,16 +158,40 @@ struct QsaSparseAttn256XmxQ8V2Kernel {
                                + static_cast<size_t>(kvh) * (HD >> 5) + blk; \
             (KSV) = static_cast<float>(k_sc[_soff]); \
         } while (0)
-        #define QSA_V2_ST_K(KEY, QKV, KSV) do { \
+        #define QSA_V2_ST_K(KEY, TOKV, QKV, KSV) do { \
             const float _ks = (KSV); \
-            hf hk0 = static_cast<hf>(static_cast<float>((QKV).s0()) * _ks); \
-            hf hk1 = static_cast<hf>(static_cast<float>((QKV).s1()) * _ks); \
-            hf hk2 = static_cast<hf>(static_cast<float>((QKV).s2()) * _ks); \
-            hf hk3 = static_cast<hf>(static_cast<float>((QKV).s3()) * _ks); \
-            hf hk4 = static_cast<hf>(static_cast<float>((QKV).s4()) * _ks); \
-            hf hk5 = static_cast<hf>(static_cast<float>((QKV).s5()) * _ks); \
-            hf hk6 = static_cast<hf>(static_cast<float>((QKV).s6()) * _ks); \
-            hf hk7 = static_cast<hf>(static_cast<float>((QKV).s7()) * _ks); \
+            hf hk0, hk1, hk2, hk3, hk4, hk5, hk6, hk7; \
+            if constexpr (KVV == B70_KV_Q4) { \
+                if (have_sink && (TOKV) >= 0 && (TOKV) < B70_KV_SINK_POS) { \
+                    const size_t _sb = b70_kv_sink_index(0, (TOKV), kvh, n_kv_heads, d8); \
+                    hk0 = static_cast<hf>(b70_kv_bf16_to_f32(k_sink[_sb + 0])); \
+                    hk1 = static_cast<hf>(b70_kv_bf16_to_f32(k_sink[_sb + 1])); \
+                    hk2 = static_cast<hf>(b70_kv_bf16_to_f32(k_sink[_sb + 2])); \
+                    hk3 = static_cast<hf>(b70_kv_bf16_to_f32(k_sink[_sb + 3])); \
+                    hk4 = static_cast<hf>(b70_kv_bf16_to_f32(k_sink[_sb + 4])); \
+                    hk5 = static_cast<hf>(b70_kv_bf16_to_f32(k_sink[_sb + 5])); \
+                    hk6 = static_cast<hf>(b70_kv_bf16_to_f32(k_sink[_sb + 6])); \
+                    hk7 = static_cast<hf>(b70_kv_bf16_to_f32(k_sink[_sb + 7])); \
+                } else { \
+                    hk0 = static_cast<hf>(static_cast<float>((QKV).s0()) * _ks); \
+                    hk1 = static_cast<hf>(static_cast<float>((QKV).s1()) * _ks); \
+                    hk2 = static_cast<hf>(static_cast<float>((QKV).s2()) * _ks); \
+                    hk3 = static_cast<hf>(static_cast<float>((QKV).s3()) * _ks); \
+                    hk4 = static_cast<hf>(static_cast<float>((QKV).s4()) * _ks); \
+                    hk5 = static_cast<hf>(static_cast<float>((QKV).s5()) * _ks); \
+                    hk6 = static_cast<hf>(static_cast<float>((QKV).s6()) * _ks); \
+                    hk7 = static_cast<hf>(static_cast<float>((QKV).s7()) * _ks); \
+                } \
+            } else { \
+                hk0 = static_cast<hf>(static_cast<float>((QKV).s0()) * _ks); \
+                hk1 = static_cast<hf>(static_cast<float>((QKV).s1()) * _ks); \
+                hk2 = static_cast<hf>(static_cast<float>((QKV).s2()) * _ks); \
+                hk3 = static_cast<hf>(static_cast<float>((QKV).s3()) * _ks); \
+                hk4 = static_cast<hf>(static_cast<float>((QKV).s4()) * _ks); \
+                hk5 = static_cast<hf>(static_cast<float>((QKV).s5()) * _ks); \
+                hk6 = static_cast<hf>(static_cast<float>((QKV).s6()) * _ks); \
+                hk7 = static_cast<hf>(static_cast<float>((QKV).s7()) * _ks); \
+            } \
             hf* kd = &k_slm[0] + static_cast<size_t>(KEY) * KV_STRIDE + d8; \
             const auto kd_lp = sycl::address_space_cast<sycl::access::address_space::local_space, \
                                                          sycl::access::decorated::no>(kd); \
@@ -189,10 +216,32 @@ struct QsaSparseAttn256XmxQ8V2Kernel {
                                + static_cast<size_t>(kvh) * (HD >> 5) + blk; \
             (VSV) = static_cast<float>(v_sc[_soff]); \
         } while (0)
-        #define QSA_V2_ST_V(KEY, QVV, VSV) do { \
+        #define QSA_V2_ST_V(KEY, TOKV, QVV, VSV) do { \
             const float _vs = (VSV); \
             hf hv0, hv1, hv2, hv3, hv4, hv5, hv6, hv7; \
-            if constexpr (KVV == B70_KV_Q8) { \
+            if constexpr (KVV == B70_KV_Q4) { \
+                if (have_sink && (TOKV) >= 0 && (TOKV) < B70_KV_SINK_POS) { \
+                    const size_t _sb = b70_kv_sink_index(0, (TOKV), kvh, n_kv_heads, d8); \
+                    hv0 = static_cast<hf>(b70_kv_bf16_to_f32(v_sink[_sb + 0])); \
+                    hv1 = static_cast<hf>(b70_kv_bf16_to_f32(v_sink[_sb + 1])); \
+                    hv2 = static_cast<hf>(b70_kv_bf16_to_f32(v_sink[_sb + 2])); \
+                    hv3 = static_cast<hf>(b70_kv_bf16_to_f32(v_sink[_sb + 3])); \
+                    hv4 = static_cast<hf>(b70_kv_bf16_to_f32(v_sink[_sb + 4])); \
+                    hv5 = static_cast<hf>(b70_kv_bf16_to_f32(v_sink[_sb + 5])); \
+                    hv6 = static_cast<hf>(b70_kv_bf16_to_f32(v_sink[_sb + 6])); \
+                    hv7 = static_cast<hf>(b70_kv_bf16_to_f32(v_sink[_sb + 7])); \
+                } else { \
+                    const int _sh = (d8 & 16) ? 4 : 0; \
+                    hv0 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>((QVV).s0()) >> _sh) & 0x0Fu) - 8) * _vs); \
+                    hv1 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>((QVV).s1()) >> _sh) & 0x0Fu) - 8) * _vs); \
+                    hv2 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>((QVV).s2()) >> _sh) & 0x0Fu) - 8) * _vs); \
+                    hv3 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>((QVV).s3()) >> _sh) & 0x0Fu) - 8) * _vs); \
+                    hv4 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>((QVV).s4()) >> _sh) & 0x0Fu) - 8) * _vs); \
+                    hv5 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>((QVV).s5()) >> _sh) & 0x0Fu) - 8) * _vs); \
+                    hv6 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>((QVV).s6()) >> _sh) & 0x0Fu) - 8) * _vs); \
+                    hv7 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>((QVV).s7()) >> _sh) & 0x0Fu) - 8) * _vs); \
+                } \
+            } else if constexpr (KVV == B70_KV_Q8) { \
                 hv0 = static_cast<hf>(static_cast<float>((QVV).s0()) * _vs); \
                 hv1 = static_cast<hf>(static_cast<float>((QVV).s1()) * _vs); \
                 hv2 = static_cast<hf>(static_cast<float>((QVV).s2()) * _vs); \
@@ -229,8 +278,8 @@ struct QsaSparseAttn256XmxQ8V2Kernel {
             QSA_V2_TOK(TILE, key0 + 24, tk3); \
             QSA_V2_LD_K(tk0, qk0, ks0); QSA_V2_LD_K(tk1, qk1, ks1); \
             QSA_V2_LD_K(tk2, qk2, ks2); QSA_V2_LD_K(tk3, qk3, ks3); \
-            QSA_V2_ST_K(key0, qk0, ks0); QSA_V2_ST_K(key0 + 8, qk1, ks1); \
-            QSA_V2_ST_K(key0 + 16, qk2, ks2); QSA_V2_ST_K(key0 + 24, qk3, ks3); \
+            QSA_V2_ST_K(key0, tk0, qk0, ks0); QSA_V2_ST_K(key0 + 8, tk1, qk1, ks1); \
+            QSA_V2_ST_K(key0 + 16, tk2, qk2, ks2); QSA_V2_ST_K(key0 + 24, tk3, qk3, ks3); \
         } while (0)
         #define QSA_V2_STAGE_V(TILE) do { \
             int tk0, tk1, tk2, tk3; \
@@ -242,8 +291,8 @@ struct QsaSparseAttn256XmxQ8V2Kernel {
             QSA_V2_TOK(TILE, key0 + 24, tk3); \
             QSA_V2_LD_V(tk0, qv0, vs0); QSA_V2_LD_V(tk1, qv1, vs1); \
             QSA_V2_LD_V(tk2, qv2, vs2); QSA_V2_LD_V(tk3, qv3, vs3); \
-            QSA_V2_ST_V(key0, qv0, vs0); QSA_V2_ST_V(key0 + 8, qv1, vs1); \
-            QSA_V2_ST_V(key0 + 16, qv2, vs2); QSA_V2_ST_V(key0 + 24, qv3, vs3); \
+            QSA_V2_ST_V(key0, tk0, qv0, vs0); QSA_V2_ST_V(key0 + 8, tk1, qv1, vs1); \
+            QSA_V2_ST_V(key0 + 16, tk2, qv2, vs2); QSA_V2_ST_V(key0 + 24, tk3, qv3, vs3); \
         } while (0)
 
         it.barrier(sycl::access::fence_space::local_space);
@@ -497,6 +546,8 @@ struct QsaSparseAttn256XmxQ8DecodePipeKernel {
     float* part_ms;
     int M, pos0, n_heads, n_kv_heads, union_cap, n_splits;
     float scale;
+    const uint16_t* k_sink;
+    const uint16_t* v_sink;
     sycl::local_accessor<sycl::half, 1> q_stage;   // NSG * BQ * 16 halfs (4 KiB)
     sycl::local_accessor<sycl::half, 1> k_slm;     // BK * KV_STRIDE halfs (8.25 KiB)
     sycl::local_accessor<sycl::half, 1> v_slm;     // 2 * BK * KV_STRIDE halfs (double buffer)
@@ -540,6 +591,7 @@ struct QsaSparseAttn256XmxQ8DecodePipeKernel {
         if (q_cnt <= 0) return;
 
         const int kv_dim = n_kv_heads * HD;
+        const bool have_sink = (KVV == B70_KV_Q4) && k_sink && v_sink;
         const int kv_blks = kv_dim >> 5;
         const int n_union = union_cnt[q_tile];
         const int n_main = (n_union + 3) >> 2;
@@ -635,26 +687,72 @@ struct QsaSparseAttn256XmxQ8DecodePipeKernel {
                                + static_cast<size_t>(kvh) * (HD >> 5) + blk; \
             (VSV) = static_cast<float>(v_sc[_soff]); \
         } while (0)
-        #define QSA_PIPE_ST_K(ROW, QKV, KSV) do { \
+        #define QSA_PIPE_ST_K(ROW, TOKV, QKV, KSV) do { \
             const float ks_ = (KSV); \
-            hf hk0 = static_cast<hf>(static_cast<float>((QKV).s0()) * ks_); \
-            hf hk1 = static_cast<hf>(static_cast<float>((QKV).s1()) * ks_); \
-            hf hk2 = static_cast<hf>(static_cast<float>((QKV).s2()) * ks_); \
-            hf hk3 = static_cast<hf>(static_cast<float>((QKV).s3()) * ks_); \
-            hf hk4 = static_cast<hf>(static_cast<float>((QKV).s4()) * ks_); \
-            hf hk5 = static_cast<hf>(static_cast<float>((QKV).s5()) * ks_); \
-            hf hk6 = static_cast<hf>(static_cast<float>((QKV).s6()) * ks_); \
-            hf hk7 = static_cast<hf>(static_cast<float>((QKV).s7()) * ks_); \
+            hf hk0, hk1, hk2, hk3, hk4, hk5, hk6, hk7; \
+            if constexpr (KVV == B70_KV_Q4) { \
+                if (have_sink && (TOKV) >= 0 && (TOKV) < B70_KV_SINK_POS) { \
+                    const size_t _sb = b70_kv_sink_index(0, (TOKV), kvh, n_kv_heads, d8); \
+                    hk0 = static_cast<hf>(b70_kv_bf16_to_f32(k_sink[_sb + 0])); \
+                    hk1 = static_cast<hf>(b70_kv_bf16_to_f32(k_sink[_sb + 1])); \
+                    hk2 = static_cast<hf>(b70_kv_bf16_to_f32(k_sink[_sb + 2])); \
+                    hk3 = static_cast<hf>(b70_kv_bf16_to_f32(k_sink[_sb + 3])); \
+                    hk4 = static_cast<hf>(b70_kv_bf16_to_f32(k_sink[_sb + 4])); \
+                    hk5 = static_cast<hf>(b70_kv_bf16_to_f32(k_sink[_sb + 5])); \
+                    hk6 = static_cast<hf>(b70_kv_bf16_to_f32(k_sink[_sb + 6])); \
+                    hk7 = static_cast<hf>(b70_kv_bf16_to_f32(k_sink[_sb + 7])); \
+                } else { \
+                    hk0 = static_cast<hf>(static_cast<float>((QKV).s0()) * ks_); \
+                    hk1 = static_cast<hf>(static_cast<float>((QKV).s1()) * ks_); \
+                    hk2 = static_cast<hf>(static_cast<float>((QKV).s2()) * ks_); \
+                    hk3 = static_cast<hf>(static_cast<float>((QKV).s3()) * ks_); \
+                    hk4 = static_cast<hf>(static_cast<float>((QKV).s4()) * ks_); \
+                    hk5 = static_cast<hf>(static_cast<float>((QKV).s5()) * ks_); \
+                    hk6 = static_cast<hf>(static_cast<float>((QKV).s6()) * ks_); \
+                    hk7 = static_cast<hf>(static_cast<float>((QKV).s7()) * ks_); \
+                } \
+            } else { \
+                hk0 = static_cast<hf>(static_cast<float>((QKV).s0()) * ks_); \
+                hk1 = static_cast<hf>(static_cast<float>((QKV).s1()) * ks_); \
+                hk2 = static_cast<hf>(static_cast<float>((QKV).s2()) * ks_); \
+                hk3 = static_cast<hf>(static_cast<float>((QKV).s3()) * ks_); \
+                hk4 = static_cast<hf>(static_cast<float>((QKV).s4()) * ks_); \
+                hk5 = static_cast<hf>(static_cast<float>((QKV).s5()) * ks_); \
+                hk6 = static_cast<hf>(static_cast<float>((QKV).s6()) * ks_); \
+                hk7 = static_cast<hf>(static_cast<float>((QKV).s7()) * ks_); \
+            } \
             hf* kd = &k_slm[0] + static_cast<size_t>(ROW) * KV_STRIDE + d8; \
             const auto kd_lp = sycl::address_space_cast<sycl::access::address_space::local_space, \
                                                          sycl::access::decorated::no>(kd); \
             sycl::half4(hk0, hk1, hk2, hk3).store(0, kd_lp); \
             sycl::half4(hk4, hk5, hk6, hk7).store(1, kd_lp); \
         } while (0)
-        #define QSA_PIPE_ST_V(ROW, QVV, VSV) do { \
+        #define QSA_PIPE_ST_V(ROW, TOKV, QVV, VSV) do { \
             const float vs_ = (VSV); \
             hf hv0, hv1, hv2, hv3, hv4, hv5, hv6, hv7; \
-            if constexpr (KVV == B70_KV_Q8) { \
+            if constexpr (KVV == B70_KV_Q4) { \
+                if (have_sink && (TOKV) >= 0 && (TOKV) < B70_KV_SINK_POS) { \
+                    const size_t _sb = b70_kv_sink_index(0, (TOKV), kvh, n_kv_heads, d8); \
+                    hv0 = static_cast<hf>(b70_kv_bf16_to_f32(v_sink[_sb + 0])); \
+                    hv1 = static_cast<hf>(b70_kv_bf16_to_f32(v_sink[_sb + 1])); \
+                    hv2 = static_cast<hf>(b70_kv_bf16_to_f32(v_sink[_sb + 2])); \
+                    hv3 = static_cast<hf>(b70_kv_bf16_to_f32(v_sink[_sb + 3])); \
+                    hv4 = static_cast<hf>(b70_kv_bf16_to_f32(v_sink[_sb + 4])); \
+                    hv5 = static_cast<hf>(b70_kv_bf16_to_f32(v_sink[_sb + 5])); \
+                    hv6 = static_cast<hf>(b70_kv_bf16_to_f32(v_sink[_sb + 6])); \
+                    hv7 = static_cast<hf>(b70_kv_bf16_to_f32(v_sink[_sb + 7])); \
+                } else { \
+                    const int sh_ = (d8 & 16) ? 4 : 0; \
+                    hv0 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>((QVV).s0()) >> sh_) & 0x0Fu) - 8) * vs_); \
+                    hv1 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>((QVV).s1()) >> sh_) & 0x0Fu) - 8) * vs_); \
+                    hv2 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>((QVV).s2()) >> sh_) & 0x0Fu) - 8) * vs_); \
+                    hv3 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>((QVV).s3()) >> sh_) & 0x0Fu) - 8) * vs_); \
+                    hv4 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>((QVV).s4()) >> sh_) & 0x0Fu) - 8) * vs_); \
+                    hv5 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>((QVV).s5()) >> sh_) & 0x0Fu) - 8) * vs_); \
+                    hv6 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>((QVV).s6()) >> sh_) & 0x0Fu) - 8) * vs_); \
+                    hv7 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>((QVV).s7()) >> sh_) & 0x0Fu) - 8) * vs_); \
+                } \
+            } else if constexpr (KVV == B70_KV_Q8) { \
                 hv0 = static_cast<hf>(static_cast<float>((QVV).s0()) * vs_); \
                 hv1 = static_cast<hf>(static_cast<float>((QVV).s1()) * vs_); \
                 hv2 = static_cast<hf>(static_cast<float>((QVV).s2()) * vs_); \
@@ -690,10 +788,10 @@ struct QsaSparseAttn256XmxQ8DecodePipeKernel {
             QSA_PIPE_LD_K(_t1, _qk1, _ks1); \
             QSA_PIPE_LD_V(_t0, _qv0, _vs0); \
             QSA_PIPE_LD_V(_t1, _qv1, _vs1); \
-            QSA_PIPE_ST_K(key0, _qk0, _ks0); \
-            QSA_PIPE_ST_K(key0 + 8, _qk1, _ks1); \
-            QSA_PIPE_ST_V(key0, _qv0, _vs0); \
-            QSA_PIPE_ST_V(key0 + 8, _qv1, _vs1); \
+            QSA_PIPE_ST_K(key0, _t0, _qk0, _ks0); \
+            QSA_PIPE_ST_K(key0 + 8, _t1, _qk1, _ks1); \
+            QSA_PIPE_ST_V(key0, _t0, _qv0, _vs0); \
+            QSA_PIPE_ST_V(key0 + 8, _t1, _qv1, _vs1); \
         } while (0)
 
         if (tile_begin < tile_end) {
@@ -708,8 +806,8 @@ struct QsaSparseAttn256XmxQ8DecodePipeKernel {
                 // both are committed after the score barrier.
                 i8x8 qk0, qk1, qv0, qv1;
                 float ks0 = 0.0f, ks1 = 0.0f, vs0 = 0.0f, vs1 = 0.0f;
+                int tn0 = 0, tn1 = 0;
                 if (has_next) {
-                    int tn0, tn1;
                     QSA_PIPE_TOK(tile_idx + 1, key0, tn0);
                     QSA_PIPE_TOK(tile_idx + 1, key0 + 8, tn1);
                     QSA_PIPE_LD_K(tn0, qk0, ks0);
@@ -743,10 +841,10 @@ struct QsaSparseAttn256XmxQ8DecodePipeKernel {
                 // Commit next K over the finished current K tile and next V
                 // into the alternate V buffer; current PV still reads parity.
                 if (has_next) {
-                    QSA_PIPE_ST_K(key0, qk0, ks0);
-                    QSA_PIPE_ST_K(key0 + 8, qk1, ks1);
-                    QSA_PIPE_ST_V((parity ^ 1) * BK + key0, qv0, vs0);
-                    QSA_PIPE_ST_V((parity ^ 1) * BK + key0 + 8, qv1, vs1);
+                    QSA_PIPE_ST_K(key0, tn0, qk0, ks0);
+                    QSA_PIPE_ST_K(key0 + 8, tn1, qk1, ks1);
+                    QSA_PIPE_ST_V((parity ^ 1) * BK + key0, tn0, qv0, vs0);
+                    QSA_PIPE_ST_V((parity ^ 1) * BK + key0 + 8, tn1, qv1, vs1);
                 }
 
                 {
@@ -908,7 +1006,8 @@ inline void launch_qsa_sparse_attn_256_xmx_q8_decode_pipe_grf(
     int32_t* union_g, uint8_t* union_mask, int32_t* union_cnt, int union_cap,
     float* part_o, float* part_ms,
     int M, int pos0,
-    int n_heads, int n_kv_heads, float scale, int n_splits
+    int n_heads, int n_kv_heads, float scale, int n_splits,
+    const uint16_t* k_sink = nullptr, const uint16_t* v_sink = nullptr
 ) {
     using KType = QsaSparseAttn256XmxQ8DecodePipeKernel<GRF, KVV>;
     const int n_q_tiles = (M + KType::BQ - 1) / KType::BQ;
@@ -927,6 +1026,7 @@ inline void launch_qsa_sparse_attn_256_xmx_q8_decode_pipe_grf(
             KType{Q, k_q8, k_sc, v_q8, v_sc, union_g, union_mask, union_cnt,
                   part_o, part_ms,
                   M, pos0, n_heads, n_kv_heads, union_cap, n_splits, scale,
+                  k_sink, v_sink,
                   q_stage, k_slm, v_slm, s_slm, p_slm, alpha_slm, inv_slm}
         );
     }));
@@ -941,7 +1041,8 @@ inline void launch_qsa_sparse_attn_256_xmx_q8_v2_grf(
     int32_t* union_g, uint8_t* union_mask, int32_t* union_cnt, int union_cap,
     float* out,
     int M, int pos0,
-    int n_heads, int n_kv_heads, float scale
+    int n_heads, int n_kv_heads, float scale,
+    const uint16_t* k_sink = nullptr, const uint16_t* v_sink = nullptr
 ) {
     using KType = QsaSparseAttn256XmxQ8V2Kernel<GRF, KVV>;
     const int n_q_tiles = (M + KType::BQ - 1) / KType::BQ;
@@ -957,6 +1058,7 @@ inline void launch_qsa_sparse_attn_256_xmx_q8_v2_grf(
             sycl::nd_range<1>(total_wg * KType::NSG * KType::SG, KType::NSG * KType::SG),
             KType{Q, k_q8, k_sc, v_q8, v_sc, union_g, union_mask, union_cnt, out,
                   M, pos0, n_heads, n_kv_heads, union_cap, scale,
+                  k_sink, v_sink,
                   k_slm, v_slm, s_slm, p_slm, alpha_slm, inv_slm}
         );
     }));

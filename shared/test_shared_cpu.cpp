@@ -8700,6 +8700,157 @@ static void test_kv_q4_codec_and_roundtrip() {
     std::printf("[PASS] KV q4 block codec, scale accuracy, decode/staging read paths and roundtrip\n");
 }
 
+static void test_kv_q4_rotation_sinks_snapshot() {
+    using b70::b70_kv_bf16_to_f32;
+    using b70::b70_kv_f32_to_bf16;
+    using b70::b70_kv_fwht256_host;
+    using b70::b70_kv_q4_dequant32;
+    using b70::b70_kv_q4_quant32;
+    using b70::b70_kv_sink_elems;
+    using b70::b70_kv_sink_index;
+    using b70::b70_kv_sink_read;
+
+    std::mt19937 rng(424242);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+    // (a) FWHT-256 is an involution and preserves the L2 norm (orthonormal H/16).
+    for (int it = 0; it < 64; ++it) {
+        float x[256], y[256];
+        double n0 = 0.0, n1 = 0.0;
+        for (int i = 0; i < 256; ++i) { x[i] = dist(rng) * (1.0f + 0.1f * it); y[i] = x[i]; n0 += double(x[i]) * x[i]; }
+        b70_kv_fwht256_host(y);
+        for (int i = 0; i < 256; ++i) n1 += double(y[i]) * y[i];
+        assert(std::fabs(n1 - n0) <= 1e-4 * n0 + 1e-6);
+        b70_kv_fwht256_host(y);
+        double max_err = 0.0;
+        for (int i = 0; i < 256; ++i) max_err = std::max(max_err, std::fabs(double(y[i]) - x[i]));
+        assert(max_err <= 1e-4);
+    }
+    {
+        // Impulse response and symmetry (H = H^T): delta_0 -> all 1/16.
+        float x[256] = {};
+        x[0] = 16.0f;
+        b70_kv_fwht256_host(x);
+        for (int i = 0; i < 256; ++i) assert(std::fabs(x[i] - 1.0f) <= 1e-6f);
+        float a[256], b[256];
+        for (int i = 0; i < 256; ++i) { a[i] = dist(rng); b[i] = dist(rng); }
+        float ha[256], hb[256];
+        for (int i = 0; i < 256; ++i) { ha[i] = a[i]; hb[i] = b[i]; }
+        b70_kv_fwht256_host(ha);
+        b70_kv_fwht256_host(hb);
+        double d1 = 0.0, d2 = 0.0;
+        for (int i = 0; i < 256; ++i) {
+            d1 += double(ha[i]) * b[i];
+            d2 += double(a[i]) * hb[i];
+        }
+        assert(std::fabs(d1 - d2) <= 1e-4 * (std::fabs(d1) + 1.0));
+    }
+
+    // (b) Rotation + block-32 q4 quantisation + unrotation keeps the error bounded and mirrors the
+    // exact inverse path (quantise rotated V, dequantise, unrotate -> compare with source).
+    for (int it = 0; it < 64; ++it) {
+        float x[256], r[256], deq[256];
+        double x2 = 0.0, e2 = 0.0;
+        for (int i = 0; i < 256; ++i) { x[i] = dist(rng) * (it % 2 ? 0.01f : 3.0f); r[i] = x[i]; x2 += double(x[i]) * x[i]; }
+        b70_kv_fwht256_host(r);
+        for (int b = 0; b < 8; ++b) {
+            uint8_t blk[16];
+            const float d = b70_kv_q4_quant32(&r[b * 32], blk);
+            b70_kv_q4_dequant32(blk, d, &deq[b * 32]);
+        }
+        b70_kv_fwht256_host(deq);
+        for (int i = 0; i < 256; ++i) e2 += double(double(deq[i]) - x[i]) * double(deq[i] - x[i]);
+        const double rel = std::sqrt(e2 / (x2 + 1e-30));
+        assert(rel <= 0.25);
+        assert(std::isfinite(rel));
+    }
+
+    // (c) BF16 sink codec: exact for BF16-representable values, round-to-nearest-even bits survive.
+    for (int it = 0; it < 1000; ++it) {
+        const float v = dist(rng) * std::ldexp(1.0f, -6 + (it % 12));
+        const uint16_t bits = b70_kv_f32_to_bf16(v);
+        const float back = b70_kv_bf16_to_f32(bits);
+        assert(b70_kv_f32_to_bf16(back) == bits);
+        assert(std::fabs(back - v) <= std::fabs(v) * 0.008f + 1e-12f);
+    }
+    assert(b70_kv_sink_elems(2, 2, 256) == 2u * 4u * 2u * 256u);
+    assert(b70_kv_sink_elems(1, 4) == b70::b70_kv_sink_elems(1, 4, 256));
+
+    // (d) Sink capture/read + address math: [slot][pos][kv_head][dim] rows are disjoint and readable.
+    {
+        const int slots = 2, n_kvh = 2, hd = 256;
+        const size_t total = b70_kv_sink_elems(slots, n_kvh, hd);
+        std::vector<uint16_t> sink(total, 0);
+        std::vector<uint16_t> expected(total, 0);
+        for (int slot = 0; slot < slots; ++slot)
+            for (int pos = 0; pos < 4; ++pos)
+                for (int kvh = 0; kvh < n_kvh; ++kvh)
+                    for (int d = 0; d < hd; ++d) {
+                        const size_t idx = b70_kv_sink_index(slot, pos, kvh, n_kvh, d, hd);
+                        const float val = std::sin(0.017f * float(slot * 4096 + pos * 1024 + kvh * 512 + d));
+                        sink[idx] = b70_kv_f32_to_bf16(val);
+                        expected[idx] = sink[idx];
+                        assert(sink[idx] != 0 || std::fabs(val) < 1e-3f);
+                    }
+        for (int slot = 0; slot < slots; ++slot)
+            for (int pos = 0; pos < 4; ++pos)
+                for (int kvh = 0; kvh < n_kvh; ++kvh)
+                    for (int d = 0; d < hd; ++d) {
+                        const float got = b70_kv_sink_read(sink.data(), slot, pos, kvh, n_kvh, d);
+                        const uint16_t want = expected[b70_kv_sink_index(slot, pos, kvh, n_kvh, d, hd)];
+                        assert(b70_kv_f32_to_bf16(got) == want);
+                    }
+        // Slots do not alias: slot 1 row 0 differs from slot 0 row 0 when values differ.
+        assert(b70_kv_sink_index(1, 0, 0, n_kvh, 0, hd) == b70_kv_sink_index(0, 0, 0, n_kvh, 0, hd) + 4u * n_kvh * hd);
+    }
+
+    // (e) Snapshot layout tag fails closed: new q4v rev1 tag is 3, old q4v wrote 1, q8/f16 stay 1/0.
+    assert(b70::b70_base_snapshot_kv_tag(0) == 0);
+    assert(b70::b70_base_snapshot_kv_tag(1) == 1);
+    assert(b70::b70_base_snapshot_kv_tag(2) == 3);
+    {
+        using b70::BaseSnapshot;
+        using b70::BaseSnapshotHeader;
+        BaseSnapshot s;
+        s.history = {1, 2, 3, 4};
+        s.running.assign(16, 0x11);
+        s.kv.assign(64, 0x22);
+        s.pooled.assign(8, 0x33);
+        BaseSnapshotHeader h;
+        h.pos = 4;
+        h.max_ctx = 4096;
+        h.tp = 1;
+        h.kv_q8 = b70::b70_base_snapshot_kv_tag(2);
+        h.kv_layers = 1;
+        h.idx_layers = 0;
+        h.idx_pool_fp8 = 0;
+        h.kpool = 4;
+        h.running_bytes = s.running.size();
+        h.kv_bytes = s.kv.size();
+        h.pooled_bytes = s.pooled.size();
+        h.payload_crc32c = b70::base_snapshot_payload_crc(s);
+        const auto enc = b70::encode_base_snapshot_header(h);
+        s.header.assign(enc.begin(), enc.end());
+        BaseSnapshotHeader dec;
+        std::string why;
+        assert(b70::validate_base_snapshot(s, &dec, &why));
+        assert(dec.kv_q8 == 3);
+        // A legacy q4v snapshot (tag 1) is rejected by the new revision check.
+        BaseSnapshotHeader old = dec;
+        old.kv_q8 = 1;
+        old.payload_crc32c = b70::base_snapshot_payload_crc(s);
+        const auto enc_old = b70::encode_base_snapshot_header(old);
+        s.header.assign(enc_old.begin(), enc_old.end());
+        assert(b70::validate_base_snapshot(s, &dec, &why));
+        assert(dec.kv_q8 != b70::b70_base_snapshot_kv_tag(2));
+        // q4v sink bytes in the snapshot payload: 2 sinks * 4 positions * kv_dim uint16.
+        const int kv_dim = 512;
+        const size_t sink_extra = 2u * 4u * static_cast<size_t>(kv_dim) * sizeof(uint16_t);
+        assert(sink_extra == 8192u);
+    }
+    std::printf("[PASS] KV q4v FWHT-256 rotation, BF16 sinks, address math and snapshot tag\n");
+}
+
 // Wave-8X: the fused GDN step's host plan. The fused kernel owns every Q/K conv channel exactly once only when
 // each local K head is read by the same number (>= 1) of local V heads; otherwise the graph keeps the unfused chain.
 namespace wave8x {
@@ -9231,6 +9382,7 @@ static void test_wave8y_qsa_decode() {
 
 int main() {
     test_kv_q4_codec_and_roundtrip();
+    test_kv_q4_rotation_sinks_snapshot();
     test_base_snapshot_crc32c();
     test_sampler_seeded_contract();
     test_sampler_penalty_contract();

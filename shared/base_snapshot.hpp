@@ -173,6 +173,14 @@ struct BaseSnapshotHeader {
     uint32_t header_crc32c = 0;
 };
 
+// Exact KV layout tag stored in BaseSnapshotHeader::kv_q8 (legacy field kept for header ABI).
+// 0 = f16, 1 = q8_0, 3 = q4v revision 1 (V FWHT-256 rotation + BF16 sinks). Old q4v snapshots
+// wrote 1 and are rejected fail-closed by the new q4v geometry/tag check; q8_0/f16 snapshots remain
+// byte-compatible with tag 1/0 (a legacy q4v payload also fails q8_0 kv_bytes geometry).
+inline int b70_base_snapshot_kv_tag(int kv_mode) {
+    return (kv_mode == 0) ? 0 : (kv_mode == 1) ? 1 : 3;
+}
+
 inline std::array<uint8_t, BaseSnapshotHeader::kEncodedBytes> encode_base_snapshot_header(
         const BaseSnapshotHeader& h) {
     std::array<uint8_t, BaseSnapshotHeader::kEncodedBytes> out{};

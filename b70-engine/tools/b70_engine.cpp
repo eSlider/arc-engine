@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -1117,6 +1118,9 @@ int main(int argc, char** argv) {
     std::string ppl_file;       // --ppl-file: teacher-forced NLL over a text corpus (quality gate)
     int ppl_tokens = 8192;      // --ppl-tokens: positions scored
     int ppl_prefill = 0;        // --ppl-prefill: KV warmup tokens consumed before scoring
+    std::string ppl_logits_path; // --ppl-logits: raw float32 logits rows (for KL comparison)
+    std::string ppl_ref_path;    // --ppl-ref-logits: reference float32 logits rows -> KL/top-1/NLL delta
+    std::string ppl_items_path;  // --ppl-items: per-position TSV (KL, top-1, NLL)
     int gen_n = 32;
 
     for (int i = 1; i < argc; ++i) {
@@ -1374,6 +1378,9 @@ int main(int argc, char** argv) {
         else if (a == "--ppl-file" && i + 1 < argc) ppl_file = argv[++i];
         else if (a == "--ppl-tokens" && i + 1 < argc) ppl_tokens = std::atoi(argv[++i]);
         else if (a == "--ppl-prefill" && i + 1 < argc) ppl_prefill = std::atoi(argv[++i]);
+        else if (a == "--ppl-logits" && i + 1 < argc) ppl_logits_path = argv[++i];
+        else if (a == "--ppl-ref-logits" && i + 1 < argc) ppl_ref_path = argv[++i];
+        else if (a == "--ppl-items" && i + 1 < argc) ppl_items_path = argv[++i];
         else if (a == "--chat" && i + 1 < argc) { chat_text = argv[++i]; has_chat = true; }
         else if (a == "--system" && i + 1 < argc) system_text = argv[++i];
         else if (a == "--think") chat_effort = "high";
@@ -1443,6 +1450,7 @@ int main(int argc, char** argv) {
                 "                    defaults keep greedy and existing sampling bit-identical; penalized greedy\n"
                 "                    (temperature 0) applies the penalty then picks the host argmax\n"
                 "                  [--ppl-file <text> [--ppl-tokens 8192] [--ppl-prefill 0]]\n"
+                "                  [--ppl-logits <f32>] [--ppl-ref-logits <f32>] [--ppl-items <tsv>]\n"
                 "                    teacher-forced PPL/NLL over a text corpus on the running checkpoint\n"
                 "                    (quality gate: same corpus and chunk for every tier)\n"
                 "       b70_engine [--inkling2-single | --inkling2-wide] <inkling2.gguf> <card> <tokens.txt|/dev/null> [n_gen] [ctx]\n"
@@ -1805,19 +1813,94 @@ int main(int argc, char** argv) {
                         max_ctx);
             std::fflush(stdout);
             if (n_pre > 0) eng.prefill(std::vector<int32_t>(ids.begin(), ids.begin() + n_pre));
-            std::vector<float> row;
+            const bool has_logits_out = !ppl_logits_path.empty();
+            const bool has_ref_in = !ppl_ref_path.empty();
+            const bool has_items_out = !ppl_items_path.empty();
+            std::ofstream logits_out;
+            if (has_logits_out) {
+                logits_out.open(ppl_logits_path, std::ios::binary | std::ios::trunc);
+                if (!logits_out) throw std::runtime_error("--ppl-logits: cannot write " + ppl_logits_path);
+            }
+            std::ifstream ref_in;
+            if (has_ref_in) {
+                ref_in.open(ppl_ref_path, std::ios::binary);
+                if (!ref_in) throw std::runtime_error("--ppl-ref-logits: cannot read " + ppl_ref_path);
+            }
+            std::ofstream items_out;
+            if (has_items_out) {
+                items_out.open(ppl_items_path, std::ios::trunc);
+                if (!items_out) throw std::runtime_error("--ppl-items: cannot write " + ppl_items_path);
+                items_out << "pos\ttarget\tref_top1\tstu_top1\tref_nll\tstu_nll\tkl\n";
+            }
+            std::vector<float> row, ref_row;
             double nll = 0.0;
-            int counted = 0;
+            double ref_nll_sum = 0.0, kl_sum = 0.0, kl_max = 0.0;
+            double dsum = 0.0, dsum2 = 0.0;
+            int counted = 0, top1_match = 0, kl_rows = 0;
             const auto pt0 = std::chrono::steady_clock::now();
             for (int i = n_pre; i < n_pre + n_score; ++i) {
                 eng.forward_chunk(&ids[i], 1, /*compute_logits=*/true);
                 if (!eng.copy_last_logits(row)) throw std::runtime_error("--ppl-file: logits row unavailable");
+                const size_t V = row.size();
                 double mx = -std::numeric_limits<double>::infinity();
-                for (float v : row) mx = std::max<double>(mx, v);
+                int stu_top1 = 0;
+                for (size_t j = 0; j < V; ++j) {
+                    const double v = row[j];
+                    if (v > mx) { mx = v; stu_top1 = static_cast<int>(j); }
+                }
                 double z = 0.0;
                 for (float v : row) z += std::exp(static_cast<double>(v) - mx);
+                const double lse = mx + std::log(z);
                 const int32_t tgt = ids[i + 1];
-                nll += (mx + std::log(z)) - static_cast<double>(row[static_cast<size_t>(tgt)]);
+                const double nll_i = lse - static_cast<double>(row[static_cast<size_t>(tgt)]);
+                nll += nll_i;
+                if (has_logits_out) {
+                    logits_out.write(reinterpret_cast<const char*>(row.data()),
+                                     static_cast<std::streamsize>(V * sizeof(float)));
+                    if (!logits_out) throw std::runtime_error("--ppl-logits: write failed");
+                }
+                double ref_nll_i = 0.0, kl_i = 0.0;
+                int ref_top1 = 0;
+                if (has_ref_in) {
+                    ref_row.resize(V);
+                    if (!ref_in.read(reinterpret_cast<char*>(ref_row.data()),
+                                     static_cast<std::streamsize>(V * sizeof(float)))) {
+                        throw std::runtime_error("--ppl-ref-logits: file shorter than scored rows");
+                    }
+                    double rmx = -std::numeric_limits<double>::infinity();
+                    for (size_t j = 0; j < V; ++j) {
+                        const double v = ref_row[j];
+                        if (v > rmx) { rmx = v; ref_top1 = static_cast<int>(j); }
+                    }
+                    double rz = 0.0;
+                    for (float v : ref_row) rz += std::exp(static_cast<double>(v) - rmx);
+                    const double rlse = rmx + std::log(rz);
+                    ref_nll_i = rlse - static_cast<double>(ref_row[static_cast<size_t>(tgt)]);
+                    ref_nll_sum += ref_nll_i;
+                    // KL(ref || student) = sum_j p_ref[j] * (log p_ref[j] - log p_stu[j])
+                    double kl = 0.0;
+                    for (size_t j = 0; j < V; ++j) {
+                        const double p = std::exp(static_cast<double>(ref_row[j]) - rlse);
+                        if (p == 0.0) continue;
+                        kl += p * ((static_cast<double>(ref_row[j]) - rlse) -
+                                   (static_cast<double>(row[j]) - lse));
+                    }
+                    kl_i = kl;
+                    kl_sum += kl;
+                    if (kl > kl_max) kl_max = kl;
+                    if (ref_top1 == stu_top1) ++top1_match;
+                    const double d = nll_i - ref_nll_i;
+                    dsum += d;
+                    dsum2 += d * d;
+                    ++kl_rows;
+                }
+                if (has_items_out) {
+                    const int32_t tgt_tok = ids[i + 1];
+                    const int pos = i;
+                    items_out << pos << '\t' << tgt_tok << '\t' << (has_ref_in ? ref_top1 : -1) << '\t'
+                              << stu_top1 << '\t' << std::setprecision(9) << ref_nll_i << '\t'
+                              << nll_i << '\t' << kl_i << '\n';
+                }
                 ++counted;
             }
             const auto pt1 = std::chrono::steady_clock::now();
@@ -1825,6 +1908,19 @@ int main(int argc, char** argv) {
             const double mean_nll = nll / std::max(1, counted);
             std::printf("@@PPL tokens=%d prefill=%d nll=%.6f ppl=%.4f ms=%.1f tok_per_s=%.2f\n", counted, n_pre,
                         mean_nll, std::exp(mean_nll), pms, counted * 1000.0 / std::max(1.0, pms));
+            if (kl_rows > 0) {
+                const double mean_ref_nll = ref_nll_sum / kl_rows;
+                const double mean_delta = dsum / kl_rows;
+                const double var = std::max(0.0, dsum2 / kl_rows - mean_delta * mean_delta);
+                const double se = std::sqrt(var / kl_rows);
+                const double ppl_point_pct = (std::exp(mean_delta) - 1.0) * 100.0;
+                const double ppl_upper95_pct = (std::exp(mean_delta + 1.96 * se) - 1.0) * 100.0;
+                std::printf("@@PPLKL rows=%d top1_match=%d top1_match_pct=%.3f mean_kl=%.6f max_kl=%.6f "
+                            "ref_nll=%.6f nll_delta=%.6f ppl_point_pct=%.4f ppl_upper95_pct=%.4f\n",
+                            kl_rows, top1_match, 100.0 * top1_match / kl_rows,
+                            kl_sum / kl_rows, kl_max, mean_ref_nll, mean_delta,
+                            ppl_point_pct, ppl_upper95_pct);
+            }
             std::fflush(stdout);
             return 0;
         }

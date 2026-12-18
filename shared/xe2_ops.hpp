@@ -21,6 +21,67 @@ namespace b70 {
 constexpr int B70_KV_F16 = 0;
 constexpr int B70_KV_Q8  = 1;   // block-32 int8, scale = amax / 127
 constexpr int B70_KV_Q4  = 2;   // block-32 nibbles, scale = amax / 7
+
+// -----------------------------------------------------------------------------
+// q4v quality upgrade (V FWHT-256 rotation + 4 exact BF16 attention sinks, revision 1).
+// FWHT-256 is orthonormal (H/16; H^2 = 256 I, so the inverse is the same transform), exact in
+// real arithmetic and the 1/16 factor is a power of two. V is rotated before the block-32 q4
+// quantizer and the attention output is un-rotated after the PV reduction. Positions 0..3 of each
+// layer keep exact BF16 K and rotated V rows in a tiny side buffer (k_sink/v_sink), indexed as
+// [slot][pos][kv_head][256]. Host-safe helpers are used by the CPU reference tests.
+// -----------------------------------------------------------------------------
+constexpr int B70_KV_SINK_POS = 4;
+constexpr int B70_KV_SINK_HD  = 256;
+
+inline float b70_kv_bf16_to_f32(uint16_t b) {
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+#ifndef B70_SHARED_HOST_ONLY
+    return sycl::bit_cast<float>(u);
+#else
+    return std::bit_cast<float>(u);
+#endif
+}
+
+// Round-to-nearest-even FP32 -> BF16 bits (same as gguf.hpp bf_rn).
+inline uint16_t b70_kv_f32_to_bf16(float f) {
+#ifndef B70_SHARED_HOST_ONLY
+    const uint32_t u = sycl::bit_cast<uint32_t>(f);
+#else
+    const uint32_t u = std::bit_cast<uint32_t>(f);
+#endif
+    return static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+// Scalar orthonormal FWHT-256 reference (host tests + CPU oracle).
+inline void b70_kv_fwht256_host(float* x) {
+    for (int len = 1; len < 256; len <<= 1) {
+        for (int i = 0; i < 256; i += 2 * len) {
+            for (int j = 0; j < len; ++j) {
+                const float a = x[i + j];
+                const float b = x[i + j + len];
+                x[i + j] = a + b;
+                x[i + j + len] = a - b;
+            }
+        }
+    }
+    for (int i = 0; i < 256; ++i) x[i] *= 0.0625f;
+}
+
+inline size_t b70_kv_sink_elems(int slots, int n_kv_heads, int head_dim = B70_KV_SINK_HD) {
+    return static_cast<size_t>(slots) * static_cast<size_t>(B70_KV_SINK_POS) *
+           static_cast<size_t>(n_kv_heads) * static_cast<size_t>(head_dim);
+}
+
+inline size_t b70_kv_sink_index(int slot, int pos, int kvh, int n_kv_heads, int d,
+                                int head_dim = B70_KV_SINK_HD) {
+    return (((static_cast<size_t>(slot) * B70_KV_SINK_POS + static_cast<size_t>(pos)) *
+             static_cast<size_t>(n_kv_heads) + static_cast<size_t>(kvh)) *
+            static_cast<size_t>(head_dim)) + static_cast<size_t>(d);
+}
+
+inline float b70_kv_sink_read(const uint16_t* sink, int slot, int pos, int kvh, int n_kv_heads, int d) {
+    return b70_kv_bf16_to_f32(sink[b70_kv_sink_index(slot, pos, kvh, n_kv_heads, d)]);
+}
 }
 
 #ifndef B70_SHARED_HOST_ONLY
@@ -1831,6 +1892,165 @@ inline void launch_kv_write_wide_q8(
 }
 
 // -----------------------------------------------------------------------------
+// q4v revision-1 rotation/sinks and output unrotation kernels.
+// The subgroup layout is dim = lane + p * 16 (16 lanes x 16 values = 256 dims): the p bits are
+// the upper 4 FWHT stages (in-lane), the lane bits are the lower 4 stages (select_from_group).
+// -----------------------------------------------------------------------------
+inline void b70_kv_fwht256_sg(const sycl::sub_group& sg, int lane, float x[16]) {
+    #pragma unroll
+    for (int pb = 0; pb < 4; ++pb) {
+        const int step = 1 << pb;
+        #pragma unroll
+        for (int p = 0; p < 16; ++p) {
+            if ((p & step) == 0) {
+                const float a = x[p];
+                const float b = x[p | step];
+                x[p] = a + b;
+                x[p | step] = a - b;
+            }
+        }
+    }
+    #pragma unroll
+    for (int lb = 0; lb < 4; ++lb) {
+        const int stride = 1 << lb;
+        const bool hi = (lane & stride) != 0;
+        const uint32_t partner = static_cast<uint32_t>(lane ^ stride);
+        #pragma unroll
+        for (int p = 0; p < 16; ++p) {
+            const float other = sycl::select_from_group(sg, x[p], partner);
+            x[p] = hi ? (other - x[p]) : (x[p] + other);
+        }
+    }
+    #pragma unroll
+    for (int p = 0; p < 16; ++p) x[p] *= 0.0625f;
+}
+
+// In-place V FWHT-256 rotation and exact BF16 sink capture for positions 0..3 (K exact unrotated,
+// V exact rotated). K must already be normed+RoPE'd and V unrotated; used for non-fused and wide
+// KV write paths (the fused QSA prep kernel does the same rotation internally).
+struct KvQ4RotateSinkKernel {
+    static constexpr int SG = 16;
+    static constexpr int WG_SG = 4;
+    const float* K;
+    float* V;
+    uint16_t* k_sink;
+    uint16_t* v_sink;
+    int M, pos0, n_kv_heads;
+    const int32_t* d_slot;
+    const int32_t* d_pos;   // null for the single-sequence path
+    int sink_slots;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane  = static_cast<int>(sg.get_local_linear_id());
+        const int idx   = static_cast<int>(it.get_group(0)) * WG_SG + sg_id;
+        if (idx >= M * n_kv_heads) return;
+        const int m   = idx / n_kv_heads;
+        const int kvh = idx % n_kv_heads;
+        const int slot = d_pos ? d_slot[m] : 0;
+        const int pos  = d_pos ? d_pos[m] : (pos0 + m);
+        const size_t row = (static_cast<size_t>(m) * n_kv_heads + static_cast<size_t>(kvh)) * 256u;
+        float x[16];
+        #pragma unroll
+        for (int p = 0; p < 16; ++p) x[p] = V[row + static_cast<size_t>(lane + p * 16)];
+        b70_kv_fwht256_sg(sg, lane, x);
+        #pragma unroll
+        for (int p = 0; p < 16; ++p) V[row + static_cast<size_t>(lane + p * 16)] = x[p];
+        if (pos < B70_KV_SINK_POS && pos >= 0 && slot >= 0 && slot < sink_slots) {
+            #pragma unroll
+            for (int p = 0; p < 16; ++p) {
+                const int d = lane + p * 16;
+                v_sink[b70_kv_sink_index(slot, pos, kvh, n_kv_heads, d)] = b70_kv_f32_to_bf16(x[p]);
+                k_sink[b70_kv_sink_index(slot, pos, kvh, n_kv_heads, d)] =
+                    b70_kv_f32_to_bf16(K[row + static_cast<size_t>(d)]);
+            }
+        }
+    }
+};
+
+inline void launch_kv_q4v_rotate_sinks(
+    sycl::queue& q,
+    const float* K, float* V, uint16_t* k_sink, uint16_t* v_sink,
+    int M, int pos0, int n_kv_heads, int sink_slots = 1
+) {
+    if (!k_sink || !v_sink || M <= 0) return;
+    const int total = M * n_kv_heads;
+    constexpr int SG = KvQ4RotateSinkKernel::SG;
+    constexpr int WG_SG = KvQ4RotateSinkKernel::WG_SG;
+    const int num_wgs = (total + WG_SG - 1) / WG_SG;
+    prof_emit(q.parallel_for(
+        sycl::nd_range<1>(static_cast<size_t>(num_wgs) * WG_SG * SG, WG_SG * SG),
+        KvQ4RotateSinkKernel{K, V, k_sink, v_sink, M, pos0, n_kv_heads, nullptr, nullptr, sink_slots}
+    ));
+}
+
+inline void launch_kv_q4v_rotate_sinks_wide(
+    sycl::queue& q,
+    const float* K, float* V, uint16_t* k_sink, uint16_t* v_sink,
+    int B, const int32_t* d_slot, const int32_t* d_pos, int n_kv_heads, int sink_slots
+) {
+    if (!k_sink || !v_sink || B <= 0) return;
+    const int total = B * n_kv_heads;
+    constexpr int SG = KvQ4RotateSinkKernel::SG;
+    constexpr int WG_SG = KvQ4RotateSinkKernel::WG_SG;
+    const int num_wgs = (total + WG_SG - 1) / WG_SG;
+    prof_emit(q.parallel_for(
+        sycl::nd_range<1>(static_cast<size_t>(num_wgs) * WG_SG * SG, WG_SG * SG),
+        KvQ4RotateSinkKernel{K, V, k_sink, v_sink, B, 0, n_kv_heads, d_slot, d_pos, sink_slots}
+    ));
+}
+
+// Post-attention orthonormal unrotation for q4v V (same H/16 transform; H^2 = 256 I).
+struct KvQ4UnrotateOutKernel {
+    static constexpr int SG = 16;
+    static constexpr int WG_SG = 4;
+    float* out;
+    int M, n_heads;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane  = static_cast<int>(sg.get_local_linear_id());
+        const int idx   = static_cast<int>(it.get_group(0)) * WG_SG + sg_id;
+        if (idx >= M * n_heads) return;
+        const size_t row = static_cast<size_t>(idx) * 256u;
+        float x[16];
+        #pragma unroll
+        for (int p = 0; p < 16; ++p) x[p] = out[row + static_cast<size_t>(lane + p * 16)];
+        b70_kv_fwht256_sg(sg, lane, x);
+        #pragma unroll
+        for (int p = 0; p < 16; ++p) out[row + static_cast<size_t>(lane + p * 16)] = x[p];
+    }
+};
+
+inline void launch_kv_q4v_unrotate_out(sycl::queue& q, float* out, int M, int n_heads) {
+    if (!out || M <= 0 || n_heads <= 0) return;
+    const int total = M * n_heads;
+    constexpr int SG = KvQ4UnrotateOutKernel::SG;
+    constexpr int WG_SG = KvQ4UnrotateOutKernel::WG_SG;
+    const int num_wgs = (total + WG_SG - 1) / WG_SG;
+    prof_emit(q.parallel_for(
+        sycl::nd_range<1>(static_cast<size_t>(num_wgs) * WG_SG * SG, WG_SG * SG),
+        KvQ4UnrotateOutKernel{out, M, n_heads}
+    ));
+}
+
+// -----------------------------------------------------------------------------
 // Parallel Online-Softmax GQA Attention (Single Sequence & Wide Batch B <= 32)
 // -----------------------------------------------------------------------------
 template <int KVK, int KVV, int NSG, bool WIDE>
@@ -1844,7 +2064,8 @@ inline void launch_gqa_attn_kernel(
     int M, int pos0,
     const int32_t* d_slot, const int32_t* d_pos, int slot_ctx,
     int n_heads, int n_kv_heads, int head_dim,
-    float scale, int swa_window
+    float scale, int swa_window,
+    const uint16_t* k_sink = nullptr, const uint16_t* v_sink = nullptr
 ) {
     constexpr int SG = 16;
     constexpr int MAX_HD_PER_LANE = 32;
@@ -1889,8 +2110,34 @@ inline void launch_gqa_attn_kernel(
                 for (int t = t_start + sg_id; t < seq_len; t += NSG) {
                     size_t tg = base_pos + static_cast<size_t>(t);
                     size_t kv_off = tg * kv_dim + static_cast<size_t>(kvh) * head_dim;
+                    const int sink_slot = WIDE ? d_slot[m] : 0;
+                    const bool use_sink = (KVV == B70_KV_Q4) && k_sink && v_sink &&
+                                          head_dim == B70_KV_SINK_HD && t >= 0 && t < B70_KV_SINK_POS;
                     float dot = 0.0f;
-                    if constexpr (KVK == B70_KV_F16) {
+                    if constexpr (KVV == B70_KV_Q4) {
+                        if (use_sink) {
+                            for (int j = 0; j < n_per_lane; ++j) {
+                                const int d = lane + j * SG;
+                                dot += q_reg[j] * b70_kv_sink_read(k_sink, sink_slot, t, kvh, n_kv_heads, d);
+                            }
+                        } else if constexpr (KVK == B70_KV_F16) {
+                            const sycl::half* kp = k_f16 + kv_off;
+                            for (int j = 0; j < n_per_lane; ++j) dot += q_reg[j] * static_cast<float>(kp[lane + j * SG]);
+                        } else if constexpr (KVK == B70_KV_Q8) {
+                            const int8_t* kp = k_q8 + kv_off;
+                            const sycl::half* ksp = k_sc + tg * kv_blks + static_cast<size_t>(kvh) * hd_blks;
+                            for (int j = 0; j < n_per_lane; ++j) {
+                                int d = lane + j * SG;
+                                dot += q_reg[j] * (static_cast<float>(ksp[d >> 5]) * static_cast<float>(kp[d]));
+                            }
+                        } else {
+                            const sycl::half* ksp = k_sc + tg * kv_blks + static_cast<size_t>(kvh) * hd_blks;
+                            for (int j = 0; j < n_per_lane; ++j) {
+                                int d = lane + j * SG;
+                                dot += q_reg[j] * b70_kv_get<KVK>(k_q8, kv_off, ksp, d >> 5, d);
+                            }
+                        }
+                    } else if constexpr (KVK == B70_KV_F16) {
                         const sycl::half* kp = k_f16 + kv_off;
                         for (int j = 0; j < n_per_lane; ++j) dot += q_reg[j] * static_cast<float>(kp[lane + j * SG]);
                     } else if constexpr (KVK == B70_KV_Q8) {
@@ -1915,7 +2162,20 @@ inline void launch_gqa_attn_kernel(
                     sum_e = sum_e * alpha + beta;
                     max_s = new_max;
 
-                    if constexpr (KVV == B70_KV_F16) {
+                    if constexpr (KVV == B70_KV_Q4) {
+                        if (use_sink) {
+                            for (int j = 0; j < n_per_lane; ++j) {
+                                const int d = lane + j * SG;
+                                acc[j] = acc[j] * alpha + beta * b70_kv_sink_read(v_sink, sink_slot, t, kvh, n_kv_heads, d);
+                            }
+                        } else {
+                            const sycl::half* vsp = v_sc + tg * kv_blks + static_cast<size_t>(kvh) * hd_blks;
+                            for (int j = 0; j < n_per_lane; ++j) {
+                                int d = lane + j * SG;
+                                acc[j] = acc[j] * alpha + beta * b70_kv_get<KVV>(v_q8, kv_off, vsp, d >> 5, d);
+                            }
+                        }
+                    } else if constexpr (KVV == B70_KV_F16) {
                         const sycl::half* vp = v_f16 + kv_off;
                         for (int j = 0; j < n_per_lane; ++j) acc[j] = acc[j] * alpha + beta * static_cast<float>(vp[lane + j * SG]);
                     } else if constexpr (KVV == B70_KV_Q8) {
@@ -2534,10 +2794,10 @@ struct GqaFlashAttn256Fa2Kernel<false, B70_KV_Q8> {
 // int8_t / sycl::half pointers (address_space_cast), never a vec-typed pointer cast (no alignment /
 // strict-aliasing UB).
 // -----------------------------------------------------------------------------
-template <int KVMODE, int KV_STRIDE, int BK, int N_THREADS, bool VEC_STORE>
+template <int KVMODE, int KV_STRIDE, int BK, int N_THREADS, bool VEC_STORE, bool SINKABLE = false>
 inline void gqa_fa256_stage_tile_qx(
     sycl::half* kv_tile, const int8_t* src_q8, const sycl::half* src_sc,
-    int k0, int max_k, int kv_dim, int kvh, int tid
+    int k0, int max_k, int kv_dim, int kvh, int tid, const uint16_t* sink = nullptr
 ) {
     using hf = sycl::half;
     using i8x8 = sycl::vec<int8_t, 8>;
@@ -2551,7 +2811,22 @@ inline void gqa_fa256_stage_tile_qx(
         hf* dst = kv_tile + tk * KV_STRIDE + d8;
         // 8 named scalars (no indexable register array -> 0 B private, hardware law #3).
         hf h0 = static_cast<hf>(0.0f), h1 = h0, h2 = h0, h3 = h0, h4 = h0, h5 = h0, h6 = h0, h7 = h0;
-        if (kt <= max_k) {
+        bool sink_tok = false;
+        if constexpr (SINKABLE) {
+            sink_tok = (kt <= max_k) && sink && (kt < B70_KV_SINK_POS);
+        }
+        if (sink_tok) {
+            const int n_kvh = kv_dim >> 8;
+            const size_t sb = b70_kv_sink_index(0, kt, kvh, n_kvh, d8);
+            h0 = static_cast<hf>(b70_kv_bf16_to_f32(sink[sb + 0]));
+            h1 = static_cast<hf>(b70_kv_bf16_to_f32(sink[sb + 1]));
+            h2 = static_cast<hf>(b70_kv_bf16_to_f32(sink[sb + 2]));
+            h3 = static_cast<hf>(b70_kv_bf16_to_f32(sink[sb + 3]));
+            h4 = static_cast<hf>(b70_kv_bf16_to_f32(sink[sb + 4]));
+            h5 = static_cast<hf>(b70_kv_bf16_to_f32(sink[sb + 5]));
+            h6 = static_cast<hf>(b70_kv_bf16_to_f32(sink[sb + 6]));
+            h7 = static_cast<hf>(b70_kv_bf16_to_f32(sink[sb + 7]));
+        } else if (kt <= max_k) {
             const size_t row = static_cast<size_t>(kt) * static_cast<size_t>(kv_dim) + static_cast<size_t>(kvh) * HD;
             const float sc = static_cast<float>(src_sc[static_cast<size_t>(kt) * static_cast<size_t>(kv_blks) +
                                                        static_cast<size_t>(kvh) * (HD / 32) +
@@ -2617,6 +2892,8 @@ struct GqaFlashAttn256XmxKernel<true, KVV> {
     float* out;
     int M, pos0, n_heads, n_kv_heads, gqa_ratio;
     float scale;
+    const uint16_t* k_sink;
+    const uint16_t* v_sink;
     sycl::local_accessor<sycl::half, 1> kv_slm;    // 32 * 260      (16.6 KB, also Q-preload staging)
     sycl::local_accessor<float, 1>      s_slm;     // 8 * 8 * 32    (8 KB, partial S & final O store)
     sycl::local_accessor<sycl::half, 1> p_slm;     // 2 * 8 * 32    (1 KB, softmax P)
@@ -2700,7 +2977,14 @@ struct GqaFlashAttn256XmxKernel<true, KVV> {
         // 2. Causal FlashAttention K/V tile loop (each iteration ends on a WG barrier -> kv_slm reuse is safe)
         for (int k0 = 0; k0 <= max_k; k0 += BK) {
             // 2a. Cooperative Q8_0 -> FP16 dequant load of K[k0..k0+31, kvh, 0..255] into kv_slm
-            gqa_fa256_stage_tile_qx<B70_KV_Q8, KV_STRIDE, BK, NSG * SG, false>(kv_tile, k_q8, k_sc, k0, max_k, kv_dim, kvh, tid);
+            if constexpr (KVV == B70_KV_Q4) {
+                if (k0 < B70_KV_SINK_POS)
+                    gqa_fa256_stage_tile_qx<B70_KV_Q8, KV_STRIDE, BK, NSG * SG, false, true>(kv_tile, k_q8, k_sc, k0, max_k, kv_dim, kvh, tid, k_sink);
+                else
+                    gqa_fa256_stage_tile_qx<B70_KV_Q8, KV_STRIDE, BK, NSG * SG, false, false>(kv_tile, k_q8, k_sc, k0, max_k, kv_dim, kvh, tid);
+            } else {
+                gqa_fa256_stage_tile_qx<B70_KV_Q8, KV_STRIDE, BK, NSG * SG, false, false>(kv_tile, k_q8, k_sc, k0, max_k, kv_dim, kvh, tid);
+            }
             it.barrier(sycl::access::fence_space::local_space);
 
             // 2b. Partial S[8, 32] over this SG's 64 dims via 8 FP16 XMX DPAS
@@ -2774,7 +3058,14 @@ struct GqaFlashAttn256XmxKernel<true, KVV> {
                 };
                 rescale(oa0); rescale(oa1); rescale(oa2); rescale(oa3);
             }
-            gqa_fa256_stage_tile_qx<KVV, KV_STRIDE, BK, NSG * SG, false>(kv_tile, v_q8, v_sc, k0, max_k, kv_dim, kvh, tid);
+            if constexpr (KVV == B70_KV_Q4) {
+                if (k0 < B70_KV_SINK_POS)
+                    gqa_fa256_stage_tile_qx<KVV, KV_STRIDE, BK, NSG * SG, false, true>(kv_tile, v_q8, v_sc, k0, max_k, kv_dim, kvh, tid, v_sink);
+                else
+                    gqa_fa256_stage_tile_qx<KVV, KV_STRIDE, BK, NSG * SG, false, false>(kv_tile, v_q8, v_sc, k0, max_k, kv_dim, kvh, tid);
+            } else {
+                gqa_fa256_stage_tile_qx<KVV, KV_STRIDE, BK, NSG * SG, false, false>(kv_tile, v_q8, v_sc, k0, max_k, kv_dim, kvh, tid);
+            }
             it.barrier(sycl::access::fence_space::local_space);
 
             // 2e. XMX DPAS: O[8, d_base..d_base+63] += P[8, 32] @ V[32, d_base..d_base+63]
@@ -3079,7 +3370,8 @@ inline void launch_gqa_flash_attn_256_xmx(
     sycl::queue& q,
     const float* Q, const sycl::half* k_f16, const sycl::half* v_f16,
     const int8_t* k_q8, const sycl::half* k_sc, const int8_t* v_q8, const sycl::half* v_sc,
-    float* out, int M, int pos0, int n_heads, int n_kv_heads, float scale
+    float* out, int M, int pos0, int n_heads, int n_kv_heads, float scale,
+    const uint16_t* k_sink = nullptr, const uint16_t* v_sink = nullptr
 ) {
     (void)k_f16; (void)v_f16; (void)k_q8; (void)k_sc; (void)v_q8; (void)v_sc;
     constexpr bool Q8_KV = (KVMODE != 0);
@@ -3124,7 +3416,7 @@ inline void launch_gqa_flash_attn_256_xmx(
                                    sycl::range<2>(1, KType::NSG * KType::SG));
         if constexpr (Q8_KV) {
             h.parallel_for(nr, KType{Q, k_q8, k_sc, v_q8, v_sc, out, M, pos0, n_heads, n_kv_heads, gqa_ratio, scale,
-                                     kv_slm, s_slm, p_slm, alpha_slm, inv_slm});
+                                     k_sink, v_sink, kv_slm, s_slm, p_slm, alpha_slm, inv_slm});
         } else {
             h.parallel_for(nr, KType{Q, k_f16, v_f16, out, M, pos0, n_heads, n_kv_heads, gqa_ratio, scale,
                                      kv_slm, s_slm, p_slm, alpha_slm, inv_slm});
@@ -3175,6 +3467,8 @@ struct GqaFlashDecode256SplitKernel {
     int M, pos0, n_heads, n_kv_heads, gqa_ratio, n_h_groups, n_splits;
     float scale;
     DdTreePlan tree{};
+    const uint16_t* k_sink;
+    const uint16_t* v_sink;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -3240,7 +3534,61 @@ struct GqaFlashDecode256SplitKernel {
         const int blk0 = lane >> 2;
         const int blk1 = 4 + (lane >> 2);
 
-        for (int t = t_lo; t < t_hi; ++t) {
+        // Exact BF16 attention sinks for the first 4 keys run outside the hot key loop so the
+        // dense decode/tree/wide inner loop has no per-token sink branch.
+        if constexpr (KVV == B70_KV_Q4) {
+            if (k_sink && v_sink) {
+                const int t_sink_hi = (t_hi < B70_KV_SINK_POS) ? t_hi : B70_KV_SINK_POS;
+                for (int t = t_lo; t < t_sink_hi; ++t) {
+                    const float dot =
+                        q0[0] * b70_kv_sink_read(k_sink, 0, t, kvh, n_kv_heads, d0 + 0) +
+                        q0[1] * b70_kv_sink_read(k_sink, 0, t, kvh, n_kv_heads, d0 + 1) +
+                        q0[2] * b70_kv_sink_read(k_sink, 0, t, kvh, n_kv_heads, d0 + 2) +
+                        q0[3] * b70_kv_sink_read(k_sink, 0, t, kvh, n_kv_heads, d0 + 3) +
+                        q1[0] * b70_kv_sink_read(k_sink, 0, t, kvh, n_kv_heads, d0 + 4) +
+                        q1[1] * b70_kv_sink_read(k_sink, 0, t, kvh, n_kv_heads, d0 + 5) +
+                        q1[2] * b70_kv_sink_read(k_sink, 0, t, kvh, n_kv_heads, d0 + 6) +
+                        q1[3] * b70_kv_sink_read(k_sink, 0, t, kvh, n_kv_heads, d0 + 7) +
+                        q2[0] * b70_kv_sink_read(k_sink, 0, t, kvh, n_kv_heads, d1 + 0) +
+                        q2[1] * b70_kv_sink_read(k_sink, 0, t, kvh, n_kv_heads, d1 + 1) +
+                        q2[2] * b70_kv_sink_read(k_sink, 0, t, kvh, n_kv_heads, d1 + 2) +
+                        q2[3] * b70_kv_sink_read(k_sink, 0, t, kvh, n_kv_heads, d1 + 3) +
+                        q3[0] * b70_kv_sink_read(k_sink, 0, t, kvh, n_kv_heads, d1 + 4) +
+                        q3[1] * b70_kv_sink_read(k_sink, 0, t, kvh, n_kv_heads, d1 + 5) +
+                        q3[2] * b70_kv_sink_read(k_sink, 0, t, kvh, n_kv_heads, d1 + 6) +
+                        q3[3] * b70_kv_sink_read(k_sink, 0, t, kvh, n_kv_heads, d1 + 7);
+                    const float score = sycl::reduce_over_group(sg, dot, sycl::plus<float>()) * scale;
+                    if (score > max_s) {
+                        const float alpha = (sum_e > 0.0f) ? sycl::exp(max_s - score) : 0.0f;
+                        sum_e = sum_e * alpha + 1.0f;
+                        max_s = score;
+                        #define SINK_V_ACC(field, idx, dd) \
+                            (field)[idx] = (field)[idx] * alpha + b70_kv_sink_read(v_sink, 0, t, kvh, n_kv_heads, (dd))
+                        SINK_V_ACC(a0, 0, d0 + 0); SINK_V_ACC(a0, 1, d0 + 1); SINK_V_ACC(a0, 2, d0 + 2); SINK_V_ACC(a0, 3, d0 + 3);
+                        SINK_V_ACC(a1, 0, d0 + 4); SINK_V_ACC(a1, 1, d0 + 5); SINK_V_ACC(a1, 2, d0 + 6); SINK_V_ACC(a1, 3, d0 + 7);
+                        SINK_V_ACC(a2, 0, d1 + 0); SINK_V_ACC(a2, 1, d1 + 1); SINK_V_ACC(a2, 2, d1 + 2); SINK_V_ACC(a2, 3, d1 + 3);
+                        SINK_V_ACC(a3, 0, d1 + 4); SINK_V_ACC(a3, 1, d1 + 5); SINK_V_ACC(a3, 2, d1 + 6); SINK_V_ACC(a3, 3, d1 + 7);
+                        #undef SINK_V_ACC
+                    } else {
+                        const float beta = sycl::exp(score - max_s);
+                        sum_e += beta;
+                        #define SINK_V_ADD(field, idx, dd) \
+                            (field)[idx] += beta * b70_kv_sink_read(v_sink, 0, t, kvh, n_kv_heads, (dd))
+                        SINK_V_ADD(a0, 0, d0 + 0); SINK_V_ADD(a0, 1, d0 + 1); SINK_V_ADD(a0, 2, d0 + 2); SINK_V_ADD(a0, 3, d0 + 3);
+                        SINK_V_ADD(a1, 0, d0 + 4); SINK_V_ADD(a1, 1, d0 + 5); SINK_V_ADD(a1, 2, d0 + 6); SINK_V_ADD(a1, 3, d0 + 7);
+                        SINK_V_ADD(a2, 0, d1 + 0); SINK_V_ADD(a2, 1, d1 + 1); SINK_V_ADD(a2, 2, d1 + 2); SINK_V_ADD(a2, 3, d1 + 3);
+                        SINK_V_ADD(a3, 0, d1 + 4); SINK_V_ADD(a3, 1, d1 + 5); SINK_V_ADD(a3, 2, d1 + 6); SINK_V_ADD(a3, 3, d1 + 7);
+                        #undef SINK_V_ADD
+                    }
+                }
+            }
+        }
+        int t_main_lo = t_lo;
+        if constexpr (KVV == B70_KV_Q4) {
+            if (k_sink && v_sink && t_lo < B70_KV_SINK_POS)
+                t_main_lo = (t_hi < B70_KV_SINK_POS) ? t_hi : B70_KV_SINK_POS;
+        }
+        for (int t = t_main_lo; t < t_hi; ++t) {
             size_t tg = static_cast<size_t>(t);
             if constexpr (TREE) {
                 if (t >= pos0) tg = static_cast<size_t>(pos0 + ddt_anc_at_depth(anc_m, t - pos0));
@@ -3432,10 +3780,23 @@ struct GqaFlashDecode256SplitKernel {
         if (n_splits == 1) {
             const float inv = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
             float* optr = out + head_idx * HD;
-            *reinterpret_cast<f4*>(optr + d0)     = a0 * inv;
-            *reinterpret_cast<f4*>(optr + d0 + 4) = a1 * inv;
-            *reinterpret_cast<f4*>(optr + d1)     = a2 * inv;
-            *reinterpret_cast<f4*>(optr + d1 + 4) = a3 * inv;
+            if constexpr (KVV == B70_KV_Q4) {
+                const f4 o0 = a0 * inv, o1 = a1 * inv, o2 = a2 * inv, o3 = a3 * inv;
+                float x[16];
+                for (int i = 0; i < 4; ++i) {
+                    x[i] = o0[i]; x[4 + i] = o1[i]; x[8 + i] = o2[i]; x[12 + i] = o3[i];
+                }
+                b70_kv_fwht256_sg(sg, lane, x);
+                *reinterpret_cast<f4*>(optr + d0)     = f4(x[0], x[1], x[2], x[3]);
+                *reinterpret_cast<f4*>(optr + d0 + 4) = f4(x[4], x[5], x[6], x[7]);
+                *reinterpret_cast<f4*>(optr + d1)     = f4(x[8], x[9], x[10], x[11]);
+                *reinterpret_cast<f4*>(optr + d1 + 4) = f4(x[12], x[13], x[14], x[15]);
+            } else {
+                *reinterpret_cast<f4*>(optr + d0)     = a0 * inv;
+                *reinterpret_cast<f4*>(optr + d0 + 4) = a1 * inv;
+                *reinterpret_cast<f4*>(optr + d1)     = a2 * inv;
+                *reinterpret_cast<f4*>(optr + d1 + 4) = a3 * inv;
+            }
         } else {
             const size_t sp_idx = head_idx * static_cast<size_t>(n_splits) + static_cast<size_t>(sp);
             float* pptr = part_o + sp_idx * HD;
@@ -3477,6 +3838,8 @@ struct GqaFlashDecode256SplitKTiledKernel {
     int M, pos0, n_heads, n_kv_heads, gqa_ratio, n_h_groups, n_splits;
     float scale;
     DdTreePlan tree{};
+    const uint16_t* k_sink;
+    const uint16_t* v_sink;
     sycl::local_accessor<float, 1> k_slm; // BK * HD fp32
     sycl::local_accessor<float, 1> v_slm; // BK * HD fp32
 
@@ -3554,7 +3917,19 @@ struct GqaFlashDecode256SplitKTiledKernel {
                 for (int e = tid; e < cnt * BLK32; e += NSG * SG) {
                     const int j = e / BLK32;
                     const int d = (e % BLK32) * 32;
-                    int t = base + j;
+                    const int tlog = base + j;
+                    float* ko = &k_slm[j * HD + d];
+                    float* vo = &v_slm[j * HD + d];
+                    if constexpr (KVV == B70_KV_Q4) {
+                        if (k_sink && v_sink && tlog >= 0 && tlog < B70_KV_SINK_POS) {
+                            for (int i = 0; i < 32; ++i) {
+                                ko[i] = b70_kv_sink_read(k_sink, 0, tlog, kvh, n_kv_heads, d + i);
+                                vo[i] = b70_kv_sink_read(v_sink, 0, tlog, kvh, n_kv_heads, d + i);
+                            }
+                            continue;
+                        }
+                    }
+                    int t = tlog;
                     if constexpr (TREE) {
                         if (t >= pos0) t = pos0 + static_cast<int>(ddt_anc_at_depth(anc_m, t - pos0));
                     }
@@ -3562,8 +3937,6 @@ struct GqaFlashDecode256SplitKTiledKernel {
                                      + static_cast<size_t>(kvh) * HD + static_cast<size_t>(d);
                     const size_t sc  = static_cast<size_t>(t) * static_cast<size_t>(kv_blks)
                                      + static_cast<size_t>(kvh) * hd_blks + static_cast<size_t>(d >> 5);
-                    float* ko = &k_slm[j * HD + d];
-                    float* vo = &v_slm[j * HD + d];
                     b70_kv_block32<KVK>(k_q8, row, static_cast<float>(k_sc[sc]), ko);
                     b70_kv_block32<KVV>(v_q8, row, static_cast<float>(v_sc[sc]), vo);
                 }
@@ -3652,10 +4025,23 @@ struct GqaFlashDecode256SplitKTiledKernel {
         if (n_splits == 1) {
             const float inv = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
             float* optr = out + head_idx * HD;
-            *reinterpret_cast<f4*>(optr + d0)     = a0 * inv;
-            *reinterpret_cast<f4*>(optr + d0 + 4) = a1 * inv;
-            *reinterpret_cast<f4*>(optr + d1)     = a2 * inv;
-            *reinterpret_cast<f4*>(optr + d1 + 4) = a3 * inv;
+            if constexpr (KVV == B70_KV_Q4) {
+                const f4 o0 = a0 * inv, o1 = a1 * inv, o2 = a2 * inv, o3 = a3 * inv;
+                float x[16];
+                for (int i = 0; i < 4; ++i) {
+                    x[i] = o0[i]; x[4 + i] = o1[i]; x[8 + i] = o2[i]; x[12 + i] = o3[i];
+                }
+                b70_kv_fwht256_sg(sg, lane, x);
+                *reinterpret_cast<f4*>(optr + d0)     = f4(x[0], x[1], x[2], x[3]);
+                *reinterpret_cast<f4*>(optr + d0 + 4) = f4(x[4], x[5], x[6], x[7]);
+                *reinterpret_cast<f4*>(optr + d1)     = f4(x[8], x[9], x[10], x[11]);
+                *reinterpret_cast<f4*>(optr + d1 + 4) = f4(x[12], x[13], x[14], x[15]);
+            } else {
+                *reinterpret_cast<f4*>(optr + d0)     = a0 * inv;
+                *reinterpret_cast<f4*>(optr + d0 + 4) = a1 * inv;
+                *reinterpret_cast<f4*>(optr + d1)     = a2 * inv;
+                *reinterpret_cast<f4*>(optr + d1 + 4) = a3 * inv;
+            }
         } else {
             const size_t sp_idx = head_idx * static_cast<size_t>(n_splits) + static_cast<size_t>(sp);
             float* pptr = part_o + sp_idx * HD;
@@ -3671,7 +4057,7 @@ struct GqaFlashDecode256SplitKTiledKernel {
     }
 };
 
-template <bool MAX16>
+template <bool MAX16, bool UNROTATE = false>
 struct GqaFlashDecode256ReduceKernel {
     static constexpr int SG = 16;
     static constexpr int HD = 256;
@@ -3747,10 +4133,23 @@ struct GqaFlashDecode256ReduceKernel {
         }
 
         float* optr = out + head_idx * HD;
-        *reinterpret_cast<f4*>(optr + d0)     = a0 * inv;
-        *reinterpret_cast<f4*>(optr + d0 + 4) = a1 * inv;
-        *reinterpret_cast<f4*>(optr + d1)     = a2 * inv;
-        *reinterpret_cast<f4*>(optr + d1 + 4) = a3 * inv;
+        if constexpr (UNROTATE) {
+            const f4 o0 = a0 * inv, o1 = a1 * inv, o2 = a2 * inv, o3 = a3 * inv;
+            float x[16];
+            for (int i = 0; i < 4; ++i) {
+                x[i] = o0[i]; x[4 + i] = o1[i]; x[8 + i] = o2[i]; x[12 + i] = o3[i];
+            }
+            b70_kv_fwht256_sg(sg, lane, x);
+            *reinterpret_cast<f4*>(optr + d0)     = f4(x[0], x[1], x[2], x[3]);
+            *reinterpret_cast<f4*>(optr + d0 + 4) = f4(x[4], x[5], x[6], x[7]);
+            *reinterpret_cast<f4*>(optr + d1)     = f4(x[8], x[9], x[10], x[11]);
+            *reinterpret_cast<f4*>(optr + d1 + 4) = f4(x[12], x[13], x[14], x[15]);
+        } else {
+            *reinterpret_cast<f4*>(optr + d0)     = a0 * inv;
+            *reinterpret_cast<f4*>(optr + d0 + 4) = a1 * inv;
+            *reinterpret_cast<f4*>(optr + d1)     = a2 * inv;
+            *reinterpret_cast<f4*>(optr + d1 + 4) = a3 * inv;
+        }
     }
 };
 
@@ -3762,7 +4161,8 @@ inline void launch_gqa_flash_decode_256_nsg(
     const int8_t* v_q8, const sycl::half* v_sc,
     float* out, float* split_scratch, size_t split_scratch_floats,
     int M, int pos0, int n_heads, int n_kv_heads, float scale,
-    [[maybe_unused]] DdTreePlan tree = DdTreePlan{}
+    [[maybe_unused]] DdTreePlan tree = DdTreePlan{},
+    const uint16_t* k_sink = nullptr, const uint16_t* v_sink = nullptr
 ) {
     using SplitK = GqaFlashDecode256SplitKernel<KVK, KVV, NSG, TREE>;
 
@@ -3808,52 +4208,56 @@ inline void launch_gqa_flash_decode_256_nsg(
                 sycl::nd_range<1>(total_wgs * WG_SZ, WG_SZ),
                 Tiled{Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, part_o, part_ms, out,
                       M, pos0, n_heads, n_kv_heads, gqa_ratio, n_h_groups, n_splits, scale, tree,
-                      k_slm, v_slm}
+                      k_sink, v_sink, k_slm, v_slm}
             );
         }));
     } else {
         prof_emit(q.parallel_for(
             sycl::nd_range<1>(total_wgs * WG_SZ, WG_SZ),
             SplitK{Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, part_o, part_ms, out,
-                   M, pos0, n_heads, n_kv_heads, gqa_ratio, n_h_groups, n_splits, scale, tree}
+                   M, pos0, n_heads, n_kv_heads, gqa_ratio, n_h_groups, n_splits, scale, tree,
+                   k_sink, v_sink}
         ));
     }
     if (n_splits > 1) {
         const size_t red_wgs = static_cast<size_t>(M) * static_cast<size_t>(n_heads);
+        constexpr bool kUnrotate = (KVK == B70_KV_Q8 && KVV == B70_KV_Q4);
         if (n_splits <= 16) {
             prof_emit(q.parallel_for(
                 sycl::nd_range<1>(red_wgs * 16u, 16u),
-                GqaFlashDecode256ReduceKernel<true>{part_o, part_ms, out, n_splits}
+                GqaFlashDecode256ReduceKernel<true, kUnrotate>{part_o, part_ms, out, n_splits}
             ));
         } else {
             prof_emit(q.parallel_for(
                 sycl::nd_range<1>(red_wgs * 16u, 16u),
-                GqaFlashDecode256ReduceKernel<false>{part_o, part_ms, out, n_splits}
+                GqaFlashDecode256ReduceKernel<false, kUnrotate>{part_o, part_ms, out, n_splits}
             ));
         }
     }
 }
 
 template <int KVK, int KVV>
-inline void launch_gqa_flash_decode_256(
+inline bool launch_gqa_flash_decode_256(
     sycl::queue& q, const float* Q,
     const sycl::half* k_f16, const sycl::half* v_f16,
     const int8_t* k_q8, const sycl::half* k_sc,
     const int8_t* v_q8, const sycl::half* v_sc,
     float* out, float* split_scratch, size_t split_scratch_floats,
-    int M, int pos0, int n_heads, int n_kv_heads, float scale
+    int M, int pos0, int n_heads, int n_kv_heads, float scale,
+    const uint16_t* k_sink = nullptr, const uint16_t* v_sink = nullptr
 ) {
     static const bool use_gqa8 = env_flag("B70_FD_GQA8", true);
     const int gqa_ratio = n_heads / n_kv_heads;
     if (use_gqa8 && (gqa_ratio % 8) == 0) {
         launch_gqa_flash_decode_256_nsg<KVK, KVV, 8>(
             q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
-            split_scratch, split_scratch_floats, M, pos0, n_heads, n_kv_heads, scale);
+            split_scratch, split_scratch_floats, M, pos0, n_heads, n_kv_heads, scale, DdTreePlan{}, k_sink, v_sink);
     } else {
         launch_gqa_flash_decode_256_nsg<KVK, KVV, 4>(
             q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
-            split_scratch, split_scratch_floats, M, pos0, n_heads, n_kv_heads, scale);
+            split_scratch, split_scratch_floats, M, pos0, n_heads, n_kv_heads, scale, DdTreePlan{}, k_sink, v_sink);
     }
+    return (KVK == B70_KV_Q8 && KVV == B70_KV_Q4);
 }
 
 // Wave-8I DDTree verify twin of launch_gqa_flash_decode_256 (same GQA-8 / GQA-4 family choice as serial decode).
@@ -3866,13 +4270,14 @@ inline bool gqa_flash_decode_256_tree_usable(int n_heads, int n_kv_heads, int he
 }
 
 template <int KVK, int KVV>
-inline void launch_gqa_flash_decode_256_tree(
+inline bool launch_gqa_flash_decode_256_tree(
     sycl::queue& q, const float* Q,
     const sycl::half* k_f16, const sycl::half* v_f16,
     const int8_t* k_q8, const sycl::half* k_sc,
     const int8_t* v_q8, const sycl::half* v_sc,
     float* out, float* split_scratch, size_t split_scratch_floats,
-    int pos0, int n_heads, int n_kv_heads, float scale, const DdTreePlan& tree
+    int pos0, int n_heads, int n_kv_heads, float scale, const DdTreePlan& tree,
+    const uint16_t* k_sink = nullptr, const uint16_t* v_sink = nullptr
 ) {
     if (tree.n < 2 || tree.n > kDdTreeRows || split_scratch == nullptr ||
         !gqa_flash_decode_256_tree_usable(n_heads, n_kv_heads, 256, true))
@@ -3882,23 +4287,25 @@ inline void launch_gqa_flash_decode_256_tree(
     if (use_gqa8 && (gqa_ratio % 8) == 0) {
         launch_gqa_flash_decode_256_nsg<KVK, KVV, 8, true>(
             q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
-            split_scratch, split_scratch_floats, tree.n, pos0, n_heads, n_kv_heads, scale, tree);
+            split_scratch, split_scratch_floats, tree.n, pos0, n_heads, n_kv_heads, scale, tree, k_sink, v_sink);
     } else {
         launch_gqa_flash_decode_256_nsg<KVK, KVV, 4, true>(
             q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
-            split_scratch, split_scratch_floats, tree.n, pos0, n_heads, n_kv_heads, scale, tree);
+            split_scratch, split_scratch_floats, tree.n, pos0, n_heads, n_kv_heads, scale, tree, k_sink, v_sink);
     }
+    return (KVK == B70_KV_Q8 && KVV == B70_KV_Q4);
 }
 
 template <int KVMODE>
-inline void launch_gqa_attn_impl(
+inline bool launch_gqa_attn_impl(
     sycl::queue& q, const float* Q,
     const sycl::half* k_f16, const sycl::half* v_f16,
     const int8_t* k_q8, const sycl::half* k_sc,
     const int8_t* v_q8, const sycl::half* v_sc,
     float* out, int M, int pos0, int n_heads, int n_kv_heads, int head_dim,
     float scale, int swa_window = 0,
-    float* split_scratch = nullptr, size_t split_scratch_floats = 0
+    float* split_scratch = nullptr, size_t split_scratch_floats = 0,
+    const uint16_t* k_sink = nullptr, const uint16_t* v_sink = nullptr
 ) {
     constexpr int KVK = b70_kv_mode<KVMODE>::k;
     constexpr int KVV = b70_kv_mode<KVMODE>::v;
@@ -3907,7 +4314,7 @@ inline void launch_gqa_attn_impl(
         if (use_fa_xmx && M >= 32 && head_dim == 256 && swa_window == 0 &&
             (n_heads % n_kv_heads) == 0 && ((n_heads / n_kv_heads) % 2) == 0) {
             launch_gqa_flash_attn_256_xmx(q, Q, k_f16, v_f16, out, M, pos0, n_heads, n_kv_heads, scale);
-            return;
+            return false;
         }
     } else {
         // Wave-8E: quantised KV prefill on the same XMX FlashAttention family (dequantised while staging the
@@ -3916,23 +4323,23 @@ inline void launch_gqa_attn_impl(
         if (use_fa_xmx_q8 && M >= 32 && head_dim == 256 && swa_window == 0 &&
             (n_heads % n_kv_heads) == 0 && ((n_heads / n_kv_heads) % 2) == 0) {
             launch_gqa_flash_attn_256_xmx<KVMODE>(q, Q, nullptr, nullptr, k_q8, k_sc, v_q8, v_sc,
-                                                 out, M, pos0, n_heads, n_kv_heads, scale);
-            return;
+                                                 out, M, pos0, n_heads, n_kv_heads, scale, k_sink, v_sink);
+            return false;
         }
     }
     static const bool use_flash_dec = env_flag("B70_FLASH_DECODE", true);
     if (use_flash_dec && head_dim == 256 && swa_window == 0 &&
         (n_heads % n_kv_heads) == 0 && ((n_heads / n_kv_heads) % 4) == 0 &&
         (split_scratch != nullptr || M * (n_heads / 4) >= 32)) {
-        launch_gqa_flash_decode_256<KVK, KVV>(
+        return launch_gqa_flash_decode_256<KVK, KVV>(
             q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
-            split_scratch, split_scratch_floats, M, pos0, n_heads, n_kv_heads, scale);
-        return;
+            split_scratch, split_scratch_floats, M, pos0, n_heads, n_kv_heads, scale, k_sink, v_sink);
     }
     if (head_dim > 256)
-        launch_gqa_attn_kernel<KVK, KVV, 8, false>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out, M, pos0, nullptr, nullptr, 0, n_heads, n_kv_heads, head_dim, scale, swa_window);
+        launch_gqa_attn_kernel<KVK, KVV, 8, false>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out, M, pos0, nullptr, nullptr, 0, n_heads, n_kv_heads, head_dim, scale, swa_window, k_sink, v_sink);
     else
-        launch_gqa_attn_kernel<KVK, KVV, 16, false>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out, M, pos0, nullptr, nullptr, 0, n_heads, n_kv_heads, head_dim, scale, swa_window);
+        launch_gqa_attn_kernel<KVK, KVV, 16, false>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out, M, pos0, nullptr, nullptr, 0, n_heads, n_kv_heads, head_dim, scale, swa_window, k_sink, v_sink);
+    return false;
 }
 
 template <int KVMODE>
@@ -3943,14 +4350,15 @@ inline void launch_gqa_attn_wide_impl(
     const int8_t* v_q8, const sycl::half* v_sc,
     float* out, int B, const int32_t* d_slot, const int32_t* d_pos, int slot_ctx,
     int n_heads, int n_kv_heads, int head_dim,
-    float scale, int swa_window = 0
+    float scale, int swa_window = 0,
+    const uint16_t* k_sink = nullptr, const uint16_t* v_sink = nullptr
 ) {
     constexpr int KVK = b70_kv_mode<KVMODE>::k;
     constexpr int KVV = b70_kv_mode<KVMODE>::v;
     if (head_dim > 256)
-        launch_gqa_attn_kernel<KVK, KVV, 8, true>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out, B, 0, d_slot, d_pos, slot_ctx, n_heads, n_kv_heads, head_dim, scale, swa_window);
+        launch_gqa_attn_kernel<KVK, KVV, 8, true>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out, B, 0, d_slot, d_pos, slot_ctx, n_heads, n_kv_heads, head_dim, scale, swa_window, k_sink, v_sink);
     else
-        launch_gqa_attn_kernel<KVK, KVV, 16, true>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out, B, 0, d_slot, d_pos, slot_ctx, n_heads, n_kv_heads, head_dim, scale, swa_window);
+        launch_gqa_attn_kernel<KVK, KVV, 16, true>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out, B, 0, d_slot, d_pos, slot_ctx, n_heads, n_kv_heads, head_dim, scale, swa_window, k_sink, v_sink);
 }
 
 // -----------------------------------------------------------------------------
@@ -7859,6 +8267,9 @@ struct QsaPrepQkvQxKernel {
     int total_q_heads, total_all_heads, n_heads, n_kv_heads, pos0;
     float eps, theta;
     uint32_t rope_map4 = 0u;   // Wave-8I: != 0 => row m rotates at pos0 + nibble m; its K/V slot stays pos0 + m
+    uint16_t* k_sink = nullptr;   // q4v rev1: [slot=0][pos 0..3][kv_head][256] exact K BF16
+    uint16_t* v_sink = nullptr;   // q4v rev1: exact rotated V BF16
+    int sink_slots = 1;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -7932,15 +8343,34 @@ struct QsaPrepQkvQxKernel {
                 dst_g[i] = src_g[i];
             }
         } else {
-            // V: quantise block by block straight from V_in (2 live values per lane).
+            // V: quantise block by block straight from V_in (2 live values per lane). q4v rev1
+            // rotates the 256-dim head with orthonormal FWHT-256 first and keeps pos 0..3 exact.
             const float* src_v = V_in + static_cast<size_t>(h_idx) * 256;
             int8_t* dst_v = v_q8 + kv_head * ((KVV == B70_KV_Q4) ? 128u : 256u);
             sycl::half* dst_vs = v_sc + kv_head * 8;
             constexpr int VB = (KVV == B70_KV_Q4) ? 16 : 32;   // packed bytes per 32-value block
-            #pragma unroll
-            for (int b = 0; b < 8; ++b) {
-                quant_block32<KVV>(sg, lane, src_v[32 * b + lane], src_v[32 * b + 16 + lane],
-                                   dst_v + VB * b, dst_vs + b);
+            if constexpr (KVV == B70_KV_Q4) {
+                #pragma unroll
+                for (int p = 0; p < 16; ++p) v[p] = src_v[lane + p * 16];
+                b70_kv_fwht256_sg(sg, lane, v);
+                if (v_sink && pos < B70_KV_SINK_POS) {
+                    const int kvh = h_idx % n_kv_heads;
+                    #pragma unroll
+                    for (int p = 0; p < 16; ++p) {
+                        const int d = lane + p * 16;
+                        v_sink[b70_kv_sink_index(0, pos, kvh, n_kv_heads, d)] = b70_kv_f32_to_bf16(v[p]);
+                    }
+                }
+                #pragma unroll
+                for (int b = 0; b < 8; ++b) {
+                    quant_block32<KVV>(sg, lane, v[2 * b], v[2 * b + 1], dst_v + VB * b, dst_vs + b);
+                }
+            } else {
+                #pragma unroll
+                for (int b = 0; b < 8; ++b) {
+                    quant_block32<KVV>(sg, lane, src_v[32 * b + lane], src_v[32 * b + 16 + lane],
+                                       dst_v + VB * b, dst_vs + b);
+                }
             }
             #pragma unroll
             for (int p = 0; p < 16; ++p) {
@@ -7981,6 +8411,16 @@ struct QsaPrepQkvQxKernel {
                 dst_q[lane + p * 16] = v[p];
             }
         } else {
+            if constexpr (KVV == B70_KV_Q4) {
+                if (k_sink && pos < B70_KV_SINK_POS) {
+                    const int kvh = h_idx % n_kv_heads;
+                    #pragma unroll
+                    for (int p = 0; p < 16; ++p) {
+                        const int d = lane + p * 16;
+                        k_sink[b70_kv_sink_index(0, pos, kvh, n_kv_heads, d)] = b70_kv_f32_to_bf16(v[p]);
+                    }
+                }
+            }
             int8_t* dst_k = k_q8 + kv_head * ((KVK == B70_KV_Q4) ? 128u : 256u);
             sycl::half* dst_ks = k_sc + kv_head * 8;
             constexpr int KB = (KVK == B70_KV_Q4) ? 16 : 32;   // packed bytes per 32-value block
@@ -8003,7 +8443,8 @@ inline void launch_qsa_prep_qkv_qx(
     const float* q_full, const float* q_norm, float* Q_out, float* gate_out,
     const float* K_in, const float* V_in, const float* k_norm,
     int8_t* k_q8, sycl::half* k_sc, int8_t* v_q8, sycl::half* v_sc,
-    int M, int n_heads, int n_kv_heads, int pos0, float eps, float theta, uint32_t rope_map4 = 0u
+    int M, int n_heads, int n_kv_heads, int pos0, float eps, float theta, uint32_t rope_map4 = 0u,
+    uint16_t* k_sink = nullptr, uint16_t* v_sink = nullptr, int sink_slots = 1
 ) {
     if (rope_map4 != 0u && M > 8) throw std::invalid_argument("launch_qsa_prep_qkv_qx: position map needs M <= 8");
     const int total_q   = M * n_heads;
@@ -8014,7 +8455,8 @@ inline void launch_qsa_prep_qkv_qx(
     prof_emit(q.parallel_for(
         sycl::nd_range<1>(static_cast<size_t>(num_wgs) * WG_SG * SG, WG_SG * SG),
         QsaPrepQkvQxKernel<KVK, KVV>{q_full, q_norm, Q_out, gate_out, K_in, V_in, k_norm, k_q8, k_sc, v_q8, v_sc,
-                                     total_q, total_all, n_heads, n_kv_heads, pos0, eps, theta, rope_map4}
+                                     total_q, total_all, n_heads, n_kv_heads, pos0, eps, theta, rope_map4,
+                                     k_sink, v_sink, sink_slots}
     ));
 }
 
@@ -8036,7 +8478,8 @@ inline void launch_qsa_norm_rope_kv_write_qx(
     sycl::queue& q,
     const float* K_in, const float* V_in, const float* k_norm,
     int8_t* k_q8, sycl::half* k_sc, int8_t* v_q8, sycl::half* v_sc,
-    int M, int n_kv_heads, int pos0, float eps, float theta
+    int M, int n_kv_heads, int pos0, float eps, float theta,
+    uint16_t* k_sink = nullptr, uint16_t* v_sink = nullptr, int sink_slots = 1
 ) {
     const int total_all = M * n_kv_heads;
     constexpr int SG    = QsaPrepQkvQxKernel<KVK, KVV>::SG;
@@ -8045,7 +8488,7 @@ inline void launch_qsa_norm_rope_kv_write_qx(
     prof_emit(q.parallel_for(
         sycl::nd_range<1>(static_cast<size_t>(num_wgs) * WG_SG * SG, WG_SG * SG),
         QsaPrepQkvQxKernel<KVK, KVV>{nullptr, nullptr, nullptr, nullptr, K_in, V_in, k_norm, k_q8, k_sc, v_q8, v_sc,
-                                     0, total_all, 1, n_kv_heads, pos0, eps, theta}
+                                     0, total_all, 1, n_kv_heads, pos0, eps, theta, 0u, k_sink, v_sink, sink_slots}
     ));
 }
 
@@ -9789,6 +10232,8 @@ struct GqaSparseAttn256Gqa8Q8Kernel {
     float* out;
     int M, pos0, kpool, n_top_pool, n_heads, n_kv_heads;
     float scale;
+    const uint16_t* k_sink;
+    const uint16_t* v_sink;
     sycl::local_accessor<float, 1> k_slm; // BK * HD fp32
     sycl::local_accessor<float, 1> v_slm; // BK * HD fp32
 
@@ -9860,15 +10305,30 @@ struct GqaSparseAttn256Gqa8Q8Kernel {
                     } else {
                         t = nv * kpool + (idx - n_top_toks);
                     }
-                    const size_t row_off = static_cast<size_t>(t) * kv_dim + static_cast<size_t>(kvh) * HD + d_block;
-                    const size_t sc_off  = static_cast<size_t>(t) * kv_blks + static_cast<size_t>(kvh) * hd_blks
-                                         + (d_block >> 5);
-                    const float ks = static_cast<float>(k_sc[sc_off]);
-                    const float vs = static_cast<float>(v_sc[sc_off]);
                     float* kout = &k_slm[j_row * HD + d_block];
                     float* vout = &v_slm[j_row * HD + d_block];
-                    b70_kv_block32<KVK>(k_q8, row_off, ks, kout);
-                    b70_kv_block32<KVV>(v_q8, row_off, vs, vout);
+                    if constexpr (KVV == B70_KV_Q4) {
+                        if (k_sink && v_sink && t >= 0 && t < B70_KV_SINK_POS) {
+                            for (int i = 0; i < 32; ++i) {
+                                kout[i] = b70_kv_sink_read(k_sink, 0, t, kvh, n_kv_heads, d_block + i);
+                                vout[i] = b70_kv_sink_read(v_sink, 0, t, kvh, n_kv_heads, d_block + i);
+                            }
+                        } else {
+                            const size_t row_off = static_cast<size_t>(t) * kv_dim + static_cast<size_t>(kvh) * HD + d_block;
+                            const size_t sc_off  = static_cast<size_t>(t) * kv_blks + static_cast<size_t>(kvh) * hd_blks
+                                                 + (d_block >> 5);
+                            b70_kv_block32<KVK>(k_q8, row_off, static_cast<float>(k_sc[sc_off]), kout);
+                            b70_kv_block32<KVV>(v_q8, row_off, static_cast<float>(v_sc[sc_off]), vout);
+                        }
+                    } else {
+                        const size_t row_off = static_cast<size_t>(t) * kv_dim + static_cast<size_t>(kvh) * HD + d_block;
+                        const size_t sc_off  = static_cast<size_t>(t) * kv_blks + static_cast<size_t>(kvh) * hd_blks
+                                             + (d_block >> 5);
+                        const float ks = static_cast<float>(k_sc[sc_off]);
+                        const float vs = static_cast<float>(v_sc[sc_off]);
+                        b70_kv_block32<KVK>(k_q8, row_off, ks, kout);
+                        b70_kv_block32<KVV>(v_q8, row_off, vs, vout);
+                    }
                 }
             }
             it.barrier(sycl::access::fence_space::local_space);
@@ -9946,6 +10406,8 @@ struct QsaSparseAttn256XmxQ8Kernel {
     float* out;
     int M, pos0, n_heads, n_kv_heads, union_cap;
     float scale;
+    const uint16_t* k_sink;
+    const uint16_t* v_sink;
     float* part_o;   // SPLIT_OUT: [M * n_heads * n_splits * HD]
     float* part_ms;  // SPLIT_OUT: [M * n_heads * n_splits * 2] (max, sum)
     int n_splits;
@@ -9998,6 +10460,7 @@ struct QsaSparseAttn256XmxQ8Kernel {
         if (q_cnt <= 0) return;
 
         const int kv_dim = n_kv_heads * HD;
+        const bool have_sink = (KVV == B70_KV_Q4) && k_sink && v_sink;
         const int kv_blks = kv_dim >> 5;
         const int n_union = union_cnt[q_tile];
         const int n_main = (n_union + 3) >> 2;
@@ -10076,53 +10539,91 @@ struct QsaSparseAttn256XmxQ8Kernel {
                 hf hv0 = hk0, hv1 = hk0, hv2 = hk0, hv3 = hk0;
                 hf hv4 = hk0, hv5 = hk0, hv6 = hk0, hv7 = hk0;
                 if (tok >= 0) {
-                    const size_t row_base = static_cast<size_t>(tok) * static_cast<size_t>(kv_dim)
-                                          + static_cast<size_t>(kvh) * HD;
-                    const size_t row = row_base + d8;
-                    i8x8 qk, qv;
-                    qk.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
-                                                        sycl::access::decorated::no>(k_q8 + row));
-                    if constexpr (KVV == B70_KV_Q8) {
-                        qv.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
-                                                            sycl::access::decorated::no>(v_q8 + row));
+                    if constexpr (KVV == B70_KV_Q4) {
+                        if (have_sink && tok < B70_KV_SINK_POS) {
+                            const size_t sb = b70_kv_sink_index(0, tok, kvh, n_kv_heads, d8);
+                            hk0 = static_cast<hf>(b70_kv_bf16_to_f32(k_sink[sb + 0]));
+                            hk1 = static_cast<hf>(b70_kv_bf16_to_f32(k_sink[sb + 1]));
+                            hk2 = static_cast<hf>(b70_kv_bf16_to_f32(k_sink[sb + 2]));
+                            hk3 = static_cast<hf>(b70_kv_bf16_to_f32(k_sink[sb + 3]));
+                            hk4 = static_cast<hf>(b70_kv_bf16_to_f32(k_sink[sb + 4]));
+                            hk5 = static_cast<hf>(b70_kv_bf16_to_f32(k_sink[sb + 5]));
+                            hk6 = static_cast<hf>(b70_kv_bf16_to_f32(k_sink[sb + 6]));
+                            hk7 = static_cast<hf>(b70_kv_bf16_to_f32(k_sink[sb + 7]));
+                            hv0 = static_cast<hf>(b70_kv_bf16_to_f32(v_sink[sb + 0]));
+                            hv1 = static_cast<hf>(b70_kv_bf16_to_f32(v_sink[sb + 1]));
+                            hv2 = static_cast<hf>(b70_kv_bf16_to_f32(v_sink[sb + 2]));
+                            hv3 = static_cast<hf>(b70_kv_bf16_to_f32(v_sink[sb + 3]));
+                            hv4 = static_cast<hf>(b70_kv_bf16_to_f32(v_sink[sb + 4]));
+                            hv5 = static_cast<hf>(b70_kv_bf16_to_f32(v_sink[sb + 5]));
+                            hv6 = static_cast<hf>(b70_kv_bf16_to_f32(v_sink[sb + 6]));
+                            hv7 = static_cast<hf>(b70_kv_bf16_to_f32(v_sink[sb + 7]));
+                        } else {
+                            const size_t row_base = static_cast<size_t>(tok) * static_cast<size_t>(kv_dim)
+                                                  + static_cast<size_t>(kvh) * HD;
+                            const size_t row = row_base + d8;
+                            i8x8 qk, qv;
+                            qk.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
+                                                                sycl::access::decorated::no>(k_q8 + row));
+                            const size_t boff = ((row_base + d8) >> 5) * 16u + static_cast<size_t>(d8 & 15);
+                            qv.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
+                                                                sycl::access::decorated::no>(
+                                reinterpret_cast<const int8_t*>(reinterpret_cast<const uint8_t*>(v_q8) + boff)));
+                            const size_t sc_off = static_cast<size_t>(tok) * static_cast<size_t>(kv_blks)
+                                                + static_cast<size_t>(kvh) * (HD >> 5) + blk;
+                            const float ks = static_cast<float>(k_sc[sc_off]);
+                            const float vs = static_cast<float>(v_sc[sc_off]);
+                            hk0 = static_cast<hf>(static_cast<float>(qk.s0()) * ks);
+                            hk1 = static_cast<hf>(static_cast<float>(qk.s1()) * ks);
+                            hk2 = static_cast<hf>(static_cast<float>(qk.s2()) * ks);
+                            hk3 = static_cast<hf>(static_cast<float>(qk.s3()) * ks);
+                            hk4 = static_cast<hf>(static_cast<float>(qk.s4()) * ks);
+                            hk5 = static_cast<hf>(static_cast<float>(qk.s5()) * ks);
+                            hk6 = static_cast<hf>(static_cast<float>(qk.s6()) * ks);
+                            hk7 = static_cast<hf>(static_cast<float>(qk.s7()) * ks);
+                            const int sh = (d8 & 16) ? 4 : 0;
+                            hv0 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>(qv.s0()) >> sh) & 0x0Fu) - 8) * vs);
+                            hv1 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>(qv.s1()) >> sh) & 0x0Fu) - 8) * vs);
+                            hv2 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>(qv.s2()) >> sh) & 0x0Fu) - 8) * vs);
+                            hv3 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>(qv.s3()) >> sh) & 0x0Fu) - 8) * vs);
+                            hv4 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>(qv.s4()) >> sh) & 0x0Fu) - 8) * vs);
+                            hv5 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>(qv.s5()) >> sh) & 0x0Fu) - 8) * vs);
+                            hv6 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>(qv.s6()) >> sh) & 0x0Fu) - 8) * vs);
+                            hv7 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>(qv.s7()) >> sh) & 0x0Fu) - 8) * vs);
+                        }
                     } else {
-                        static_assert(KVV == B70_KV_Q4, "QSA XMX kernel V codec must be Q8 or Q4");
-                        const size_t boff = ((row_base + d8) >> 5) * 16u + static_cast<size_t>(d8 & 15);
-                        qv.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
-                                                            sycl::access::decorated::no>(
-                            reinterpret_cast<const int8_t*>(reinterpret_cast<const uint8_t*>(v_q8) + boff)));
-                    }
-                    const size_t sc_off = static_cast<size_t>(tok) * static_cast<size_t>(kv_blks)
-                                        + static_cast<size_t>(kvh) * (HD >> 5) + blk;
-                    const float ks = static_cast<float>(k_sc[sc_off]);
-                    const float vs = static_cast<float>(v_sc[sc_off]);
-                    hk0 = static_cast<hf>(static_cast<float>(qk.s0()) * ks);
-                    hk1 = static_cast<hf>(static_cast<float>(qk.s1()) * ks);
-                    hk2 = static_cast<hf>(static_cast<float>(qk.s2()) * ks);
-                    hk3 = static_cast<hf>(static_cast<float>(qk.s3()) * ks);
-                    hk4 = static_cast<hf>(static_cast<float>(qk.s4()) * ks);
-                    hk5 = static_cast<hf>(static_cast<float>(qk.s5()) * ks);
-                    hk6 = static_cast<hf>(static_cast<float>(qk.s6()) * ks);
-                    hk7 = static_cast<hf>(static_cast<float>(qk.s7()) * ks);
-                    if constexpr (KVV == B70_KV_Q8) {
-                        hv0 = static_cast<hf>(static_cast<float>(qv.s0()) * vs);
-                        hv1 = static_cast<hf>(static_cast<float>(qv.s1()) * vs);
-                        hv2 = static_cast<hf>(static_cast<float>(qv.s2()) * vs);
-                        hv3 = static_cast<hf>(static_cast<float>(qv.s3()) * vs);
-                        hv4 = static_cast<hf>(static_cast<float>(qv.s4()) * vs);
-                        hv5 = static_cast<hf>(static_cast<float>(qv.s5()) * vs);
-                        hv6 = static_cast<hf>(static_cast<float>(qv.s6()) * vs);
-                        hv7 = static_cast<hf>(static_cast<float>(qv.s7()) * vs);
-                    } else {
-                        const int sh = (d8 & 16) ? 4 : 0;
-                        hv0 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>(qv.s0()) >> sh) & 0x0Fu) - 8) * vs);
-                        hv1 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>(qv.s1()) >> sh) & 0x0Fu) - 8) * vs);
-                        hv2 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>(qv.s2()) >> sh) & 0x0Fu) - 8) * vs);
-                        hv3 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>(qv.s3()) >> sh) & 0x0Fu) - 8) * vs);
-                        hv4 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>(qv.s4()) >> sh) & 0x0Fu) - 8) * vs);
-                        hv5 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>(qv.s5()) >> sh) & 0x0Fu) - 8) * vs);
-                        hv6 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>(qv.s6()) >> sh) & 0x0Fu) - 8) * vs);
-                        hv7 = static_cast<hf>(static_cast<float>(static_cast<int>((static_cast<uint8_t>(qv.s7()) >> sh) & 0x0Fu) - 8) * vs);
+                        const size_t row_base = static_cast<size_t>(tok) * static_cast<size_t>(kv_dim)
+                                              + static_cast<size_t>(kvh) * HD;
+                        const size_t row = row_base + d8;
+                        i8x8 qk, qv;
+                        qk.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
+                                                            sycl::access::decorated::no>(k_q8 + row));
+                        if constexpr (KVV == B70_KV_Q8) {
+                            qv.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
+                                                                sycl::access::decorated::no>(v_q8 + row));
+                        }
+                        const size_t sc_off = static_cast<size_t>(tok) * static_cast<size_t>(kv_blks)
+                                            + static_cast<size_t>(kvh) * (HD >> 5) + blk;
+                        const float ks = static_cast<float>(k_sc[sc_off]);
+                        const float vs = static_cast<float>(v_sc[sc_off]);
+                        hk0 = static_cast<hf>(static_cast<float>(qk.s0()) * ks);
+                        hk1 = static_cast<hf>(static_cast<float>(qk.s1()) * ks);
+                        hk2 = static_cast<hf>(static_cast<float>(qk.s2()) * ks);
+                        hk3 = static_cast<hf>(static_cast<float>(qk.s3()) * ks);
+                        hk4 = static_cast<hf>(static_cast<float>(qk.s4()) * ks);
+                        hk5 = static_cast<hf>(static_cast<float>(qk.s5()) * ks);
+                        hk6 = static_cast<hf>(static_cast<float>(qk.s6()) * ks);
+                        hk7 = static_cast<hf>(static_cast<float>(qk.s7()) * ks);
+                        if constexpr (KVV == B70_KV_Q8) {
+                            hv0 = static_cast<hf>(static_cast<float>(qv.s0()) * vs);
+                            hv1 = static_cast<hf>(static_cast<float>(qv.s1()) * vs);
+                            hv2 = static_cast<hf>(static_cast<float>(qv.s2()) * vs);
+                            hv3 = static_cast<hf>(static_cast<float>(qv.s3()) * vs);
+                            hv4 = static_cast<hf>(static_cast<float>(qv.s4()) * vs);
+                            hv5 = static_cast<hf>(static_cast<float>(qv.s5()) * vs);
+                            hv6 = static_cast<hf>(static_cast<float>(qv.s6()) * vs);
+                            hv7 = static_cast<hf>(static_cast<float>(qv.s7()) * vs);
+                        }
                     }
                 }
                 hf* kd = &k_slm[0] + static_cast<size_t>(key) * KV_STRIDE + d8;
@@ -10454,7 +10955,8 @@ inline void launch_qsa_sparse_attn_256_xmx_q8_grf(
     int32_t* union_g, uint8_t* union_mask, int32_t* union_cnt, int union_cap,
     float* out,
     int M, int pos0, [[maybe_unused]] int kpool, [[maybe_unused]] int n_top_pool,
-    int n_heads, int n_kv_heads, float scale
+    int n_heads, int n_kv_heads, float scale,
+    const uint16_t* k_sink = nullptr, const uint16_t* v_sink = nullptr
 ) {
     using KType = QsaSparseAttn256XmxQ8Kernel<GRF, false, KVV>;
     const int n_q_tiles = (M + KType::BQ - 1) / KType::BQ;
@@ -10471,6 +10973,7 @@ inline void launch_qsa_sparse_attn_256_xmx_q8_grf(
             sycl::nd_range<1>(total_wg * KType::NSG * KType::SG, KType::NSG * KType::SG),
             KType{Q, k_q8, k_sc, v_q8, v_sc, union_g, union_mask, union_cnt, out,
                   M, pos0, n_heads, n_kv_heads, union_cap, scale,
+                  k_sink, v_sink,
                   nullptr, nullptr, 1,
                   q_stage, k_slm, v_slm, s_slm, p_slm, alpha_slm, inv_slm}
         );
@@ -10487,7 +10990,8 @@ inline void launch_qsa_sparse_attn_256_xmx_q8(
     int32_t* union_g, uint8_t* union_mask, int32_t* union_cnt, int union_cap,
     float* out,
     int M, int pos0, int kpool, int n_top_pool,
-    int n_heads, int n_kv_heads, float scale
+    int n_heads, int n_kv_heads, float scale,
+    const uint16_t* k_sink = nullptr, const uint16_t* v_sink = nullptr
 ) {
     launch_qsa_tile8_union(q, top_blocks, union_g, union_mask, union_cnt,
                            M, pos0, kpool, n_top_pool, union_cap);
@@ -10496,7 +11000,7 @@ inline void launch_qsa_sparse_attn_256_xmx_q8(
     if (attn_xmx_v2 && grf == 256) {
         launch_qsa_sparse_attn_256_xmx_q8_v2_grf<256, KVV>(
             q, Q, k_q8, k_sc, v_q8, v_sc, union_g, union_mask, union_cnt,
-            union_cap, out, M, pos0, n_heads, n_kv_heads, scale);
+            union_cap, out, M, pos0, n_heads, n_kv_heads, scale, k_sink, v_sink);
         return;
     }
     if constexpr (KVV == B70_KV_Q8) {
@@ -10511,7 +11015,7 @@ inline void launch_qsa_sparse_attn_256_xmx_q8(
     // q4v always uses the zero-spill 256-GRF kernel.
     launch_qsa_sparse_attn_256_xmx_q8_grf<256, KVV>(
         q, Q, k_q8, k_sc, v_q8, v_sc, top_blocks, union_g, union_mask, union_cnt,
-        union_cap, out, M, pos0, kpool, n_top_pool, n_heads, n_kv_heads, scale);
+        union_cap, out, M, pos0, kpool, n_top_pool, n_heads, n_kv_heads, scale, k_sink, v_sink);
 }
 
 // Small-M (M=1..8) decode/verify sparse attention: build the 8-row union once, run the
@@ -10530,7 +11034,8 @@ inline void launch_qsa_sparse_attn_256_decode_xmx_q8(
     float* part_o, float* part_ms,
     float* out,
     int M, int pos0, int kpool, int n_top_pool,
-    int n_heads, int n_kv_heads, float scale, int n_splits, bool pipe = false
+    int n_heads, int n_kv_heads, float scale, int n_splits, bool pipe = false,
+    const uint16_t* k_sink = nullptr, const uint16_t* v_sink = nullptr
 ) {
     if (n_splits < 1 || n_splits > 32) throw std::invalid_argument("qsa decode split count");
     launch_qsa_tile8_union(q, top_blocks, union_g, union_mask, union_cnt,
@@ -10538,7 +11043,7 @@ inline void launch_qsa_sparse_attn_256_decode_xmx_q8(
     if (pipe) {
         launch_qsa_sparse_attn_256_xmx_q8_decode_pipe_grf<256, KVV>(
             q, Q, k_q8, k_sc, v_q8, v_sc, union_g, union_mask, union_cnt, union_cap,
-            part_o, part_ms, M, pos0, n_heads, n_kv_heads, scale, n_splits);
+            part_o, part_ms, M, pos0, n_heads, n_kv_heads, scale, n_splits, k_sink, v_sink);
     } else {
         using KType = QsaSparseAttn256XmxQ8Kernel<256, true, KVV>;
         const int n_q_tiles = (M + KType::BQ - 1) / KType::BQ;
@@ -10556,6 +11061,7 @@ inline void launch_qsa_sparse_attn_256_decode_xmx_q8(
                 sycl::nd_range<1>(total_wg * KType::NSG * KType::SG, KType::NSG * KType::SG),
                 KType{Q, k_q8, k_sc, v_q8, v_sc, union_g, union_mask, union_cnt, out,
                       M, pos0, n_heads, n_kv_heads, union_cap, scale,
+                      k_sink, v_sink,
                       part_o, part_ms, n_splits,
                       q_stage, k_slm, v_slm, s_slm, p_slm, alpha_slm, inv_slm}
             );
@@ -10580,7 +11086,7 @@ inline void launch_qsa_sparse_attn_256_decode_xmx_q8(
 // Wave-8I TREE = true (DDTree verify, M <= 8 -> generic kernel only): row m sits at logical position pos0 + depth(m);
 // a key at logical position t >= pos0 is read from the physical slot of m's ancestor at depth t - pos0.
 template <int KVK, int KVV, bool TREE = false>
-inline void launch_qsa_sparse_attn_256(
+inline bool launch_qsa_sparse_attn_256(
     sycl::queue& q,
     const float* Q,
     const sycl::half* k_f16, const sycl::half* v_f16,
@@ -10596,7 +11102,9 @@ inline void launch_qsa_sparse_attn_256(
     [[maybe_unused]] int32_t* union_cnt = nullptr,
     [[maybe_unused]] int union_cap = 0,
     [[maybe_unused]] float* split_scratch = nullptr,
-    [[maybe_unused]] size_t split_scratch_floats = 0
+    [[maybe_unused]] size_t split_scratch_floats = 0,
+    [[maybe_unused]] const uint16_t* k_sink = nullptr,
+    [[maybe_unused]] const uint16_t* v_sink = nullptr
 ) {
     if constexpr (TREE) {
         if (M != tree.n || M < 2 || M > kDdTreeRows) throw std::invalid_argument("launch_qsa_sparse_attn_256: tree rows");
@@ -10620,8 +11128,8 @@ inline void launch_qsa_sparse_attn_256(
                     launch_qsa_sparse_attn_256_xmx_q8<KVV>(
                         q, Q, k_q8, k_sc, v_q8, v_sc, top_blocks,
                         union_g, union_mask, union_cnt, union_cap, out,
-                        M, pos0, kpool, n_top_pool, n_heads, n_kv_heads, scale);
-                    return;
+                        M, pos0, kpool, n_top_pool, n_heads, n_kv_heads, scale, k_sink, v_sink);
+                    return false;
                 }
                 // M=1 draft/MTP0 stays on the old path: its XMX gain (~0.2 ms/step) is offset by a
                 // 4K accept drop (78.5->74.0 %), and keeping M=1 exact preserves PPL/MTP0 md5.
@@ -10645,8 +11153,8 @@ inline void launch_qsa_sparse_attn_256(
                             union_g, union_mask, union_cnt, union_cap,
                             split_scratch, split_scratch + part_o_floats, out,
                             M, pos0, kpool, n_top_pool, n_heads, n_kv_heads, scale, n_splits,
-                            attn_decode_pipe_q8);
-                        return;
+                            attn_decode_pipe_q8, k_sink, v_sink);
+                        return false;
                     }
                 }
             }
@@ -10660,10 +11168,10 @@ inline void launch_qsa_sparse_attn_256(
                 h.parallel_for(
                     sycl::nd_range<1>(total_wg * KType::NSG * KType::SG, KType::NSG * KType::SG),
                     KType{Q, k_q8, k_sc, v_q8, v_sc, top_blocks, out, M, pos0, kpool, n_top_pool,
-                          n_heads, n_kv_heads, scale, k_slm, v_slm}
+                          n_heads, n_kv_heads, scale, k_sink, v_sink, k_slm, v_slm}
                 );
             }));
-            return;
+            return false;
         }
     }
     if constexpr (KVK == B70_KV_F16 && KVV == B70_KV_F16 && !TREE) {
@@ -10695,7 +11203,7 @@ inline void launch_qsa_sparse_attn_256(
                               kv_slm, s_slm, p_slm, alpha_slm, inv_slm}
                     );
                 }));
-                return;
+                return false;
             }
             }  // B70_HAS_XMX
             using KType = GqaSparseAttn256Gqa8Kernel;
@@ -10707,7 +11215,7 @@ inline void launch_qsa_sparse_attn_256(
                     KType{Q, k_f16, v_f16, top_blocks, out, M, pos0, kpool, n_top_pool, n_heads, n_kv_heads, scale, k_slm, v_slm}
                 );
             }));
-            return;
+            return false;
         }
     }
     constexpr int SG = 16;
@@ -10763,6 +11271,41 @@ inline void launch_qsa_sparse_attn_256(
 
                 float max_s = -1e38f;
                 float sum_e = 0.0f;
+                const bool have_sink = (KVV == B70_KV_Q4) && k_sink && v_sink;
+                constexpr int sink_slot = 0;
+
+                // Exact BF16 sinks for positions 0..3 run before the hot selected-key loop so the
+                // cache readers keep their original branch-free body.
+                if constexpr (KVV == B70_KV_Q4) {
+                    if (have_sink && sg_id == 0) {
+                        const bool include_sinks = !use_sparse ||
+                            (n_top_pool > 0 && tb != nullptr && tb[0] == 0);
+                        if (include_sinks) {
+                            const int n_sink_tok = use_sparse ? B70_KV_SINK_POS
+                                : ((p + 1 < B70_KV_SINK_POS) ? (p + 1) : B70_KV_SINK_POS);
+                            for (int t = 0; t < n_sink_tok; ++t) {
+                                float dot_s = 0.0f;
+                                #pragma unroll
+                                for (int j = 0; j < N_PER_LANE; ++j) {
+                                    dot_s += q_reg[j] * b70_kv_sink_read(k_sink, sink_slot, t, kvh, n_kv_heads,
+                                                                         lane + j * SG);
+                                }
+                                const float score_s = sycl::reduce_over_group(sg, dot_s, sycl::plus<float>()) * scale;
+                                const float new_max = (score_s > max_s) ? score_s : max_s;
+                                const float alpha_s = (sum_e > 0.0f) ? sycl::exp(max_s - new_max) : 0.0f;
+                                const float beta_s = sycl::exp(score_s - new_max);
+                                sum_e = sum_e * alpha_s + beta_s;
+                                max_s = new_max;
+                                #pragma unroll
+                                for (int j = 0; j < N_PER_LANE; ++j) {
+                                    const int d = lane + j * SG;
+                                    acc[j] = acc[j] * alpha_s + beta_s *
+                                             b70_kv_sink_read(v_sink, sink_slot, t, kvh, n_kv_heads, d);
+                                }
+                            }
+                        }
+                    }
+                }
 
                 for (int idx = sg_id; idx < n_attend; idx += NSG) {
                     int t;
@@ -10772,6 +11315,9 @@ inline void launch_qsa_sparse_attn_256(
                         t = tb[idx / kpool] * kpool + (idx % kpool);
                     } else {
                         t = nv * kpool + (idx - n_top_toks);
+                    }
+                    if constexpr (KVV == B70_KV_Q4) {
+                        if (have_sink && t < B70_KV_SINK_POS) continue;
                     }
                     size_t tg = static_cast<size_t>(t);
                     if constexpr (TREE) {
@@ -10784,8 +11330,6 @@ inline void launch_qsa_sparse_attn_256(
                         #pragma unroll
                         for (int j = 0; j < N_PER_LANE; ++j) dot += q_reg[j] * static_cast<float>(kp[lane + j * SG]);
                     } else if constexpr (KVK == B70_KV_Q8 && KVV == B70_KV_Q4) {
-                        // q4v: K stays q8_0 and V is packed nibbles; one byte per lane per 32-value block
-                        // (low nibble is dim 32b+lane, high nibble is 32b+lane+16).
                         const int8_t* kp = k_q8 + kv_off;
                         const sycl::half* ksp = k_sc + tg * kv_blks + static_cast<size_t>(kvh) * hd_blks;
                         #pragma unroll
@@ -10871,17 +11415,45 @@ inline void launch_qsa_sparse_attn_256(
                     sycl::group_barrier(sg);
                     float inv_sum = (g_sum > 0.0f) ? (1.0f / g_sum) : 0.0f;
                     float* optr = out + (static_cast<size_t>(m) * n_heads + qh) * HD;
-                    #pragma unroll
-                    for (int j = 0; j < N_PER_LANE; ++j) {
-                        int d = lane + j * SG;
-                        float val = 0.0f;
-                        for (int s = 0; s < NSG; ++s) val += sout[s * HD + d] * sscale[s];
-                        optr[d] = val * inv_sum;
+                    if constexpr (KVV == B70_KV_Q4) {
+                        if (k_sink && v_sink) {
+                            float x[16];
+                            #pragma unroll
+                            for (int j = 0; j < N_PER_LANE; ++j) {
+                                const int d = lane + j * SG;
+                                float val = 0.0f;
+                                for (int s = 0; s < NSG; ++s) val += sout[s * HD + d] * sscale[s];
+                                x[j] = val * inv_sum;
+                            }
+                            b70_kv_fwht256_sg(sg, lane, x);
+                            #pragma unroll
+                            for (int j = 0; j < N_PER_LANE; ++j) optr[lane + j * SG] = x[j];
+                        } else {
+                            #pragma unroll
+                            for (int j = 0; j < N_PER_LANE; ++j) {
+                                int d = lane + j * SG;
+                                float val = 0.0f;
+                                for (int s = 0; s < NSG; ++s) val += sout[s * HD + d] * sscale[s];
+                                optr[d] = val * inv_sum;
+                            }
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int j = 0; j < N_PER_LANE; ++j) {
+                            int d = lane + j * SG;
+                            float val = 0.0f;
+                            for (int s = 0; s < NSG; ++s) val += sout[s * HD + d] * sscale[s];
+                            optr[d] = val * inv_sum;
+                        }
                     }
                 }
             }
         );
     }));
+    if constexpr (KVV == B70_KV_Q4) {
+        return k_sink != nullptr && v_sink != nullptr;
+    }
+    return false;
 }
 
 // Wide-batch QSA KV Cache Write (slot s = d_slot[b] writes to s * slot_ctx + d_pos[b])
@@ -10921,6 +11493,8 @@ struct GqaFlashDecode256WideKernel {
     const int32_t* d_pos;
     int slot_ctx, n_heads, n_kv_heads, gqa_ratio, n_h_groups;
     float scale;
+    const uint16_t* k_sink;
+    const uint16_t* v_sink;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -10970,6 +11544,52 @@ struct GqaFlashDecode256WideKernel {
         for (int t = 0; t < seq_len; ++t) {
             const size_t tg = base_pos + static_cast<size_t>(t);
             const size_t kv_off = tg * static_cast<size_t>(kv_dim) + static_cast<size_t>(kvh) * HD;
+            if constexpr (KVV == B70_KV_Q4) {
+                if (k_sink && v_sink && t >= 0 && t < B70_KV_SINK_POS) {
+                    const int slot = d_slot[b];
+                    const float dot =
+                        q0[0] * b70_kv_sink_read(k_sink, slot, t, kvh, n_kv_heads, d0 + 0) +
+                        q0[1] * b70_kv_sink_read(k_sink, slot, t, kvh, n_kv_heads, d0 + 1) +
+                        q0[2] * b70_kv_sink_read(k_sink, slot, t, kvh, n_kv_heads, d0 + 2) +
+                        q0[3] * b70_kv_sink_read(k_sink, slot, t, kvh, n_kv_heads, d0 + 3) +
+                        q1[0] * b70_kv_sink_read(k_sink, slot, t, kvh, n_kv_heads, d0 + 4) +
+                        q1[1] * b70_kv_sink_read(k_sink, slot, t, kvh, n_kv_heads, d0 + 5) +
+                        q1[2] * b70_kv_sink_read(k_sink, slot, t, kvh, n_kv_heads, d0 + 6) +
+                        q1[3] * b70_kv_sink_read(k_sink, slot, t, kvh, n_kv_heads, d0 + 7) +
+                        q2[0] * b70_kv_sink_read(k_sink, slot, t, kvh, n_kv_heads, d1 + 0) +
+                        q2[1] * b70_kv_sink_read(k_sink, slot, t, kvh, n_kv_heads, d1 + 1) +
+                        q2[2] * b70_kv_sink_read(k_sink, slot, t, kvh, n_kv_heads, d1 + 2) +
+                        q2[3] * b70_kv_sink_read(k_sink, slot, t, kvh, n_kv_heads, d1 + 3) +
+                        q3[0] * b70_kv_sink_read(k_sink, slot, t, kvh, n_kv_heads, d1 + 4) +
+                        q3[1] * b70_kv_sink_read(k_sink, slot, t, kvh, n_kv_heads, d1 + 5) +
+                        q3[2] * b70_kv_sink_read(k_sink, slot, t, kvh, n_kv_heads, d1 + 6) +
+                        q3[3] * b70_kv_sink_read(k_sink, slot, t, kvh, n_kv_heads, d1 + 7);
+                    const float score = sycl::reduce_over_group(sg, dot, sycl::plus<float>()) * scale;
+                    if (score > max_s) {
+                        const float alpha = (sum_e > 0.0f) ? sycl::exp(max_s - score) : 0.0f;
+                        sum_e = sum_e * alpha + 1.0f;
+                        max_s = score;
+                        #define WSINK_ACC(field, idx, dd) \
+                            (field)[idx] = (field)[idx] * alpha + b70_kv_sink_read(v_sink, slot, t, kvh, n_kv_heads, (dd))
+                        WSINK_ACC(a0, 0, d0 + 0); WSINK_ACC(a0, 1, d0 + 1); WSINK_ACC(a0, 2, d0 + 2); WSINK_ACC(a0, 3, d0 + 3);
+                        WSINK_ACC(a1, 0, d0 + 4); WSINK_ACC(a1, 1, d0 + 5); WSINK_ACC(a1, 2, d0 + 6); WSINK_ACC(a1, 3, d0 + 7);
+                        WSINK_ACC(a2, 0, d1 + 0); WSINK_ACC(a2, 1, d1 + 1); WSINK_ACC(a2, 2, d1 + 2); WSINK_ACC(a2, 3, d1 + 3);
+                        WSINK_ACC(a3, 0, d1 + 4); WSINK_ACC(a3, 1, d1 + 5); WSINK_ACC(a3, 2, d1 + 6); WSINK_ACC(a3, 3, d1 + 7);
+                        #undef WSINK_ACC
+                    } else {
+                        const float beta = sycl::exp(score - max_s);
+                        sum_e += beta;
+                        #define WSINK_ADD(field, idx, dd) \
+                            (field)[idx] += beta * b70_kv_sink_read(v_sink, slot, t, kvh, n_kv_heads, (dd))
+                        WSINK_ADD(a0, 0, d0 + 0); WSINK_ADD(a0, 1, d0 + 1); WSINK_ADD(a0, 2, d0 + 2); WSINK_ADD(a0, 3, d0 + 3);
+                        WSINK_ADD(a1, 0, d0 + 4); WSINK_ADD(a1, 1, d0 + 5); WSINK_ADD(a1, 2, d0 + 6); WSINK_ADD(a1, 3, d0 + 7);
+                        WSINK_ADD(a2, 0, d1 + 0); WSINK_ADD(a2, 1, d1 + 1); WSINK_ADD(a2, 2, d1 + 2); WSINK_ADD(a2, 3, d1 + 3);
+                        WSINK_ADD(a3, 0, d1 + 4); WSINK_ADD(a3, 1, d1 + 5); WSINK_ADD(a3, 2, d1 + 6); WSINK_ADD(a3, 3, d1 + 7);
+                        #undef WSINK_ADD
+                    }
+                    continue;
+                }
+            }
             if constexpr (KVK == B70_KV_F16 && KVV == B70_KV_F16) {
                 const sycl::half* kp = k_f16 + kv_off;
                 const h8 k0 = *reinterpret_cast<const h8*>(kp + d0);
@@ -11171,7 +11791,8 @@ inline void launch_qsa_attn_wide(
     const int8_t* v_q8, const sycl::half* v_sc,
     float* out,
     int B, const int32_t* d_slot, const int32_t* d_pos, int slot_ctx,
-    int n_heads, int n_kv_heads, float scale
+    int n_heads, int n_kv_heads, float scale,
+    const uint16_t* k_sink = nullptr, const uint16_t* v_sink = nullptr
 ) {
     constexpr int KVK = b70_kv_mode<KVMODE>::k;
     constexpr int KVV = b70_kv_mode<KVMODE>::v;
@@ -11186,7 +11807,8 @@ inline void launch_qsa_attn_wide(
             prof_emit(q.parallel_for(
                 sycl::nd_range<1>(total_wgs * WG_SZ, WG_SZ),
                 WideK{Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
-                      d_slot, d_pos, slot_ctx, n_heads, n_kv_heads, gqa_ratio, n_h_groups, scale}
+                      d_slot, d_pos, slot_ctx, n_heads, n_kv_heads, gqa_ratio, n_h_groups, scale,
+                      k_sink, v_sink}
             ));
             return;
         }
@@ -11198,7 +11820,8 @@ inline void launch_qsa_attn_wide(
             prof_emit(q.parallel_for(
                 sycl::nd_range<1>(total_wgs * WG_SZ, WG_SZ),
                 WideK{Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
-                      d_slot, d_pos, slot_ctx, n_heads, n_kv_heads, gqa_ratio, n_h_groups, scale}
+                      d_slot, d_pos, slot_ctx, n_heads, n_kv_heads, gqa_ratio, n_h_groups, scale,
+                      k_sink, v_sink}
             ));
             return;
         }
@@ -11244,8 +11867,39 @@ inline void launch_qsa_attn_wide(
 
                 float max_s = -1e38f;
                 float sum_e = 0.0f;
+                const bool have_sink = (KVV == B70_KV_Q4) && k_sink && v_sink;
+                const int sink_slot = d_slot[b];
+
+                if constexpr (KVV == B70_KV_Q4) {
+                    if (have_sink && sg_id == 0) {
+                        const int n_sink_tok = (seq_len < B70_KV_SINK_POS) ? seq_len : B70_KV_SINK_POS;
+                        for (int t = 0; t < n_sink_tok; ++t) {
+                            float dot_s = 0.0f;
+                            #pragma unroll
+                            for (int j = 0; j < N_PER_LANE; ++j) {
+                                dot_s += q_reg[j] * b70_kv_sink_read(k_sink, sink_slot, t, kvh, n_kv_heads,
+                                                                     lane + j * SG);
+                            }
+                            const float score_s = sycl::reduce_over_group(sg, dot_s, sycl::plus<float>()) * scale;
+                            const float new_max = (score_s > max_s) ? score_s : max_s;
+                            const float alpha_s = (sum_e > 0.0f) ? sycl::exp(max_s - new_max) : 0.0f;
+                            const float beta_s = sycl::exp(score_s - new_max);
+                            sum_e = sum_e * alpha_s + beta_s;
+                            max_s = new_max;
+                            #pragma unroll
+                            for (int j = 0; j < N_PER_LANE; ++j) {
+                                const int d = lane + j * SG;
+                                acc[j] = acc[j] * alpha_s + beta_s *
+                                         b70_kv_sink_read(v_sink, sink_slot, t, kvh, n_kv_heads, d);
+                            }
+                        }
+                    }
+                }
 
                 for (int t = sg_id; t < seq_len; t += NSG) {
+                    if constexpr (KVV == B70_KV_Q4) {
+                        if (have_sink && t < B70_KV_SINK_POS) continue;
+                    }
                     size_t tg = base_pos + static_cast<size_t>(t);
                     size_t kv_off = tg * kv_dim + static_cast<size_t>(kvh) * HD;
                     float dot = 0.0f;
@@ -11254,8 +11908,6 @@ inline void launch_qsa_attn_wide(
                         #pragma unroll
                         for (int j = 0; j < N_PER_LANE; ++j) dot += q_reg[j] * static_cast<float>(kp[lane + j * SG]);
                     } else if constexpr (KVK == B70_KV_Q8 && KVV == B70_KV_Q4) {
-                        // q4v: K stays q8_0 and V is packed nibbles; one byte per lane per 32-value block
-                        // (low nibble is dim 32b+lane, high nibble is 32b+lane+16).
                         const int8_t* kp = k_q8 + kv_off;
                         const sycl::half* ksp = k_sc + tg * kv_blks + static_cast<size_t>(kvh) * hd_blks;
                         #pragma unroll

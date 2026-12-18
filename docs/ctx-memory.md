@@ -133,6 +133,39 @@ source within half a quantisation step, the exact `amax/7` scale, all-zero and f
 elementwise / 8-wide / 32-wide read paths, and the mode mapping. AOT G21 builds with no new spilling kernel
 (the three pre-existing Fa2 / QSA-XMX-128 spills are unchanged).
 
+### q4v revision 1 — V FWHT-256 rotation and exact BF16 attention sinks
+
+The opt-in `--kv q4v` codec was upgraded in place (revision 1; no new CLI flag; `q8_0` and `f16` are
+unchanged):
+
+- **V rotation.** Each 256-dim V head is multiplied by the orthonormal FWHT-256 transform `H / 16`
+  (`H^2 = 256 I`, so the inverse is the same transform and the 1/16 factor is a power of two) before the
+  block-32 q4 quantizer; the attention output is un-rotated after the PV reduction. The KV row layout is
+  unchanged (K q8_0 + V block-32 q4 with f16 per-32 scales = 416 B/head including scales; no FP32 per-row
+  scale layout change in this revision).
+- **Exact attention sinks.** Positions 0..3 of every layer keep exact BF16 K (unrotated) and exact BF16 V
+  (rotated) rows in small side buffers `k_sink`/`v_sink` of shape `[slots][4][kv_heads][256]`. The fused
+  QSA prep kernel and the non-fused/wide rotate+sinks kernel capture them on KV write; every dense, sparse,
+  split-K, tree, wide and XMX attention path reads the sinks for key positions 0..3 and the cache for
+  positions >= 4, then the output unrotation kernel (`launch_kv_q4v_unrotate_out`) restores V space. Paged
+  VMM KV rows keep their existing layout; sinks are regular small allocations.
+- **Compatibility and fail-closed snapshots.** KV row bytes and VMM row geometry do not change, but the V
+  payload is now rotated and the sinks are new state: a snapshot written by old q4v must not be restored by
+  q4v revision 1. Base snapshots encode the q4v revision-1 tag in the existing `kv_q8` header field
+  (`3`; legacy q8_0 is `1`, f16 is `0`), include both sink buffers in the per-layer KV payload, and reject
+  any tag/geometry mismatch (old q4v snapshots wrote `1` and fail closed). `q8_0`/`f16` tags and payload
+  bytes are unchanged, so their snapshots remain compatible and their kernel/data paths stay byte-identical.
+- **Tests.** `test_kv_q4_rotation_sinks_snapshot` (CPU) checks FWHT-256 involution/norm/orthogonality,
+  rotated+q4+unrotated error bounds, BF16 round-to-nearest-even, sink address math/read, and the snapshot
+  tag/sink-byte layout. `b70-engine/tests/kv_q4v_quality_gpu_test.cpp` checks device rotation/sinks against
+  the host, fused-prep rotation/sinks, attention against a CPU FP32 oracle for dense decode/prefill, split-K
+  and sparse generic/XMX V1/V2 (including queries at edge positions 0..4), and bit-identical repeated
+  launches.
+- **Limits.** `q4v` remains opt-in and lossy on V. The sink side buffers assume `head_dim == 256` and
+  causal KV writes; speculative/tree verification that begins before position 4 is outside the tested
+  sink contract (post-prefix verify at `pos0 >= 4` leaves the prefix sinks intact). See the quality and
+  performance results below before treating q4v as verified.
+
 The QSA sparse-attention XMX kernels (`B70_QSA_ATTN_XMX`, `B70_QSA_ATTN_XMX_V2`, and the small-M split-K
 decode kernels behind `B70_QSA_ATTN_DECODE_XMX` / `B70_QSA_ATTN_DECODE_PIPE`) are templated on the V codec:
 K stays q8_0 and V is read as q8_0 or block-32 4-bit. `B70_QSA_ATTN_XMX_GRF=128` remains q8_0-only; q4v uses
@@ -147,8 +180,28 @@ FP32 shared-KV path (needle recall stays 3/3).
 
 Limits: V-side error is bounded by `0.5 * scale` per element; greedy output is not guaranteed identical to
 `q8_0` in general (on a 4K natural prompt `q8_0` and `q4v` produced the same 65-token greedy stream, md5
-`865c992b88a3d1f86d56d8f2825fd644`, but that is one fixture, not a guarantee). No PPL/KL gate was measured for
-this opt-in codec; treat it as experimental until that gate is run.
+`865c992b88a3d1f86d56d8f2825fd644`, but that is one fixture, not a guarantee). Revision 1 adds the PPL/KL
+quality gate and keeps `q4v` opt-in/experimental:
+
+- **Quality gate** (Wikitext-2 raw test split, cached positions, `--ppl-ref-logits`/`--ppl-items`):
+  4K tier = 4096 scored rows at positions 2048..6143; 60K/190K = 256 scored rows at 60000..60255 and
+  190000..190255 (small sample). Against `q8_0`, new q4v PPL point delta is `-0.14 %` at 4K
+  (upper95 `+0.60 %`; old q4v `-0.21 %` / `+0.49 %`), `+0.24 %` at 60K (upper95 `+2.48 %`; old
+  `-0.44 %` / `+1.92 %`) and `-0.25 %` at 190K (upper95 `+2.98 %`; old `+0.01 %` / `+2.74 %`).
+  Mean KL improves over old q4v on every tier (`0.0169 -> 0.0156` 4K, `0.0137 -> 0.0126` 60K,
+  `0.0244 -> 0.0210` 190K); top-1 match is 94.3 % / 94.5 % / 93.0 % (old 94.1 % / 92.6 % / 95.3 %);
+  max KL is 1.067 / 0.349 / 0.384 (old 0.877 / 0.365 / 1.340). The 4K point/upper gates pass; the
+  60K/190K point is near zero but the 95 % upper bound exceeds +1.0 % because only 256 rows were scored,
+  so keep q4v experimental until a larger long-tier sample is run.
+- **Performance/VRAM** (2x B580, ctx 524288, `--kv q4v --mtp 0`, prod env flags + 512K overrides):
+  512K static banner stays **21.76 GiB** (free 268 MiB/card, 4 MiB below the pre-revision 272 MiB due to
+  the sink allocations), paged banner **18.01 GiB** (free 2148 MiB/card); 4K static 544 ms/64 tok
+  (~117.6 tok/s, parity with old 543 ms) and 5210-5256 tok/s prefill; 412,485-token needle **3/3**
+  facts, prefill **3412.8 tok/s** (-2.2 % vs the 3489 tok/s pre-revision run), decode 40 tok
+  **506 ms = 79.05 tok/s** (vs 79.21). `q8_0` and `f16` 4K greedy md5s are byte-identical to
+  `ae25db7` (`4995c342...` and `a0b0ad1f...`). See [docs/benches.md](benches.md) for the full table.
+- **Known limits**: the sink side buffers assume `head_dim == 256`; speculative DDTree verify starting
+  before position 4 is outside the tested sink contract; old q4v snapshots (tag 1) are rejected.
 
 ## 512K profile
 
