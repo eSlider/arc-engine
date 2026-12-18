@@ -163,5 +163,117 @@ int main() {
                     bad == 0 ? "[PASS]" : "[FAIL]", K, us, bad);
         if (bad != 0) return 1;
     }
+    // #92: exact QSA index-split P2P exchange (float scores + int32 block ids), byte-exact vs host staging.
+    if (!ar.init_p2p_qsa(devs, 3, 512)) {
+        std::printf("FAIL: init_p2p_qsa did not enable P2P QSA exchange\n");
+        return 1;
+    }
+    {
+        constexpr int cap = 65536, nv = 160000, n_top = 512, n_chunks = 3;
+        constexpr size_t cand_n = 2048;
+        float* cs[2] = {devs[0].alloc_dev<float>(cand_n), devs[1].alloc_dev<float>(cand_n)};
+        int32_t* cb[2] = {devs[0].alloc_dev<int32_t>(cand_n), devs[1].alloc_dev<int32_t>(cand_n)};
+        std::vector<float> host_s[2];
+        std::vector<int32_t> host_b[2];
+        for (int r = 0; r < 2; ++r) {
+            host_s[r].assign(cand_n, -12345.0f);
+            host_b[r].assign(cand_n, -777);
+        }
+        for (int round = 0; round < 8; ++round) {
+            std::vector<float> full_s(cand_n, -999.0f);
+            std::vector<int32_t> full_b(cand_n, -999);
+            for (int r = 0; r < 2; ++r) {
+                std::fill(host_s[r].begin(), host_s[r].end(), -12345.0f - round);
+                std::fill(host_b[r].begin(), host_b[r].end(), -777 - round);
+            }
+            for (int c = 0; c < n_chunks; ++c) {
+                const int lo = c * cap;
+                const int hi = (lo + cap) < nv ? (lo + cap) : nv;
+                const int cnt = (hi - lo) < n_top ? (hi - lo) : n_top;
+                int coff = 0;
+                for (int j = 0; j < c; ++j) {
+                    const int jlo = j * cap;
+                    const int jhi = (jlo + cap) < nv ? (jlo + cap) : nv;
+                    const int jw = jhi - jlo;
+                    coff += jw < n_top ? jw : n_top;
+                }
+                const int owner = c % 2;
+                for (int i = 0; i < cnt; ++i) {
+                    const float s = static_cast<float>(round * 100000 + c * 1000 + i) * 0.125f;
+                    const int32_t b = round * 100000 + c * 1000 + i;
+                    host_s[owner][coff + i] = s;
+                    host_b[owner][coff + i] = b;
+                    full_s[coff + i] = s;
+                    full_b[coff + i] = b;
+                }
+            }
+            for (int r = 0; r < 2; ++r) {
+                devs[r].q.memcpy(cs[r], host_s[r].data(), cand_n * sizeof(float));
+                devs[r].q.memcpy(cb[r], host_b[r].data(), cand_n * sizeof(int32_t));
+            }
+            devs[0].q.wait();
+            devs[1].q.wait();
+            if (!ar.p2p_qsa_idx_exchange_rank(0, devs[0].q, cs[0], cb[0], n_chunks, nv, cap, n_top, nullptr) ||
+                !ar.p2p_qsa_idx_exchange_rank(1, devs[1].q, cs[1], cb[1], n_chunks, nv, cap, n_top, nullptr)) {
+                std::printf("FAIL: p2p_qsa_idx_exchange_rank rejected round=%d\n", round);
+                return 1;
+            }
+            devs[0].q.wait();
+            devs[1].q.wait();
+            for (int r = 0; r < 2; ++r) {
+                std::vector<float> got_s(cand_n);
+                std::vector<int32_t> got_b(cand_n);
+                devs[r].q.memcpy(got_s.data(), cs[r], cand_n * sizeof(float));
+                devs[r].q.memcpy(got_b.data(), cb[r], cand_n * sizeof(int32_t));
+                devs[r].q.wait();
+                for (int i = 0; i < 1536; ++i) {
+                    if (std::bit_cast<uint32_t>(got_s[i]) != std::bit_cast<uint32_t>(full_s[i]) ||
+                        got_b[i] != full_b[i]) {
+                        std::printf("FAIL: QSA exchange round=%d rank=%d i=%d got=(%08x,%d) want=(%08x,%d)\n",
+                                    round, r, i, std::bit_cast<uint32_t>(got_s[i]), got_b[i],
+                                    std::bit_cast<uint32_t>(full_s[i]), full_b[i]);
+                        return 1;
+                    }
+                }
+            }
+        }
+        // Queue-ahead stress: many exchanges back-to-back on both in-order queues (ping-pong flags).
+        std::vector<float> qs(cand_n);
+        std::vector<int32_t> qb(cand_n);
+        for (int i = 0; i < 1536; ++i) {
+            qs[i] = static_cast<float>(i) * 0.25f;
+            qb[i] = i;
+        }
+        devs[0].q.memcpy(cs[0], qs.data(), cand_n * sizeof(float));
+        devs[0].q.memcpy(cb[0], qb.data(), cand_n * sizeof(int32_t));
+        devs[1].q.memcpy(cs[1], qs.data(), cand_n * sizeof(float));
+        devs[1].q.memcpy(cb[1], qb.data(), cand_n * sizeof(int32_t));
+        devs[0].q.wait();
+        devs[1].q.wait();
+        constexpr int kStress = 64;
+        for (int s = 0; s < kStress; ++s) {
+            if (!ar.p2p_qsa_idx_exchange_rank(0, devs[0].q, cs[0], cb[0], n_chunks, nv, cap, n_top, nullptr) ||
+                !ar.p2p_qsa_idx_exchange_rank(1, devs[1].q, cs[1], cb[1], n_chunks, nv, cap, n_top, nullptr)) {
+                std::printf("FAIL: QSA exchange stress rejected s=%d\n", s);
+                return 1;
+            }
+        }
+        devs[0].q.wait();
+        devs[1].q.wait();
+        int bad = 0;
+        for (int r = 0; r < 2; ++r) {
+            std::vector<float> got_s(cand_n);
+            std::vector<int32_t> got_b(cand_n);
+            devs[r].q.memcpy(got_s.data(), cs[r], cand_n * sizeof(float));
+            devs[r].q.memcpy(got_b.data(), cb[r], cand_n * sizeof(int32_t));
+            devs[r].q.wait();
+            for (int i = 0; i < 1536; ++i) {
+                if (std::bit_cast<uint32_t>(got_s[i]) != std::bit_cast<uint32_t>(qs[i]) || got_b[i] != qb[i]) ++bad;
+            }
+        }
+        std::printf("%s TP P2P QSA index-split exchange: 8 rounds + %d queue-ahead, mismatches=%d\n",
+                    bad == 0 ? "[PASS]" : "[FAIL]", kStress, bad);
+        if (bad != 0) return 1;
+    }
     return 0;
 }

@@ -1171,6 +1171,16 @@ struct TPWorkerPool {
     }
 };
 
+// #92: exact peer-VRAM exchange stage geometry for the M=1 QSA indexer chunk split.
+// Two ping-pong slots, each holding float and int32 candidate arrays.
+inline constexpr size_t TP_P2P_FLAG_WORDS = 160u;
+inline constexpr size_t TP_P2P_QSA_FLAG_OFF = 80u;
+inline constexpr size_t TP_P2P_QSA_ERR_OFF = 144u;
+inline constexpr size_t tp_p2p_qsa_stage_bytes(size_t chunks, size_t cands) noexcept {
+    if (chunks == 0 || cands == 0 || chunks > (std::numeric_limits<size_t>::max() / 16u) / cands) return 0u;
+    return chunks * cands * 16u;  // 2 slots * (float + int32) per candidate
+}
+
 #ifndef B70_SHARED_HOST_ONLY
 
 // Bounded user-space event poll (eliminates Level Zero MSI-X / OS wakeup jitter while keeping 0.0% idle CPU).
@@ -1298,6 +1308,97 @@ struct TpP2PArBf16Kernel {
     }
 };
 
+// #92: exact peer-VRAM exchange for the M=1 long-context QSA indexer chunk split. Each rank
+// publishes its owned chunk candidate slices into its own ping-pong P2P staging slot, signals
+// the peer, waits for the peer's epoch, then copies the peer-owned slices into its local
+// candidate buffers. Byte-exact (same floats/ints as the host staging path), one in-order
+// kernel per exchange, no D2H/H2D and no host barrier.
+struct TpP2PQsaIdxExchangeKernel {
+    float* cand_s;
+    int32_t* cand_b;
+    uint32_t* stage;
+    uint32_t* peer_stage;
+    uint32_t* my_flags;
+    uint32_t* peer_flags;
+    uint32_t* err;
+    int rank;
+    int tp;
+    int n_chunks;
+    int nv;
+    int cap;
+    int n_top;
+    int slot_elems;
+    uint32_t ep;
+
+    static inline int cand_count(int nv_, int cap_, int c, int n_top_) {
+        const int lo = c * cap_;
+        const int hi = (lo + cap_) < nv_ ? (lo + cap_) : nv_;
+        if (hi <= lo) return 0;
+        const int w = hi - lo;
+        return w < n_top_ ? w : n_top_;
+    }
+    static inline int cand_offset(int nv_, int cap_, int c, int n_top_) {
+        int off = 0;
+        for (int j = 0; j < c; ++j) off += cand_count(nv_, cap_, j, n_top_);
+        return off;
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        auto g = it.get_group();
+        const int tid = (int)it.get_local_linear_id();
+        const int nthreads = (int)it.get_local_range(0);
+        const size_t slot = static_cast<size_t>(ep & 1u);
+        const size_t slot_words = static_cast<size_t>(slot_elems) * 2u;
+        float* st_s = reinterpret_cast<float*>(stage + slot * slot_words);
+        int32_t* st_b = reinterpret_cast<int32_t*>(st_s + slot_elems);
+        const float* peer_s = reinterpret_cast<const float*>(peer_stage + slot * slot_words);
+        const int32_t* peer_b = reinterpret_cast<const int32_t*>(peer_s + slot_elems);
+        for (int c = 0; c < n_chunks; ++c) {
+            if ((tp > 0 ? (c % tp) : 0) != rank) continue;
+            const int cnt = cand_count(nv, cap, c, n_top);
+            if (cnt <= 0) continue;
+            const int lo = cand_offset(nv, cap, c, n_top);
+            const int ho = c * n_top;
+            for (int i = tid; i < cnt; i += nthreads) {
+                st_s[ho + i] = cand_s[lo + i];
+                st_b[ho + i] = cand_b[lo + i];
+            }
+        }
+        sycl::group_barrier(g, sycl::memory_scope::system);
+        if (tid == 0) {
+            sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+            sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::system,
+                             sycl::access::address_space::global_space> pf(peer_flags[rank]);
+            pf.store(ep, sycl::memory_order::release);
+            const int peer = 1 - rank;
+            sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::system,
+                             sycl::access::address_space::global_space> mf(my_flags[peer]);
+            uint32_t spins = 0;
+            while ((int32_t)(mf.load(sycl::memory_order::acquire) - ep) < 0) {
+                if (++spins > 50000000u) {
+                    *err = 1u;
+                    break;
+                }
+            }
+            if (*err == 0u) sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
+        }
+        sycl::group_barrier(g, sycl::memory_scope::system);
+        if (*err != 0u) return;
+        for (int c = 0; c < n_chunks; ++c) {
+            if ((tp > 0 ? (c % tp) : 0) == rank) continue;
+            const int cnt = cand_count(nv, cap, c, n_top);
+            if (cnt <= 0) continue;
+            const int lo = cand_offset(nv, cap, c, n_top);
+            const int ho = c * n_top;
+            for (int i = tid; i < cnt; i += nthreads) {
+                cand_s[lo + i] = peer_s[ho + i];
+                cand_b[lo + i] = peer_b[ho + i];
+            }
+        }
+        sycl::group_barrier(g, sycl::memory_scope::system);
+    }
+};
+
 struct TPAllReduce {
     enum DiagTag : int {
         DIAG_OTHER = 0,
@@ -1357,6 +1458,15 @@ struct TPAllReduce {
     std::array<uint32_t*, TP_MAX_RANKS> p2p_flags{};
     std::array<uint32_t*, TP_MAX_RANKS> p2p_err{};
     std::array<uint32_t, TP_MAX_RANKS> p2p_epoch{};
+    // #92: exact QSA indexer chunk-split exchange over peer VRAM (B70_QSA_IDX_TP_P2P + B70_QSA_IDX_TP_SPLIT).
+    bool p2p_qsa_ready = false;
+    size_t p2p_qsa_slot_elems = 0;
+    size_t p2p_qsa_chunks = 0;
+    size_t p2p_qsa_cands = 0;
+    std::array<uint32_t*, TP_MAX_RANKS> p2p_qsa_stage{};
+    std::array<uint32_t*, TP_MAX_RANKS> p2p_qsa_flags{};
+    std::array<uint32_t*, TP_MAX_RANKS> p2p_qsa_err{};
+    std::array<uint32_t, TP_MAX_RANKS> p2p_qsa_epoch{};
     std::vector<sycl::context> p2p_ctx;
     std::vector<sycl::device> p2p_dev;
 #if defined(B70_HAS_L0_BCS_INTEROP)
@@ -1390,8 +1500,10 @@ struct TPAllReduce {
         if (p2p_ze_ctx && api.mem_free) {
             for (int r = 0; r < TP_MAX_RANKS; ++r) {
                 if (p2p_recv[r]) api.mem_free(p2p_ze_ctx, p2p_recv[r]);
+                if (p2p_qsa_stage[r]) api.mem_free(p2p_ze_ctx, p2p_qsa_stage[r]);
                 if (p2p_flags[r]) api.mem_free(p2p_ze_ctx, p2p_flags[r]);
                 p2p_recv[r] = nullptr;
+                p2p_qsa_stage[r] = nullptr;
                 p2p_flags[r] = nullptr;
                 p2p_err[r] = nullptr;
             }
@@ -1400,8 +1512,11 @@ struct TPAllReduce {
 #endif
         for (int r = 0; r < TP_MAX_RANKS; ++r) {
             p2p_recv[r] = nullptr;
+            p2p_qsa_stage[r] = nullptr;
             p2p_flags[r] = nullptr;
             p2p_err[r] = nullptr;
+            p2p_qsa_flags[r] = nullptr;
+            p2p_qsa_err[r] = nullptr;
         }
         p2p_ctx.clear();
         p2p_dev.clear();
@@ -1410,6 +1525,11 @@ struct TPAllReduce {
         p2p_cap_elems = 0;
         p2p_slot_stride = 0;
         p2p_epoch.fill(0u);
+        p2p_qsa_ready = false;
+        p2p_qsa_slot_elems = 0;
+        p2p_qsa_chunks = 0;
+        p2p_qsa_cands = 0;
+        p2p_qsa_epoch.fill(0u);
     }
     size_t local_reduce_max = 2048u;
     std::vector<PageAlignedBuffer<float>> host_partials;
@@ -1499,9 +1619,10 @@ struct TPAllReduce {
             p2p_cap_elems = cap_elems;
             p2p_slot_stride = (cap_elems + 7u) & ~size_t(7u);
             const size_t recv_bytes = 2u * 2u * p2p_slot_stride * sizeof(uint16_t);
-            // Flags [0..63] and the error word [64..79] share one resident allocation: tiny standalone
-            // allocations rejected by zeContextMakeMemoryResident on this driver.
-            const size_t flag_bytes = 80u * sizeof(uint32_t);
+            // Flags share one resident allocation: tiny standalone allocations rejected by
+            // zeContextMakeMemoryResident on this driver. [0..63] allreduce epochs, [64..79] err,
+            // [80..143] QSA exchange epochs, [144..159] QSA err.
+            const size_t flag_bytes = TP_P2P_FLAG_WORDS * sizeof(uint32_t);
             p2p_ctx.reserve(2);
             p2p_dev.reserve(2);
             for (int r = 0; r < 2; ++r) {
@@ -1535,6 +1656,8 @@ struct TPAllReduce {
                     return false;
                 }
                 p2p_err[r] = p2p_flags[r] + 64u;
+                p2p_qsa_flags[r] = p2p_flags[r] + TP_P2P_QSA_FLAG_OFF;
+                p2p_qsa_err[r] = p2p_flags[r] + TP_P2P_QSA_ERR_OFF;
                 devs[static_cast<size_t>(r)].q.memset(p2p_flags[r], 0, flag_bytes);
             }
             for (int r = 0; r < 2; ++r) devs[static_cast<size_t>(r)].q.wait_and_throw();
@@ -1591,6 +1714,97 @@ struct TPAllReduce {
             q.submit([&](sycl::handler& h) {
                 h.parallel_for(sycl::nd_range<1>(256, 256), k);
             });
+        }
+        return true;
+    }
+
+    // #92: allocate the small exact QSA index-split exchange stage in peer VRAM (TP=2 only).
+    // Kept opt-in by the caller; failure leaves p2p_qsa_ready=false and the host staging path.
+    bool init_p2p_qsa(const std::vector<DeviceContext>& devs, size_t chunks, size_t cands) noexcept {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        p2p_qsa_ready = false;
+        if (!p2p_ready || tp != 2 || static_cast<int>(devs.size()) < tp || p2p_ze_ctx == nullptr) return false;
+        const size_t slot_elems = chunks * cands;
+        const size_t stage_bytes = tp_p2p_qsa_stage_bytes(chunks, cands);
+        if (slot_elems == 0 || stage_bytes == 0) return false;
+        if (slot_elems > static_cast<size_t>(std::numeric_limits<int>::max())) return false;
+        const auto& api = L0FastApi::get();
+        if (!api.mem_alloc_device || !api.mem_free || !api.make_resident) return false;
+        ze_memory_compression_hints_ext_desc_t hint{};
+        hint.stype = ZE_STRUCTURE_TYPE_MEMORY_COMPRESSION_HINTS_EXT_DESC;
+        hint.pNext = nullptr;
+        hint.flags = ZE_MEMORY_COMPRESSION_HINTS_EXT_FLAG_UNCOMPRESSED;
+        ze_device_mem_alloc_desc_t ddesc{};
+        ddesc.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC;
+        ddesc.flags = 0;
+        ddesc.ordinal = 0;
+        ddesc.pNext = &hint;
+        std::array<ze_device_handle_t, 2> zdev{};
+        for (int r = 0; r < 2; ++r)
+            zdev[static_cast<size_t>(r)] = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(devs[static_cast<size_t>(r)].dev);
+        for (int r = 0; r < 2; ++r) {
+            void* ptr = nullptr;
+            const ze_result_t rc = api.mem_alloc_device(p2p_ze_ctx, &ddesc, stage_bytes, 64, zdev[static_cast<size_t>(r)], &ptr);
+            if (rc != ZE_RESULT_SUCCESS || !ptr) {
+                std::fprintf(stderr, "[b70_engine] WARN: TP P2P QSA exchange allocation failed (Level Zero %d); "
+                                     "using host staging\n", (int)rc);
+                for (int k = 0; k < 2; ++k) {
+                    if (p2p_qsa_stage[static_cast<size_t>(k)]) api.mem_free(p2p_ze_ctx, p2p_qsa_stage[static_cast<size_t>(k)]);
+                    p2p_qsa_stage[static_cast<size_t>(k)] = nullptr;
+                }
+                return false;
+            }
+            p2p_qsa_stage[static_cast<size_t>(r)] = static_cast<uint32_t*>(ptr);
+        }
+        for (int dst = 0; dst < 2; ++dst) {
+            for (int r = 0; r < 2; ++r) {
+                const ze_result_t rc = api.make_resident(p2p_ze_ctx, zdev[static_cast<size_t>(dst)],
+                                                         p2p_qsa_stage[static_cast<size_t>(r)], stage_bytes);
+                if (rc != ZE_RESULT_SUCCESS) {
+                    std::fprintf(stderr, "[b70_engine] WARN: TP P2P QSA exchange residency failed (Level Zero %d); "
+                                         "using host staging\n", (int)rc);
+                    for (int k = 0; k < 2; ++k) {
+                        if (p2p_qsa_stage[static_cast<size_t>(k)]) api.mem_free(p2p_ze_ctx, p2p_qsa_stage[static_cast<size_t>(k)]);
+                        p2p_qsa_stage[static_cast<size_t>(k)] = nullptr;
+                    }
+                    return false;
+                }
+            }
+        }
+        p2p_qsa_chunks = chunks;
+        p2p_qsa_cands = cands;
+        p2p_qsa_slot_elems = slot_elems;
+        p2p_qsa_epoch.fill(0u);
+        p2p_qsa_ready = true;
+        std::fprintf(stderr, "[b70_engine] TP P2P QSA index split exchange ready (TP=2, %zu KiB)\n",
+                     (2u * stage_bytes) >> 10);
+        return true;
+#else
+        (void)devs; (void)chunks; (void)cands;
+        return false;
+#endif
+    }
+
+    bool has_p2p_qsa() const noexcept { return p2p_qsa_ready; }
+
+    bool p2p_qsa_idx_exchange_rank(int r, sycl::queue& q, float* cand_s, int32_t* cand_b,
+                                   int n_chunks, int nv, int cap, int n_top,
+                                   sycl::event* out_ev = nullptr) {
+        if (!p2p_qsa_ready || tp != 2 || (r != 0 && r != 1) || !cand_s || !cand_b ||
+            n_chunks <= 0 || n_top <= 0 || cap <= 0 || nv <= 0 ||
+            static_cast<size_t>(n_chunks) > p2p_qsa_chunks ||
+            static_cast<size_t>(n_top) > p2p_qsa_cands ||
+            p2p_qsa_stage[r] == nullptr || p2p_qsa_stage[1 - r] == nullptr ||
+            !q.is_in_order()) return false;
+        const uint32_t ep = ++p2p_qsa_epoch[static_cast<size_t>(r)];
+        TpP2PQsaIdxExchangeKernel k{
+            cand_s, cand_b, p2p_qsa_stage[r], p2p_qsa_stage[1 - r],
+            p2p_qsa_flags[r], p2p_qsa_flags[1 - r], p2p_qsa_err[r],
+            r, 2, n_chunks, nv, cap, n_top, static_cast<int>(p2p_qsa_slot_elems), ep};
+        if (out_ev) {
+            *out_ev = q.submit([&](sycl::handler& h) { h.parallel_for(sycl::nd_range<1>(256, 256), k); });
+        } else {
+            q.submit([&](sycl::handler& h) { h.parallel_for(sycl::nd_range<1>(256, 256), k); });
         }
         return true;
     }

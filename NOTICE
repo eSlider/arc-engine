@@ -36,7 +36,11 @@ XMX/legacy route) in `shared/xe2_qsa_decode.hpp` and
 `b70-engine/tests/qsa_decode_gpu_test.cpp`. The opt-in TP async PLE staging
 in `b70-engine/src/models/qwen4_graph.hpp` adapts the deferred Layer-0
 io_uring overlap ideas from upstream Wave-9N/9O/16J to this engine's XeBit3
-and host ngram int8 PLE table.
+and host ngram int8 PLE table. The opt-in TP P2P QSA index-split exchange in
+`shared/tp_allreduce.hpp` and `b70-engine/src/models/qwen4_graph.hpp` is a
+clean-room adaptation of the GPU-side P2P mailbox barrier and QSA AllGather
+ideas from upstream Wave-9L and Wave-16X to this engine's exact host-staged
+M=1 chunk split.
 
 1.2 llama.cpp (IQ tables, GGUF layout and decoders)
 ---------------------------------------------------

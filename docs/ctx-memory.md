@@ -43,6 +43,11 @@ and exchanges sparse top blocks through a shared host staging buffer (`prefill_m
 × 4 B` = 1 MiB at 512 rows × 512 top blocks; host RAM only). See
 [benches.md](benches.md#512k-qsa-prefill-optimization-80).
 
+The opt-in #92 `B70_QSA_IDX_TP_P2P=1` exchange for the M=1 chunk split
+(`B70_QSA_IDX_TP_SPLIT=1`, `B70_TP_P2P=1`) adds a 24 KiB/rank peer-VRAM
+staging stage (48 KiB total at 3 chunks × 512 candidates) and no host
+staging; default off, banner/VRAM unchanged.
+
 Cost: one extra score + top-k launch per chunk and one merge launch per layer (`n_chunks == 1` keeps the
 old kernels, so short contexts are untouched). At 1M that is 4 chunks x 11 layers.
 

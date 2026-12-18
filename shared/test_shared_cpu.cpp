@@ -7235,6 +7235,36 @@ static void test_gdn_beta_alpha_fusion_host_ref() {
                 M, N, K, ks);
 }
 
+static void test_tp_p2p_qsa_stage_geometry() {
+    // #92: exact QSA index-split P2P exchange stage is 2 ping-pong slots x (float + int32).
+    assert(b70::tp_p2p_qsa_stage_bytes(0, 512) == 0u);
+    assert(b70::tp_p2p_qsa_stage_bytes(3, 0) == 0u);
+    assert(b70::tp_p2p_qsa_stage_bytes(3, 512) == 3u * 512u * 16u);  // 24 KiB at 3 chunks x 512
+    assert(b70::tp_p2p_qsa_stage_bytes(2, 512) == 16u * 1024u);
+    assert(b70::tp_p2p_qsa_stage_bytes(std::numeric_limits<size_t>::max(), 2) == 0u);
+    assert(b70::TP_P2P_FLAG_WORDS == 160u);
+    assert(b70::TP_P2P_QSA_FLAG_OFF == 80u && b70::TP_P2P_QSA_ERR_OFF == 144u);
+    // Every chunk owns exactly one rank and candidate slices are disjoint/contiguous.
+    const int n_top = 512, cap = 65536, nv = 160000, n_chunks = 3;
+    int expect_off = 0;
+    for (int c = 0; c < n_chunks; ++c) {
+        assert(b70::qsa_chunk_cand_offset(nv, cap, c, n_top) == expect_off);
+        expect_off += b70::qsa_chunk_cand_count(nv, cap, c, n_top);
+    }
+    assert(expect_off == 1536);
+    for (int r = 0; r < 2; ++r) {
+        int total = 0;
+        for (int c = 0; c < n_chunks; ++c) {
+            if (b70::qsa_decode_chunk_owner(c, 2) != r) continue;
+            const int cnt = b70::qsa_chunk_cand_count(nv, cap, c, n_top);
+            assert(cnt > 0);
+            total += cnt;
+        }
+        assert(total == (r == 0 ? 1024 : 512));
+    }
+    std::printf("[PASS] TP P2P QSA index-split exchange stage geometry (3x512 -> 24 KiB, 2 slots)\n");
+}
+
 static void test_tp_p2p_bf16_wire_math() {
     // The P2P decode kernel must match the existing host BF16 wire path bit for bit:
     // FP32 partial -> BF16 RNE, FP32 rank-order sum, BF16 RNE, exact FP32 unpack.
@@ -9769,6 +9799,7 @@ int main() {
     test_planar_kquant_repack_and_dequant();
     test_tp_reduction_and_alignment();
     test_tp_allreduce_phase_protocol();
+    test_tp_p2p_qsa_stage_geometry();
     test_tp_p2p_bf16_wire_math();
     test_tp_q12_64_pack_and_reduce();
     test_tp_q16_block_reduce();

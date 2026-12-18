@@ -1610,6 +1610,11 @@ public:
                            static_cast<size_t>(MV_MAX) * cfg.n_embd);
             (void)allreduce.init_l0(devs);
             (void)allreduce.init_p2p(devs, static_cast<size_t>(kDecodeWireMaxRows) * cfg.n_embd);
+            if (env_flag("B70_QSA_IDX_TP_P2P", false) && env_flag("B70_QSA_IDX_TP_SPLIT", false) &&
+                tp == 2 && qsa_can_trigger && qsa_chunk.cap > 0 && qsa_chunk.n_chunks > 1) {
+                (void)allreduce.init_p2p_qsa(devs, static_cast<size_t>(qsa_chunk.n_chunks),
+                                             static_cast<size_t>(n_top_pool));
+            }
 #if defined(B70_HAS_L0_BCS_INTEROP)
             if (pipelined_prefill_enabled) {
                 (void)bcs_pipe.init(devs);
@@ -2655,6 +2660,11 @@ public:
                            static_cast<size_t>(MV_MAX) * cfg.n_embd);
             (void)allreduce.init_l0(devs);
             (void)allreduce.init_p2p(devs, static_cast<size_t>(kDecodeWireMaxRows) * cfg.n_embd);
+            if (env_flag("B70_QSA_IDX_TP_P2P", false) && env_flag("B70_QSA_IDX_TP_SPLIT", false) &&
+                tp == 2 && qsa_can_trigger && qsa_chunk.cap > 0 && qsa_chunk.n_chunks > 1) {
+                (void)allreduce.init_p2p_qsa(devs, static_cast<size_t>(qsa_chunk.n_chunks),
+                                             static_cast<size_t>(n_top_pool));
+            }
 #if defined(B70_HAS_L0_BCS_INTEROP)
             if (pipelined_prefill_enabled) (void)bcs_pipe.init(devs);
 #endif
@@ -6120,31 +6130,40 @@ private:
         }
         if (decode_split) {
             // #88: M=1 long-context decode chunk split. Each rank publishes its owned chunks' exact
-            // candidate slices through shared host staging; both ranks then run the unchanged merge.
-            for (int c = 0; c < n_chunks; ++c) {
-                if (qsa_decode_chunk_owner(c, tp) != r) continue;
-                const int cnt = qsa_chunk_cand_count(nv_max, cap, c, n_top_pool);
-                if (cnt <= 0) continue;
-                const size_t local_off = static_cast<size_t>(qsa_chunk_cand_offset(nv_max, cap, c, n_top_pool));
-                const size_t host_off = static_cast<size_t>(c) * static_cast<size_t>(n_top_pool);
-                q.memcpy(h_qsa_chunk_s.data() + host_off, rk.d_idx_cand_s + local_off, static_cast<size_t>(cnt) * sizeof(float));
-                q.memcpy(h_qsa_chunk_b.data() + host_off, rk.d_idx_cand_b + local_off, static_cast<size_t>(cnt) * sizeof(int32_t));
+            // candidate slices; #92 opt-in (B70_QSA_IDX_TP_P2P) exchanges them in peer VRAM with a
+            // single in-order GPU mailbox kernel, otherwise the shared host staging path is used.
+            static const bool idx_tp_p2p_on = env_flag("B70_QSA_IDX_TP_P2P", false);
+            bool exchanged = false;
+            if (idx_tp_p2p_on && allreduce.has_p2p_qsa()) {
+                exchanged = allreduce.p2p_qsa_idx_exchange_rank(
+                    r, q, rk.d_idx_cand_s, rk.d_idx_cand_b, n_chunks, nv_max, cap, n_top_pool);
             }
-            q.wait_and_throw();
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            allreduce.barrier.arrive("Qwen4: peer aborted gathering QSA decode chunk candidates");
-            for (int c = 0; c < n_chunks; ++c) {
-                if (qsa_decode_chunk_owner(c, tp) == r) continue;
-                const int cnt = qsa_chunk_cand_count(nv_max, cap, c, n_top_pool);
-                if (cnt <= 0) continue;
-                const size_t local_off = static_cast<size_t>(qsa_chunk_cand_offset(nv_max, cap, c, n_top_pool));
-                const size_t host_off = static_cast<size_t>(c) * static_cast<size_t>(n_top_pool);
-                q.memcpy(rk.d_idx_cand_s + local_off, h_qsa_chunk_s.data() + host_off, static_cast<size_t>(cnt) * sizeof(float));
-                q.memcpy(rk.d_idx_cand_b + local_off, h_qsa_chunk_b.data() + host_off, static_cast<size_t>(cnt) * sizeof(int32_t));
+            if (!exchanged) {
+                for (int c = 0; c < n_chunks; ++c) {
+                    if (qsa_decode_chunk_owner(c, tp) != r) continue;
+                    const int cnt = qsa_chunk_cand_count(nv_max, cap, c, n_top_pool);
+                    if (cnt <= 0) continue;
+                    const size_t local_off = static_cast<size_t>(qsa_chunk_cand_offset(nv_max, cap, c, n_top_pool));
+                    const size_t host_off = static_cast<size_t>(c) * static_cast<size_t>(n_top_pool);
+                    q.memcpy(h_qsa_chunk_s.data() + host_off, rk.d_idx_cand_s + local_off, static_cast<size_t>(cnt) * sizeof(float));
+                    q.memcpy(h_qsa_chunk_b.data() + host_off, rk.d_idx_cand_b + local_off, static_cast<size_t>(cnt) * sizeof(int32_t));
+                }
+                q.wait_and_throw();
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                allreduce.barrier.arrive("Qwen4: peer aborted gathering QSA decode chunk candidates");
+                for (int c = 0; c < n_chunks; ++c) {
+                    if (qsa_decode_chunk_owner(c, tp) == r) continue;
+                    const int cnt = qsa_chunk_cand_count(nv_max, cap, c, n_top_pool);
+                    if (cnt <= 0) continue;
+                    const size_t local_off = static_cast<size_t>(qsa_chunk_cand_offset(nv_max, cap, c, n_top_pool));
+                    const size_t host_off = static_cast<size_t>(c) * static_cast<size_t>(n_top_pool);
+                    q.memcpy(rk.d_idx_cand_s + local_off, h_qsa_chunk_s.data() + host_off, static_cast<size_t>(cnt) * sizeof(float));
+                    q.memcpy(rk.d_idx_cand_b + local_off, h_qsa_chunk_b.data() + host_off, static_cast<size_t>(cnt) * sizeof(int32_t));
+                }
+                q.wait_and_throw();
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                allreduce.barrier.arrive("Qwen4: peer aborted before QSA decode chunk staging reuse");
             }
-            q.wait_and_throw();
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            allreduce.barrier.arrive("Qwen4: peer aborted before QSA decode chunk staging reuse");
         }
         {
             ScopedProfSink _(pr, l_merge, static_cast<double>(rows) * cand_w * 4.0);

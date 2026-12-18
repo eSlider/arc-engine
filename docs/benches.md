@@ -1040,3 +1040,138 @@ renamed or concurrently rewritten file misses and loads strictly; COW 1024-
 token dedup was not implemented (documented above); pinned map is engine-side
 and independent of the server's own base cache; default production schema
 remains opt-in off.
+
+## TP2 P2P QSA index-split exchange (#92, 2026-12-18)
+
+Audit of the TP=2 transport/synchronization paths and one minimal opt-in
+slice: exact peer-VRAM exchange for the #88 M=1 chunked QSA indexer split.
+Default off (`B70_QSA_IDX_TP_P2P=1` opt-in, requires
+`B70_QSA_IDX_TP_SPLIT=1` and `B70_TP_P2P=1` on TP=2); flag off or any
+initialization failure keeps the #88 host staging path bit-for-bit.
+Production defaults/config/unit/dist are unchanged, no prod binary was
+deployed. Baseline public main `28bbc73` AOT G21 md5
+`5a12825597e713d3202bb447fd2cfdae`; slice AOT G21 md5
+`860f36b2da49381f677a50aa134409ee`.
+
+### Audit (2x Arc B580, TP=2, AOT G21)
+
+Setup: Qwen4-35B-A3B XeBit3, production env flags + `B70_QSA_FAST=1
+B70_QSA_IDX_TP_SPLIT=1`; 512K q4v adds `B70_QSA_SCORE_CHUNK=65536
+B70_IDX_POOL_FP8=1 B70_VMM_KV=0`. `B70_PROF=1` baseline `ms/step`:
+
+| profile | wall | gpu_busy | tp_sync | launches | tp_allreduce attn GPU / host | qsa_idx_gather host |
+|---|---:|---:|---:|---:|---:|---:|
+| 262K q8_0 MTP4 4K prefill | 456.0 | 309.3 | 372.4 | 5,085.5 | 187.2 / 166.1 | — |
+| 262K q8_0 MTP4 60K prefill | 642.0 | 456.5 | 467.3 | 6,322.0 | 233.9 / 200.8 | 92.9 |
+| 512K q4v MTP0 4K prefill | 439.4 | 298.7 | 364.9 | 4,958.2 | 182.2 / 160.5 | — |
+| 512K q4v MTP0 412K needle prefill | 768.3 | 555.8 | 479.2 | 6,259.7 | 239.8 / 206.6 | 207.7 |
+
+Decode at 412K (`B70_PROF=1`): wall 20.33, gpu_busy 12.76, qsa_indexer
+3.074, qsa_attn 0.341, launches 998.6, and a `qsa_indexer -> qsa_indexer`
+GPU gap of **1.636 ms/step** (46.3 gaps/step, 35.34 us avg) — the #88 host
+staging D2H + host barrier + H2D + barrier sits on the serial M=1 decode
+critical path. Prod-profile decode: qsa_indexer 0.497 (4K) / 1.452 (60K),
+qsa_attn 0.507 / 0.767, launches 1,118 / 1,143.3; TP allreduce GPU buckets
+1.203+1.058 (4K) and 1.415+1.072 (60K) ms/step.
+
+Comparison with public `steveseguin/b70-optimization-lab` (Unlicense):
+
+- Wave-9L GPU-side P2P mailbox barrier replaces host `cl_sync`/barrier in
+  their direct GPU P2P allreduce. Our decode `B70_TP_P2P` already is a
+  one-kernel GPU flag-mailbox BF16 allreduce (prod on); prefill still uses
+  the host-staged BCS D2H/H2D pipeline with Q16/Q12 quantization in
+  balanced/speed. The profile shows its host buckets are large but overlap
+  GPU work; Wave-11A's flat M=2048 P2P prefill changes the prefill schedule
+  and balanced arithmetic, so it cannot pass the exact md5/0-ULP parity gate
+  and is deferred.
+- Wave-9M Qwen4 BF16 P2P wire is already present as our `B70_TP_P2P` decode
+  wire (bit-exact vs the host BF16 wire; GPU and CPU parity tests cover it).
+- Wave-16X QSA P2P AllGather targets the #80 prefill row shard. Our host
+  `qsa_idx_gather` bucket (207.7 ms/step at 412K, 92.9 at 60K) includes
+  blocked wait for the preceding top-k completion and peer barrier, not pure
+  copy (512 KiB pageable copy microbench: 0.058 ms D2H / 0.116 ms H2D).
+  Upstream measured +1.63% at 2x P10240; a P2P stage would add 1-2 MiB/rank
+  VRAM. Deferred in favour of the smaller exact decode exchange.
+- Chosen slice: replace the #88 M=1 split host staging copy and its two host
+  barriers with one in-order GPU mailbox kernel (`TpP2PQsaIdxExchangeKernel`,
+  `shared/tp_allreduce.hpp`). Each rank publishes its owned chunk candidate
+  slices (float score + int32 block id) into its own ping-pong peer-VRAM
+  stage, signals with a system-scope release store, waits for the peer epoch
+  on an acquire load, then copies the peer-owned slices into its local
+  candidate buffers; the unchanged exact merge follows. Stage: 24 KiB/rank
+  (48 KiB total) at 3 chunks x 512 candidates, allocated only with both
+  flags; no arithmetic change (byte-exact, 0-ULP).
+
+### A/B and parity (unprofiled)
+
+512K q4v MTP0, ctx 524288, prod env + `B70_QSA_SCORE_CHUNK=65536
+B70_IDX_POOL_FP8=1 B70_VMM_KV=0`:
+
+| arm | 4K prefill tok/s | 4K decode 64 tok ms / tok/s | 412K prefill ms / tok/s | 412K decode 40 tok ms / tok/s | facts / md5 |
+|---|---:|---:|---:|---:|---|
+| base `28bbc73` (host split) | 4,740.2 | 477.2 / 134.10 | 122,188.8 / 3,375.8 | 418.6 / 95.57 | 3/3, `1be5b9db…` |
+| new + P2P flag | 4,774.0 | 479.1 / 133.57 | 121,439.5 / 3,396.6 | **414.4 / 96.53** | 3/3, identical |
+| new + flag off fallback | 4,799.1 | 476.6 / 134.27 | 121,811.0 / 3,386.3 | 420.4 / 95.15 | 3/3, identical |
+
+Longer 200-token 412K decode (same binary, flag off vs on): 2,128.9 ms /
+93.94 tok/s (10.644 ms/step) -> **2,095.0 ms / 95.46 tok/s (10.475 ms/step,
+−1.59% ms / +1.62% tok/s)**, facts 3/3, md5
+`d0f868e27a83849a4d26b349215cf520` identical. 4K q4v changes are within
+±0.6% noise; 412K prefill is parity within noise. Profiled 412K decode:
+`qsa_indexer -> qsa_indexer` gap 1.636 -> **0.540 ms/step (−67%)**, idle_gaps
+7.459 -> 4.396, profiled wall 20.33 -> 18.27; profiled `qsa_indexer` 3.074 ->
+3.076, `qsa_attn` 0.341 -> 0.343, prefill buckets unchanged (`qsa_idx_gather`
+207.7 -> 206.4, launches 6,259.7/step). `B70_PROF launches` counts
+`prof_emit` kernels (998.6 unchanged); the direct-submitted mailbox adds 10
+kernels/step replacing the host staging copies/barriers (same convention as
+`B70_TP_P2P`). Profiled needle md5 `9cb2f2c4…` identical base/new; VRAM
+banner 21.76 GiB both arms.
+
+Prod-profile 262144 q8_0 balanced MTP4, 128 tokens, prompts 6,342 / 89,525
+tokens, 4K/60K x adaptive/fixed x greedy/sampling (8 cells, new flag set but
+inactive with the default single-chunk plan): all 8 md5 identical between
+base and new — 4K adaptive greedy `a99c63ce…`, 4K adaptive sampling
+`a364aa35…`, 60K adaptive/fixed greedy `75308427…`, 60K sampling
+`7d46b437…`, 4K fixed greedy `06be4f16…`, 4K fixed sampling `803ea2b3…`.
+Decode base -> new ms: 4K adapt greedy 576.2 -> 572.9, adapt sampling 711.7
+-> 719.4, fixed greedy 684.7 -> 686.8, fixed sampling 829.4 -> 823.0; 60K
+adapt greedy 633.5 -> 626.5, adapt sampling 703.5 -> 694.0, fixed greedy
+679.9 -> 693.5, fixed sampling 773.5 -> 772.5 (within noise, flag inactive);
+prefill 4K 4,579-4,619 -> 4,548-4,616 tok/s, 60K 4,055-4,080 ->
+4,059-4,076 tok/s. VRAM banner 18.99 GiB both arms (A/B env).
+
+### Gates
+
+- CPU host suite: `ALL SHARED CPU UNIT TESTS PASSED!` including
+  `[PASS] TP P2P QSA index-split exchange stage geometry (3x512 -> 24 KiB,
+  2 slots)`.
+- Go tools: `go test -race ./...` + `go vet ./...` PASS.
+- GPU P2P gate (`b70-engine/tests/tp_p2p_gpu_test.cpp`, JIT, 2x B580):
+  existing BF16 wire parity PASS; new `[PASS] TP P2P QSA index-split
+  exchange: 8 rounds + 64 queue-ahead, mismatches=0` (byte-exact floats and
+  block ids, ping-pong stage reuse).
+- Warm-state determinism (`tools/serve-determinism`): default lossless f16
+  ctx 4096, MTP4 adaptive, slots 2 with the flags: 12/12 OK; long-prompt
+  split-exercising lossless f16 ctx 8192, slots 1, MTP4 adaptive,
+  `B70_QSA_SCORE_CHUNK=256` + flags: 7/7 OK (repeat, A->B->A, B->A->B,
+  checkpoint/base prefix restore, adaptive MTP vs MTP0, MTP restore).
+- AOT G21 `scripts/build.sh` + `scripts/verify-aot.sh` PASS both binaries
+  (`intel_gpu_bmg_g21`).
+- Spill gate vs `28bbc73`: 18 images / 1,995 kernels / 3 spilling / 63,488 B
+  baseline; new 18 images / 1,996 kernels (+1 mailbox kernel) / 3 spilling /
+  63,488 B -> **0 new spills** (same pre-existing Fa2 f16/q8 and 128-GRF
+  QSA-Sparse-XMX spills).
+- Parity: prod-profile 8/8 md5 identical; 4K and 412K q4v facts 3/3 and md5
+  identical for base, new P2P, and new fallback; profiled needle md5 identical;
+  VRAM banner unchanged across arms (new stage 24 KiB/rank).
+
+### Verdict / limitations
+
+Small consistent **+1.2-1.6%** 412K q4v decode gain from cutting the serial
+host-staging sync gap; prefill and 4K parity within noise; exact 0-ULP/md5
+parity and stable queue-ahead. Keep `B70_QSA_IDX_TP_P2P` default **off** and
+production config/unit/dist untouched; enable only for this long-context
+profile if the small gain is wanted. Limitations: TP=2 only (TP=4 plan remains
+host-tested/unchanged), requires `B70_TP_P2P=1` shared Level Zero context,
+24 KiB/rank peer-VRAM stage, single A/B host, prefill P2P allreduce / QSA
+prefill P2P AllGather deferred (balanced Q16 parity and 1-2 MiB/rank VRAM).
