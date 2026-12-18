@@ -614,6 +614,114 @@ path (repeat, A→B→A, checkpoint/base restore, adaptive MTP vs MTP0, MTP
 restore); 60K/393K/4K/412K greedy md5 parity; prod default unit/config
 unchanged.
 
+## QSA decode/verify fast path and radix top-512 (#82)
+
+Opt-in `B70_QSA_FAST=1` (default off) ports the Wave-8Y tiled QSA decode/verify
+attention and register-resident 4x8-bit radix top-512 selector for rows
+`<= 131072` tokens (attention) / `<= 32768` pooled blocks (top-k), from public
+`steveseguin/b70-optimization-lab` commit `7018787e5` (Unlicense), adapted to
+B580 AOT G21, TP=1/2/4, XeBit3, F16/Q8_0/q4v, DDTree and the production QSA
+flags. Default/unset keeps the previous dispatch; production config/unit/etc
+are unchanged. See `docs/qsa-decode-pipeline.md` for the kernel/gate details.
+
+Composition with the production flags: when `B70_QSA_ATTN_DECODE_XMX` (or
+`_PIPE`) selects the small-M (M=2..8, non-tree, q8_0/q4v) sparse XMX decode
+kernel for a launch, `B70_QSA_FAST=1` leaves that launch on XMX, so
+prod-env outputs stay identical. M=1 sparse drafts, tree rows, dense rows and
+M=9..15 sparse rows use the fast attention; single-shot top-k uses the fast
+selector whenever visible blocks `<= 32768` (exact output); chunked top-k
+(`B70_QSA_SCORE_CHUNK`) and `> 32768` blocks stay legacy. q4v attention
+returns false and keeps its existing templated XMX/legacy route (the top-k
+selector is KV-codec independent).
+
+### Prod-profile A/B (262144 q8_0 balanced MTP4, TP=2)
+
+Same host/fixture/env: Qwen4-35B-A3B XeBit3, 2x Arc B580, AOT G21, ctx
+262144, q8_0, balanced, MTP4 adaptive or fixed, production env flags; prompt is
+public repo docs text (4096 / 60000 tokens), 128 generated tokens; sampling
+T=1.0 top_p=0.95 top_k=20 seed=12345. Baseline `859bdb6` (md5 `28bb4801…`) vs
+#82 binary (md5 `77fceedf…`) with `B70_QSA_FAST=1`. All 8 cells have identical
+greedy/sampled token md5 between arms:
+
+| cell | base ms (tok/s) | fast ms (tok/s) | delta |
+|---|---:|---:|---:|
+| 4K adaptive greedy | 661 (193.65) | 635 (201.57) | −3.9 % ms / +4.1 % tok/s |
+| 4K adaptive sampling | 930 (137.63) | 900 (142.22) | −3.2 % / +3.3 % |
+| 4K fixed greedy | 759 (168.64) | 714 (179.27) | −5.9 % / +6.3 % |
+| 4K fixed sampling | 1116 (114.70) | 1061 (120.64) | −4.9 % / +5.2 % |
+| 60K adaptive greedy | 660 (193.94) | 595 (215.13) | −9.8 % / +10.9 % |
+| 60K adaptive sampling | 729 (175.58) | 670 (191.04) | −8.1 % / +8.8 % |
+| 60K fixed greedy | 733 (174.62) | 660 (193.94) | −10.0 % / +11.1 % |
+| 60K fixed sampling | 799 (160.20) | 731 (175.10) | −8.5 % / +9.3 % |
+
+md5 parity: 4K adaptive greedy `6bfb5a30…`; 4K adaptive sampling `49506c5d…`;
+4K fixed greedy `38abd6a1…`; 4K fixed sampling `7ccdad30…`; all four 60K cells
+`90e7153c…` (on this repeated-docs 60K prompt the sampled stream coincides
+with greedy; the sampling path is active and visibly slower). Prefill is
+parity/noise at 4K (4897/4844/4908/4892 -> 4880/4898/4894/4914 tok/s) and
++0.6..1.5 % at 60K (4225/4263/4259/4263 -> 4288/4287/4290/4290 tok/s) from the
+fast single-shot top-k.
+
+`B70_PROF=1` decode (adaptive greedy, 64 tokens; ms/step):
+
+| bucket | 4K base | 4K fast | 60K base | 60K fast |
+|---|---:|---:|---:|---:|
+| `qsa_indexer` (score + top-k) | 0.608 | **0.437** (−28 %) | 1.924 | **1.126** (−41 %) |
+| `qsa_attn` | 0.451 | 0.451 | 0.725 | 0.723 |
+| `gpu_busy` | 11.622 | 11.276 | 13.811 | 13.523 |
+| launches/step | 1086.1 | 1087.3 | 1159.5 | 1162.0 |
+| profiled md5 | `9c027a5a…` | identical | `7b3d289a…` | identical |
+
+Profiled wall is dominated by the profiler's submit/idle-gap artifact (see
+`docs/launch-overhead.md`); unprofiled decode ms above is authoritative.
+`qsa_attn` is unchanged in prod env because sparse M=2..8 launches compose to
+the existing XMX decode path; the gain is the fast top-k selector (separate
+microbench 2.1-6.5x vs the legacy single-shot kernel; see
+`docs/qsa-decode-pipeline.md`) plus fast attention on M=1 drafts/tree/dense rows.
+
+### Controls
+
+| control | base `859bdb6` | #82 `B70_QSA_FAST=1` |
+|---|---:|---:|
+| 4K q4v static (ctx 524288, prod env + 512K flags), decode 64 tok | 543 ms / 117.86 tok/s | 539 ms / 118.74 tok/s |
+| 4K q4v md5 / banner | `865c992b…` / 21.76 GiB | **same** / 21.76 GiB |
+| 512K q4v MTP0 needle 412,485 tok prefill | 3488.4 tok/s (118.24 s) | 3503.4 tok/s (117.74 s) |
+| 512K q4v MTP0 needle decode 40 tok | 504 ms / 79.37 tok/s | 505 ms / 79.21 tok/s (noise) |
+| 512K needle facts / md5 | 3/3, `a3d7633a731e8ca2ac3dc5665bc64c3e` | **3/3, identical** |
+| 512K static banner | 21.76 GiB | 21.76 GiB |
+
+The 412K control exercises `> 131072` tokens: attention and chunked top-k fall
+back to the legacy kernels, and q4v attention is legacy/XMX either way; the
+4K q4v run differs only by the exact fast top-k selector and keeps the md5.
+
+### Gates / recommendation
+
+- CPU host suite PASS (Wave-8Y row/launch plans, 131K boundaries, XMX
+  composition predicate, 1M unified-update cases); Go `tools` tests `-race` +
+  `vet` PASS.
+- GPU parity gate (`b70-engine/tests/qsa_decode_gpu_test.cpp`): `GATE
+  cases=2460 failed_cases=0 total_mismatch=0 max_ulp=0 row_invariance=0
+  determinism=0 nonfinite=0`; `TOPK cases=1656 failed=0 refused_over_cap=183
+  mismatching_entries=0`; covers M=1..15, dense/sparse, F16/Q8_0, TP1/2/4,
+  DDTree, dense/sparse boundary and positions 131071/131072/131073
+  (boundary_refused=198).
+- Warm-state determinism (`tools/serve-determinism`, lossless f16 ctx 4096,
+  MTP4 adaptive, slots 2, `B70_QSA_FAST=1`): all 12 cases OK (repeat,
+  A->B->A, B->A->B, checkpoint/base prefix restore, adaptive vs MTP0, MTP
+  option restore, wide slot reuse).
+- AOT G21 `scripts/build.sh` + `scripts/verify-aot.sh` PASS; spill gate vs
+  `859bdb6`: 18 images, 1909 -> 1979 kernels, 3 spilling, 63,488 B both;
+  **0 new spills** (pre-existing Fa2 f16/q8 and 128-GRF QSA-XMX spill images
+  unchanged; none eliminated).
+- Recommendation: keep `B70_QSA_FAST` opt-in default **off** for this slice
+  (prod defaults/configs untouched); it is safe to enable when the exact
+  behaviour and prod-env parity are wanted. Caps remain explicit: attention
+  `<= 131072` tokens, top-k `<= 32768` pooled blocks, q4v attention legacy,
+  chunked top-k legacy, `B70_FLASH_DECODE=0` refuses. The fast path changes
+  straddling multi-row verify rows toward serial M=1 invariance (0 ULP vs the
+  per-row legacy kernel; legacy multi-row sparse launches ran dense rows in
+  sparse-dense mode and differed for 1416 gate rows).
+
 ## Agent / checkpoints
 
 ~17.6K system prompt ≈ **~16 s** cold prefill on `IQ3_S` (≈17.6K/1093) or

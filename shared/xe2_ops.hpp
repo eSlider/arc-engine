@@ -353,6 +353,30 @@ struct QsaKpoolPlan {
 // QSA tile8-union buffer capacity: at most 8 rows x n_top_pool unique blocks per 8-query tile.
 inline constexpr int qsa_tile8_union_cap(int n_top_pool) { return 8 * n_top_pool; }
 
+// Host-testable mirror of the Q8/q4v small-M XMX sparse decode dispatch predicate. The QSA_FAST
+// path uses it to compose with the existing XMX decode flags: when the current selector would
+// launch the XMX split-K decode kernel (M=2..8, non-tree, q8_0/q4v KV), the fast path stays out
+// of the way so prod-env tokens stay identical; without the XMX flags the fast path replaces the
+// legacy scalar kernels. Keep this predicate in sync with launch_qsa_sparse_attn_256.
+inline bool qsa_sparse_decode_xmx_selected(
+    bool has_xmx, bool tiled_q8, bool tree, int M, int kpool, int n_top_pool,
+    int n_heads, int n_kv_heads, bool union_ready, int union_cap,
+    bool split_ready, size_t split_scratch_floats,
+    bool decode_xmx_flag, bool decode_pipe_flag, int req_splits) noexcept {
+    if (!has_xmx || tree || !tiled_q8) return false;
+    if (!(decode_xmx_flag || decode_pipe_flag)) return false;
+    if (M < 2 || M > 8 || kpool != 4 || n_kv_heads <= 0 || n_heads != n_kv_heads * 8) return false;
+    if (!union_ready || union_cap < qsa_tile8_union_cap(n_top_pool)) return false;
+    if (!split_ready || split_scratch_floats == 0) return false;
+    int n_splits = std::max(1, std::min(req_splits, 32));
+    const int max_by_pool = std::max(1, (n_top_pool + 7) / 8);
+    if (n_splits > max_by_pool) n_splits = max_by_pool;
+    const size_t need = static_cast<size_t>(M) * static_cast<size_t>(n_heads) * 258u;
+    if (n_splits > static_cast<int>(split_scratch_floats / need))
+        n_splits = static_cast<int>(split_scratch_floats / need);
+    return n_splits >= 1;
+}
+
 inline QsaKpoolPlan qsa_kpool_plan_chunk(int pos0, int M, int kpool, int top_k) {
     QsaKpoolPlan pl;
     pl.b_first     = pos0 / kpool;
@@ -405,6 +429,17 @@ inline int qsa_cap_verify_draft(int pos, int k, int kpool, int top_k) {
 // Forced/structured runs budget the anchor row inside rows (> 0). Mirrors cap_verify_rows.
 inline int qsa_cap_verify_rows(int pos, int rows, int kpool, int top_k) {
     return rows > 0 ? 1 + qsa_cap_verify_draft(pos, rows - 1, kpool, top_k) : 0;
+}
+
+// Flash-decode (HD = 256) split block size. Host-safe: xe2_qsa_decode.hpp plans its rows with it.
+// Pure M-invariant split block size depending ONLY on seq_len (guarantees 0-ULP bit-exact MTP=0 == MTP=1..7 == Adapt5!)
+inline int fd256_block_size(int seq_len) noexcept {
+    if (seq_len <= 128)  return 8;   // 1..16 splits (100% M-invariant!)
+    if (seq_len <= 256)  return 16;  // 9..16 splits
+    if (seq_len <= 512)  return 32;  // 9..16 splits
+    if (seq_len <= 2048) return 64;  // 9..32 splits (full 40-Xe2-core saturation at pos=512..2048!)
+    if (seq_len <= 4096) return 128; // 17..32 splits up to 4096
+    return (seq_len + 31) / 32;      // <= 32 splits for any ctx > 4096 (100% M-invariant!)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3117,15 +3152,7 @@ inline void launch_gqa_flash_attn_256_xmx(
 // - Dynamic Split-K across kv_len fills all 40 Xe2 cores on 1x (H=16), 2x (H=8), AND 4x TP=4 (H=4)!
 // - When n_splits == 1, writes directly to `out` in ONE single kernel launch.
 // -----------------------------------------------------------------------------
-// Pure M-invariant split block size depending ONLY on seq_len (guarantees 0-ULP bit-exact MTP=0 == MTP=1..7 == Adapt5!)
-inline int fd256_block_size(int seq_len) noexcept {
-    if (seq_len <= 128)  return 8;   // 1..16 splits (100% M-invariant!)
-    if (seq_len <= 256)  return 16;  // 9..16 splits
-    if (seq_len <= 512)  return 32;  // 9..16 splits
-    if (seq_len <= 2048) return 64;  // 9..32 splits (full 40-Xe2-core saturation at pos=512..2048!)
-    if (seq_len <= 4096) return 128; // 17..32 splits up to 4096
-    return (seq_len + 31) / 32;      // <= 32 splits for any ctx > 4096 (100% M-invariant!)
-}
+// fd256_block_size (the split size, a pure function of seq_len) is defined in the host-safe section above.
 
 // Wave-8I TREE = true (DDTree verify): row m sits at logical position pos0 + depth(m) (its split grid is the one a
 // serial decode at that position uses) and a key at logical position t >= pos0 is read from the physical slot of

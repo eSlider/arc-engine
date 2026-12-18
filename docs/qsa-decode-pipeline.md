@@ -45,3 +45,121 @@ Unprofiled end-to-end A/B (3 interleaved runs, medians, same binary env 0/1):
 60K) are identical; dense/short-context paths are untouched. The end-to-end
 gain is below the +1..3 % expectation of because the prior QSA decode XMX
 switch already reduced `qsa_attn` to 2.8..4.4 % of wall; default stays off.
+
+## QSA decode/verify fast path (`B70_QSA_FAST`, rows <= 131072 tokens)
+
+Opt-in `B70_QSA_FAST=1` (default off) enables the Wave-8Y tiled QSA
+decode/verify attention and register-resident radix top-512 selector, ported
+from public `steveseguin/b70-optimization-lab` commit `7018787e5` (Unlicense;
+`xe2_qsa_decode.hpp` + its GPU parity test) and adapted to this tree: B580
+AOT G21, TP=1/2/4 local head layouts, XeBit3, F16/Q8_0 KV fast attention,
+DDTree verify and the existing QSA env flags (q4v keeps its existing
+XMX/legacy attention route). Unset or `=0` keeps the previous dense
+flash-decode, 16-stream sparse, XMX decode and legacy top-k dispatch
+unchanged; production defaults/units/configs are not changed.
+
+### What the fast path does
+
+- **Attention** (`shared/xe2_qsa_decode.hpp`, `launch_qsa_decode_attn`): for
+  head_dim 256 and M=1..15 rows (decode, MTP/DFlash-2 verify, prompt tails,
+  DDTree), each work-group owns one chain of one row for all G=4/8 query heads
+  of a KV head and stages K/V tiles through double-buffered SLM (2G keys per
+  tile, next tile's global loads in registers). Scores are computed up front
+  (split over P=1/2/4 sub-groups when the machine is not saturated); each
+  key applies the legacy online-softmax update as `sum*x+y`, `acc*x+y*v` in
+  the same per-element order, and the merge runs 4 sub-groups per head with
+  the legacy dense/sparse reduction order. The arithmetic is bit-identical
+  (0 ULP) to the legacy kernels a serial M=1 decode at that position runs.
+  Dense F16 launches that already fill the machine use the direct split
+  kernel; every Q8_0 and sparse launch uses the tiled chain kernel.
+- **Per-row dense/sparse selection**: the legacy engine chose dense vs sparse
+  from the launch's last row, so a verify block straddling the sparse
+  threshold ran earlier rows through the sparse kernel's dense mode. The fast
+  path plans each row from its own logical position (and DDTree depth), so
+  row m of an M-row launch equals an M=1 launch at that position. This is the
+  only place fast results differ from the legacy multi-row launch, and there
+  they match the serial M=1 oracle.
+- **Top-k selector** (`launch_qsa_topk_fast`): for single-shot rows with at
+  most 32768 visible pooled blocks (131072 tokens at kpool 4), loads each
+  row's scores into registers once and runs the deterministic 4x8-bit MSB
+  radix select with 16-bit bin fields (no shared counter contention), then an
+  exclusive scan emits the same threshold/tie-budget/ascending block list as
+  `launch_qsa_topk_blocks[_tree]`. Tree rows use their per-node depth. Chunked
+  score selection (`B70_QSA_SCORE_CHUNK` with more than one chunk) stays on
+  the legacy chunk/merge path.
+- **Caps and fallbacks**: attention accepts rows whose longest logical row
+  `pos0 + row_offset + 1` is `<= 131072` tokens; sparse rows additionally
+  require `<= 32768` pooled blocks. Top-k requires `<= 32768` visible blocks
+  and a score row wide enough for the plan (`n_pool_stride`). Longer or
+  unsupported cases return `false` before launching and the caller runs the
+  legacy kernels (e.g. 512K/412K control stays legacy). `B70_FLASH_DECODE=0`
+  or a non-in-order queue also falls back.
+- **Codec composition**: the fast attention supports F16/F16 and Q8_0/Q8_0.
+  q4v (K q8_0 + V block-32 4-bit) returns `false` and keeps its existing
+  templated `QsaSparseAttn256Xmx` / generic legacy route. The top-k selector
+  is KV-codec independent and exact for any codec. With `B70_QSA_FAST=1` the
+  fast attention replaces the legacy flash-decode/16-stream kernels for
+  supported F16/Q8_0 rows when the current selector would use them, and
+  composes around `B70_QSA_ATTN_DECODE_XMX`/`_PIPE`: when those flags select
+  the small-M (M=2..8, non-tree, q8_0/q4v) sparse XMX decode kernel for a
+  launch, that launch stays on XMX so production-env tokens stay identical
+  (the same predicate is shared by the launcher and graph via
+  `qsa_sparse_decode_xmx_selected`). M=1 sparse drafts, tree rows, dense rows
+  and M=9..15 sparse rows use the fast attention; prefill `M >= 32` XMX
+  sparse attention (`B70_QSA_ATTN_XMX`/`_V2`) and
+  `B70_QSA_IDX_XMX`/`B70_QSA_IDX_DECODE_SCALAR` remain unchanged.
+  `B70_QSA_TOPK_FAST=0` independently disables the fast single-shot top-k.
+
+### Gates
+
+- **CPU host suite** (`g++ -std=c++20 -O2 -DB70_SHARED_HOST_ONLY
+  shared/test_shared_cpu.cpp`): PASS including `Wave-8Y QSA row plan`
+  (2,097,152 rows seq 1..2^20, indexer on/off), `Wave-8Y QSA launch plan +
+  131K boundary` (straddling rows, DDTree depths, attention `<=131072`
+  tokens, top-k `<=32768` blocks, parts budget, scratch) and `Wave-8Y unified
+  softmax update bit-exact vs legacy branches` (1,000,000 cases incl. +-0,
+  subnormals, inf, NaN). `go test -race ./...` and `go vet ./...` in `tools/`
+  PASS.
+- **GPU parity gate** (`b70-engine/tests/qsa_decode_gpu_test.cpp`, JIT with
+  the engine's precise FP flags, one B580): `GATE cases=2460
+  failed_cases=0 total_mismatch=0 max_ulp=0 row_invariance_mismatch=0
+  determinism_mismatch=0 nonfinite=0` across M=1..15, dense/sparse, F16 and
+  Q8_0, TP=1/2/4 local head layouts, DDTree shapes (5/8-node branching,
+  chain, star), positions around the dense/sparse switch and the 131K
+  boundary (131071/131072/131073; 198 boundary refusals), plus row-invariance
+  vs M=1 and the comparator's 1-bit self-check. Straddling rows where the
+  legacy launch used the sparse kernel's dense mode are counted separately
+  (1416 rows; all match the M=1 oracle under the fast path).
+  `TOPK cases=1656 failed=0 refused_over_cap=183 rows=16608
+  mismatching_entries=0 => PASS` over uniform, tie-heavy, mostly-negative,
+  all-equal, NaN/inf and engine-like scores, M=1..64, DDTree and
+  boundary positions 131071..131075.
+- **Warm-state determinism** (`tools/serve-determinism`, lossless f16, ctx
+  4096, MTP4 adaptive, slots 2, `B70_QSA_FAST=1`): all cases OK — repeat,
+  A->B->A, B->A->B, checkpoint prefix restore, base prefix restore, adaptive
+  MTP vs MTP0, MTP option restore, wide slot cold/reuse.
+- **AOT G21**: `scripts/build.sh` + `scripts/verify-aot.sh` PASS
+  (`intel_gpu_bmg_g21`, binary md5 `77fceedf5eba87bdd676c5fad6b9e3d5`; baseline
+  `859bdb6` md5 `28bb4801a2888daf27a1d35762a92511`).
+- **Spill gate** vs `859bdb6`: 18 images, 1909 -> 1979 kernels (+70), 3
+  spilling, 63,488 B both; 0 new spills. The three pre-existing spills
+  (`GqaFlashAttn256Fa2Kernel` f16/q8 and the unused 128-GRF
+  `QsaSparseAttn256XmxQ8Kernel<128,false>`) are unchanged and none is
+  eliminated by this slice.
+
+### Microbench (one B580, legacy scalar reference vs fast)
+
+Warm GPU time per launch in microseconds, single-card test harness, legacy
+kernels with the XMX sparse-attn flags off; the fast path is exact vs those
+references. Representative TP2 (local H8/KV1) Q8_0 sparse rows:
+M=1 pos 2100: 118.2 -> 22.8 us (5.2x); M=4 pos 60000: 122.5 -> 58.1 us
+(2.1x); M=8 pos 60000: 146.8 -> 90.7 us (1.6x). F16 TP2 M=1 pos 60000:
+79.3 -> 20.0 us (4.0x). TP1/TP4 geometries show 1.2-5.3x on the tested
+shapes. Top-512 selector (legacy single-shot vs fast, us): pos 2100 M=1:
+28.3 -> 10.6 (2.7x); pos 65000 M=1: 169.8 -> 31.7 (5.4x); pos 131000 M=1:
+320.3 -> 49.7 (6.5x); pos 32700 M=8: 103.3 -> 25.1 (4.1x); pos 6144 M=256:
+158.8 -> 75.0 (2.1x). The legacy single-shot comparator is the pre-existing
+4-pass 8-bit kernel (exact output); when `B70_QSA_IDX_DECODE_SCALAR=1` is set
+the M<=8 legacy route used the per-SG 8-bit decode selector instead, which
+is faster than the plain single-shot reference above. End-to-end engine A/B
+is reported in `docs/benches.md`.
