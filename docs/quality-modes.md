@@ -101,12 +101,23 @@ Not guaranteed:
 - **opt-in WY GDN recurrence (`B70_GDN_WY_XMX=1`).** It is a different BF16
   chunked recurrence rather than the exact sequential order; it is not part of
   the lossless exactness guarantee. Cover it with `-env B70_GDN_WY_XMX=1`.
-- **opt-in `--kv q4v`.** The V cache is block-32 4-bit (K stays q8_0); output
-  is not promised identical to `q8_0` in general (needle recall 3/3 at 412K and
-  one 4K greedy md5 match were measured; no PPL/KL gate yet). The sparse-attention
-  XMX flags (`B70_QSA_ATTN_XMX`, `_V2`, `B70_QSA_ATTN_DECODE_XMX`/`_PIPE`) now also
-  apply to q4v (K q8_0, templated V codec); q4v is not part of the lossless
-  guarantee and `--kv q4`/`q4_0` are rejected.
+- **opt-in `--kv q4v`.** The V cache is block-32 4-bit with revision 1 (K stays
+  q8_0; V is rotated with orthonormal FWHT-256 before quantisation and the
+  attention output is un-rotated; exact BF16 attention sinks are kept for
+  positions 0..3 per layer). KV row layout and VMM geometry are unchanged, old
+  q4v base snapshots fail closed via the revision tag, and output is not promised
+  identical to `q8_0` in general. A long-context quality gate (Wikitext-2 raw
+  test split, cached positions) measured mean KL improvement over old q4v on all
+  tiers; the 4K tier (4096 scored rows, positions >= 2048) passed the suggested
+  PPL point/upper gates (`-0.14 %` point, `+0.60 %` upper95, mean KL `0.0156`),
+  while the 60K/190K small-sample tiers (256 rows) stayed near zero point
+  (`+0.24 %` / `-0.25 %`) with wider confidence bounds (`+2.48 %` / `+2.98 %`
+  upper95). `q4v` therefore remains opt-in/experimental; see
+  [docs/ctx-memory.md](ctx-memory.md) and [docs/benches.md](benches.md) for the
+  full table, perf/VRAM results and the failed long-tier upper bounds. The
+  sparse-attention XMX flags (`B70_QSA_ATTN_XMX`, `_V2`,
+  `B70_QSA_ATTN_DECODE_XMX`/`_PIPE`) also apply to q4v; `--kv q4`/`q4_0` are
+  rejected.
 
 ## Cost
 

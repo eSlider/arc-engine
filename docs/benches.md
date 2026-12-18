@@ -745,3 +745,59 @@ Checkpoints (`--ckpt-slots`, default 4; `--ckpt-budget-mb` default **1536**):
 Grouped MoE prefill: 0/30720 act + 0/20480 out diffs vs scalar (7 IQ types).
 `UD-IQ2_XXS` needs `B70_MEM_RESERVE_MB=128`, ctx ≤ 1K; non-qwen4exp models support only `--kv f16`/`q8_0`
 (`q4v` is qwen4exp-only).
+
+## 512K q4v revision 1 — V FWHT-256 rotation and BF16 attention sinks (#84, 2026-12-18)
+
+Setup: Qwen4-35B-A3B XeBit3, TP=2, 2x Arc B580, AOT G21, ctx 524288, `--kv q4v --mode balanced
+--mtp 0`, production env flags plus `B70_QSA_SCORE_CHUNK=65536` and `B70_IDX_POOL_FP8=1`; static KV uses
+`B70_VMM_KV=0`, paged uses `auto`. Revision 1 rotates V with orthonormal FWHT-256 before the block-32 q4
+quantizer, un-rotates the attention output, and keeps exact BF16 K/V sinks for positions 0..3 per layer
+(KV row bytes and VMM geometry unchanged; no FP32 per-row scale layout change). `q8_0` and `f16` remain
+byte-identical to `ae25db7` on the 4K greedy fixture (md5 `4995c342ba91608c2293f0bb1209ac81` for q8_0,
+`a0b0ad1f753f2011717aea4ee9c4c2ec` for f16).
+
+Performance / VRAM / determinism (same-host, baseline `ae25db7` where noted):
+
+| measurement | pre-revision / baseline | q4v rev1 |
+|---|---:|---:|
+| 512K static banner / free per main card | 21.76 GiB / 272 MiB | **21.76 GiB / 268 MiB** |
+| 512K paged banner / free per main card | 18.01 GiB / 2152 MiB | **18.01 GiB / 2148 MiB** |
+| 4K q4v static decode 64 tok (ms / tok/s) | 543 ms / 117.9 | **544-546 ms / 117.2-117.6** |
+| 4K q4v static prefill (tok/s) | 5284.0 | **5210-5256** |
+| 4K q4v paged decode 64 tok (ms) | — | **544** (prefill 5252.9 tok/s) |
+| 4K q4v repeat greedy md5 | `4995c342...` | **identical repeat** (`4995c342...`, same as q8_0) |
+| 412,485-token needle prefill (tok/s) | 3489.3 | **3412.8** (-2.2 %) |
+| 412,485-token needle decode 40 tok (ms / tok/s) | 505 ms / 79.21 | **506 ms / 79.05** |
+| 412,485-token needle facts / static banner / free | 3/3 / 21.76 GiB / 272 MiB | **3/3 / 21.76 GiB / 268 MiB** |
+| 4K q8_0 paged control md5 / decode 64 tok | `4995c342...` / 552 ms | `4995c342...` / 553 ms |
+| 4K f16 exact md5 / decode 32 tok | `a0b0ad1f...` / 263 ms | `a0b0ad1f...` / 263 ms |
+
+Quality gate (Wikitext-2 raw test split; engine `--ppl-file`, scored M=1 cached positions; reference
+`q8_0` logits dumped as fp32 and compared with `--ppl-ref-logits`; paired NLL delta gives PPL point and
+normal 95 % upper bound):
+
+| tier | model | PPL | NLL delta vs q8_0 | PPL point % | upper95 % | top-1 match | mean KL | max KL |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 4K (4096 rows, pos 2048..6143) | q8_0 ref | 8.2954 | 0 | — | — | — | — | — |
+| 4K | q4v old | 8.2780 | -0.002102 | -0.2100 | +0.4920 | 94.067 % | 0.016883 | 0.877029 |
+| 4K | **q4v rev1** | 8.2841 | -0.001365 | **-0.1364** | **+0.5993** | **94.263 %** | **0.015637** | 1.066969 |
+| 60K (256 rows, pos 60000..60255) | q8_0 ref | 8.5287 | 0 | — | — | — | — | — |
+| 60K | q4v old | 8.4913 | -0.004389 | -0.4379 | +1.9229 | 92.578 % | 0.013749 | 0.365155 |
+| 60K | **q4v rev1** | 8.5488 | +0.002354 | +0.2357 | +2.4753 | **94.531 %** | **0.012621** | **0.349159** |
+| 190K (256 rows, pos 190000..190255) | q8_0 ref | 7.6123 | 0 | — | — | — | — | — |
+| 190K | q4v old | 7.6129 | +0.000078 | +0.0078 | +2.7382 | 95.312 % | 0.024421 | 1.339507 |
+| 190K | **q4v rev1** | 7.5936 | -0.002458 | **-0.2455** | +2.9775 | 92.969 % | **0.020985** | **0.383558** |
+
+Verdict: the 4K tier passes the suggested acceptance gates (point <= +0.2 %, upper <= +1.0 %). The 60K
+and 190K tiers have near-zero point deltas (+0.24 % / -0.25 %) and mean KL improves over old q4v on
+every tier, but their 95 % upper bounds (+2.48 % / +2.98 %) exceed +1.0 % because only 256 rows were
+scored; q4v remains opt-in/experimental until a larger long-tier sample is run. Revision 1 also keeps
+the 412,485-token needle at 3/3 facts and recovers the decode/4K parity after fusion of the unrotation
+into the decode attention kernels; prefill at 412K is 2.2 % below the pre-revision run.
+
+Tests/gates: CPU host suite PASS (including `test_kv_q4_rotation_sinks_snapshot`); GPU oracle
+`b70-engine/tests/kv_q4v_quality_gpu_test.cpp` PASS (rotation/unrotation max error 2.4e-7, sink
+capture/address, fused prep, dense decode/prefill, split-K, sparse generic/XMX V1/V2, edge positions
+0..4, repeat determinism); AOT G21 `scripts/build.sh` + `scripts/verify-aot.sh` PASS; spill gate vs
+`ae25db7`: 18 images, **1983** kernels (+4), 3 spilling, 63,488 B total — same three pre-existing
+spills, **0 new spills**.
