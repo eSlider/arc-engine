@@ -177,6 +177,13 @@ prefill on Qwen4 `IQ2_S` at 128K. See
   (legacy baseline, see benches). DFlash2 (`--dflash`, `--spec 2..7`) is
   optional and mutually exclusive with MTP. Draft depth adapts; the default
   EWMA beat the windowed alternative on long answers, so it stays the default.
+- **Refreshable MTP head.** `--mtp-head <donor.gguf>` loads a compatible
+  `blk.<N>.*` MTP layer from a head-only donor GGUF for Qwen4 GGUF targets
+  without modifying the target file on disk. Donor tensor names, shapes and
+  types are validated fail-closed before upload; the flag is opt-in, requires
+  `--slots 1` with MTP enabled, and is mutually exclusive with
+  `--dflash`/`--xedraft`. See [docs/mtp-head.md](docs/mtp-head.md) for the
+  2026-12-07 Qwen MTP drafter refresh workflow.
   Marginal per-slot depth (`B70_DF2_MARGINAL=1`, `B70_DF2_MARGINAL_MIN=0.50`)
   is opt-in: it cuts depth on prose (+7.5% lossless, +2% q8_0) but gains only
   ~4.5% on `nat`, below the 5% default gate.
@@ -334,7 +341,11 @@ Model files (`*.gguf`, `*.safetensors`) are gitignored.
 - **Qwen4-35B-A3B XeBit safetensors** (`xebit_qwen4/1` directory, 4-bit as-is,
   3-bit with `B70_XEBIT3=1`). The PLE sidecar (`ngram_int8_row128.bin` or
   `ngram_lm4_row128.bin`) lives in the directory or is passed with `--ple`.
-- Optional MTP draft or a DFlash2 drafter directory (`--dflash`).
+- Optional MTP draft or a DFlash2 drafter directory (`--dflash`). For Qwen4
+  GGUF targets, `--mtp-head <donor.gguf>` can replace the target's
+  `blk.<N>.*` MTP layer with a compatible head-only donor GGUF (for example
+  the Qwen MTP drafter refresh of 2026-12-07) without touching the target
+  file; validation is fail-closed. See [docs/mtp-head.md](docs/mtp-head.md).
 - Smaller models (Qwen, Gemma, Llama, Phi) fit a single B580.
 
 ## What's inside
@@ -359,6 +370,7 @@ Model files (`*.gguf`, `*.safetensors`) are gitignored.
 [QSA decode pipeline](docs/qsa-decode-pipeline.md) ·
 [GDN fusion](docs/gdn-fusion.md) ·
 [MTP dead-work flags](docs/mtp-deadwork.md) ·
+[MTP donor head](docs/mtp-head.md) ·
 [serve warm-state determinism](docs/warm-state-determinism.md) ·
 [speculative stop/base boundaries](docs/spec-boundaries.md) ·
 [device ISA audit](docs/device-isa-audit.md) ·

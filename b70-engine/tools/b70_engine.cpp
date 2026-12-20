@@ -1046,6 +1046,7 @@ int main(int argc, char** argv) {
     std::string model_path;
     std::string ple_path;
     std::string draft_path;
+    std::string mtp_head_path; // --mtp-head <donor.gguf>: Qwen4 GGUF MTP head donor
     std::string vision_path;
     std::string vision_card = vision_card_env;
     bool vision_card_cli = false;
@@ -1141,6 +1142,13 @@ int main(int argc, char** argv) {
         else if (a == "--spec" && i + 1 < argc) spec_k = std::atoi(argv[++i]);
         else if (a == "--wide") force_wide = true;
         else if (a == "--print-dispatch") print_dispatch = true;
+        else if (a == "--mtp-head") {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                std::fprintf(stderr, "ERROR: --mtp-head requires a donor GGUF path\n");
+                return 2;
+            }
+            mtp_head_path = argv[++i];
+        }
         else if (a == "--mtp" && i + 1 < argc) mtp_draft = std::atoi(argv[++i]);
         else if (a == "--mtp-adaptive") mtp_adaptive.enabled = true;
         else if (a == "--no-mtp-adaptive") mtp_adaptive.enabled = false;
@@ -1429,6 +1437,9 @@ int main(int argc, char** argv) {
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1, no --mtp > 0)\n"
                 "                  [--xedraft <Qwen4-XeDraft dir> [--spec 1..7]]  (qwen4exp only; --slots 1, no --mtp > 0, exclusive with --dflash)\n"
                 "                  [--mtp 0..7] [--mtp-adaptive] [--mtp-min-nd <n>] [--mtp-tau <f>] [--mtp-tau-cum <f>]\n"
+                "                  [--mtp-head <donor.gguf>]  qwen4exp GGUF: load blk.<N>.* MTP head from a head-only donor\n"
+                "                    GGUF (validated fail-closed; target file unchanged; --slots 1 and MTP enabled;\n"
+                "                    exclusive with --dflash/--xedraft)\n"
                 "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64] [--wide] [--kv f16|q8_0|q4v]\n"
                 "                  [--ckpt-slots 0..16]  --serve: Qwen4 running-state checkpoints kept in host RAM\n"
                 "                                        (default 4, 0 off; the KV stays positional and is not copied)\n"
@@ -1616,6 +1627,27 @@ int main(int argc, char** argv) {
 
     // 3) Auto-dispatch Inkling-2-Mini GGUFs to the compiled-in Mega-Win #62 backend
     const std::string detected_arch = peek_gguf_architecture(model_path);
+    if (!mtp_head_path.empty()) {
+        if (detected_arch != "qwen4exp") {
+            const std::string got = detected_arch.empty()
+                ? (b70::is_safetensors_dir(model_path) ? std::string("safetensors directory") : std::string("unknown"))
+                : detected_arch;
+            std::fprintf(stderr, "ERROR: --mtp-head supports only qwen4exp GGUF targets (got %s)\n", got.c_str());
+            return 2;
+        }
+        if (!dflash_dir.empty()) {
+            std::fprintf(stderr, "ERROR: --mtp-head cannot be combined with --dflash/--xedraft (MTP layer is not loaded)\n");
+            return 2;
+        }
+        if (slots > 1 || wide_bench > 0) {
+            std::fprintf(stderr, "ERROR: --mtp-head requires --slots 1 (MTP layer is not loaded in wide-slot mode)\n");
+            return 2;
+        }
+        if (mtp_draft == 0) {
+            std::fprintf(stderr, "ERROR: --mtp-head requires MTP to be loaded (do not pass --mtp 0)\n");
+            return 2;
+        }
+    }
     if (is_inkling2_arch(detected_arch)) {
         if (!dflash_dir.empty()) {
             std::fprintf(stderr, "ERROR: --dflash is the native Qwen4 DFlash-2 drafter; for Inkling-2 use --draft <gguf>\n");
@@ -1838,7 +1870,8 @@ int main(int argc, char** argv) {
         b70::UniversalEngine eng(model_path, cards, max_ctx, kv_mode, slots, ple_path, mtp_draft, mtp_adaptive,
                                  dflash_dir, dflash_dir.empty() ? -1 : spec_k,
                                  quality, speed_topk_cfg, speed_delta_cfg, decode_wire, ckpt_slots,
-                                 ckpt_budget_mb, cvec_opts, base_slots, base_budget_mb, base_pin_slots);
+                                 ckpt_budget_mb, cvec_opts, base_slots, base_budget_mb, base_pin_slots,
+                                 mtp_head_path);
         if (base_preload) eng.install_base_preload(std::move(base_preload));
         eng.set_sampling(sampling);
         if (serve) {
