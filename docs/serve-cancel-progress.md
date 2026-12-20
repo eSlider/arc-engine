@@ -153,6 +153,29 @@ are host-only and do not touch model arithmetic, sampling or KV formats.
 - Non-lossless modes (`balanced`/`q8_0`) retain the documented arithmetic
   caveats from `docs/quality-modes.md`; cancellation does not change them.
 
+## Measured opt-in gate (TP=2, 2x Arc B580)
+
+Qwen4-35B-A3B XeBit3, `--cards 0,1`, TP=2, AOT G21 build, MTP4 adaptive.
+`serve-determinism` (`-cancel-long-tokens`, `-slots 1`):
+
+| config | prefill progress | cancel mid-prefill | cancel mid-decode |
+|---|---|---|---|
+| lossless f16, ctx 8192, 4080 prompt | 2 events, 0.80-1.65 s | 849 ms wall; committed=4080/4080 (one chunk already running) | 14.6 ms; emitted=3 |
+| balanced q8_0, ctx 262144, 60K prompt | 30 events, 0.46-16.07 s | 445 ms wall; committed=4096/60000 | 9.1 ms; emitted=3 |
+| balanced q8_0, ctx 262144, 190K prompt | 93 events, 0.48-56.23 s | 412 ms wall; committed=4096/190000 | 8.4 ms; emitted=3 |
+
+- The progress interval was 100 ms; at 60K/190K the per-chunk time (~0.5 s)
+  is above the interval, so one event per chunk is emitted; the throttle test
+  and host unit tests cover sub-chunk interval suppression.
+- Next request without `R` after either abort matched the cold 16-token request
+  in all configurations (`cancel prefill -> fresh A`, `cancel decode -> fresh
+  A`), and the existing repeat/A->B->A/checkpoint/MTP parity cases stayed OK.
+- `tools/json-schema-gate` normal-run md5 against the pre-change binary on 3
+  fixed 32-token prompts matched (`fe6181945de76b403df0335c14edd5cb`,
+  `82a42839cefcd5f66c4c2198db22bd1c`, `7aeb13a12907401782382066d6082992`).
+- Spill gate output is identical to the pre-change binary: 18 images, 1996
+  kernels, 3 spilling, 63488 B total (0 new spills).
+
 ## Regression gates
 
 - Host-only C++ tests: `b70-engine/tests/serve_control_cpu_test.cpp`
