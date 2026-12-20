@@ -180,6 +180,13 @@ prefill on Qwen4 `IQ2_S` at 128K. See
   Marginal per-slot depth (`B70_DF2_MARGINAL=1`, `B70_DF2_MARGINAL_MIN=0.50`)
   is opt-in: it cuts depth on prose (+7.5% lossless, +2% q8_0) but gains only
   ~4.5% on `nat`, below the 5% default gate.
+- **Serve responsiveness (opt-in).** Legacy `--serve` clients are unchanged;
+  clients that opt in with `X 1` (advertised as `@@CAP ... cancel=1
+  progress=1`) get cooperative cancellation (`A`) between prefill chunks and
+  decode steps and rate-limited committed-prefill progress (`@@PROG prefill
+  committed=... total=... elapsed_ms=...`), with full partial-state reset and
+  freshness parity after `@@ABORTED`. Protocol, abort-latency bounds and
+  limitations: [docs/serve-cancel-progress.md](docs/serve-cancel-progress.md).
 - **Serve with memory.** `--serve` keeps Qwen4 running state in host RAM
   (`--ckpt-slots`, `--ckpt-budget-mb`). A session switch restores the state
   instead of replaying the prompt. Opt-in system-prefix bases
@@ -360,6 +367,7 @@ Model files (`*.gguf`, `*.safetensors`) are gitignored.
 [GDN fusion](docs/gdn-fusion.md) ·
 [MTP dead-work flags](docs/mtp-deadwork.md) ·
 [serve warm-state determinism](docs/warm-state-determinism.md) ·
+[serve cancel/progress](docs/serve-cancel-progress.md) ·
 [speculative stop/base boundaries](docs/spec-boundaries.md) ·
 [device ISA audit](docs/device-isa-audit.md) ·
 [decode/verify XMX](docs/decode-verify-xmx.md) ·

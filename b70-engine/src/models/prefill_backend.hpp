@@ -10,6 +10,7 @@
 #include "../../../shared/platform.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -74,6 +75,10 @@ struct PrefillContext {
     int max_prefill_chunk_fallback = 256;
     int32_t (*forward_chunk)(void* self, const int32_t* tokens, int M, bool compute_logits) = nullptr;
     void* self = nullptr;
+    // #103 opt-in cooperative cancel / committed-prefill progress (null = legacy path).
+    bool (*cancel_requested)(void* control) = nullptr;
+    void (*progress)(void* control, int committed, int total, double elapsed_ms) = nullptr;
+    void* control = nullptr;
 };
 
 class PrefillBackend {
@@ -96,14 +101,26 @@ public:
                                                            : ctx.cur_pos + static_cast<int>(toks.size()));
         const int g_max = ctx.graph ? ctx.graph->max_prefill_chunk() : ctx.max_prefill_chunk_fallback;
         const int max_chunk = std::max(1, std::min(g_max, env_int("B70_PREFILL_CHUNK", g_max)));
+        const auto t0 = std::chrono::steady_clock::now();
+        const int total = static_cast<int>(toks.size());
         size_t off = 0;
         int32_t next_tok = -1;
+        auto cancelled = [&]() {
+            return ctx.cancel_requested && ctx.cancel_requested(ctx.control);
+        };
         while (off < toks.size()) {
+            if (cancelled()) throw RequestCancelled();
             int chunk = static_cast<int>(std::min<size_t>(static_cast<size_t>(max_chunk), toks.size() - off));
             bool is_last = (off + chunk == toks.size());
             next_tok = ctx.forward_chunk(ctx.self, toks.data() + off, chunk, is_last);
             off += chunk;
+            if (ctx.progress) {
+                const double ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+                ctx.progress(ctx.control, static_cast<int>(off), total, ms);
+            }
         }
+        if (cancelled()) throw RequestCancelled();
         return next_tok;
     }
 };

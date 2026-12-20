@@ -46,6 +46,7 @@ type spec struct {
 	basePin   int
 	baseDir   string
 	gen       int
+	longToks  int
 	timeout   time.Duration
 	promptA   string
 	promptB   string
@@ -152,12 +153,26 @@ func engineArgs(s spec) []string {
 	return args
 }
 
+func parseCap(line string) map[string]string {
+	caps := map[string]string{}
+	if !strings.HasPrefix(line, "@@CAP ") {
+		return caps
+	}
+	for _, field := range strings.Fields(strings.TrimPrefix(line, "@@CAP ")) {
+		if k, v, ok := strings.Cut(field, "="); ok {
+			caps[k] = v
+		}
+	}
+	return caps
+}
+
 type client struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
 	stdout *bufio.Reader
 	log    bytes.Buffer
 	ready  readyInfo
+	caps   map[string]string
 }
 
 func startEngine(ctx context.Context, s spec, extra map[string]string, outDir string) (*client, error) {
@@ -191,6 +206,10 @@ func startEngine(ctx context.Context, s spec, extra map[string]string, outDir st
 				return
 			}
 			line = strings.TrimRight(line, "\r\n")
+			if strings.HasPrefix(line, "@@CAP ") {
+				c.caps = parseCap(line)
+				continue
+			}
 			if strings.HasPrefix(line, "@@READY ") {
 				if info, perr := parseReady(line); perr == nil {
 					c.ready = info
@@ -360,6 +379,39 @@ func (c *client) request(toks []int, maxNew int) ([]int, error) {
 	return c.generate(maxNew)
 }
 
+func (c *client) control(intervalMs int) error {
+	line := "X 1"
+	if intervalMs > 0 {
+		line += " " + strconv.Itoa(intervalMs)
+	}
+	if err := c.writeLine(line); err != nil {
+		return err
+	}
+	_, err := c.readUntil("@@OK")
+	return err
+}
+
+func (c *client) requestNoReset(toks []int, maxNew int) ([]int, error) {
+	if _, err := c.feed(toks); err != nil {
+		return nil, err
+	}
+	return c.generate(maxNew)
+}
+
+func parseKV(line string) map[string]string {
+	out := map[string]string{}
+	for _, f := range strings.Fields(line) {
+		if k, v, ok := strings.Cut(f, "="); ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func parseFloat(s string) (float64, error) {
+	return strconv.ParseFloat(s, 64)
+}
+
 func (c *client) saveCheckpoint(id int) (int, error) {
 	if err := c.writeLine("S " + strconv.Itoa(id)); err != nil {
 		return 0, err
@@ -498,6 +550,176 @@ func compareTokens(name string, left, right []int) cmpResult {
 		r.Detail = fmt.Sprintf("token count %d vs %d (first extra at %d)", len(left), len(right), n)
 	}
 	return r
+}
+
+type progressEvent struct {
+	committed int
+	total     int
+	elapsedMs float64
+}
+
+func (c *client) readNext() (string, error) {
+	line, err := c.stdout.ReadString('\n')
+	if err != nil {
+		return "", fmt.Errorf("read reply: %w (stderr: %s)", err, tail(c.log.String(), 300))
+	}
+	return strings.TrimRight(line, "\r\n"), nil
+}
+
+func parseProgress(line string) (progressEvent, error) {
+	kv := parseKV(strings.TrimPrefix(line, "@@PROG prefill "))
+	var ev progressEvent
+	if kv["phase"] != "" || !strings.Contains(line, "@@PROG prefill") {
+		return ev, fmt.Errorf("bad @@PROG: %q", line)
+	}
+	var err error
+	if ev.committed, err = strconv.Atoi(kv["committed"]); err != nil {
+		return ev, fmt.Errorf("bad @@PROG committed: %q", line)
+	}
+	if ev.total, err = strconv.Atoi(kv["total"]); err != nil {
+		return ev, fmt.Errorf("bad @@PROG total: %q", line)
+	}
+	if ev.elapsedMs, err = parseFloat(kv["elapsed_ms"]); err != nil {
+		return ev, fmt.Errorf("bad @@PROG elapsed_ms: %q", line)
+	}
+	return ev, nil
+}
+
+func parseAborted(line string) (phase string, fields map[string]string, err error) {
+	if !strings.HasPrefix(line, "@@ABORTED ") {
+		return "", nil, fmt.Errorf("not @@ABORTED: %q", line)
+	}
+	rest := strings.TrimPrefix(line, "@@ABORTED ")
+	phase, kvText, _ := strings.Cut(rest, " ")
+	fields = parseKV(kvText)
+	if phase == "" || fields == nil {
+		return "", nil, fmt.Errorf("bad @@ABORTED: %q", line)
+	}
+	return phase, fields, nil
+}
+
+func (c *client) collectProgressFeed(toks []int, intervalMs int) ([]progressEvent, error) {
+	if err := c.control(intervalMs); err != nil {
+		return nil, fmt.Errorf("enable control: %w", err)
+	}
+	if err := c.writeLine(formatTokens("F", toks)); err != nil {
+		return nil, err
+	}
+	var events []progressEvent
+	for {
+		line, err := c.readNext()
+		if err != nil {
+			return nil, err
+		}
+		switch {
+		case strings.HasPrefix(line, "@@PROG "):
+			ev, err := parseProgress(line)
+			if err != nil {
+				return nil, err
+			}
+			events = append(events, ev)
+		case strings.HasPrefix(line, "@@FED "):
+			return events, nil
+		case strings.HasPrefix(line, "@@ERR"):
+			return nil, fmt.Errorf("engine error: %s", line)
+		}
+	}
+}
+
+func (c *client) cancelPrefill(toks []int) (map[string]string, float64, error) {
+	if err := c.writeLine(formatTokens("F", toks)); err != nil {
+		return nil, 0, err
+	}
+	sent := false
+	var cancelAt time.Time
+	for {
+		line, err := c.readNext()
+		if err != nil {
+			return nil, 0, err
+		}
+		switch {
+		case strings.HasPrefix(line, "@@PROG "):
+			if !sent {
+				if err := c.writeLine("A"); err != nil {
+					return nil, 0, err
+				}
+				cancelAt = time.Now()
+				sent = true
+			}
+		case strings.HasPrefix(line, "@@ABORTED "):
+			phase, fields, err := parseAborted(line)
+			if err != nil {
+				return nil, 0, err
+			}
+			if phase != "prefill" {
+				return nil, 0, fmt.Errorf("aborted phase %q, want prefill", phase)
+			}
+			wall := 0.0
+			if sent {
+				wall = float64(time.Since(cancelAt).Microseconds()) / 1000.0
+			}
+			return fields, wall, nil
+		case strings.HasPrefix(line, "@@FED "):
+			return nil, 0, errors.New("prefill completed before cancel was observed")
+		case strings.HasPrefix(line, "@@ERR"):
+			return nil, 0, fmt.Errorf("engine error: %s", line)
+		}
+	}
+}
+
+func (c *client) cancelDecode(toks []int, maxNew int) ([]int, map[string]string, float64, error) {
+	if err := c.reset(); err != nil {
+		return nil, nil, 0, err
+	}
+	if _, err := c.feed(toks); err != nil {
+		return nil, nil, 0, err
+	}
+	if err := c.writeLine("G " + strconv.Itoa(maxNew)); err != nil {
+		return nil, nil, 0, err
+	}
+	sent := false
+	var cancelAt time.Time
+	var out []int
+	for {
+		line, err := c.readNext()
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		switch {
+		case strings.HasPrefix(line, "@@TOK "):
+			v, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "@@TOK ")))
+			if err != nil {
+				return nil, nil, 0, fmt.Errorf("bad @@TOK %q: %w", line, err)
+			}
+			out = append(out, v)
+			if !sent {
+				if err := c.writeLine("A"); err != nil {
+					return nil, nil, 0, err
+				}
+				cancelAt = time.Now()
+				sent = true
+			}
+		case strings.HasPrefix(line, "@@EOS "):
+			return nil, nil, 0, fmt.Errorf("unexpected stop before decode cancel: %s", line)
+		case strings.HasPrefix(line, "@@ABORTED "):
+			phase, fields, err := parseAborted(line)
+			if err != nil {
+				return nil, nil, 0, err
+			}
+			if phase != "decode" {
+				return nil, nil, 0, fmt.Errorf("aborted phase %q, want decode", phase)
+			}
+			wall := 0.0
+			if sent {
+				wall = float64(time.Since(cancelAt).Microseconds()) / 1000.0
+			}
+			return out, fields, wall, nil
+		case strings.HasPrefix(line, "@@DONE "):
+			return nil, nil, 0, errors.New("decode completed before cancel was observed")
+		case strings.HasPrefix(line, "@@ERR"):
+			return nil, nil, 0, fmt.Errorf("engine error: %s", line)
+		}
+	}
 }
 
 func splitPrefix(tokens []int) ([]int, []int) {
@@ -668,6 +890,88 @@ func runGate(ctx context.Context, s spec, extra map[string]string) ([]cmpResult,
 		}
 		add("MTP option restore", coldA, back)
 	}
+	if c.caps["cancel"] == "1" && c.caps["progress"] == "1" {
+		ctxLen := ready.int("ctx")
+		longN := ctxLen - 16
+		if longN > s.longToks {
+			longN = s.longToks
+		}
+		if longN < 2 {
+			longN = 2
+		}
+		longToks := make([]int, longN)
+		for i := range longToks {
+			longToks[i] = tokA[i%len(tokA)]
+		}
+		// Rate-limited committed-prefill progress on a normal request.
+		const progressMs = 100
+		events, err := c.collectProgressFeed(longToks, progressMs)
+		if err != nil {
+			return results, ready, fmt.Errorf("progress feed: %w", err)
+		}
+		if len(events) == 0 {
+			return results, ready, errors.New("progress feed: no @@PROG events")
+		}
+		fmt.Printf("progress: tokens=%d events=%d first_ms=%.1f last_ms=%.1f interval_ms=%d\n",
+			len(longToks), len(events), events[0].elapsedMs, events[len(events)-1].elapsedMs, progressMs)
+		lastCommitted := 0
+		lastElapsed := -1.0
+		for i, ev := range events {
+			if ev.total != len(longToks) || ev.committed < lastCommitted ||
+				ev.committed > ev.total || ev.committed <= 0 {
+				return results, ready, fmt.Errorf("progress event %d invalid: %+v", i, ev)
+			}
+			if i > 0 && ev.elapsedMs-lastElapsed < float64(progressMs)-0.5 {
+				return results, ready, fmt.Errorf("progress cadence violated: %.1f -> %.1f ms (interval %d)",
+					lastElapsed, ev.elapsedMs, progressMs)
+			}
+			lastCommitted = ev.committed
+			lastElapsed = ev.elapsedMs
+		}
+		if err := c.reset(); err != nil {
+			return results, ready, err
+		}
+		// Cancel mid-prefill, then the very next request must match a fresh engine
+		// without relying on R (the abort itself resets partial state).
+		prefillAbort, prefillWall, err := c.cancelPrefill(longToks)
+		if err != nil {
+			return results, ready, fmt.Errorf("cancel prefill: %w", err)
+		}
+		if prefillAbort["total"] != strconv.Itoa(len(longToks)) {
+			return results, ready, fmt.Errorf("cancel prefill total=%s, want %d", prefillAbort["total"], len(longToks))
+		}
+		fmt.Printf("cancel prefill: wall_abort_ms=%.1f committed=%s total=%s elapsed_ms=%s\n",
+			prefillWall, prefillAbort["committed"], prefillAbort["total"], prefillAbort["elapsed_ms"])
+		afterPrefillAbort, err := c.requestNoReset(tokA, s.gen)
+		if err != nil {
+			return results, ready, fmt.Errorf("fresh A after prefill cancel: %w", err)
+		}
+		add("cancel prefill -> fresh A", coldA, afterPrefillAbort)
+		if err := c.reset(); err != nil {
+			return results, ready, err
+		}
+		// Cancel mid-decode, then the next request must match a fresh engine.
+		decTokens, decodeAbort, decodeWall, err := c.cancelDecode(tokA, 128)
+		if err != nil {
+			return results, ready, fmt.Errorf("cancel decode: %w", err)
+		}
+		emitted, err := strconv.Atoi(decodeAbort["emitted"])
+		if err != nil || emitted != len(decTokens) || emitted == 0 || emitted >= 128 {
+			return results, ready, fmt.Errorf("cancel decode emitted=%s tokens=%d", decodeAbort["emitted"], len(decTokens))
+		}
+		fmt.Printf("cancel decode: wall_abort_ms=%.1f emitted=%s elapsed_ms=%s\n",
+			decodeWall, decodeAbort["emitted"], decodeAbort["elapsed_ms"])
+		for i := range decTokens {
+			if i < len(coldA) && decTokens[i] != coldA[i] {
+				return results, ready, fmt.Errorf("cancel decode token %d=%d, want %d", i, decTokens[i], coldA[i])
+			}
+		}
+		afterDecodeAbort, err := c.requestNoReset(tokA, s.gen)
+		if err != nil {
+			return results, ready, fmt.Errorf("fresh A after decode cancel: %w", err)
+		}
+		add("cancel decode -> fresh A", coldA, afterDecodeAbort)
+	}
 	return results, ready, nil
 }
 
@@ -710,6 +1014,7 @@ func run(ctx context.Context) error {
 	fs.IntVar(&s.basePin, "base-pin", 0, "serve pinned system bases (0 = LRU only)")
 	fs.StringVar(&s.baseDir, "base-dir", "", "serve AEB1 preload directory (optional)")
 	fs.IntVar(&s.gen, "gen", 24, "generated tokens per request")
+	fs.IntVar(&s.longToks, "cancel-long-tokens", 2048, "long prompt size for progress/cancel cases (clamped to ctx-16)")
 	fs.DurationVar(&s.timeout, "timeout", 10*time.Minute, "engine start/read timeout")
 	fs.StringVar(&s.promptA, "prompt-a", "The quick brown fox jumps over the lazy dog.", "first greedy prompt")
 	fs.StringVar(&s.promptB, "prompt-b", "A tall ship sailed past the harbour at dawn.", "second greedy prompt")

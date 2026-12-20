@@ -89,6 +89,35 @@ func TestSplitPrefixKeepsBothSidesNonEmpty(t *testing.T) {
 	}
 }
 
+func TestParseCapAndControlLines(t *testing.T) {
+	caps := parseCap("@@CAP g2=1 sampling=1 penalties=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 lookup=0 video=0 json_schema=1 ckpt=4 cancel=1 progress=1")
+	if caps["cancel"] != "1" || caps["progress"] != "1" || caps["ckpt"] != "4" {
+		t.Fatalf("caps = %v", caps)
+	}
+	legacy := parseCap("@@READY arch=qwen4exp cancel=1 progress=1")
+	if len(legacy) != 0 {
+		t.Fatalf("non-CAP line parsed: %v", legacy)
+	}
+	ev, err := parseProgress("@@PROG prefill committed=4096 total=60000 elapsed_ms=512.3")
+	if err != nil || ev.committed != 4096 || ev.total != 60000 || ev.elapsedMs != 512.3 {
+		t.Fatalf("parseProgress = %+v, %v", ev, err)
+	}
+	if _, err := parseProgress("@@PROG prefill committed=x total=2 elapsed_ms=1"); err == nil {
+		t.Fatal("expected bad committed to fail")
+	}
+	phase, fields, err := parseAborted("@@ABORTED prefill committed=2048 total=4080 elapsed_ms=100.5")
+	if err != nil || phase != "prefill" || fields["committed"] != "2048" || fields["total"] != "4080" {
+		t.Fatalf("parseAborted = %q %v %v", phase, fields, err)
+	}
+	phase, fields, err = parseAborted("@@ABORTED decode emitted=7 elapsed_ms=21.4")
+	if err != nil || phase != "decode" || fields["emitted"] != "7" {
+		t.Fatalf("parseAborted decode = %q %v %v", phase, fields, err)
+	}
+	if _, _, err := parseAborted("@@PROG prefill committed=1 total=2 elapsed_ms=3"); err == nil {
+		t.Fatal("expected non-ABORTED to fail")
+	}
+}
+
 func TestSummarizeFailsOnlyInStrictMode(t *testing.T) {
 	results := []cmpResult{
 		{Name: "ok", Same: true, LeftN: 3},

@@ -7,6 +7,7 @@
 
 #include "../src/engine.hpp"
 #include "../src/inkling2_backend.hpp"
+#include "../src/serve_control.hpp"
 #include "../../shared/tokenizer.hpp"
 #include "../../shared/vision_card.hpp"
 
@@ -146,7 +147,36 @@ static bool parse_sampling_params(const std::string& st, const std::string& sp,
 
 static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* tok) {
     b70::EngineJson json(*eng.graph, eng.cfg, tok);
-    std::printf("@@CAP g2=1 sampling=1 penalties=1 host_cache=0 vision=%d wide_mask=0 slot_chunk=0 lookup=0 video=0 json_schema=%d ckpt=%d\n",
+    b70::serve::ServeControl ctrl;
+    b70::serve::LineReader input(STDIN_FILENO);
+    struct PrefillSession {
+        b70::serve::ServeControl* ctrl = nullptr;
+        b70::serve::LineReader* input = nullptr;
+        b70::serve::ProgressThrottle throttle;
+        int committed = 0;
+        int total = 0;
+        double elapsed_ms = 0.0;
+
+        static bool cancel_requested(void* self) {
+            auto* s = static_cast<PrefillSession*>(self);
+            if (!s->ctrl->opt_in) return false;
+            if (s->ctrl->abort_requested) return true;
+            s->input->poll_for_cancel(s->ctrl->abort_requested);
+            return s->ctrl->abort_requested;
+        }
+        static void progress(void* self, int done, int total_n, double elapsed) {
+            auto* s = static_cast<PrefillSession*>(self);
+            s->committed = done;
+            s->total = total_n;
+            s->elapsed_ms = elapsed;
+            if (!s->throttle.should_emit(elapsed)) return;
+            std::printf("@@PROG prefill committed=%d total=%d elapsed_ms=%.1f\n", done, total_n, elapsed);
+            std::fflush(stdout);
+        }
+    } pfs;
+    pfs.ctrl = &ctrl;
+    pfs.input = &input;
+    std::printf("@@CAP g2=1 sampling=1 penalties=1 host_cache=0 vision=%d wide_mask=0 slot_chunk=0 lookup=0 video=0 json_schema=%d ckpt=%d cancel=1 progress=1\n",
                 eng.graph->supports_vision() ? 1 : 0, json.supported() ? 1 : 0, eng.checkpoint_slots());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
@@ -161,7 +191,7 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
 
     int32_t pending_tok = -1;
     std::string line;
-    while (std::getline(std::cin, line)) {
+    while (input.read_line(line)) {
         if (line.empty()) continue;
         std::istringstream iss(line);
         std::string cmd;
@@ -276,10 +306,25 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                 }
             }
             std::fflush(stdout);
+        } else if (cmd == "X") {
+            bool enabled = false;
+            int interval_ms = b70::serve::kDefaultProgressMs;
+            if (b70::serve::parse_x_command(line, enabled, interval_ms)) {
+                ctrl.set_opt_in(enabled, interval_ms);
+                std::printf("@@OK\n");
+            } else {
+                std::printf("@@ERR bad_control X <0|1> [progress_ms]\n");
+            }
+            std::fflush(stdout);
+        } else if (cmd == "A") {
+            if (ctrl.opt_in) {
+                std::printf("@@ERR no_active_request\n");
+            } else {
+                std::printf("@@ERR unknown_cmd\n");
+            }
+            std::fflush(stdout);
         } else if (cmd == "R") {
-            eng.reset();
-            if (eng.graph) eng.graph->json_reset();   // retain schema/stop overlay until J reset
-            pending_tok = -1;
+            b70::serve::reset_request_state(eng, pending_tok);   // retains schema/stop overlay until J reset
             std::printf("@@OK\n");
             std::fflush(stdout);
         } else if (cmd == "T") {
@@ -541,11 +586,28 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
             std::vector<int32_t> toks;
             int32_t t;
             while (iss >> t) toks.push_back(t);
+            pfs.committed = 0;
+            pfs.total = static_cast<int>(toks.size());
+            pfs.elapsed_ms = 0.0;
+            pfs.throttle.reset(ctrl.progress_ms);
             auto t0 = std::chrono::steady_clock::now();
             try {
-                pending_tok = eng.prefill(toks);
+                if (ctrl.opt_in)
+                    pending_tok = eng.prefill(toks, &PrefillSession::cancel_requested, &pfs,
+                                              &PrefillSession::progress);
+                else
+                    pending_tok = eng.prefill(toks);
                 if (json.active() && (pending_tok < 0 || pending_tok >= eng.cfg.vocab_size))
                     throw b70::JsonDeadEnd();
+            } catch (const b70::RequestCancelled&) {
+                b70::serve::reset_request_state(eng, pending_tok);
+                ctrl.abort_requested = false;
+                auto t1 = std::chrono::steady_clock::now();
+                const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                std::printf("@@ABORTED prefill committed=%d total=%d elapsed_ms=%.2f\n",
+                            pfs.committed, pfs.total, ms);
+                std::fflush(stdout);
+                continue;
             } catch (const b70::JsonDeadEnd&) {
                 pending_tok = -1;
                 std::printf("@@ERR json_dead_end\n");
@@ -623,7 +685,14 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
             // slow serve request can be told apart from a slow engine (they were confused in #618).
             const bool diag_gen = b70::env_flag("B70_TP_DIAG", false);
             int total_drafted = 0, total_accepted = 0, mtp_steps = 0;
+            auto check_cancel = [&]() -> bool {
+                if (!ctrl.opt_in) return false;
+                if (ctrl.abort_requested) return true;
+                input.poll_for_cancel(ctrl.abort_requested);
+                return ctrl.abort_requested;
+            };
             try {
+                if (check_cancel()) throw b70::RequestCancelled();
                 if (gen_n < max_gen && cur >= 0) {
                     if (constrained) eng.graph->json_commit(cur);
                     if (is_stop(cur)) {
@@ -637,6 +706,7 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                     }
                 }
                 while (gen_n < max_gen && cur >= 0 && eng.cur_pos + 1 < eng.max_ctx) {
+                    if (check_cancel()) throw b70::RequestCancelled();
                     if (eng.mtp_draft_count() > 0 && !constrained && eng.speculative_allowed()) {
                         int rem = max_gen - gen_n;
                         int dn = 0, an = 0;
@@ -678,6 +748,15 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                         gen_n++;
                     }
                 }
+                if (check_cancel()) throw b70::RequestCancelled();
+            } catch (const b70::RequestCancelled&) {
+                b70::serve::reset_request_state(eng, pending_tok);
+                ctrl.abort_requested = false;
+                auto t1 = std::chrono::steady_clock::now();
+                const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                std::printf("@@ABORTED decode emitted=%d elapsed_ms=%.2f\n", gen_n, ms);
+                std::fflush(stdout);
+                continue;
             } catch (const b70::JsonDeadEnd&) {
                 pending_tok = -1;
                 std::printf("@@ERR json_dead_end\n");

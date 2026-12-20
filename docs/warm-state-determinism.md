@@ -109,6 +109,11 @@ prefilled continuously.
 - **Sampling and lossy modes.** The gate covers greedy decoding. Sampled
   requests depend on the seed/penalty configuration (`K`), and `speed` mode
   relaxed acceptance or MoE pruning is lossy by design.
+- **Aborted requests (#103).** Cooperative cancel in opt-in `X 1` mode uses
+  the same full reset as `R` before `@@ABORTED` (graph state, JSON cursor,
+  sampler history, pending token), so the next request behaves like a fresh
+  engine without relying on `R`. Stored checkpoint/base slots are not deleted;
+  the active sequence is reset. Details: `docs/serve-cancel-progress.md`.
 - **Concurrency/preemption.** Checkpoints and base snapshots require a single
   sequence (`wide_slots == 1`); simultaneous requests on multiple wide slots
   are covered only for independent slot reuse, not for concurrent preemption.

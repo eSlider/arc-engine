@@ -26,6 +26,11 @@ struct JsonDeadEnd : std::runtime_error {
     JsonDeadEnd() : std::runtime_error("json_mask: no allowed token") {}
 };
 
+// #103: cooperative cancellation requested between prefill chunks / decode steps.
+struct RequestCancelled : std::runtime_error {
+    RequestCancelled() : std::runtime_error("request cancelled") {}
+};
+
 // ModelGraphBase::add_picture's default (no image encoder attached). The serve loop answers it with
 // "@@ERR no_vision"; every other add_picture failure is a bad request or a failure.
 struct NoVisionError : std::runtime_error {
