@@ -111,7 +111,7 @@ public:
                     int speed_topk_cfg = -1, float speed_delta_cfg = kSpeedDeltaDefault,
                     DecodeWire decode_wire = DecodeWire::Auto, int ckpt_slots = 0, int ckpt_budget_mb = 1536,
                     const CvecOptions& cvec = {}, int base_slots = 0, int base_budget_mb = 1536,
-                    int base_pin_slots = 0)
+                    int base_pin_slots = 0, const std::string& mtp_head_path = "")
         : cards(card_list.empty() ? std::vector<int>{0} : card_list),
           wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))),
           kv_mode(use_kv_mode) {
@@ -126,6 +126,8 @@ public:
                 throw std::runtime_error("--dflash supports only qwen4exp targets (got arch=" + arch + ")");
         };
         if (is_safetensors_dir(gguf_path)) {
+            if (!mtp_head_path.empty())
+                throw std::runtime_error("--mtp-head supports only Qwen4 GGUF targets (got safetensors directory)");
             SafetensorsSet sf(gguf_path, ple_path);
             cfg = sf.cfg;
             max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
@@ -147,6 +149,23 @@ public:
         } else {
             GGUFFile gguf(gguf_path, ple_path);
             cfg = gguf.cfg;
+            if (!mtp_head_path.empty()) {
+                if (cfg.arch != "qwen4exp")
+                    throw std::runtime_error("--mtp-head supports only qwen4exp GGUF targets (got arch=" + cfg.arch + ")");
+                if (!dflash_dir.empty())
+                    throw std::runtime_error("--mtp-head cannot be combined with --dflash/--xedraft (MTP layer is not loaded)");
+                if (wide_slots > 1)
+                    throw std::runtime_error("--mtp-head requires --slots 1 (MTP layer is not loaded in wide-slot mode; got slots=" +
+                                             std::to_string(wide_slots) + ")");
+                if (mtp_draft == 0)
+                    throw std::runtime_error("--mtp-head requires MTP to be loaded (do not pass --mtp 0)");
+                const int n_trunk = cfg.n_trunk_layers();
+                std::string mtp_err;
+                if (!gguf.merge_mtp_head_donor(mtp_head_path, n_trunk, mtp_err))
+                    throw std::runtime_error("--mtp-head: " + mtp_err);
+                std::fprintf(stderr, "[b70_engine] --mtp-head: donor %s supplies blk.%d.* MTP tensors\n",
+                             mtp_head_path.c_str(), n_trunk);
+            }
             // Qwen4 configures its own TP kernels in both standalone loaders.
             // The other graphs share the BF16 decode launchers as well.
             if (cfg.arch != "qwen4exp") xebit4_set_multi_gpu(cards.size() > 1);

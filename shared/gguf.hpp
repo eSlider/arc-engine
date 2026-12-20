@@ -16,6 +16,7 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -1127,7 +1128,102 @@ public:
         return *t;
     }
 
+    // --mtp-head: keep the validated donor mapping alive alongside the target view.
+    std::shared_ptr<const GGUFFile> mtp_head_donor() const { return mtp_head_donor_; }
+
+    // Validate a head-only donor GGUF fail-closed against this target's MTP layer
+    // (tensors under `blk.<n_trunk>.`) and, only after every check passes, point
+    // those names at the donor mapping in memory. The target file is never
+    // modified; all donor tensors must match the target MTP set exactly in name,
+    // shape and GGML type.
+    bool merge_mtp_head_donor(const std::string& donor_path, int n_trunk, std::string& err) {
+        err.clear();
+        if (n_trunk < 0) {
+            err = "invalid target trunk layer count " + std::to_string(n_trunk);
+            return false;
+        }
+        const std::string prefix = "blk." + std::to_string(n_trunk) + ".";
+        std::map<std::string, const TensorInfo*> expected;
+        for (const auto& kv : tensors) {
+            if (kv.first.rfind(prefix, 0) == 0) expected.emplace(kv.first, &kv.second);
+        }
+        if (expected.empty()) {
+            err = "target has no MTP layer tensors under " + prefix + "*";
+            return false;
+        }
+        std::shared_ptr<GGUFFile> donor;
+        try {
+            donor = std::make_shared<GGUFFile>(donor_path);
+        } catch (const std::exception& e) {
+            err = donor_path + ": cannot read donor GGUF: " + e.what();
+            return false;
+        }
+        if (donor->meta_s.count("general.architecture") &&
+            donor->cfg.arch != cfg.arch) {
+            err = donor_path + ": donor architecture '" + donor->cfg.arch +
+                  "' does not match target architecture '" + cfg.arch + "'";
+            return false;
+        }
+        std::map<std::string, const TensorInfo*> got;
+        for (const auto& kv : donor->tensors) {
+            if (kv.first.rfind(prefix, 0) != 0) {
+                err = donor_path + ": unexpected extra tensor " + kv.first +
+                      " (donor must contain only " + prefix + "* MTP tensors)";
+                return false;
+            }
+            got.emplace(kv.first, &kv.second);
+        }
+        if (got.empty()) {
+            err = donor_path + ": no MTP tensors under " + prefix + "*";
+            return false;
+        }
+        for (const auto& kv : expected) {
+            if (!got.count(kv.first)) {
+                err = donor_path + ": missing MTP tensor " + kv.first;
+                return false;
+            }
+        }
+        for (const auto& kv : got) {
+            if (!expected.count(kv.first)) {
+                err = donor_path + ": unexpected extra MTP tensor " + kv.first;
+                return false;
+            }
+        }
+        for (const auto& kv : expected) {
+            const TensorInfo& want = *kv.second;
+            const TensorInfo& have = *got.at(kv.first);
+            if (want.type != have.type) {
+                err = donor_path + ": " + kv.first + " type mismatch: target " +
+                      ggml_type_name(want.type) + " (" + std::to_string(want.type) +
+                      "), donor " + ggml_type_name(have.type) + " (" +
+                      std::to_string(have.type) + ")";
+                return false;
+            }
+            bool shape_ok = (want.n_dims == have.n_dims);
+            for (uint32_t d = 0; shape_ok && d < 4; ++d) shape_ok = (want.ne[d] == have.ne[d]);
+            if (!shape_ok) {
+                auto shape_str = [](const TensorInfo& t) {
+                    std::string s = "[";
+                    for (uint32_t d = 0; d < t.n_dims; ++d) {
+                        if (d) s += ",";
+                        s += std::to_string(t.ne[d]);
+                    }
+                    return s + "]";
+                };
+                err = donor_path + ": " + kv.first + " shape mismatch: target " +
+                      shape_str(want) + ", donor " + shape_str(have);
+                return false;
+            }
+        }
+        for (const auto& kv : expected) {
+            tensors[kv.first] = *got.at(kv.first);
+        }
+        mtp_head_donor_ = donor;
+        return true;
+    }
+
 private:
+    std::shared_ptr<GGUFFile> mtp_head_donor_;
     const MappedFile* cur_file_ = nullptr;
     size_t pos_ = 0;
     std::vector<int32_t> control_token_ids_;

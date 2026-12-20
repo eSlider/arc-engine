@@ -736,6 +736,7 @@ public:
     size_t conv_snap_stride = 0;
     size_t ssm_snap_stride = 0;
     size_t gdn_replay_layer_stride = 0;
+    std::shared_ptr<const GGUFFile> mtp_head_donor_;  // --mtp-head donor mapping kept alive for graph lifetime
     CvecOptions cvec_req;   // --cvec (loaded in finish_init_runtime_buffers)
     CvecTable cvec;         // host table; empty = off. Applied after each steered layer's FFN write.
     int cvec_scale_milli = 1000;  // runtime `O cvec_scale_milli N`: 0 = off, 1000 = loaded scale, 0..4000
@@ -1330,6 +1331,8 @@ public:
             throw std::runtime_error("Qwen4Graph invalid vocab_size=" + std::to_string(cfg.vocab_size));
         }
 
+        mtp_head_donor_ = gguf.mtp_head_donor();   // keep the donor mapping alive for the graph lifetime
+        const bool mtp_head_requested = (gguf.mtp_head_donor() != nullptr);
         hc      = cfg.hc_mult;
         hc_dim  = hc * cfg.n_embd;
         hc_lr   = cfg.hc_low_rank;
@@ -1338,6 +1341,17 @@ public:
         has_ple = (cfg.ple_n_heads > 0);
         has_mtp = (cfg.nextn_predict_layers >= 1 && n_trunk < cfg.n_layers &&
                    gguf.find("blk." + std::to_string(n_trunk) + ".nextn.eh_proj.weight") != nullptr);
+        if (mtp_head_requested) {
+            if (!req_dflash_dir.empty())
+                throw std::runtime_error("--mtp-head cannot be combined with --dflash/--xedraft (MTP layer is not loaded)");
+            if (wide_slots > 1)
+                throw std::runtime_error("--mtp-head requires --slots 1 (MTP layer is not loaded in wide-slot mode; got slots=" +
+                                         std::to_string(wide_slots) + ")");
+            if (req_mtp_draft == 0)
+                throw std::runtime_error("--mtp-head requires MTP to be loaded (do not pass --mtp 0)");
+            if (!has_mtp)
+                throw std::runtime_error("--mtp-head requires a target with an MTP layer");
+        }
         if (req_mtp_draft < 0) {
             mtp_draft = (has_mtp && wide_slots == 1) ? (req_mtp_adaptive.enabled ? 5 : 2) : 0;
         } else {

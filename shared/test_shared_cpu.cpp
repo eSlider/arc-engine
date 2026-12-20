@@ -1927,6 +1927,218 @@ static void test_qwen4_split_gguf_autodiscovery() {
     std::printf("[PASS] Qwen4 split GGUF auto-discovery (-00001-of-00002 -> -00002-of-00002) & lazy mmap PLE\n");
 }
 
+static void test_qwen4_mtp_head_donor_validation_and_merge() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / "b70_test_mtp_head_donor";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    struct TestTensor {
+        std::string name;
+        uint32_t type = b70::GGML_F32;
+        std::vector<uint64_t> dims;
+        std::vector<uint8_t> data;
+    };
+    auto make_f32 = [](const std::string& name, std::vector<uint64_t> dims, float base) {
+        TestTensor t;
+        t.name = name;
+        t.type = b70::GGML_F32;
+        t.dims = std::move(dims);
+        uint64_t n = 1;
+        for (uint64_t d : t.dims) n *= d;
+        t.data.resize(static_cast<size_t>(n) * 4u);
+        for (uint64_t i = 0; i < n; ++i) {
+            const float v = base + static_cast<float>(i);
+            std::memcpy(t.data.data() + static_cast<size_t>(i) * 4u, &v, 4u);
+        }
+        return t;
+    };
+    auto write_gguf = [](const fs::path& path, const std::string& arch,
+                         const std::vector<TestTensor>& tensors) {
+        std::vector<uint8_t> buf = {'G', 'G', 'U', 'F'};
+        auto pod = [&](auto v) {
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+            buf.insert(buf.end(), p, p + sizeof(v));
+        };
+        auto str = [&](const std::string& s) {
+            pod(static_cast<uint64_t>(s.size()));
+            buf.insert(buf.end(), s.begin(), s.end());
+        };
+        pod(uint32_t(3));
+        pod(static_cast<uint64_t>(tensors.size()));
+        uint64_t n_kv = arch.empty() ? 0u : 3u;
+        pod(n_kv);
+        if (!arch.empty()) {
+            str("general.architecture"); pod(uint32_t(8)); str(arch);
+            str("qwen4exp.block_count"); pod(uint32_t(4)); pod(uint32_t(41));
+            str("qwen4exp.nextn_predict_layers"); pod(uint32_t(4)); pod(uint32_t(1));
+        }
+        std::vector<uint64_t> offsets(tensors.size(), 0);
+        uint64_t off = 0;
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            offsets[i] = off;
+            off += (tensors[i].data.size() + 31u) & ~size_t(31u);
+        }
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            const auto& t = tensors[i];
+            str(t.name);
+            pod(static_cast<uint32_t>(t.dims.size()));
+            for (uint64_t d : t.dims) pod(d);
+            pod(t.type);
+            pod(offsets[i]);
+        }
+        while (buf.size() % 32u != 0) buf.push_back(0);
+        for (const auto& t : tensors) {
+            buf.insert(buf.end(), t.data.begin(), t.data.end());
+            while (buf.size() % 32u != 0) buf.push_back(0);
+        }
+        std::ofstream os(path, std::ios::binary);
+        os.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    };
+
+    const std::string mtp_names[] = {
+        "blk.40.nextn.eh_proj.weight",
+        "blk.40.nextn.enorm.weight",
+        "blk.40.nextn.hnorm.weight",
+        "blk.40.nextn.hc_head_norm.weight",
+        "blk.40.nextn.hc_head_down.weight",
+        "blk.40.nextn.hc_head_up.weight",
+    };
+    auto make_mtp_tensors = [&](float base) {
+        std::vector<TestTensor> v;
+        v.push_back(make_f32(mtp_names[0], {2, 2}, base + 0.0f));
+        v.push_back(make_f32(mtp_names[1], {4},    base + 10.0f));
+        v.push_back(make_f32(mtp_names[2], {4},    base + 20.0f));
+        v.push_back(make_f32(mtp_names[3], {4},    base + 30.0f));
+        v.push_back(make_f32(mtp_names[4], {2, 2}, base + 40.0f));
+        v.push_back(make_f32(mtp_names[5], {2, 2}, base + 50.0f));
+        return v;
+    };
+
+    fs::path target_path = dir / "target.gguf";
+    std::vector<TestTensor> target_tensors = make_mtp_tensors(10.0f);
+    target_tensors.insert(target_tensors.begin(), make_f32("blk.0.hc_attn_norm.weight", {4}, 1.0f));
+    write_gguf(target_path, "qwen4exp", target_tensors);
+
+    fs::path donor_good = dir / "donor_good.gguf";
+    write_gguf(donor_good, "qwen4exp", make_mtp_tensors(100.0f));
+
+    // Success path: donor MTP tensors replace target MTP tensors in the in-memory view only.
+    std::shared_ptr<const b70::GGUFFile> keepalive;
+    {
+        b70::GGUFFile target(target_path.string());
+        const auto& before = target.require(mtp_names[1]);
+        assert(reinterpret_cast<const float*>(before.host_ptr)[0] == 20.0f);
+        std::string err;
+        assert(target.merge_mtp_head_donor(donor_good.string(), 40, err));
+        assert(err.empty());
+        assert(target.mtp_head_donor() != nullptr);
+        const auto& merged = target.require(mtp_names[1]);
+        assert(reinterpret_cast<const float*>(merged.host_ptr)[0] == 110.0f);
+        assert(merged.file_ptr != &target.file);
+        const auto& trunk = target.require("blk.0.hc_attn_norm.weight");
+        assert(reinterpret_cast<const float*>(trunk.host_ptr)[0] == 1.0f);
+        assert(trunk.file_ptr == &target.file);
+        keepalive = target.mtp_head_donor();
+    }
+    assert(keepalive != nullptr);
+    assert(reinterpret_cast<const float*>(keepalive->require(mtp_names[1]).host_ptr)[0] == 110.0f);
+    {
+        // The target file on disk is untouched.
+        b70::GGUFFile fresh(target_path.string());
+        assert(reinterpret_cast<const float*>(fresh.require(mtp_names[1]).host_ptr)[0] == 20.0f);
+    }
+
+    auto expect_reject = [&](const fs::path& donor, int n_trunk, const std::string& needle) {
+        b70::GGUFFile target(target_path.string());
+        std::string err;
+        const bool ok = target.merge_mtp_head_donor(donor.string(), n_trunk, err);
+        assert(!ok);
+        assert(!err.empty());
+        assert(err.find(needle) != std::string::npos);
+        assert(target.mtp_head_donor() == nullptr);
+        assert(reinterpret_cast<const float*>(target.require(mtp_names[1]).host_ptr)[0] == 20.0f);
+    };
+
+    // Missing MTP tensor.
+    {
+        auto t = make_mtp_tensors(100.0f);
+        t.erase(t.begin() + 2);
+        fs::path p = dir / "donor_missing.gguf";
+        write_gguf(p, "qwen4exp", t);
+        expect_reject(p, 40, "missing MTP tensor blk.40.nextn.hnorm.weight");
+    }
+    // Extra MTP tensor.
+    {
+        auto t = make_mtp_tensors(100.0f);
+        t.push_back(make_f32("blk.40.nextn.extra.weight", {4}, 999.0f));
+        fs::path p = dir / "donor_extra_mtp.gguf";
+        write_gguf(p, "qwen4exp", t);
+        expect_reject(p, 40, "unexpected extra MTP tensor blk.40.nextn.extra.weight");
+    }
+    // Extra non-MTP tensor (donor must be head-only).
+    {
+        auto t = make_mtp_tensors(100.0f);
+        t.insert(t.begin(), make_f32("blk.0.hc_attn_norm.weight", {4}, 7.0f));
+        fs::path p = dir / "donor_extra_other.gguf";
+        write_gguf(p, "qwen4exp", t);
+        expect_reject(p, 40, "unexpected extra tensor blk.0.hc_attn_norm.weight");
+    }
+    // Shape mismatch.
+    {
+        auto t = make_mtp_tensors(100.0f);
+        t[0] = make_f32(mtp_names[0], {4, 2}, 100.0f);
+        fs::path p = dir / "donor_shape.gguf";
+        write_gguf(p, "qwen4exp", t);
+        expect_reject(p, 40, "shape mismatch");
+    }
+    // Type mismatch.
+    {
+        auto t = make_mtp_tensors(100.0f);
+        TestTensor f16;
+        f16.name = mtp_names[1];
+        f16.type = b70::GGML_F16;
+        f16.dims = {4};
+        f16.data.assign(8u, 0);
+        t[1] = f16;
+        fs::path p = dir / "donor_type.gguf";
+        write_gguf(p, "qwen4exp", t);
+        expect_reject(p, 40, "type mismatch");
+    }
+    // Duplicate donor tensor (GGUF parser rejects) and unreadable donor.
+    {
+        auto t = make_mtp_tensors(100.0f);
+        t.push_back(t[2]);
+        fs::path p = dir / "donor_duplicate.gguf";
+        write_gguf(p, "qwen4exp", t);
+        expect_reject(p, 40, "Duplicate");
+    }
+    {
+        fs::path p = dir / "not_a_gguf.bin";
+        { std::ofstream os(p, std::ios::binary); os << "not a gguf"; }
+        expect_reject(p, 40, "cannot read donor GGUF");
+    }
+    // Donor architecture metadata mismatch.
+    {
+        fs::path p = dir / "donor_arch.gguf";
+        write_gguf(p, "llama", make_mtp_tensors(100.0f));
+        expect_reject(p, 40, "architecture");
+    }
+    // Target without MTP tensors.
+    {
+        fs::path no_mtp = dir / "no_mtp.gguf";
+        std::vector<TestTensor> only_trunk{make_f32("blk.0.hc_attn_norm.weight", {4}, 1.0f)};
+        write_gguf(no_mtp, "qwen4exp", only_trunk);
+        b70::GGUFFile target(no_mtp.string());
+        std::string err;
+        assert(!target.merge_mtp_head_donor(donor_good.string(), 40, err));
+        assert(err.find("no MTP layer") != std::string::npos);
+    }
+
+    fs::remove_all(dir);
+    std::printf("[PASS] Qwen4 --mtp-head donor validation/merge (fail-closed missing/extra/duplicate/shape/type/arch)\n");
+}
+
 static void test_qwen4_p0_bounds_and_metadata_validation() {
     // P0 #6: Token ID bounds validation
     {
@@ -9832,6 +10044,7 @@ int main() {
     test_wave16l_mtp_deadwork_conditions();
     test_e28_e4m3_pool_codec();
     test_qwen4_split_gguf_autodiscovery();
+    test_qwen4_mtp_head_donor_validation_and_merge();
     test_qwen4_p0_bounds_and_metadata_validation();
     test_qwen4_mtp_pos0_and_softplus();
     test_w2a_bf16_cert_and_shortlist();
