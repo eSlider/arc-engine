@@ -11228,7 +11228,7 @@ struct GqaSparseAttn256Gqa8Q8Kernel {
 // enables verify rows M=2..8 so M=1 MTP0/draft stays bit-identical): one WG per (8-query tile,
 // kv head, split); each split writes unnormalised partial O + (max, sum) into the shared split
 // scratch, reduced by GqaFlashDecode256ReduceKernel.
-template <int GRF, bool SPLIT_OUT = false, int KVV = B70_KV_Q8>
+template <int GRF, bool SPLIT_OUT = false, int KVV = B70_KV_Q8, bool SHARE_QS = false>
 struct QsaSparseAttn256XmxQ8Kernel {
     static_assert(GRF == 128 || GRF == 256, "QSA XMX kernel GRF must be 128 or 256");
     static constexpr int SG = 16;
@@ -11316,8 +11316,8 @@ struct QsaSparseAttn256XmxQ8Kernel {
         const int n_tiles = n_main + (tail_span > 0 ? 1 : 0);
         const size_t union_base = static_cast<size_t>(q_tile) * static_cast<size_t>(union_cap);
 
-        auto q_stage_mp = q_stage.template get_multi_ptr<sycl::access::decorated::no>();
         auto k_mp = k_slm.template get_multi_ptr<sycl::access::decorated::no>();
+        auto q_stage_mp = SHARE_QS ? k_mp : q_stage.template get_multi_ptr<sycl::access::decorated::no>();
         auto v_mp = v_slm.template get_multi_ptr<sycl::access::decorated::no>();
         auto s_sg_mp = s_slm.template get_multi_ptr<sycl::access::decorated::no>()
                      + static_cast<size_t>(sg_id) * (BQ * BK);
@@ -11328,7 +11328,7 @@ struct QsaSparseAttn256XmxQ8Kernel {
         // 1. Stage this SG's Q[8 rows, 128 dims] as 8 MatA operands.
         MatA qa0, qa1, qa2, qa3, qa4, qa5, qa6, qa7;
         #define QSA_XMX_LOAD_QA(J, QA) do { \
-            hf* qbuf = &q_stage[0] + static_cast<size_t>(sg_id) * (BQ * 16); \
+            hf* qbuf = (SHARE_QS ? &k_slm[0] : &q_stage[0]) + static_cast<size_t>(sg_id) * (BQ * 16); \
             _Pragma("unroll") \
             for (int r = 0; r < BQ; ++r) { \
                 const int mr = m0 + r; \
@@ -11347,6 +11347,9 @@ struct QsaSparseAttn256XmxQ8Kernel {
         QSA_XMX_LOAD_QA(4, qa4); QSA_XMX_LOAD_QA(5, qa5);
         QSA_XMX_LOAD_QA(6, qa6); QSA_XMX_LOAD_QA(7, qa7);
         #undef QSA_XMX_LOAD_QA
+        // SHARE_QS reuses k_slm for Q staging; every SG finishes its MatA loads before the first
+        // K tile overwrites k_slm.
+        if constexpr (SHARE_QS) it.barrier(sycl::access::fence_space::local_space);
 
         // 2. O accumulators: 8 MatC = 8 query rows x 128 dims of this SG's head half.
         MatC o0, o1, o2, o3, o4, o5, o6, o7;

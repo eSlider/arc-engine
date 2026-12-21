@@ -242,3 +242,99 @@ microbenchmarks at M=1 and M=256 (per-SG 8-bit chunk kernel +22-39 % at
 M=256 and +2-7 % at M=1; legacy `<8>` +21-66 % at M=256 and +5-33 % at M=1).
 End-to-end parity, bucket and A/B evidence are in
 [benches.md](benches.md#qsa-radix-top-k-subgroup-aggregated-histograms-131-2026-12-21).
+
+## Sparse decode occupancy/SLM headroom probe (#151, clean negative, 2026-12-21)
+
+Part of epic #101 (H5). The production small-M sparse q8_0 decode/verify path is
+`QsaSparseAttn256XmxQ8Kernel<256, true, KVV>` (V1; M=2..8 via
+`B70_QSA_ATTN_DECODE_XMX`) with the existing opt-in
+`QsaSparseAttn256XmxQ8DecodePipeKernel<256, KVV>` (`B70_QSA_ATTN_DECODE_PIPE`).
+This slice profiles occupancy/SLM/wave count and microbenchmarks V1, PIPE and one
+bounded lower-SLM V1 variant (reusing `k_slm` for Q staging, `SHARE_QS=true`,
+4,094 fewer SLM bytes) on one Arc B580 at the TP=2 rank-local geometry
+(H=8, KV=1), `kpool=4`, `n_top_pool=512`, 32 splits, M=1 and MTP verify M=5 at
+positions 60K and 262K. The variant keeps the BK=16 tile grid, split boundaries,
+online-softmax arithmetic, q8_0/q4v codecs and MTP row behavior (`SHARE_QS`
+defaults to false and is used only by the isolated harness). No production
+default, dispatch, config, unit or dist file was changed.
+
+### Occupancy / SLM / waves
+
+Device query: Intel Arc(TM) B580 Graphics, 160 EUs (5 slices x 4 subslices x
+8 EUs = 20 Xe cores), SIMD16, `local_mem_size` 131,072 B, max work-group 1024.
+AOT `.ze_info` for both kernels reports 256 GRF, SIMD16, `eu_thread_count: 4`
+(0 B spill/private/scratch for the 256-GRF decode instantiations, including the
+q4v and `SHARE_QS` variants). A work-group is 16 sub-groups = 16 hardware
+thread slots; the 256-GRF register limit is therefore 32/16 = **2 WGs per Xe
+core**, while the 128 KiB SLM budget allows `floor(128 KiB / SLM)` WGs.
+
+| kernel | GRF | source SLM/WG | SLM WGs/core | reg WGs/core | max WGs/core | grid | waves |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| V1 decode q8_0 | 256 | 31,744 B (31.0 KiB) | 4 | 2 | 2 | 32 WGs | 0.8 (1) |
+| PIPE decode q8_0 | 256 | 40,192 B (39.25 KiB) | 3 | 2 | 2 | 32 WGs | 0.8 (1) |
+| V1 lower-SLM q8_0 | 256 | 27,650 B (27.0 KiB) | 4 | 2 | 2 | 32 WGs | 0.8 (1) |
+
+The grid is `n_q_tiles=1 x n_kv_heads=1 x n_splits=32 = 32` WGs; with 20 Xe
+cores x 2 WGs/core the wave capacity is 40 WGs, so the launch is one wave at
+80 % fill (12 cores get 2 WGs, 8 get 1). SLM usage at 2 WGs/core is 62,240 B
+(47.5 %) for V1, 80,384 B (61.3 %) for PIPE and 55,300 B (42.2 %) for the
+lower-SLM variant. **SLM is not the binding occupancy limit for any of them**:
+the 256-GRF register cap fixes co-residency at 2 WGs/core even if SLM were
+zero, and halving staged SLM cannot double co-residency. The 32-WG grid also
+fits inside that one-wave capacity. A 128-GRF decode instantiation would be
+needed to raise the register cap, and the existing 128-GRF sparse XMX
+instantiation already spills (1,152 B); no such variant was added.
+
+### Isolated microbenchmark and parity (one B580)
+
+Harness: `b70-engine/tests/qsa_sparse_occupancy_gpu_test.cpp` (JIT:
+`icpx -fsycl -fsycl-targets=spir64 -O2 -std=c++20 -I shared -lze_loader ...`;
+see file header). Kernel-only times are event-profiled per launch; full-path
+times are unprofiled in-order-queue wall time (union builder + kernel + reduce,
+ABBA average of 40 iterations). Shared top-k uses one 512-block selection for
+all M rows; random top-k draws independent selections per row (worst-case union
+2,410-2,517 blocks at M=5). `union` is the tile8 union builder time.
+
+| M | pos0 | top-k | union us | V1 kernel us | PIPE kernel us | lower-SLM kernel us | full V1 us | full PIPE us | full lower-SLM us |
+|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 60K | shared | 13.5 | 23.9 | 22.8 | 23.8 | 47.7 | 46.5 | 47.7 |
+| 1 | 60K | random | 13.6 | 24.0 | 22.7 | 23.9 | 47.7 | 46.6 | 47.5 |
+| 1 | 262K | shared | 52.3 | 23.9 | 22.8 | 23.8 | 86.4 | 85.3 | 86.2 |
+| 1 | 262K | random | 52.2 | 24.0 | 22.8 | 23.9 | 86.2 | 85.3 | 86.5 |
+| 5 | 60K | shared | 15.4 | 31.3 | 30.0 | 31.2 | 56.5 | 55.3 | 56.5 |
+| 5 | 60K | random | 15.6 | 89.4 | 83.7 | 87.9 | 115.3 | 109.7 | 114.2 |
+| 5 | 262K | shared | 58.1 | 31.2 | 30.1 | 31.1 | 99.4 | 98.1 | 99.2 |
+| 5 | 262K | random | 60.4 | 93.1 | 87.2 | 92.0 | 164.1 | 158.4 | 163.0 |
+
+Lower-SLM vs V1 full-path deltas are +0.05 to +0.97 % (M=5 random),
+-0.06 to +0.30 % at M=1 and +0.18 % on M=5 shared; kernel-only low-SLM vs V1
+is at most +1.6 % (M=5 random 60K; 89.36 -> 87.93 us) and unchanged at M=1.
+No >= 5 % isolated gain exists at long context, so no opt-in engine flag or
+engine A/B is proposed. V1 and lower-SLM are 0-ULP bit-identical on the full
+output, partial `part_o` and `part_ms` for q8_0 and q4v at M=1/2/5/8,
+positions 60K/262K, including q4v BF16 sinks and deterministic repeats. PIPE
+remains the faster existing opt-in kernel (kernel-only -4.4 % at M=1 262K,
+-6.4 % at M=5 random 60K/262K), consistent with #750's barrier/pipelining
+result; its higher SLM still has no occupancy effect because registers bind.
+
+### Gates
+
+- Existing exact gates: `qsa_decode_gpu_test gate` PASS (`cases=2676
+  failed_cases=0 total_mismatch=0 max_ulp=0 row_invariance_mismatch=0
+  determinism_mismatch=0 nonfinite=0`), `TOPK` PASS (`1656` cases) and `Q4V`
+  PASS (`90` cases, 0 mismatch/0 ULP). `qsa_sparse_attn_xmx_gpu_test` passes
+  all V1/pipe/q4v comparisons and determinism checks with and without
+  `B70_QSA_ATTN_DECODE_XMX/PIPE` dispatch; its V2-BK32-vs-V1 bit-identity check
+  fails on two M=40 shapes identically on baseline main `1b7ebe0` and this
+  branch (pre-existing, unrelated to #151).
+- AOT G21: full engine build PASS (`intel_gpu_bmg_g21`), spill gate unchanged
+  (`19 images, 2019 kernels, 3 spilling, total spill 63,488 B`; 0 new spills).
+  AOT harness spill gate: `10 images, 122 kernels, 0 spilling, total spill 0 B`
+  for V1/PIPE/lower-SLM q8_0 and q4v instantiations.
+- Host CPU suite (`shared/test_shared_cpu.cpp`) PASS; `go test -race ./...`
+  and `go vet ./...` in `tools/` PASS; `git diff --check` clean.
+
+**Verdict: clean negative.** The lower-SLM prototype preserves exact bits,
+adds no spills and changes no production dispatch, but does not move occupancy
+(register-limited at 2 WGs/Xe-core, 32 WGs in a 40-WG wave) or deliver a
+repeatable >= 5 % kernel gain. Leave V1/PIPE dispatch unchanged.
