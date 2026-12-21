@@ -1206,11 +1206,50 @@ inline void sync_event_bounded(sycl::event& ev, int poll_us = 300) {
     ev.wait_and_throw();
 }
 
+// Completion-flag protocol shared by the TP=2 P2P kernels (allreduce + QSA exchange).
+// Each rank writes its payload, then publishes a monotonic epoch (1, 2, ...) into the
+// peer's flag slot. Non-posted uses a system-scope release atomic store; posted keeps an
+// ordinary (PCIe-posted) store bracketed by system-scope release fences so the payload
+// stores and the flag store cannot be observed out of order. The waiter spins with a
+// system-scope acquire load, which pairs with the release publication before the caller's
+// system-scope group barrier makes the payload visible to every work-item in the group.
+// A timeout sets the rank-local sticky error word; the kernel returns without writing the
+// result, and later collectives on that rank observe the same error (fail-closed, no stale
+// peer payload is consumed). Timeout is not host-visible and requires process restart.
+inline constexpr uint32_t TP_P2P_SPIN_LIMIT = 50000000u;
+
+inline void tp_p2p_publish_epoch(uint32_t* peer_flag_slot, uint32_t ep, int posted) {
+    if (posted) {
+        auto* pv = reinterpret_cast<volatile uint32_t*>(peer_flag_slot);
+        sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+        *pv = ep;
+        sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+    } else {
+        sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::system,
+                         sycl::access::address_space::global_space> pf(*peer_flag_slot);
+        pf.store(ep, sycl::memory_order::release);
+    }
+}
+
+inline bool tp_p2p_wait_epoch(uint32_t* my_flag_slot, uint32_t ep) {
+    sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::system,
+                     sycl::access::address_space::global_space> mf(*my_flag_slot);
+    uint32_t spins = 0;
+    while ((int32_t)(mf.load(sycl::memory_order::acquire) - ep) < 0) {
+        if (++spins > TP_P2P_SPIN_LIMIT) return false;
+    }
+    return true;
+}
+
 // B70_TP_P2P decode allreduce kernel (TP=2): each rank pushes its BF16-rounded partial straight into
 // the peer's local VRAM slot over P2P, publishes a monotonic epoch flag in peer memory, spins on the
 // peer's flag, then sums both BF16 partials in rank order in FP32 and writes the unpacked FP32 result
 // back into `buf`. One launch per collective on the existing in-order queue: no host D2H/H2D or CPU
 // rendezvous. Output bits equal the host BF16 wire path (tp_allreduce_bf16_rank).
+// Slot reuse is safe under queue-ahead: the in-order queues advance both ranks in the same
+// epoch order, and rank A can start epoch e+2 (same ping-pong slot) only after finishing epoch
+// e+1, which waited for the peer's flag e+1; the peer sets that flag only after its in-order
+// queue finished epoch e, so the peer is done reading slot e before A overwrites it.
 struct TpP2PArBf16Kernel {
     using V4 = sycl::vec<uint32_t, 4>;
     float* buf;
@@ -1264,23 +1303,9 @@ struct TpP2PArBf16Kernel {
         }
         sycl::group_barrier(g, sycl::memory_scope::system);
         if (lid == 0) {
-            if (posted) {
-                volatile uint32_t* pv = reinterpret_cast<volatile uint32_t*>(peer_flags);
-                sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
-                pv[rank] = ep;
-                sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
-            } else {
-                sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::system,
-                                 sycl::access::address_space::global_space> pf(peer_flags[rank]);
-                pf.store(ep, sycl::memory_order::release);
-            }
+            tp_p2p_publish_epoch(peer_flags + rank, ep, posted);
             const int peer = 1 - rank;
-            sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::system,
-                             sycl::access::address_space::global_space> mf(my_flags[peer]);
-            uint32_t spins = 0;
-            while ((int32_t)(mf.load(sycl::memory_order::acquire) - ep) < 0) {
-                if (++spins > 50000000u) { *err = 1u; break; }
-            }
+            if (!tp_p2p_wait_epoch(my_flags + peer, ep)) *err = 1u;
         }
         sycl::group_barrier(g, sycl::memory_scope::system);
         if (*err != 0u) return;
@@ -1329,6 +1354,7 @@ struct TpP2PQsaIdxExchangeKernel {
     int n_top;
     int slot_elems;
     uint32_t ep;
+    int posted;
 
     static inline int cand_count(int nv_, int cap_, int c, int n_top_) {
         const int lo = c * cap_;
@@ -1366,21 +1392,15 @@ struct TpP2PQsaIdxExchangeKernel {
         }
         sycl::group_barrier(g, sycl::memory_scope::system);
         if (tid == 0) {
-            sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
-            sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::system,
-                             sycl::access::address_space::global_space> pf(peer_flags[rank]);
-            pf.store(ep, sycl::memory_order::release);
+            // Non-posted used an extra pre-publish release fence; the helper keeps the
+            // same system-scope ordering for both posted and non-posted paths.
+            tp_p2p_publish_epoch(peer_flags + rank, ep, posted);
             const int peer = 1 - rank;
-            sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::system,
-                             sycl::access::address_space::global_space> mf(my_flags[peer]);
-            uint32_t spins = 0;
-            while ((int32_t)(mf.load(sycl::memory_order::acquire) - ep) < 0) {
-                if (++spins > 50000000u) {
-                    *err = 1u;
-                    break;
-                }
+            if (!tp_p2p_wait_epoch(my_flags + peer, ep)) {
+                *err = 1u;
+            } else {
+                sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
             }
-            if (*err == 0u) sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
         }
         sycl::group_barrier(g, sycl::memory_scope::system);
         if (*err != 0u) return;
@@ -1679,8 +1699,8 @@ struct TPAllReduce {
             p2p_epoch.fill(0u);
             p2p_posted = env_flag("B70_TP_P2P_POSTED", false);
             p2p_ready = true;
-            std::fprintf(stderr, "[b70_engine] TP P2P decode allreduce ready (TP=2, direct peer VRAM, %zu KiB/slot)\n",
-                         (2u * 2u * p2p_slot_stride * sizeof(uint16_t)) >> 10);
+            std::fprintf(stderr, "[b70_engine] TP P2P decode allreduce ready (TP=2, direct peer VRAM, %zu KiB/slot, posted=%d)\n",
+                         (2u * 2u * p2p_slot_stride * sizeof(uint16_t)) >> 10, p2p_posted ? 1 : 0);
             return true;
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[b70_engine] WARN: B70_TP_P2P init failed (%s); keeping the host BF16 wire\n",
@@ -1776,8 +1796,8 @@ struct TPAllReduce {
         p2p_qsa_slot_elems = slot_elems;
         p2p_qsa_epoch.fill(0u);
         p2p_qsa_ready = true;
-        std::fprintf(stderr, "[b70_engine] TP P2P QSA index split exchange ready (TP=2, %zu KiB)\n",
-                     (2u * stage_bytes) >> 10);
+        std::fprintf(stderr, "[b70_engine] TP P2P QSA index split exchange ready (TP=2, %zu KiB, posted=%d)\n",
+                     (2u * stage_bytes) >> 10, p2p_posted ? 1 : 0);
         return true;
 #else
         (void)devs; (void)chunks; (void)cands;
@@ -1800,7 +1820,8 @@ struct TPAllReduce {
         TpP2PQsaIdxExchangeKernel k{
             cand_s, cand_b, p2p_qsa_stage[r], p2p_qsa_stage[1 - r],
             p2p_qsa_flags[r], p2p_qsa_flags[1 - r], p2p_qsa_err[r],
-            r, 2, n_chunks, nv, cap, n_top, static_cast<int>(p2p_qsa_slot_elems), ep};
+            r, 2, n_chunks, nv, cap, n_top, static_cast<int>(p2p_qsa_slot_elems), ep,
+            p2p_posted ? 1 : 0};
         if (out_ev) {
             *out_ev = q.submit([&](sycl::handler& h) { h.parallel_for(sycl::nd_range<1>(256, 256), k); });
         } else {

@@ -147,8 +147,14 @@ the default 3 chunks x 512 candidates (`tp_p2p_qsa_stage_bytes`), allocated
 only when both flags are set; flag off or any initialization failure falls
 back to the host staging path bit-for-bit. The kernel is byte-exact (same
 candidate values, 0-ULP) and adds one launch per QSA layer; the CPU host test
-covers the stage geometry and the TP P2P GPU test covers 8 rounds plus 64
-queue-ahead exchanges.
+covers the stage geometry and the TP P2P GPU test covers 8 rounds plus 128
+queue-ahead exchanges for both completion paths. With `B70_TP_P2P_POSTED=1`
+(default off, same opt-in flag as the allreduce) the QSA exchange publishes its
+completion epoch with an ordinary posted store bracketed by system-scope
+release fences instead of the non-posted release atomic store; exact candidates,
+selection and fail-closed timeout signaling are unchanged. See
+[benches.md](benches.md#posted-tp-p2p-completion-flags-audit-and-qsa-exchange-119-2026-12-21)
+for the audit, A/B (parity, no clear gain at 393K q8_0 MTP0) and gates.
 
 ### Gates
 
