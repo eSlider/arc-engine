@@ -144,3 +144,97 @@ Parity/gates:
   the legacy chain and `B70_GDN_FUSED=1`; the warm-state determinism gate
   passes with the flag enabled (repeat, A->B->A, checkpoint/base restore,
   adaptive MTP vs MTP0, wide-slot reuse).
+
+## Evaluation: opt-in FP16 recurrent-state storage (#149, clean negative)
+
+Part of epic #101 (H3). Evaluated deterministic IEEE FP16 (round-to-nearest-
+even) storage for the GDN SSM state against the production FP32 state. The
+device-side capability is isolated in `shared/xe2_gdn_fused.hpp` as the
+template state type plus `launch_step_f16` / `launch_wide_f16` /
+`launch_step_tree_f16`; the reproducible harness is
+`b70-engine/tests/gdn_f16_state_gpu_test.cpp`. No engine flag, production
+default, prefill kernel, snapshot layout or configuration was changed.
+
+Conclusion: **clean negative**. FP16 state is measurably lossy on the balanced
+production profile (PPL +0.91 %, above the 0.3 % gate class used for GDN
+changes), and same-binary production A/B decode does not show a repeatable
+>= 1 % gain across greedy/sampled cells. The isolated kernel and host state
+copy/CRC savings are real but do not justify the lossy quality trade-off and
+the half-stride development across prefill, MTP/DC-GDN, wide and snapshot
+paths.
+
+### Isolated kernel microbenchmark (2x Arc B580, TP=2 geometry)
+
+Production TP=2 geometry (`S=128`, `H_k=8`, `H_v=16`, 30 recurrent layers),
+same-binary JIT harness, ABBA order, 150 iterations; both cards agree:
+
+| geometry / call | FP32 state ms/step | FP16 state ms/step | saved ms | speedup |
+|---|---:|---:|---:|---:|
+| M=1 decode (grouped) | 0.2614 / 0.2615 | 0.1646 / 0.1664 | 0.0967 / 0.0951 | 1.588x / 1.571x |
+| M=1 decode (tiled) | 0.2617 / 0.2617 | 0.1679 / 0.1679 | 0.0938 / 0.0938 | 1.559x / 1.559x |
+| M=5 MTP verify, 5-slab ring (grouped) | 0.6540 / 0.6518 | 0.5898 / 0.5896 | 0.0642 / 0.0622 | 1.109x / 1.105x |
+| M=5 MTP verify, 5-slab ring (tiled) | 0.6515 / 0.6454 | 0.5856 / 0.5862 | 0.0659 / 0.0592 | 1.113x / 1.101x |
+
+Quality over 64 successive steps at T=64 (same inputs/weights; initial state
+rounded deterministically to FP16), both cards identical:
+
+| geometry | output max abs | output rel-L2 | output cos | state max abs | state rel-L2 | state cos | NaN/Inf | repeat mismatch |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| grouped | 0.000567 | 0.000085 | 1.00000000 | 0.000484 | 0.000218 | 0.99999998 | 0 | 0 |
+| tiled | 0.000651 | 0.000083 | 1.00000000 | 0.000623 | 0.000245 | 0.99999997 | 0 | 0 |
+
+State and snapshot accounting (one rank = 30 layers x 16 V heads x 128 x 128 =
+7,864,320 elements):
+
+| quantity | FP32 | FP16 | reduction |
+|---|---:|---:|---:|
+| SSM slab per rank | 31,457,280 B (30 MiB) | 15,728,640 B (15 MiB) | 50.0 % |
+| SSM slab two ranks | 62,914,560 B (60 MiB) | 31,457,280 B (30 MiB) | 50.0 % |
+| host memcpy + FNV32 proxy, per rank | 26.29 / 26.22 ms | 13.18 / 13.16 ms | 49.8 % |
+| checkpoint running state (`--ckpt-slots 4` layout) | 66,552,832 B (SSM 60.0 MiB) | ~36,552,832 B projected (SSM 30.0 MiB) | ~45 % |
+
+The memcpy/FNV32 row is a host-side proxy for snapshot copy/CRC time on one
+rank, not a production snapshot path measurement; no snapshot format or CRC
+code was changed in this slice.
+
+### Production-profile same-binary A/B
+
+2x Arc B580, Qwen4 XeBit3, TP=2, ctx 262144, q8_0, balanced, production env
+(all flags, cvec, MTP4 adaptive tau 0.9 / cum 0.10, slots=1), direct
+`--serve` protocol with the same binary; two engine processes per arm in
+opposite order. Prompt classes: 4K = 6,442 tokens; 60K = 66,757 tokens.
+Generated tokens differ between arms (lossy state changes the continuation),
+so acceptance and per-step mixtures are not identical.
+
+| cell | run 1 base -> FP16 tok/s | run 2 FP16 -> base tok/s | mean base | mean FP16 | mean delta |
+|---|---:|---:|---:|---:|---:|
+| 4K greedy (192 gen) | 194.66 -> 189.38 | 187.92 -> 196.06 | 191.29 | 192.72 | +0.75 % |
+| 4K sampled (192 gen) | 149.31 -> 140.89 | 149.14 -> 139.92 | 149.23 | 140.41 | -5.91 % |
+| 60K greedy (128 gen) | 138.44 -> 161.80 | 151.08 -> 167.45 | 144.76 | 164.63 | +13.73 % |
+| 60K sampled (128 gen) | 127.73 -> 122.74 | 134.14 -> 130.24 | 130.94 | 126.49 | -3.40 % |
+
+The 60K greedy difference is not a GDN-kernel effect: the isolated kernel can
+save at most 0.096 ms/step while 60K greedy per-step wall moved 13.02 -> 12.17
+and 11.93 -> 11.76 ms with different accepted token streams (71 vs 65 MTP
+steps). No cell shows a repeatable >= 1 % decode gain across modes and orders.
+
+### Quality gates
+
+- PPL/KL (teacher-forced M=1 over a public docs-derived English corpus,
+  256 prefill + 256 scored tokens, prod flags): base NLL 2.798368 / PPL
+  16.4178; FP16 NLL 2.807466 / PPL 16.5679; PPL point delta **+0.9139 %**
+  (95 % upper +2.8243 %), mean KL 0.006694, max KL 0.069064, top-1 agreement
+  242/256 = 94.531 %. This exceeds the 0.3 % PPL gate class used for prior GDN
+  changes.
+- Needle 60K/190K prompts (66,837 / 193,913 tokens, three facts): both arms
+  recalled 3/3 facts (7419, 2863, 9052); generated token md5 differs as
+  expected from the state rounding.
+- Long-copy, tool-call and agent-quality fixtures were not available in the
+  repository and were not run.
+- Determinism: repeated FP16 runs are bit-identical (0 mismatches); no NaN/Inf.
+
+Decision: do not ship a production `B70_GDN_STATE_F16` flag or snapshot-format
+tag in this slice. The kernel FP16 template and microbenchmark remain as a
+public, default-unused evaluation harness; revisit only if a future path keeps
+PPL within the gate and shows a repeatable >= 1 % decode gain or a compelling
+VRAM/snapshot win without the lossy state regression.

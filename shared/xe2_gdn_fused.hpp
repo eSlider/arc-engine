@@ -31,6 +31,9 @@
 // in-order queue: kernel completion orders one launch's state writes and counter reset before the next launch.
 //
 // Host-only (-DB70_SHARED_HOST_ONLY): the plan, the argument checks and the tree-plan check for test_shared_cpu.
+// Opt-in FP16 SSM state (issue #149 evaluation, default unused): the StepKernel/WideKernel template parameter
+// StateT = float | sycl::half and launch_step_f16/launch_wide_f16/launch_step_tree_f16. The engine keeps
+// the FP32 state path; the isolated microbench is b70-engine/tests/gdn_f16_state_gpu_test.cpp.
 
 #include <climits>
 #include <cstddef>
@@ -46,6 +49,60 @@ namespace gdn_fused {
 // Largest M the fused kernel takes (its norm sub-groups [0, M) must stay clear of the Q/K writer sub-groups).
 inline constexpr int kMaxRows = 16;
 inline constexpr int kMaxWideRows = 64;   // Qwen4Graph::MAX_WIDE_SLOTS
+
+// Deterministic IEEE binary16 storage conversion (round-to-nearest-even, finite + inf/nan handling).
+// Used for the opt-in FP16 SSM state layout and by the host parity tests; the device path converts via
+// sycl::half, whose float -> half conversion is the same RNE operation. Kept integer-only so host builds
+// and devices agree bit for bit.
+inline uint16_t f32_to_f16_rne(float x) noexcept {
+    uint32_t b = 0;
+    static_assert(sizeof(b) == sizeof(x), "float must be 32 bit");
+    __builtin_memcpy(&b, &x, sizeof(b));
+    const uint32_t sign = (b >> 16) & 0x8000u;
+    const uint32_t exp = (b >> 23) & 0xFFu;
+    uint32_t mant = b & 0x7FFFFFu;
+    if (exp == 0xFFu) return static_cast<uint16_t>(sign | 0x7C00u | (mant ? 0x0200u : 0u));
+    const int e = static_cast<int>(exp) - 127 + 15;
+    if (e >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    if (e <= 0) {
+        if (e < -10) return static_cast<uint16_t>(sign);
+        mant |= 0x800000u;
+        const int shift = 14 - e;
+        uint32_t h = mant >> shift;
+        const uint32_t rem = mant & ((1u << shift) - 1u);
+        const uint32_t half = 1u << (shift - 1);
+        if (rem > half || (rem == half && (h & 1u))) ++h;
+        return static_cast<uint16_t>(sign | h);
+    }
+    uint32_t h = (static_cast<uint32_t>(e) << 10) | (mant >> 13);
+    const uint32_t rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) ++h;
+    return static_cast<uint16_t>(sign | h);
+}
+
+inline float f16_to_f32(uint16_t h) noexcept {
+    const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t b;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            b = sign;
+        } else {
+            int e = -14;
+            while ((mant & 0x400u) == 0u) { mant <<= 1; --e; }
+            mant &= 0x3FFu;
+            b = sign | (static_cast<uint32_t>(e + 127) << 23) | (mant << 13);
+        }
+    } else if (exp == 31u) {
+        b = sign | 0x7F800000u | (mant << 13);
+    } else {
+        b = sign | ((exp - 15u + 127u) << 23) | (mant << 13);
+    }
+    float f;
+    __builtin_memcpy(&f, &b, sizeof(f));
+    return f;
+}
 
 // Local K head read by local V head h_v (the recurrence kernels' mapping). Preconditions (checked by Plan::make):
 // H_k > 0, h_v >= 0, hv_offset >= 0, hf_v_per_k >= 0. The global V head hv_offset + h_v is formed in unsigned 32-bit
@@ -148,10 +205,14 @@ struct StepArgs {
     const float* ssm_norm = nullptr;        // [S]
     // SSM state: same contract as launch_gdn_step_norm_sig_qwen4_impl. ssm_snap_stride: 0 = H_v * S * S, else >= it.
     float* ssm_state = nullptr;
-    size_t ssm_snap_stride = 0;
+    size_t ssm_snap_stride = 0;             // in state elements (same count for FP32 and FP16)
     int ssm_ring_n = 0;
     int ssm_ring_active = 0;
     float* final_only_dst = nullptr;
+    // Opt-in FP16 state layout: when launch_step_f16 is used, ssm_state/final_only_dst are interpreted as
+    // sycl::half arrays (ssm_state_f16/final_only_dst_f16); strides stay in elements.
+    uint16_t* ssm_state_f16 = nullptr;
+    uint16_t* final_only_dst_f16 = nullptr;
     // outputs
     float* norm_out = nullptr;              // [M, H_v * S]
     const int8_t* xebit4_signs = nullptr;   // S == 128 only: fused Block-128 signed FWHT of norm_out
@@ -182,7 +243,8 @@ struct WideArgs {
     int z_col_offset = 0;                   // >= 0
     const float* ssm_norm = nullptr;
     float* ssm_state = nullptr;             // slot 0's [H_v, S, S] for this layer
-    size_t ssm_slot_stride = 0;             // >= H_v * S * S
+    size_t ssm_slot_stride = 0;             // >= H_v * S * S (elements, same for FP16)
+    uint16_t* ssm_state_f16 = nullptr;      // opt-in FP16 state layout (launch_wide_f16)
     float* norm_out = nullptr;              // [B, H_v * S]
     const int32_t* d_slots = nullptr;
     const int32_t* d_pos = nullptr;
@@ -206,12 +268,15 @@ inline void check_rows(const Plan& p, int in_row_stride, int z_row_stride, int z
 } // namespace detail
 
 // Validates a chain / tree launch against its plan (throws std::invalid_argument). No allocation.
-inline void check_step_args(const Plan& p, const StepArgs& a, int S) {
+inline void check_step_args(const Plan& p, const StepArgs& a, int S, bool f16 = false) {
     using detail::require;
     require(p.fusable() && p.S() == S, "gdn_fused: launch needs a fusable plan built for this S");
     require(a.M >= 1 && a.M <= kMaxRows, "gdn_fused: bad row count");
-    require(a.qkvz_in && a.conv_w && a.conv_state && a.g && a.beta && a.z_base && a.ssm_norm && a.ssm_state &&
-            a.norm_out, "gdn_fused: missing buffer");
+    require(a.qkvz_in && a.conv_w && a.conv_state && a.g && a.beta && a.z_base && a.ssm_norm &&
+            (f16 ? (a.ssm_state_f16 != nullptr) : (a.ssm_state != nullptr)) && a.norm_out,
+            "gdn_fused: missing buffer");
+    if (f16 && a.final_only_dst != nullptr)
+        throw std::invalid_argument("gdn_fused: set final_only_dst_f16, not final_only_dst, for an FP16 launch");
     require(p.readers_per_k() <= 1 || (a.qk_arrive != nullptr && a.qk_arrive_count >= p.counters_needed(1)),
             "gdn_fused: missing arrival counters");
     detail::check_rows(p, a.in_row_stride, a.z_row_stride, a.z_col_offset);
@@ -281,12 +346,13 @@ inline void check_tree_plan(const DdTreePlan& t, int M) {
 }
 
 // Validates a wide launch against its plan (throws std::invalid_argument). No allocation.
-inline void check_wide_args(const Plan& p, const WideArgs& a, int S) {
+inline void check_wide_args(const Plan& p, const WideArgs& a, int S, bool f16 = false) {
     using detail::require;
     require(p.fusable() && p.S() == S, "gdn_fused: launch needs a fusable plan built for this S");
     require(a.B >= 1 && a.B <= kMaxWideRows, "gdn_fused: bad wide batch");
     require(a.d_slots && a.d_pos && a.qkvz_in && a.conv_w && a.conv_state && a.g && a.beta && a.z_base &&
-            a.ssm_norm && a.ssm_state && a.norm_out, "gdn_fused: missing wide buffer");
+            a.ssm_norm && (f16 ? (a.ssm_state_f16 != nullptr) : (a.ssm_state != nullptr)) && a.norm_out,
+            "gdn_fused: missing wide buffer");
     require(p.readers_per_k() <= 1 || (a.qk_arrive != nullptr && a.qk_arrive_count >= p.counters_needed(a.B)),
             "gdn_fused: missing or too few wide arrival counters");
     detail::check_rows(p, a.in_row_stride, a.z_row_stride, a.z_col_offset);
@@ -305,7 +371,7 @@ inline void check_wide_args(const Plan& p, const WideArgs& a, int S) {
 namespace b70 {
 namespace gdn_fused {
 
-template <int S_CONST, bool TREE = false>
+template <int S_CONST, bool TREE = false, class StateT = float>
 struct GdnFusedStepKernel {
     static_assert(S_CONST == 64 || S_CONST == 128, "the fused GDN step covers S = 64 and S = 128 only");
     static constexpr int SG    = 16;
@@ -332,11 +398,11 @@ struct GdnFusedStepKernel {
     int z_row_stride;
     int z_col_offset;
     const float* ssm_norm;
-    float* ssm_state;
+    StateT* ssm_state;
     size_t ssm_snap_stride;
     int ssm_ring_n;
     int ssm_ring_active;
-    float* final_only_dst;
+    StateT* final_only_dst;
     float* norm_out;
     const int8_t* xebit4_signs;
     int xebit4_sign_off;
@@ -349,8 +415,11 @@ struct GdnFusedStepKernel {
     int readers_per_k;
     sycl::local_accessor<float, 1> slm;      // slm_floats(S_CONST, M)
     sycl::local_accessor<int, 1> s_last;     // [1]: this WG is the last reader of its K head
-    float* tree_S = nullptr;                 // TREE only: [kDdTreeSlots][H_v * S * S]
+    StateT* tree_S = nullptr;                // TREE only: [kDdTreeSlots][H_v * S * S]
     DdTreePlan tree{};
+
+    static inline float load_state(const StateT* p, size_t i) { return static_cast<float>(p[i]); }
+    static inline void store_state(StateT* p, size_t i, float v) { p[i] = static_cast<StateT>(v); }
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -401,13 +470,13 @@ struct GdnFusedStepKernel {
         const int row1 = h_v * S_CONST + j1;
         const bool ring_mode = (final_only_dst == nullptr) && (ssm_ring_n > 1);
         const size_t base_off = ring_mode ? (static_cast<size_t>(ssm_ring_active) * ssm_snap_stride) : 0u;
-        float* mptr0 = ssm_state + base_off + static_cast<size_t>(row0) * S_CONST;
-        float* mptr1 = ssm_state + base_off + static_cast<size_t>(row1) * S_CONST;
+        StateT* mptr0 = ssm_state + base_off + static_cast<size_t>(row0) * S_CONST;
+        StateT* mptr1 = ssm_state + base_off + static_cast<size_t>(row1) * S_CONST;
         float m0[N_P], m1[N_P];
         #pragma unroll
         for (int p = 0; p < N_P; ++p) {
-            m0[p] = mptr0[lane + p * SG];
-            m1[p] = mptr1[lane + p * SG];
+            m0[p] = load_state(mptr0, lane + p * SG);
+            m1[p] = load_state(mptr1, lane + p * SG);
         }
 
         // Q/K conv-state writer work-items: fetch the old taps of their channel now. Only the last reader of this
@@ -519,12 +588,12 @@ struct GdnFusedStepKernel {
             if constexpr (TREE) {
                 const int rs = ddt_restore(tree, m);
                 if (rs >= 0) {
-                    const float* rp0 = tree_S + static_cast<size_t>(rs) * tree_slot_stride + static_cast<size_t>(row0) * S_CONST;
-                    const float* rp1 = tree_S + static_cast<size_t>(rs) * tree_slot_stride + static_cast<size_t>(row1) * S_CONST;
+                    const StateT* rp0 = tree_S + static_cast<size_t>(rs) * tree_slot_stride + static_cast<size_t>(row0) * S_CONST;
+                    const StateT* rp1 = tree_S + static_cast<size_t>(rs) * tree_slot_stride + static_cast<size_t>(row1) * S_CONST;
                     #pragma unroll
                     for (int p = 0; p < N_P; ++p) {
-                        m0[p] = rp0[lane + p * SG];
-                        m1[p] = rp1[lane + p * SG];
+                        m0[p] = load_state(rp0, lane + p * SG);
+                        m1[p] = load_state(rp1, lane + p * SG);
                     }
                 }
             }
@@ -572,43 +641,43 @@ struct GdnFusedStepKernel {
             if constexpr (TREE) {
                 const int ss = ddt_save(tree, m);
                 if (ss >= 0) {
-                    float* wp0 = tree_S + static_cast<size_t>(ss) * tree_slot_stride + static_cast<size_t>(row0) * S_CONST;
-                    float* wp1 = tree_S + static_cast<size_t>(ss) * tree_slot_stride + static_cast<size_t>(row1) * S_CONST;
+                    StateT* wp0 = tree_S + static_cast<size_t>(ss) * tree_slot_stride + static_cast<size_t>(row0) * S_CONST;
+                    StateT* wp1 = tree_S + static_cast<size_t>(ss) * tree_slot_stride + static_cast<size_t>(row1) * S_CONST;
                     #pragma unroll
                     for (int p = 0; p < N_P; ++p) {
-                        wp0[lane + p * SG] = m0[p];
-                        wp1[lane + p * SG] = m1[p];
+                        store_state(wp0, lane + p * SG, m0[p]);
+                        store_state(wp1, lane + p * SG, m1[p]);
                     }
                 }
                 if (m == tree.final_row) {
-                    float* wp0 = final_only_dst + static_cast<size_t>(row0) * S_CONST;
-                    float* wp1 = final_only_dst + static_cast<size_t>(row1) * S_CONST;
+                    StateT* wp0 = final_only_dst + static_cast<size_t>(row0) * S_CONST;
+                    StateT* wp1 = final_only_dst + static_cast<size_t>(row1) * S_CONST;
                     #pragma unroll
                     for (int p = 0; p < N_P; ++p) {
-                        wp0[lane + p * SG] = m0[p];
-                        wp1[lane + p * SG] = m1[p];
+                        store_state(wp0, lane + p * SG, m0[p]);
+                        store_state(wp1, lane + p * SG, m1[p]);
                     }
                 }
             } else if (ring_mode) {
                 const int dst_slot = (ssm_ring_active + m) % ssm_ring_n;
                 const size_t dst_off = static_cast<size_t>(dst_slot) * ssm_snap_stride;
-                float* sptr0 = ssm_state + dst_off + static_cast<size_t>(row0) * S_CONST;
-                float* sptr1 = ssm_state + dst_off + static_cast<size_t>(row1) * S_CONST;
+                StateT* sptr0 = ssm_state + dst_off + static_cast<size_t>(row0) * S_CONST;
+                StateT* sptr1 = ssm_state + dst_off + static_cast<size_t>(row1) * S_CONST;
                 #pragma unroll
                 for (int p = 0; p < N_P; ++p) {
-                    sptr0[lane + p * SG] = m0[p];
-                    sptr1[lane + p * SG] = m1[p];
+                    store_state(sptr0, lane + p * SG, m0[p]);
+                    store_state(sptr1, lane + p * SG, m1[p]);
                 }
             }
         }
 
         if (!TREE && !ring_mode) {
-            float* wptr0 = final_only_dst ? (final_only_dst + static_cast<size_t>(row0) * S_CONST) : mptr0;
-            float* wptr1 = final_only_dst ? (final_only_dst + static_cast<size_t>(row1) * S_CONST) : mptr1;
+            StateT* wptr0 = final_only_dst ? (final_only_dst + static_cast<size_t>(row0) * S_CONST) : mptr0;
+            StateT* wptr1 = final_only_dst ? (final_only_dst + static_cast<size_t>(row1) * S_CONST) : mptr1;
             #pragma unroll
             for (int p = 0; p < N_P; ++p) {
-                wptr0[lane + p * SG] = m0[p];
-                wptr1[lane + p * SG] = m1[p];
+                store_state(wptr0, lane + p * SG, m0[p]);
+                store_state(wptr1, lane + p * SG, m1[p]);
             }
         }
         if (tid == 0) {
@@ -703,7 +772,7 @@ struct GdnFusedStepKernel {
 // chain's two-level one), the wide recurrence's zero-state branch, the plain gated norm (no FWHT: the wide ssm_out
 // GEMM takes unrotated rows). One work-group per (row b, local V head); Q/K conv state of (slot, K head) is written
 // by the last of its readers_per_k readers (qk_arrive[b * H_k + h_k]).
-template <int S_CONST>
+template <int S_CONST, class StateT = float>
 struct GdnFusedWideKernel {
     static_assert(S_CONST == 64 || S_CONST == 128, "the fused GDN wide step covers S = 64 and S = 128 only");
     static constexpr int SG     = 16;
@@ -725,7 +794,7 @@ struct GdnFusedWideKernel {
     int z_row_stride;
     int z_col_offset;
     const float* ssm_norm;
-    float* ssm_state;
+    StateT* ssm_state;
     size_t ssm_slot_stride;
     float* norm_out;
     const int32_t* d_slots;
@@ -736,6 +805,9 @@ struct GdnFusedWideKernel {
     int readers_per_k;
     sycl::local_accessor<float, 1> slm;      // 9 * S + 2
     sycl::local_accessor<int, 1> s_last;
+
+    static inline float load_state(const StateT* p, size_t i) { return static_cast<float>(p[i]); }
+    static inline void store_state(StateT* p, size_t i, float v) { p[i] = static_cast<StateT>(v); }
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -768,15 +840,15 @@ struct GdnFusedWideKernel {
         // Phase 0: state rows of this slot (zero for a fresh slot, as the wide recurrence).
         const int j0 = sg_id;
         const int j1 = sg_id + WG_SG;
-        float* state_h = ssm_state + static_cast<size_t>(slot) * ssm_slot_stride + static_cast<size_t>(h_v) * S_CONST * S_CONST;
-        float* mptr0 = state_h + static_cast<size_t>(j0) * S_CONST;
-        float* mptr1 = state_h + static_cast<size_t>(j1) * S_CONST;
+        StateT* state_h = ssm_state + static_cast<size_t>(slot) * ssm_slot_stride + static_cast<size_t>(h_v) * S_CONST * S_CONST;
+        StateT* mptr0 = state_h + static_cast<size_t>(j0) * S_CONST;
+        StateT* mptr1 = state_h + static_cast<size_t>(j1) * S_CONST;
         float m0[N_P], m1[N_P];
         if (hist) {
             #pragma unroll
             for (int p = 0; p < N_P; ++p) {
-                m0[p] = mptr0[lane + p * SG];
-                m1[p] = mptr1[lane + p * SG];
+                m0[p] = load_state(mptr0, lane + p * SG);
+                m1[p] = load_state(mptr1, lane + p * SG);
             }
         } else {
             #pragma unroll
@@ -899,8 +971,8 @@ struct GdnFusedWideKernel {
             }
             #pragma unroll
             for (int p = 0; p < N_P; ++p) {
-                mptr0[lane + p * SG] = m0[p];
-                mptr1[lane + p * SG] = m1[p];
+                store_state(mptr0, lane + p * SG, m0[p]);
+                store_state(mptr1, lane + p * SG, m1[p]);
             }
         }
         if (tid == 0) {
@@ -951,28 +1023,44 @@ inline void require_in_order(const sycl::queue& q) {
     if (!q.is_in_order()) throw std::invalid_argument("gdn_fused: launches need an in-order queue");
 }
 
-template <int S_CONST>
-inline void launch_wide(sycl::queue& q, const Plan& plan, const WideArgs& a) {
-    static_assert(S_CONST == 64 || S_CONST == 128, "the fused GDN wide step covers S = 64 and S = 128 only");
-    check_wide_args(plan, a, S_CONST);
-    require_in_order(q);
-    using KT = GdnFusedWideKernel<S_CONST>;
+template <int S_CONST, class StateT>
+inline void submit_wide(sycl::queue& q, const Plan& plan, const WideArgs& a) {
+    using KT = GdnFusedWideKernel<S_CONST, StateT>;
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(S_CONST));
+    StateT* st = nullptr;
+    if constexpr (sizeof(StateT) == sizeof(float)) st = reinterpret_cast<StateT*>(a.ssm_state);
+    else st = reinterpret_cast<StateT*>(a.ssm_state_f16);
     prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> slm(static_cast<size_t>(9) * S_CONST + 2, h);
         sycl::local_accessor<int, 1> s_last(1, h);
         h.parallel_for(
             sycl::nd_range<1>(static_cast<size_t>(a.B) * static_cast<size_t>(plan.H_v()) * KT::WG, KT::WG),
             KT{a.qkvz_in, a.in_row_stride, a.conv_w, a.conv_state, a.conv_slot_stride, a.g, a.beta,
-               a.z_base, a.z_row_stride, a.z_col_offset, a.ssm_norm, a.ssm_state, a.ssm_slot_stride, a.norm_out,
+               a.z_base, a.z_row_stride, a.z_col_offset, a.ssm_norm, st, a.ssm_slot_stride, a.norm_out,
                a.d_slots, a.d_pos, plan.H_k(), plan.H_v(), plan.hv_offset(), plan.hf_v_per_k(), plan.qk_dim(),
                a.eps, q_scale, a.qk_arrive, plan.readers_per_k(), slm, s_last});
     }));
 }
 
-template <int S_CONST, bool TREE>
-inline void submit_step(sycl::queue& q, const Plan& plan, const StepArgs& a, float* tree_S, const DdTreePlan& tree) {
-    using KT = GdnFusedStepKernel<S_CONST, TREE>;
+template <int S_CONST>
+inline void launch_wide(sycl::queue& q, const Plan& plan, const WideArgs& a) {
+    static_assert(S_CONST == 64 || S_CONST == 128, "the fused GDN wide step covers S = 64 and S = 128 only");
+    check_wide_args(plan, a, S_CONST);
+    require_in_order(q);
+    submit_wide<S_CONST, float>(q, plan, a);
+}
+
+template <int S_CONST>
+inline void launch_wide_f16(sycl::queue& q, const Plan& plan, const WideArgs& a) {
+    static_assert(S_CONST == 64 || S_CONST == 128, "the fused GDN wide step covers S = 64 and S = 128 only");
+    check_wide_args(plan, a, S_CONST, true);
+    require_in_order(q);
+    submit_wide<S_CONST, sycl::half>(q, plan, a);
+}
+
+template <int S_CONST, bool TREE, class StateT>
+inline void submit_step(sycl::queue& q, const Plan& plan, const StepArgs& a, StateT* tree_S, const DdTreePlan& tree) {
+    using KT = GdnFusedStepKernel<S_CONST, TREE, StateT>;
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(S_CONST));
     const int qk_dim = plan.qk_dim();
     const int v_dim  = plan.v_dim();
@@ -980,6 +1068,15 @@ inline void submit_step(sycl::queue& q, const Plan& plan, const StepArgs& a, flo
     const size_t ssm_stride  = a.ssm_snap_stride ? a.ssm_snap_stride
                                                  : (static_cast<size_t>(plan.H_v()) * S_CONST * S_CONST);
     const size_t n_slm = slm_floats(S_CONST, a.M);
+    StateT* st = nullptr;
+    StateT* fd = nullptr;
+    if constexpr (sizeof(StateT) == sizeof(float)) {
+        st = reinterpret_cast<StateT*>(a.ssm_state);
+        fd = reinterpret_cast<StateT*>(a.final_only_dst);
+    } else {
+        st = reinterpret_cast<StateT*>(a.ssm_state_f16);
+        fd = reinterpret_cast<StateT*>(a.final_only_dst_f16);
+    }
     prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> slm(n_slm, h);
         sycl::local_accessor<int, 1> s_last(1, h);
@@ -987,7 +1084,7 @@ inline void submit_step(sycl::queue& q, const Plan& plan, const StepArgs& a, flo
             sycl::nd_range<1>(static_cast<size_t>(plan.H_v()) * KT::WG, KT::WG),
             KT{a.qkvz_in, a.in_row_stride, a.conv_w, a.conv_state, conv_stride, a.conv_ring_n, a.conv_ring_active,
                a.g, a.beta, a.z_base, a.z_row_stride, a.z_col_offset, a.ssm_norm,
-               a.ssm_state, ssm_stride, a.ssm_ring_n, a.ssm_ring_active, a.final_only_dst,
+               st, ssm_stride, a.ssm_ring_n, a.ssm_ring_active, fd,
                a.norm_out, a.xebit4_signs, a.xebit4_sign_off, a.q_store, a.k_store, a.v_store,
                a.M, plan.H_k(), plan.H_v(), plan.hv_offset(), plan.hf_v_per_k(), qk_dim, v_dim, a.eps, q_scale,
                a.qk_arrive, plan.readers_per_k(), slm, s_last, tree_S, tree});
@@ -1002,7 +1099,15 @@ inline void launch_step(sycl::queue& q, const Plan& plan, const StepArgs& a) {
     static_assert(S_CONST == 64 || S_CONST == 128, "the fused GDN step covers S = 64 and S = 128 only");
     check_step_args(plan, a, S_CONST);
     require_in_order(q);
-    submit_step<S_CONST, false>(q, plan, a, nullptr, DdTreePlan{});
+    submit_step<S_CONST, false, float>(q, plan, a, static_cast<float*>(nullptr), DdTreePlan{});
+}
+
+template <int S_CONST>
+inline void launch_step_f16(sycl::queue& q, const Plan& plan, const StepArgs& a) {
+    static_assert(S_CONST == 64 || S_CONST == 128, "the fused GDN step covers S = 64 and S = 128 only");
+    check_step_args(plan, a, S_CONST, true);
+    require_in_order(q);
+    submit_step<S_CONST, false, sycl::half>(q, plan, a, static_cast<sycl::half*>(nullptr), DdTreePlan{});
 }
 
 // DDTree verify launch: replaces launch_conv1d_silu_l2norm_split_tree<S> + launch_gdn_step_norm_sig_qwen4_tree<S>.
@@ -1015,7 +1120,19 @@ inline void launch_step_tree(sycl::queue& q, const Plan& plan, const StepArgs& a
         throw std::invalid_argument("gdn_fused: tree verify needs a conv ring of >= M slabs, a final-state slab and tree slots");
     check_tree_plan(tree, a.M);
     require_in_order(q);
-    submit_step<S_CONST, true>(q, plan, a, tree_S, tree);
+    submit_step<S_CONST, true, float>(q, plan, a, tree_S, tree);
+}
+
+template <int S_CONST>
+inline void launch_step_tree_f16(sycl::queue& q, const Plan& plan, const StepArgs& a, uint16_t* tree_S,
+                                 const DdTreePlan& tree) {
+    static_assert(S_CONST == 64 || S_CONST == 128, "the fused GDN step covers S = 64 and S = 128 only");
+    check_step_args(plan, a, S_CONST, true);
+    if (a.conv_ring_n < a.M || (a.final_only_dst == nullptr && a.final_only_dst_f16 == nullptr) || tree_S == nullptr)
+        throw std::invalid_argument("gdn_fused: tree verify needs a conv ring of >= M slabs, a final-state slab and tree slots");
+    check_tree_plan(tree, a.M);
+    require_in_order(q);
+    submit_step<S_CONST, true, sycl::half>(q, plan, a, reinterpret_cast<sycl::half*>(tree_S), tree);
 }
 
 } // namespace gdn_fused

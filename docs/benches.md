@@ -2339,3 +2339,33 @@ slot/byte budgets, preload identity and changed-file rejection) and
 `test_base_snapshot_second_chance_trace` (the rows above plus deterministic
 repeat checks). The full host CPU suite passes; Go tools tests/vet pass;
 `git diff --check` clean; CI static + G21 AOT verify the unchanged build.
+
+## GDN FP16 recurrent-state evaluation (#149, clean negative, 2026-12-21)
+
+Part of epic #101 (H3). Isolated evaluation of deterministic FP16 GDN SSM
+state (`shared/xe2_gdn_fused.hpp` template + `b70-engine/tests/gdn_f16_state_gpu_test.cpp`)
+against the production FP32 state; no engine default, flag, kernel path,
+snapshot layout or configuration was changed. Full method and tables are in
+[gdn-fusion.md](gdn-fusion.md#evaluation-opt-in-fp16-recurrent-state-storage-149-clean-negative).
+
+- **Isolated fused kernel (2x B580, TP=2, 30 layers):** M=1 decode 0.2614 ->
+  0.1646 ms/step (-0.0967 ms, 1.588x); M=5 MTP verify 5-slab ring 0.6540 ->
+  0.5898 ms/step (-0.0642 ms, 1.109x). FP16-vs-FP32 output rel-L2 0.000085,
+  cosine 1.00000000, state rel-L2 0.000218, cosine 0.99999998, 0 NaN/Inf,
+  0 repeat mismatch over 64 steps. SSM slab halves 31,457,280 -> 15,728,640 B
+  per rank (62.9 -> 31.5 MB two ranks); host memcpy+FNV32 proxy 26.29 ->
+  13.18 ms per rank (-49.8 %); checkpoint running state 66,552,832 B would
+  project to ~36.6 MB (-45 %).
+- **Same-binary production A/B (prod env, ctx 262144, q8_0, balanced, MTP4
+  adaptive, cvec):** two opposite-order runs; mean tok/s 4K greedy 191.29 vs
+  192.72 (+0.75 %), 4K sampled 149.23 vs 140.41 (-5.91 %), 60K greedy 144.76
+  vs 164.63 (+13.73 %, driven by different MTP token streams), 60K sampled
+  130.94 vs 126.49 (-3.40 %). No repeatable >= 1 % decode gain.
+- **Quality:** PPL 16.4178 -> 16.5679 (+0.9139 % point, 95 % upper +2.8243 %),
+  mean KL 0.006694, max 0.069064, top-1 242/256 (94.531 %); needle 60K/190K
+  3/3 facts in both arms (token md5 differs). Exceeds the 0.3 % PPL gate class;
+  clean negative, no flag shipped. Long-copy/tool-call fixtures absent.
+- Host CPU suite: `shared/test_shared_cpu.cpp` adds deterministic FP16
+  conversion (RNE/known encodings/subnormal round trip) and FP16 launch-arg
+  checks; full suite PASS; AOT spill gate unchanged (3 pre-existing spills,
+  63,488 B, new 0 B).
