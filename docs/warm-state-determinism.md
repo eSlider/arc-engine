@@ -240,6 +240,38 @@ or BaseSnapshot layout was changed in this slice):
   f16 gate. Running-state bytes are appended per commit; a future compaction
   policy is needed to reclaim stale running copies on very long sessions.
 
+### Opt-in THP host payload buffers (#143)
+
+`shared/host_buffer.hpp` adds a default-off opt-in byte buffer
+(`B70_SNAP_HUGEPAGE=1`) used for the large host snapshot payload members:
+`RunningState::bytes` and `BaseSnapshot::running`/`kv`/`pooled`. It keeps the
+vector-like byte interface and all snapshot/checkpoint formats, headers,
+CRC32C/SHA-256 checks, geometry checks and restore semantics unchanged; small
+buffers and the default (flag off) path stay ordinary pageable heap storage.
+
+- **Linux opt-in allocation:** when enabled and the size is at least 2 MiB, the
+  buffer maps a 2 MiB-aligned anonymous private range (`mmap`, no `MAP_LOCKED`,
+  no `MAP_HUGETLB`, no mlock/USM/pinned memory), trims the alignment prefix and
+  suffix so the retained VMA starts on a 2 MiB boundary, and calls
+  `madvise(MADV_HUGEPAGE)`. The retained mapping is page-rounded
+  (bounded alignment overhead; tail pages under 2 MiB remain ordinary 4 KiB
+  pages), and release is a deterministic `munmap`.
+- **Clean fallback:** any `mmap`, alignment-trim or `madvise` failure releases
+  the temporary mapping and falls back to ordinary `std::vector` storage, so
+  the flag can never make an allocation fail or change payload bytes. No
+  `sycl::malloc_host`/pinned memory is used.
+- **Integration boundary:** checkpoint `RunningState::bytes` and base-snapshot
+  `running`/`kv`/`pooled` use `HostBytes`; the encoded snapshot `header` and
+  token `history` remain ordinary vectors, and the incremental `AES1` session
+  cache / wide-prefix vectors are unchanged in this slice. Base preloader
+  worker threads and LRU/promotion/eviction paths use the same buffers; tests
+  cover concurrent preload + store eviction/promotion, exact AEB1 write/read
+  bytes and payload CRC identity, checkpoint byte/CRC identity, injected
+  `mmap`/`madvise` failure fallback, alignment/size bounds, move/copy and
+  leak-free `munmap` release (`test_host_buffer_thp`,
+  `test_host_buffer_snapshot_roundtrip`,
+  `test_host_buffer_concurrent_preload`).
+
 ## Regression gates
 
 Host-only C++ fixtures in `shared/test_shared_cpu.cpp` (no GPU/SYCL), run by
@@ -255,6 +287,11 @@ CI with the rest of the host suite:
   rewrite at the same/final position, cumulative multi-save savings, bounded
   directory LRU/byte/entry budgets, touching on load, oversized refusal,
   re-init directory scan and foreign-file coexistence (including `.aeb1`).
+- `test_host_buffer_thp`, `test_host_buffer_snapshot_roundtrip`,
+  `test_host_buffer_concurrent_preload` — opt-in THP payload alignment/overhead,
+  ordinary fallback (flag off and injected `mmap`/`madvise` failure), vector
+  byte semantics, exact AEB1/CRC/checkpoint-byte identity, and concurrent
+  preloader/store eviction release.
 
 - `test_serve_warm_state_determinism` — deterministic greedy target over the
   real host primitives: repeated identical requests, `A -> B -> A` reset

@@ -14,6 +14,7 @@
 // rename + parent fsync); reads prefer O_DIRECT with a buffered fallback. The server owns the
 // directory, quota, TTL and LRU; the engine only reads/writes the path it is given.
 
+#include "host_buffer.hpp"
 #include "safetensors.hpp"
 
 #include <algorithm>
@@ -280,9 +281,9 @@ inline bool decode_base_snapshot_header(const uint8_t* data, std::size_t n,
 struct BaseSnapshot {
     std::vector<uint8_t> header;
     std::vector<int32_t> history;
-    std::vector<uint8_t> running;
-    std::vector<uint8_t> kv;
-    std::vector<uint8_t> pooled;
+    HostBytes running;
+    HostBytes kv;
+    HostBytes pooled;
 
     std::size_t ram_bytes() const {
         return header.size() + history.size() * sizeof(int32_t) + running.size() + kv.size() + pooled.size();
