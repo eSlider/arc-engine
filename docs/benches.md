@@ -1175,3 +1175,27 @@ profile if the small gain is wanted. Limitations: TP=2 only (TP=4 plan remains
 host-tested/unchanged), requires `B70_TP_P2P=1` shared Level Zero context,
 24 KiB/rank peer-VRAM stage, single A/B host, prefill P2P allreduce / QSA
 prefill P2P AllGather deferred (balanced Q16 parity and 1-2 MiB/rank VRAM).
+
+## Vision ViT weight prepack audit — clean negative (#111, 2026-12-21)
+
+Setup: Arc B580 (third card, isolated window), `mmproj-F16.gguf` Qwen3-VL
+`qwen3vl_merger` tower (27 blocks), synthetic 1024x768 -> 540 merged rows and
+512x512 -> 256 merged rows; `b70-engine/tests/vit_encode_bench.cpp` median of
+15 warm same-geometry encodes. Raw = default row-major weights with hardware
+2D transposed B loads; prepack = opt-in `B70_VIT_PREPACK=1`.
+
+| case | raw | prepack | delta |
+| --- | ---: | ---: | ---: |
+| 1024x768 exact warm | 113.50 ms | 117.85 ms | +3.8 % |
+| 1024x768 `FAST_FP16` warm | 103.27 ms | 108.61 ms | +5.2 % |
+| 512x512 exact warm | 45.87 ms | 47.84 ms | +4.3 % |
+| 512x512 `FAST_FP16` warm | 41.13 ms | 43.50 ms | +5.7 % |
+| model load | 0.37–0.39 s | 0.60–0.61 s | +~0.23 s |
+| encoder device bytes | 1,032,950,720 B | 1,032,950,720 B | 0 B |
+
+Phase profile (1024x768 exact, `B70_PROF=1 B70_VIT_PROF=1`): attention 25.8 %,
+FFN up+down 46.6 %, qkv 11.1 %, out 4.8 %, LayerNorm 3.4 %, RoPE 2.3 %,
+preproc/patch/merger <3 %. Full encode rows are bitwise identical between raw
+and prepack in exact and `FAST_FP16` modes; GPU parity test has 14 bit-exact
+cases. Verdict: keep raw transposed-load path as default; prepack adds load
+time and regresses wall time. Details: [vision-vit-prepack.md](vision-vit-prepack.md).

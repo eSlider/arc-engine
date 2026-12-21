@@ -88,4 +88,6 @@ eviction/re-addition preserves row bytes while issuing fresh ids.
 `b70-engine/tests/qwen35_mrope_cpu_test.cpp` separately covers picture-grid
 M-RoPE positions. Actual ViT/GPU encoding requires the mmproj weights and a
 device; the host tests lock the registry, eviction, refresh and parity
-invariants around it.
+invariants around it. Cold-image encode latency and the opt-in ViT weight
+prepack evaluation (clean negative, defaults unchanged) are recorded in
+[docs/vision-vit-prepack.md](vision-vit-prepack.md).

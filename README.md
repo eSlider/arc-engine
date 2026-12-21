@@ -256,7 +256,10 @@ prefill on Qwen4 `IQ2_S` at 128K. See
   `@@ERR no_vision`. Picture chunks pool indexer keys with 3D M-RoPE in
   both F16 and E4M3 (`B70_IDX_POOL_FP8`) pool modes. Picture cache key reuse,
   refresh, eviction and cached-vs-cold invariants are documented in
-  [docs/vision-picture-cache.md](docs/vision-picture-cache.md).
+  [docs/vision-picture-cache.md](docs/vision-picture-cache.md). Cold-image
+  encode latency and the opt-in ViT weight prepack audit (clean negative,
+  defaults unchanged) are in
+  [docs/vision-vit-prepack.md](docs/vision-vit-prepack.md).
 
 ```mermaid
 graph LR

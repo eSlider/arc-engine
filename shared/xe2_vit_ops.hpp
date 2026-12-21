@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dispatch_m.hpp"   // ::b70::vit_fast_fp16_enabled() (host-only switch read by the launcher)
+#include "vit_pack.hpp"
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
@@ -29,6 +30,12 @@ inline bool enabled() {
     return !value || std::strcmp(value, "0") != 0;
 }
 
+// Opt-in one-time 16-bit ViT weight prepack to the DPAS B layout (default off).
+inline bool prepack_enabled() {
+    const char* value = std::getenv("B70_VIT_PREPACK");
+    return value && *value && std::strcmp(value, "0") != 0;
+}
+
 struct EsimdProps {
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -44,8 +51,9 @@ struct EsimdProps {
 // FAST_FP16 (balanced / speed, 16-bit weights only): the tile is rounded
 // once (RNE, the same conversion as hi) and every sub-tile runs one DPAS.
 // F32 weights always take the exact path.
-template<class WT, bool FAST_FP16 = false>
+template<class WT, bool FAST_FP16 = false, bool PACKED = false>
 struct Gemm : EsimdProps {
+    static_assert(!PACKED || !std::is_same_v<WT, float>, "packed ViT GEMM is 16-bit only");
     static constexpr int blocks = std::is_same_v<WT, float> ? 1 : 2;
     static constexpr bool one_pass = FAST_FP16 && !std::is_same_v<WT, float>;
     const WT* w;
@@ -104,9 +112,17 @@ struct Gemm : EsimdProps {
             } else {
 #pragma unroll
                 for (int r = 0; r < blocks; ++r) {
-                    auto pairs = esx::lsc_load_2d<uint32_t, 8, 16, 1, true>(
-                        reinterpret_cast<const uint32_t*>(w), wp, rows - 1, wp, k / 2, r0 + 16 * r);
-                    es::simd<operand, 256> b = pairs.template bit_cast_view<operand>();
+                    es::simd<operand, 256> b;
+                    if constexpr (PACKED) {
+                        const size_t tile = size_t(r0 / 16 + r) * size_t(cols / 16) + size_t(k / 16);
+                        auto pairs = es::block_load<uint32_t, 128>(
+                            reinterpret_cast<const uint32_t*>(w) + tile * 128);
+                        b = pairs.template bit_cast_view<operand>();
+                    } else {
+                        auto pairs = esx::lsc_load_2d<uint32_t, 8, 16, 1, true>(
+                            reinterpret_cast<const uint32_t*>(w), wp, rows - 1, wp, k / 2, r0 + 16 * r);
+                        b = pairs.template bit_cast_view<operand>();
+                    }
 #pragma unroll
                     for (int m = 0; m < blocks; ++m) {
                         acc[m][r] = xmx::dpas<8, 8, float>(acc[m][r], b, ah[m]);
@@ -183,6 +199,34 @@ inline sycl::event matmul(sycl::queue& q, const WT* w, const float* x, float* y,
     } else {
         event = q.parallel_for(range, Gemm<WT, false>{{}, w, x, y, bias, scale, rows, cols, n, add_to_y});
     }
+    if (activation == Activation::none) return event;
+    const size_t count = size_t(n) * rows;
+    return q.parallel_for(sycl::nd_range<1>((count + 127) / 128 * 128, 128),
+                          Gelu{y, count, activation});
+}
+
+// Same GEMM over a matrix already packed by b70::vit_pack::pack_dpas_b_16:
+// one contiguous 512-byte block load replaces the transposed 2D LSC load.
+template<class WT>
+inline sycl::event matmul_packed(sycl::queue& q, const WT* w, const float* x, float* y,
+                                 const float* bias, const float* scale, int rows, int cols,
+                                 int n, bool add_to_y, Activation activation) {
+    static_assert(!std::is_same_v<WT, float>, "packed ViT GEMM is 16-bit only");
+    if (!q.is_in_order()) throw std::logic_error("ViT packed GEMM requires an in-order queue");
+    if (rows <= 0 || cols <= 0 || n <= 0 || rows % 16 || cols % 16 ||
+        ((reinterpret_cast<uintptr_t>(w) | reinterpret_cast<uintptr_t>(x)) & 63u) != 0 ||
+        ((reinterpret_cast<uintptr_t>(y) | reinterpret_cast<uintptr_t>(bias) | reinterpret_cast<uintptr_t>(scale)) & 15u) != 0)
+        throw std::invalid_argument("invalid packed ViT XMX matrix dimensions or alignment");
+    constexpr size_t blocks = Gemm<WT>::blocks;
+    constexpr size_t wg_c = blocks == 1 ? 4 : 2, wg_m = blocks == 1 ? 1 : 4;
+    constexpr size_t group_channels = 16 * blocks * wg_c, group_tokens = 8 * blocks * wg_m;
+    const sycl::nd_range<2> range({(size_t(rows) + group_channels - 1) / group_channels * wg_c,
+                                   (size_t(n) + group_tokens - 1) / group_tokens * wg_m}, {wg_c, wg_m});
+    sycl::event event;
+    if (::b70::vit_fast_fp16_enabled())
+        event = q.parallel_for(range, Gemm<WT, true, true>{{}, w, x, y, bias, scale, rows, cols, n, add_to_y});
+    else
+        event = q.parallel_for(range, Gemm<WT, false, true>{{}, w, x, y, bias, scale, rows, cols, n, add_to_y});
     if (activation == Activation::none) return event;
     const size_t count = size_t(n) * rows;
     return q.parallel_for(sycl::nd_range<1>((count + 127) / 128 * 128, 128),

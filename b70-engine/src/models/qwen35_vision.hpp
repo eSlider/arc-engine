@@ -402,6 +402,7 @@ public:
     struct Matrix {
         const void* data;
         uint32_t type;
+        bool packed = false;
     };
 
     struct Blk {
@@ -414,6 +415,12 @@ public:
     Encoder(const std::string& path, DeviceContext& dc, int target_embd, DeviceContext* scratch_owner = nullptr)
         : device(scratch_owner ? *scratch_owner : dc), q(dc.q) {
         if (!dc.q.is_in_order()) throw std::invalid_argument("qwen35 vision: queue must be in-order");
+        if (use_prepack && !use_xmx)
+            throw std::invalid_argument("qwen35 vision: B70_VIT_PREPACK requires B70_VIT_XMX");
+        const bool want_prof = env_flag("B70_VIT_PROF", false);
+        prof_on = want_prof && b70_prof_enabled();
+        if (want_prof && !prof_on)
+            std::fprintf(stderr, "[B70_VIT_PROF] disabled: requires B70_PROF=1 (profiling queue)\n");
         GGUFFile g(path, GGUFFile::SingleFileOnly{});
         auto si = [&](const char* k) -> int64_t {
             const auto it = g.meta_i.find(k);
@@ -514,7 +521,15 @@ public:
         };
         auto mat = [&](const std::string& name, uint64_t cols, uint64_t rows) {
             const auto& t = check(name, weight_types, {cols, rows});
-            return Matrix{put(t.host_ptr, t.nbytes), t.type};
+            if (use_prepack && (t.type == GGML_F16 || t.type == GGML_BF16) &&
+                (rows % 16) == 0 && (cols % 16) == 0 &&
+                rows <= uint64_t(std::numeric_limits<int>::max()) &&
+                cols <= uint64_t(std::numeric_limits<int>::max())) {
+                const auto packed = vit_pack::pack_dpas_b_16(
+                    reinterpret_cast<const uint16_t*>(t.host_ptr), int(rows), int(cols));
+                return Matrix{put(packed.data(), packed.size() * sizeof(uint16_t)), t.type, true};
+            }
+            return Matrix{put(t.host_ptr, t.nbytes), t.type, false};
         };
         // Keep separate temporal kernels for video and the original pre-summed kernel for still pictures.
         {
@@ -634,13 +649,17 @@ public:
     int encode(const uint8_t* rgb, size_t rgb_len, int w, int h, std::vector<float>& out, float* device_out = nullptr) {
         vit_preproc::DrainOnThrow drain(q, taps);
         const auto t_start = std::chrono::steady_clock::now();
+        if (prof_on) prof_marks_.clear();
+        profile_mark(P_START);
         const Geometry geo = geometry(w, h);
         if (!rgb || rgb_len != geo.rgb_bytes) throw std::invalid_argument("qwen35 vision: RGB data of the wrong size");
         if (use_gpu_preproc) prepare_gpu_geometry(geo);
+        profile_mark(P_GEOM);
         project_pair(geo, rgb, nullptr, device_out ? device_out : d_out);
         const int rows = geo.rows;
         if (device_out) {
             q.wait_and_throw();
+            profile_finish();
             out.clear();
             last_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             cached_gh_ = geo.gh;
@@ -650,7 +669,9 @@ public:
         out.resize(size_t(rows) * size_t(proj));
         const size_t output_bytes = out.size() * sizeof(float);
         auto copy = q.memcpy(out.data(), d_out, output_bytes);
+        profile_mark(P_D2H);
         q.wait_and_throw();
+        profile_finish();
         if (b70_prof_enabled()) {
             try {
                 const auto start = copy.get_profiling_info<sycl::info::event_profiling::command_start>();
@@ -714,10 +735,60 @@ private:
     int cached_gh_ = 0, cached_gw_ = 0;
     float* d_pos_cache = nullptr;
     const bool use_xmx = vit_xe2::enabled();
+    const bool use_prepack = vit_xe2::prepack_enabled() && use_xmx;
     const bool use_gpu_preproc = vit_preproc::enabled();
     const float *d_pos_table = nullptr, *d_axis_trig = nullptr;
     vit_preproc::DeviceBytes d_preproc_extra;
     vit_preproc::TapCache taps;
+    enum ProfPhase {
+        P_START = -1, P_GEOM, P_PREPROC, P_PATCH, P_LN, P_QKV, P_ROPE, P_ATTN, P_OUT,
+        P_UP, P_DOWN, P_MERGER, P_D2H, P_COUNT
+    };
+    static const char* prof_name(int phase) {
+        static const char* names[] = {"geom", "preproc", "patch", "ln", "qkv", "rope", "attn",
+                                      "out", "up", "down", "merger", "d2h"};
+        return names[phase];
+    }
+    bool prof_on = false;
+    std::vector<std::pair<int, sycl::event>> prof_marks_;
+    void profile_mark(int phase) {
+        if (!prof_on) return;
+        prof_marks_.emplace_back(phase, q.ext_oneapi_submit_barrier());
+    }
+    void profile_finish() {
+        if (!prof_on || prof_marks_.empty()) return;
+        double ms[P_COUNT] = {};
+        bool ok = true;
+        for (size_t i = 1; i < prof_marks_.size(); ++i) {
+            const int phase = prof_marks_[i].first;
+            if (phase < 0 || phase >= P_COUNT) continue;
+            try {
+                const auto pe = prof_marks_[i - 1].second.get_profiling_info<sycl::info::event_profiling::command_end>();
+                const auto ce = prof_marks_[i].second.get_profiling_info<sycl::info::event_profiling::command_end>();
+                if (ce >= pe) ms[phase] += double(ce - pe) * 1e-6;
+            } catch (...) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) {
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                std::fprintf(stderr, "[B70_VIT_PROF] event timing unavailable (run with B70_PROF=1)\n");
+            }
+            prof_marks_.clear();
+            return;
+        }
+        double total = 0.0;
+        for (int p = 0; p < P_COUNT; ++p) total += ms[p];
+        std::fprintf(stderr, "[B70_VIT_PROF] total_ms=%.3f", total);
+        for (int p = 0; p < P_COUNT; ++p)
+            std::fprintf(stderr, " %s=%.3f(%.1f%%)", prof_name(p), ms[p], total > 0 ? 100.0 * ms[p] / total : 0.0);
+        std::fprintf(stderr, "\n");
+        prof_marks_.clear();
+    }
+
     int proj = 0, max_tokens = 0, min_tokens = 1;
     size_t dev_bytes = 0, ff_bytes = 0;
     double last_s = 0.0;
@@ -806,15 +877,20 @@ private:
         if (use_gpu_preproc) prepare_gpu_pixels(geo, frame0, frame1, pixels);
         else prepare_cpu_pixels(geo, frame0, frame1, pixels);
         q.memcpy(d_x, d_pos_cache, size_t(n) * C * sizeof(float));
+        profile_mark(P_PREPROC);
 
         // x = pos + (patch conv + bias).
         matmul<detail::EPI_RESIDUAL>(frame1 ? patch_w2 : patch_w, pixels, d_x, patch_b, C, cols, n);
+        profile_mark(P_PATCH);
         const float scale = 1.0f / std::sqrt(float(HD));
         const int qgroups = (n + detail::Attention::NQ - 1) / detail::Attention::NQ;
         for (const Blk& b : blocks) {
             layer_norm(d_x, b.ln1w, b.ln1b, d_xn, n, C);
+            profile_mark(P_LN);
             matmul<detail::EPI_BIAS>(b.qkv, d_xn, d_qkv, b.qkvb, 3 * C, C, n);
+            profile_mark(P_QKV);
             q.parallel_for(detail::flat_range(size_t(n) * NH * HALF), detail::Rope{{}, d_qkv, d_cs, d_sn, n, C, NH, HD, HALF});
+            profile_mark(P_ROPE);
             if (use_xmx && (HD == 64 || HD == 72)) {
                 vit_xe2::attention(q, d_qkv, d_qkv + C, d_qkv + 2 * C, d_att, n, NH, HD, 3 * C, scale,
                                    d_ff, ff_bytes);
@@ -825,16 +901,24 @@ private:
                 q.parallel_for(sycl::nd_range<1>((sgs + 3) / 4 * 4 * SG, 4 * SG),
                                detail::Attention{{}, d_qkv, d_att, n, qgroups, C, NH, HD, dim_tiles, scale});
             }
+            profile_mark(P_ATTN);
             matmul<detail::EPI_RESIDUAL>(b.o, d_att, d_x, b.ob, C, C, n);
+            profile_mark(P_OUT);
             layer_norm(d_x, b.ln2w, b.ln2b, d_xn, n, C);
+            profile_mark(P_LN);
             matmul<detail::EPI_GELU_TANH>(b.up, d_xn, d_ff, b.upb, FF, C, n);
+            profile_mark(P_UP);
             matmul<detail::EPI_RESIDUAL>(b.down, d_ff, d_x, b.downb, C, FF, n);
+            profile_mark(P_DOWN);
         }
         // Merger: normalize patches, group adjacent MERGE x MERGE patches, then project.
         layer_norm(d_x, post_w, post_b, d_xn, n, C);
+        profile_mark(P_LN);
         const int rows = geo.rows;
         matmul<detail::EPI_GELU_ERF>(mm0, d_xn, d_ff, mm0b, MC, MC, rows);
+        profile_mark(P_MERGER);
         matmul<detail::EPI_BIAS>(mm2, d_ff, output, mm2b, proj, MC, rows);
+        profile_mark(P_MERGER);
     }
 
     void upload_geometry_and_pixels(const Geometry& geo, const std::vector<int>& py, const std::vector<int>& px,
@@ -978,14 +1062,24 @@ private:
     }
 
     template <int EPI, class WT>
-    void matmul(const WT* w, const float* x, float* y, const float* bias, int rows, int cols, int n) {
+    void matmul(const WT* w, const float* x, float* y, const float* bias, int rows, int cols, int n,
+                bool packed = false) {
         if (use_xmx && cols % 16 == 0 && rows % 16 == 0) {
             constexpr auto activation = EPI == detail::EPI_GELU_TANH ? vit_xe2::Activation::gelu_tanh :
                                         EPI == detail::EPI_GELU_ERF ? vit_xe2::Activation::gelu_erf :
                                                                      vit_xe2::Activation::none;
+            if (packed) {
+                if constexpr (!std::is_same_v<WT, float>)
+                    vit_xe2::matmul_packed(q, w, x, y, bias, nullptr, rows, cols, n, EPI == detail::EPI_RESIDUAL,
+                                           activation);
+                else
+                    throw std::logic_error("qwen35 vision: packed F32 matrix");
+                return;
+            }
             vit_xe2::matmul(q, w, x, y, bias, nullptr, rows, cols, n, EPI == detail::EPI_RESIDUAL, activation);
             return;
         }
+        if (packed) throw std::logic_error("qwen35 vision: packed matrix reached the scalar fallback");
         using K = detail::Matmul<EPI, WT>;
         const int row_groups = (rows + K::R * K::NSG - 1) / (K::R * K::NSG);
         const int tiles = (n + K::T - 1) / K::T;
@@ -996,9 +1090,9 @@ private:
     template <int EPI>
     void matmul(Matrix w, const float* x, float* y, const float* bias, int rows, int cols, int n) {
         switch (w.type) {
-            case GGML_F16:  return matmul<EPI>(static_cast<const sycl::half*>(w.data), x, y, bias, rows, cols, n);
-            case GGML_BF16: return matmul<EPI>(static_cast<const uint16_t*>(w.data), x, y, bias, rows, cols, n);
-            case GGML_F32:  return matmul<EPI>(static_cast<const float*>(w.data), x, y, bias, rows, cols, n);
+            case GGML_F16:  return matmul<EPI>(static_cast<const sycl::half*>(w.data), x, y, bias, rows, cols, n, w.packed);
+            case GGML_BF16: return matmul<EPI>(static_cast<const uint16_t*>(w.data), x, y, bias, rows, cols, n, w.packed);
+            case GGML_F32:  return matmul<EPI>(static_cast<const float*>(w.data), x, y, bias, rows, cols, n, w.packed);
             default: throw std::logic_error("qwen35 vision: invalid matrix dtype");
         }
     }

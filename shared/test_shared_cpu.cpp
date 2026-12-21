@@ -23,6 +23,7 @@
 #include "base_snapshot.hpp"
 #include "deadwork.hpp"
 #include "vision_card.hpp"
+#include "vit_pack.hpp"
 #include "../b70-engine/src/models/qwen4_dflash2_host.hpp"
 #include "../b70-engine/src/models/qwen4_xedraft_host.hpp"
 #include "../b70-engine/src/models/qwen4_xedraft_ar32.hpp"
@@ -8709,6 +8710,35 @@ VisionPicCache::Pic vision_test_pic(uint32_t key, const std::string& raw, uint64
 
 // #60: picture registry/cache invariants and golden fixtures for the host-only cache policy shared by
 // Qwen4Graph::add_picture (key reuse, collision, refresh, cached-vs-cold row parity).
+static void test_vit_prepack_layout() {
+    // 32x32 matrix: two row blocks x two k blocks. Encode row/col in every element
+    // so any transposed-pair or tile-order mistake is visible.
+    const int rows = 32, cols = 32;
+    std::vector<uint16_t> w(size_t(rows) * cols);
+    for (int r = 0; r < rows; ++r)
+        for (int k = 0; k < cols; ++k) w[size_t(r) * cols + size_t(k)] = uint16_t(r * 256 + k);
+    const auto packed = b70::vit_pack::pack_dpas_b_16(w.data(), rows, cols);
+    assert(packed.size() == w.size());
+    const int kb = cols / 16;
+    for (int rb = 0; rb < rows / 16; ++rb) {
+        for (int kbi = 0; kbi < kb; ++kbi) {
+            const uint16_t* tile = packed.data() + (size_t(rb) * kb + size_t(kbi)) * 256;
+            for (int p = 0; p < 8; ++p) {
+                for (int n = 0; n < 16; ++n) {
+                    const int r = rb * 16 + n;
+                    const int k = kbi * 16 + 2 * p;
+                    assert(tile[(p * 16 + n) * 2 + 0] == w[size_t(r) * cols + size_t(k)]);
+                    assert(tile[(p * 16 + n) * 2 + 1] == w[size_t(r) * cols + size_t(k + 1)]);
+                }
+            }
+        }
+    }
+    bool threw = false;
+    try { (void)b70::vit_pack::pack_dpas_b_16(w.data(), 31, 32); } catch (const std::invalid_argument&) { threw = true; }
+    assert(threw);
+    std::printf("[PASS] ViT 16-bit DPAS B prepack layout (tile order, VNNI pairs, guards)\n");
+}
+
 static void test_vision_picture_cache_lifecycle() {
     const uint64_t p1 = 0x100, p2 = 0x200;
     const std::string golden_cold = "ca7d75d804b05c7d0077b8c3d223ff893c2354915b7b27668df0a2877882cc87";
@@ -10190,6 +10220,7 @@ int main() {
     test_ple_sharded_bf16_mapping();
     test_tiktoken_model_loader();
     test_vision_card_selector();
+    test_vit_prepack_layout();
     test_vision_picture_cache_lifecycle();
     test_vision_picture_cache_eviction();
     test_vision_picture_cache_slab_and_residency();
