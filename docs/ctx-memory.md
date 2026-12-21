@@ -86,6 +86,12 @@ coordinates are unchanged), so `--vision` works with either indexer pool format.
 
 Saving: 0.69 → 0.35 GiB/rank at 1M, 0.34 → 0.17 GiB/rank at 512K.
 
+Opt-in `B70_QSA_INDEX=crht2b` (default off) replaces the pool with 34 B/group
+(32 B 2-bit Lloyd-Max codes + 2 B FP16 RMS): 0.69 → 0.09 GiB/rank at 1M and
+0.34 → 0.047 GiB/rank at 512K. It is lossy (top-512 recall below E4M3 on real
+pooled keys), uses snapshot pool tag 2 fail-closed, supports single-sequence
+only, and keeps a scalar score kernel; see [qsa-crht2b.md](qsa-crht2b.md).
+
 ### Prefill XMX score path (`B70_QSA_IDX_XMX=1`)
 
 Without the XMX kernel the E4M3 pool fell back to the scalar `(row, block)` score kernel, which cost

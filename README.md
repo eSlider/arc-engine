@@ -70,6 +70,17 @@ context with margin on 2×12 GB. Details and budget math:
   **0.69 → 0.35 GiB/rank at 1M**. It is lossy (3 mantissa bits) and gates on
   prefill-logit KL vs F16 ≤ 0.02, needle 60K/190K not below F16, and decode
   within −2 %. Picture chunks work with either pool format.
+- **C-RHT-2b pool (opt-in, default off).** `B70_QSA_INDEX=crht2b` stores each
+  pooled block as 32 B 2-bit Lloyd-Max codes + 2 B FP16 RMS (34 B vs 130 B E4M3
+  / 256 B F16; 7.53× vs F16, 3.82× vs E4M3) with asymmetric INT8 queries and an
+  exact per-head mean-centering bias inside the QSA ReLU. It saves ~66 MiB/rank
+  vs E4M3 at 262K (132 MiB/rank at 512K) and uses snapshot pool tag 2 fail-closed
+  (old F16/E4M3 snapshots stay tags 0/1). Single-sequence only; DDTree and
+  vision/M-RoPE picture chunks fail closed; score path is scalar (long prefill is
+  slower than E4M3 XMX). The 2-bit key codec is lossy: real pooled-key top-512
+  recall is below E4M3 (needle-like rank-1 is preserved; 94K/413K NIAH tested),
+  so keep it opt-in default off. Details and measurements:
+  [docs/qsa-crht2b.md](docs/qsa-crht2b.md).
 - **XMX score path.** Without `B70_QSA_IDX_XMX=1`, the E4M3 score path falls
   back to the scalar kernel and cost **~2.4–2.7× prefill** at 262K. With the
   XMX path the E4M3 prefill cost returns to F16 parity:

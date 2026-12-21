@@ -112,8 +112,10 @@ Adapted portions:
 - shared/xe2_ops.hpp: GDN WY prep/recurrence kernels
   (qwen4_gdn_wy_prep_c64, qwen4_gdn_wy_recur_c64), QSA XMX FP16 indexer
   score (qwen4_qsa_indexer_score_xmx_bf16_nb4), QSA tile8-union sparse
-  prefill attention (qwen4_qsa_tile8_union), the BFloat16 conversion
-  approach from xe-serve PR #101, and the q4v quality-upgrade design
+  prefill attention (qwen4_qsa_tile8_union), the opt-in C-RHT-2b QSA indexer
+  pool codec and asymmetric INT8 query scorer adapted from xe-serve PR #257
+  (shared/qsa_crht2b.hpp, qwen4_graph.hpp, docs/qsa-crht2b.md), the BFloat16
+  conversion approach from xe-serve PR #101, and the q4v quality-upgrade design
   (orthonormal FWHT-256 V rotation with output unrotation and exact BF16
   attention sinks for positions 0..3), adapted from xe-serve's k8v4 /
   ManifoldKV layout (src/qwen4_kv_layout.hpp, kernels/qwen4_kv_manifold.cl

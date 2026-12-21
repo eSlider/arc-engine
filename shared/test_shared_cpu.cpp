@@ -178,6 +178,43 @@ static void test_qsa_crht2b_codec_and_score() {
 
     std::printf("[PASS] QSA C-RHT-2b CPU reference: FWHT-128, FP16 RMS, 2-bit packing, INT8 query bias, score parity "
                 "(rel_l2=%.4f)\n", rel_l2);
+
+    // Opt-in codec parser: unset/empty keeps legacy E4M3/F16; unknown values fail closed.
+    assert(cr::parse_pool_codec(nullptr, false) == cr::PoolCodec::F16);
+    assert(cr::parse_pool_codec("", true) == cr::PoolCodec::E4M3);
+    assert(cr::parse_pool_codec("crht2b", false) == cr::PoolCodec::Crht2b);
+    assert(cr::parse_pool_codec("E4M3", true) == cr::PoolCodec::E4M3);
+    assert(cr::parse_pool_codec("f16", true) == cr::PoolCodec::F16);
+    bool threw = false;
+    try { (void)cr::parse_pool_codec("bogus", false); } catch (const std::invalid_argument&) { threw = true; }
+    assert(threw);
+
+    // Fail-closed snapshot tags: legacy F16/E4M3 tags stay byte-compatible, C-RHT-2b uses tag 2.
+    assert(b70::b70_base_snapshot_idx_pool_tag(false, false) == 0);
+    assert(b70::b70_base_snapshot_idx_pool_tag(true, false) == 1);
+    assert(b70::b70_base_snapshot_idx_pool_tag(false, true) == 2);
+    assert(b70::b70_base_snapshot_idx_pool_tag(true, true) == 2);
+    {
+        b70::BaseSnapshot s;
+        s.history = {1, 2, 3, 4};
+        s.running.assign(96, 0);
+        s.kv.assign(64, 0);
+        s.pooled.assign(32, 0);
+        b70::BaseSnapshotHeader h;
+        h.pos = 4; h.max_ctx = 16; h.tp = 1; h.idx_pool_fp8 = 2; h.kpool = 4;
+        h.running_bytes = s.running.size(); h.kv_bytes = s.kv.size(); h.pooled_bytes = s.pooled.size();
+        h.payload_crc32c = b70::base_snapshot_payload_crc(s);
+        const auto enc = b70::encode_base_snapshot_header(h);
+        s.header.assign(enc.begin(), enc.end());
+        b70::BaseSnapshotHeader dec;
+        assert(b70::validate_base_snapshot(s, &dec, nullptr) && dec.idx_pool_fp8 == 2);
+        // Unknown future pool tag fails closed at validation.
+        h.idx_pool_fp8 = 3;
+        h.payload_crc32c = b70::base_snapshot_payload_crc(s);
+        const auto enc_bad = b70::encode_base_snapshot_header(h);
+        s.header.assign(enc_bad.begin(), enc_bad.end());
+        assert(!b70::validate_base_snapshot(s, nullptr, nullptr));
+    }
 }
 
 static void test_bf16_split3() {

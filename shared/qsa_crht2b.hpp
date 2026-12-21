@@ -20,12 +20,35 @@
 
 #include <algorithm>
 #include <bit>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 
 namespace b70 {
 namespace qsa_crht2b {
+
+// Opt-in QSA indexer pool codec selection (`B70_QSA_INDEX`).
+// Unset/empty keeps the legacy selection (B70_IDX_POOL_FP8 -> E4M3 else F16).
+enum class PoolCodec : int {
+    F16 = 0,
+    E4M3 = 1,
+    Crht2b = 2,
+};
+
+inline PoolCodec parse_pool_codec(const char* env_value, bool legacy_fp8_flag) {
+    if (!env_value || !*env_value)
+        return legacy_fp8_flag ? PoolCodec::E4M3 : PoolCodec::F16;
+    std::string s(env_value);
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (s == "crht2b") return PoolCodec::Crht2b;
+    if (s == "e4m3" || s == "fp8") return PoolCodec::E4M3;
+    if (s == "f16" || s == "bf16" || s == "off") return PoolCodec::F16;
+    throw std::invalid_argument("Fail-closed: unknown B70_QSA_INDEX='" + std::string(env_value) +
+                                "' (expected f16|e4m3|crht2b)");
+}
 
 constexpr int kDim = 128;
 constexpr int kHeads = 4;

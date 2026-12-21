@@ -190,6 +190,14 @@ inline int b70_base_snapshot_kv_tag(int kv_mode) {
     return (kv_mode == 0) ? 0 : (kv_mode == 1) ? 1 : 3;
 }
 
+// Exact indexer pool codec tag stored in BaseSnapshotHeader::idx_pool_fp8 (legacy field kept for
+// header ABI). 0 = F16 rows, 1 = E4M3 codes + f16 row scale, 2 = C-RHT-2b 2-bit codes + f16 RMS.
+// Old snapshots keep tags 0/1 and fail closed against a different live codec (geometry check);
+// snapshots written under C-RHT-2b carry tag 2, which old engines reject.
+inline int b70_base_snapshot_idx_pool_tag(bool fp8, bool crht2b) {
+    return crht2b ? 2 : (fp8 ? 1 : 0);
+}
+
 inline std::array<uint8_t, BaseSnapshotHeader::kEncodedBytes> encode_base_snapshot_header(
         const BaseSnapshotHeader& h) {
     std::array<uint8_t, BaseSnapshotHeader::kEncodedBytes> out{};
@@ -285,6 +293,10 @@ inline bool validate_base_snapshot(const BaseSnapshot& s, BaseSnapshotHeader* hd
     if (!decode_base_snapshot_header(s.header.data(), s.header.size(), &h, why)) return false;
     if (h.pos <= 0 || h.pos > h.max_ctx || h.max_ctx <= 0 || h.tp <= 0) {
         if (why) *why = "bad geometry";
+        return false;
+    }
+    if (h.idx_pool_fp8 < 0 || h.idx_pool_fp8 > 2) {
+        if (why) *why = "bad idx pool tag";
         return false;
     }
     if (s.history.size() != static_cast<std::size_t>(h.pos)) {

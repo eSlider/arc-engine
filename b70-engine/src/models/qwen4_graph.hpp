@@ -30,6 +30,7 @@
 #include "../../../shared/xe2_qsa_decode.hpp"
 #include "../../../shared/checkpoint.hpp"
 #include "../../../shared/base_snapshot.hpp"
+#include "../../../shared/qsa_crht2b.hpp"
 #include "../../../shared/deadwork.hpp"
 #include "../../../shared/vision_card.hpp"
 #include "../../../shared/vmm_kv.hpp"
@@ -182,6 +183,8 @@ public:
         sycl::half* idx_k_pooled = nullptr; // [max_blocks, idx_dim] F16 pool (E28 step 3: null when fp8)
         uint8_t* idx_k_pooled_q = nullptr;  // [max_blocks, idx_dim] E4M3 codes when B70_IDX_POOL_FP8=1
         sycl::half* idx_k_pooled_sc = nullptr; // [max_blocks] E4M3 per-row scale
+        uint8_t* idx_k_pooled_crht = nullptr;  // [max_blocks, 32] C-RHT-2b 2-bit codes
+        sycl::half* idx_k_pooled_rms = nullptr; // [max_blocks] C-RHT-2b FP16 RMS
 
         // Gated DeltaNet weights & persistent states (is_recurrent)
         bool fused_qkv_z = false;
@@ -329,6 +332,11 @@ public:
         float* d_v = nullptr;
         float* d_attn = nullptr;
         float* d_idx_q = nullptr;         // [MAX_PREFILL_CHUNK, idx_n_head * idx_dim]
+        int8_t* d_idx_q_i8 = nullptr;     // [MAX_PREFILL_CHUNK, idx_n_head * idx_dim] C-RHT-2b INT8 Q
+        float* d_idx_q_scale = nullptr;   // [MAX_PREFILL_CHUNK, idx_n_head] C-RHT-2b Q scale
+        float* d_idx_q_bias = nullptr;    // [MAX_PREFILL_CHUNK, idx_n_head] C-RHT-2b unrotated bias
+        float* d_idx_crht_mu = nullptr;   // [128] C-RHT-2b key mean
+        float* d_idx_crht_signs = nullptr; // [128] C-RHT-2b diag signs
         sycl::half* d_idx_q_f16 = nullptr; // [pad16(prefill_mb_cap), idx_n_head * idx_dim] XMX score scratch
         sycl::half* d_idx_k_f16 = nullptr; // [score_w + xmx pad, idx_dim] E4M3 pool -> F16 XMX scratch
         float* d_idx_k_raw = nullptr;     // [MAX_PREFILL_CHUNK, idx_dim]
@@ -796,6 +804,17 @@ public:
     // and the top-k walks the block axis in chunks through the candidate buffer.
     QsaScoreChunkPlan qsa_chunk;
     bool idx_pool_fp8 = false;   // B70_IDX_POOL_FP8: store the pool as E4M3 + per-row scale (step 3)
+    bool idx_pool_crht2b = false; // B70_QSA_INDEX=crht2b: 34 B/group 2-bit codes + FP16 RMS (opt-in)
+
+    void init_idx_pool_codec() {
+        const auto codec = qsa_crht2b::parse_pool_codec(std::getenv("B70_QSA_INDEX"),
+                                                        env_flag("B70_IDX_POOL_FP8", false));
+        idx_pool_crht2b = qsa_can_trigger && codec == qsa_crht2b::PoolCodec::Crht2b;
+        idx_pool_fp8 = qsa_can_trigger && codec == qsa_crht2b::PoolCodec::E4M3;
+        if (idx_pool_crht2b && wide_slots > 1) {
+            throw std::runtime_error("Fail-closed: B70_QSA_INDEX=crht2b requires --slots 1 (wide/multi-slot unsupported)");
+        }
+    }
 
     // Lazy mmap / pread / io_uring PLE host table (GGUF single-blob OR HF sharded BF16 safetensors!)
     std::unique_ptr<MappedFile> ple_owned_file;
@@ -1501,7 +1520,7 @@ public:
         qsa_can_trigger = (max_ctx > top_k + kpool - 1);
         qsa_chunk = qsa_score_chunk_plan(max_blocks, n_top_pool, env_int("B70_QSA_SCORE_CHUNK", 0));
         qsa_score_validate_prefill(max_ctx, kpool, prefill_mb_cap, qsa_chunk.cap);
-        idx_pool_fp8 = qsa_can_trigger && env_flag("B70_IDX_POOL_FP8", false);
+        init_idx_pool_codec();
         raw_ring_cap = std::max(RAW_RING, prefill_mb_cap + kpool + MAX_MTP_DRAFT + 64);
 
         // Setup lazy-mmap PLE table (re-open its own MappedFile so it outlives the temporary GGUFFile!)
@@ -2539,7 +2558,7 @@ public:
         qsa_can_trigger = (wide_slots == 1) && (max_ctx > top_k + (kpool - 1));
         qsa_chunk = qsa_score_chunk_plan(max_blocks, n_top_pool, env_int("B70_QSA_SCORE_CHUNK", 0));
         qsa_score_validate_prefill(max_ctx, kpool, prefill_mb_cap, qsa_chunk.cap);
-        idx_pool_fp8 = qsa_can_trigger && env_flag("B70_IDX_POOL_FP8", false);
+        init_idx_pool_codec();
         raw_ring_cap = std::max(RAW_RING, prefill_mb_cap + kpool + MAX_MTP_DRAFT + 64);
 
         // PLE table initialization: external INT8+BF16 binary (XeBit4) OR direct 128-shard BF16 PLE (io_uring + pread + PLERowCache!)
@@ -3544,7 +3563,7 @@ private:
     int base_idx_layers() const {
         int n = 0;
         for (const LayerShard& lw : ranks[0].layers) {
-            if (lw.has_qsa && (lw.idx_k_pooled || lw.idx_k_pooled_q)) ++n;
+            if (lw.has_qsa && (lw.idx_k_pooled || lw.idx_k_pooled_q || lw.idx_k_pooled_crht)) ++n;
         }
         return n;
     }
@@ -3580,9 +3599,13 @@ private:
     }
 
     size_t base_pooled_layer_bytes(const LayerShard& lw, int pos) const {
-        if (!lw.has_qsa || !(lw.idx_k_pooled || lw.idx_k_pooled_q)) return 0;
+        if (!lw.has_qsa || !(lw.idx_k_pooled || lw.idx_k_pooled_q || lw.idx_k_pooled_crht)) return 0;
         const int nb = pos / kpool;
         if (nb <= 0) return 0;
+        if (idx_pool_crht2b) {
+            return static_cast<size_t>(nb) * qsa_crht2b::kCodeBytes +
+                   static_cast<size_t>(nb) * sizeof(sycl::half);
+        }
         if (idx_pool_fp8) {
             return static_cast<size_t>(nb) * static_cast<size_t>(idx_dim) +
                    static_cast<size_t>(nb) * sizeof(sycl::half);
@@ -3953,6 +3976,21 @@ private:
                 const int score_w = qsa_chunk.cap > 0 ? qsa_chunk.cap : max_blocks;
                 const int idx_rows_pad = ((prefill_mb_cap + 15) / 16) * 16;
                 rk.d_idx_q      = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * idx_n_head * idx_dim);
+                if (idx_pool_crht2b) {
+                    rk.d_idx_q_i8 = devs[r].alloc_dev<int8_t>(
+                        static_cast<size_t>(prefill_mb_cap) * idx_n_head * idx_dim);
+                    rk.d_idx_q_scale = devs[r].alloc_dev<float>(
+                        static_cast<size_t>(prefill_mb_cap) * idx_n_head);
+                    rk.d_idx_q_bias = devs[r].alloc_dev<float>(
+                        static_cast<size_t>(prefill_mb_cap) * idx_n_head);
+                    rk.d_idx_crht_mu = devs[r].alloc_dev<float>(static_cast<size_t>(idx_dim));
+                    rk.d_idx_crht_signs = devs[r].alloc_dev<float>(static_cast<size_t>(idx_dim));
+                    float hsigns[idx_dim];
+                    qsa_crht2b::make_signs(hsigns);
+                    devs[r].q.memset(rk.d_idx_crht_mu, 0, static_cast<size_t>(idx_dim) * sizeof(float));
+                    devs[r].q.memcpy(rk.d_idx_crht_signs, hsigns, static_cast<size_t>(idx_dim) * sizeof(float));
+                    devs[r].q.wait();
+                }
                 rk.d_idx_q_f16  = devs[r].alloc_dev<sycl::half>(
                     static_cast<size_t>(2) * idx_rows_pad * idx_n_head * idx_dim);
                 if (idx_pool_fp8 && env_flag("B70_QSA_IDX_XMX", false)) {
@@ -4779,7 +4817,7 @@ public:
     bool base_snapshot_geometry_ok(const BaseSnapshotHeader& h) const {
         return h.pos > 0 && h.pos <= max_ctx && h.max_ctx == max_ctx && h.tp == tp &&
                h.kv_q8 == b70_base_snapshot_kv_tag(kv_mode) && h.kpool == kpool &&
-               h.idx_pool_fp8 == (idx_pool_fp8 ? 1 : 0) &&
+               h.idx_pool_fp8 == b70_base_snapshot_idx_pool_tag(idx_pool_fp8, idx_pool_crht2b) &&
                h.kv_layers == base_kv_layers() && h.idx_layers == base_idx_layers() &&
                h.running_bytes == state_layout_.total() &&
                h.kv_bytes == base_kv_bytes(h.pos) && h.pooled_bytes == base_pooled_bytes(h.pos);
@@ -4934,10 +4972,18 @@ public:
                         d2h(lw.k_f16, k_data_bytes);
                         d2h(lw.v_f16, k_data_bytes);
                     }
-                    if (pooled_need > 0 && lw.has_qsa && (lw.idx_k_pooled || lw.idx_k_pooled_q)) {
+                    if (pooled_need > 0 && lw.has_qsa &&
+                        (lw.idx_k_pooled || lw.idx_k_pooled_q || lw.idx_k_pooled_crht)) {
                         const int nb = P / kpool;
                         if (nb <= 0) continue;
-                        if (idx_pool_fp8) {
+                        if (idx_pool_crht2b) {
+                            const size_t cb = static_cast<size_t>(nb) * qsa_crht2b::kCodeBytes;
+                            const size_t rb = static_cast<size_t>(nb) * sizeof(sycl::half);
+                            q.memcpy(pool_dst, lw.idx_k_pooled_crht, cb);
+                            pool_dst += cb;
+                            q.memcpy(pool_dst, lw.idx_k_pooled_rms, rb);
+                            pool_dst += rb;
+                        } else if (idx_pool_fp8) {
                             const size_t qb = static_cast<size_t>(nb) * static_cast<size_t>(idx_dim);
                             const size_t sb = static_cast<size_t>(nb) * sizeof(sycl::half);
                             q.memcpy(pool_dst, lw.idx_k_pooled_q, qb);
@@ -4961,7 +5007,7 @@ public:
             h.kv_q8 = b70_base_snapshot_kv_tag(kv_mode);
             h.kv_layers = base_kv_layers();
             h.idx_layers = base_idx_layers();
-            h.idx_pool_fp8 = idx_pool_fp8 ? 1 : 0;
+            h.idx_pool_fp8 = b70_base_snapshot_idx_pool_tag(idx_pool_fp8, idx_pool_crht2b);
             h.kpool = kpool;
             h.running_bytes = running_need;
             h.kv_bytes = kv_need;
@@ -5038,10 +5084,18 @@ public:
                     h2d(lw.k_f16, k_data_bytes);
                     h2d(lw.v_f16, k_data_bytes);
                 }
-                if (h.pooled_bytes > 0 && lw.has_qsa && (lw.idx_k_pooled || lw.idx_k_pooled_q)) {
+                if (h.pooled_bytes > 0 && lw.has_qsa &&
+                    (lw.idx_k_pooled || lw.idx_k_pooled_q || lw.idx_k_pooled_crht)) {
                     const int nb = P / kpool;
                     if (nb <= 0) continue;
-                    if (idx_pool_fp8) {
+                    if (idx_pool_crht2b) {
+                        const size_t cb = static_cast<size_t>(nb) * qsa_crht2b::kCodeBytes;
+                        const size_t rb = static_cast<size_t>(nb) * sizeof(sycl::half);
+                        q.memcpy(lw.idx_k_pooled_crht, pool_src, cb);
+                        pool_src += cb;
+                        q.memcpy(lw.idx_k_pooled_rms, pool_src, rb);
+                        pool_src += rb;
+                    } else if (idx_pool_fp8) {
                         const size_t qb = static_cast<size_t>(nb) * static_cast<size_t>(idx_dim);
                         const size_t sb = static_cast<size_t>(nb) * sizeof(sycl::half);
                         q.memcpy(lw.idx_k_pooled_q, pool_src, qb);
@@ -6027,7 +6081,11 @@ private:
     // B70_IDX_POOL_FP8=1 (0.69 -> 0.35 GiB/rank at 1M; the scalar score dequantizes on read, the
     // XMX prefill path decodes codes into an F16 scratch and applies the row scale after the head sum).
     void alloc_idx_k_pooled(int r, LayerShard& lw) {
-        if (idx_pool_fp8) {
+        if (idx_pool_crht2b) {
+            lw.idx_k_pooled_crht = devs[r].alloc_dev<uint8_t>(
+                static_cast<size_t>(max_blocks) * static_cast<size_t>(qsa_crht2b::kCodeBytes));
+            lw.idx_k_pooled_rms = devs[r].alloc_dev<sycl::half>(static_cast<size_t>(max_blocks));
+        } else if (idx_pool_fp8) {
             lw.idx_k_pooled_q  = devs[r].alloc_dev<uint8_t>(static_cast<size_t>(max_blocks) * static_cast<size_t>(idx_dim));
             lw.idx_k_pooled_sc = devs[r].alloc_dev<sycl::half>(static_cast<size_t>(max_blocks));
         } else {
@@ -6041,7 +6099,12 @@ private:
     // E28 step 3: pool the blocks a token chunk completed into the committed indexer pool (F16 or E4M3 + scale).
     void qsa_pool_blocks_rank(int r, const LayerShard& lw, int b_first, int n_new) {
         auto& q = devs[r].q;
-        if (idx_pool_fp8) {
+        if (idx_pool_crht2b) {
+            launch_qsa_pool_blocks_128_crht2b(q, lw.idx_k_raw_ring, raw_ring_cap, lw.idx_k_norm,
+                                              ranks[r].d_idx_crht_mu, ranks[r].d_idx_crht_signs,
+                                              lw.idx_k_pooled_crht, lw.idx_k_pooled_rms,
+                                              b_first, n_new, kpool, cfg.rms_eps, cfg.rope_theta);
+        } else if (idx_pool_fp8) {
             launch_qsa_pool_blocks_128_fp8(q, lw.idx_k_raw_ring, raw_ring_cap, lw.idx_k_norm,
                                            lw.idx_k_pooled_q, lw.idx_k_pooled_sc,
                                            b_first, n_new, kpool, cfg.rms_eps, cfg.rope_theta);
@@ -6061,6 +6124,8 @@ private:
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         ProfAccum* pr = prof_for_rank(r);
+        if (idx_pool_crht2b && tree)
+            throw std::runtime_error("Fail-closed: B70_QSA_INDEX=crht2b does not support DDTree verification");
         const int rows = row_count > 0 ? row_count : (tree ? rk.tree.n : M);
         const int pos_base = pos0 + row_off;
         const float* idx_q = rk.d_idx_q + static_cast<size_t>(row_off) * idx_n_head * idx_dim;
@@ -6073,11 +6138,22 @@ private:
         const char* l_score = idx_detail ? "qsa_idx_score" : prof_label;
         const char* l_topk  = idx_detail ? "qsa_idx_topk"  : prof_label;
         const char* l_merge = idx_detail ? "qsa_idx_merge" : prof_label;
+        if (idx_pool_crht2b) {
+            ScopedProfSink _(pr, l_score, static_cast<double>(rows) * idx_n_head * idx_dim * 2.0);
+            launch_qsa_crht2b_prepare_query(q, idx_q, rk.d_idx_crht_mu, rk.d_idx_crht_signs,
+                                            rk.d_idx_q_i8, rk.d_idx_q_scale, rk.d_idx_q_bias,
+                                            rows, idx_n_head);
+        }
         if (n_chunks <= 1) {
             const int stride = pl.nv_blocks;
             {
-                ScopedProfSink _(pr, l_score, static_cast<double>(rows) * stride * idx_dim * 2.0);
-                if (tree) {
+                ScopedProfSink _(pr, l_score, static_cast<double>(rows) * stride *
+                                                   (idx_pool_crht2b ? 34.0 / 4.0 : double(idx_dim) * 2.0));
+                if (idx_pool_crht2b) {
+                    launch_qsa_crht2b_score(q, rk.d_idx_q_i8, rk.d_idx_q_scale, rk.d_idx_q_bias,
+                                            lw.idx_k_pooled_crht, lw.idx_k_pooled_rms, rk.d_idx_scores,
+                                            rows, pos_base, kpool, n_top_pool, stride, stride, 0, idx_n_head);
+                } else if (tree) {
                     launch_qsa_score_128_tree(q, idx_q, lw.idx_k_pooled, rk.d_idx_tree_pooled, rk.d_idx_scores,
                                               pos_base, kpool, n_top_pool, stride, idx_n_head, rk.tree,
                                               lw.idx_k_pooled_q, lw.idx_k_pooled_sc);
@@ -6118,8 +6194,13 @@ private:
             const int scan_w = std::min(cap, std::max(0, nv_max - b_lo));
             if (scan_w <= 0) break;
             {
-                ScopedProfSink _(pr, l_score, static_cast<double>(rows) * scan_w * idx_dim * 2.0);
-                if (tree) {
+                ScopedProfSink _(pr, l_score, static_cast<double>(rows) * scan_w *
+                                                   (idx_pool_crht2b ? 34.0 / 4.0 : double(idx_dim) * 2.0));
+                if (idx_pool_crht2b) {
+                    launch_qsa_crht2b_score(q, rk.d_idx_q_i8, rk.d_idx_q_scale, rk.d_idx_q_bias,
+                                            lw.idx_k_pooled_crht, lw.idx_k_pooled_rms, rk.d_idx_scores,
+                                            rows, pos_base, kpool, n_top_pool, scan_w, cap, b_lo, idx_n_head);
+                } else if (tree) {
                     launch_qsa_score_128_chunk_tree(q, idx_q, lw.idx_k_pooled, rk.d_idx_tree_pooled,
                                                     rk.d_idx_scores, pos_base, kpool, n_top_pool, scan_w, cap, b_lo,
                                                     idx_n_head, rk.tree,
@@ -6290,6 +6371,8 @@ private:
         // Wave-8I DDTree verify: RoPE at pos0 + depth(row), K/V at slot pos0 + row, per-row ancestor attention; the
         // committed indexer pool is left alone (commit_qsa_tree_rank pools the accepted path).
         const bool tree = rk.tree_active && !wide;
+        if (tree && idx_pool_crht2b)
+            throw std::runtime_error("Fail-closed: B70_QSA_INDEX=crht2b does not support DDTree verification");
         if (tree && kv_only) throw std::logic_error("Qwen4: DDTree verify never runs kv_only QSA layers");
         const uint32_t rope_map = tree ? rk.tree.depth4 : 0u;
         const bool rope3d = mrope_cs_sn != nullptr;
@@ -6325,6 +6408,8 @@ private:
             if (n_new > 0 && !tree) {
                 ScopedProfSink _(pr, l_idx_pool, static_cast<double>(n_new) * (kpool * idx_dim * 4.0 + idx_dim * 2.0));
                 if (mrope_on_ && (rope3d || rope_delta != 0 || pl.b_first * kpool < mrope_history_end_)) {
+                    if (idx_pool_crht2b)
+                        throw std::runtime_error("Fail-closed: B70_QSA_INDEX=crht2b does not support vision/M-RoPE pool chunks");
                     if (!q.is_in_order()) throw std::logic_error("Qwen4 M-RoPE indexer requires an in-order queue");
                     constexpr size_t wg = 256;
                     const size_t global = (size_t(n_new) * 16 + wg - 1) / wg * wg;
