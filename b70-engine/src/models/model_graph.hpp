@@ -273,6 +273,20 @@ public:
         throw std::runtime_error("Wide-batch multi-sequence decode not implemented for this graph");
     }
 
+    // Opt-in slot-aware multi-token dense wide prefill (#127). `slots`/`pos_arr` carry one
+    // row per token; rows of the same slot must be position-contiguous. Outputs are indexed
+    // by slot id and written for active slots in ascending slot order.
+    virtual bool supports_wide_prefill_chunk() const { return false; }
+    virtual void forward_wide_prefill_chunk(
+        const int32_t* /*tokens*/,
+        const int32_t* /*slots*/,
+        const int32_t* /*pos_arr*/,
+        int /*R*/,
+        int32_t* /*out_next_by_slot*/
+    ) {
+        throw std::runtime_error("Slot-aware wide chunked prefill not implemented for this graph");
+    }
+
     // Model-agnostic pictures (serve `I <key> <w> <h> <rgb file>`): encode an 8-bit RGB file
     // (w x h, rows top first) with the graph's image encoder and register its rows; `reply` gets
     // the "@@IMG ..." line. Prompt ids >= vocab are accepted only where is_picture() says so.

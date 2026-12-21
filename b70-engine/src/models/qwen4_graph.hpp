@@ -28,6 +28,7 @@
 #include "../../../shared/xe2_ops.hpp"
 #include "../../../shared/xe2_gdn_fused.hpp"
 #include "../../../shared/xe2_qsa_decode.hpp"
+#include "../../../shared/qsa_wide_plan.hpp"
 #include "../../../shared/checkpoint.hpp"
 #include "../../../shared/base_snapshot.hpp"
 #include "../../../shared/base_restore_plan.hpp"
@@ -328,8 +329,9 @@ public:
         int vmm_committed_pos = 0;
 
         int32_t* d_tokens = nullptr;
-        int32_t* d_slots = nullptr;          // [MAX_WIDE_SLOTS]
-        int32_t* d_pos = nullptr;            // [MAX_WIDE_SLOTS]
+        int32_t* d_slots = nullptr;          // [max(prefill_mb_cap, MAX_WIDE_SLOTS)]
+        int32_t* d_pos = nullptr;            // [max(prefill_mb_cap, MAX_WIDE_SLOTS)]
+        int32_t* d_chunk_meta = nullptr;     // #127 [starts(MAX_WIDE_SLOTS), lens(MAX_WIDE_SLOTS)]
         ::b70::gdn_fused::Plan gdn_fused_plan{};
         uint32_t* d_gdn_qk_arrive = nullptr; // [wide_slots][hk_local] (chain launches use row 0)
         size_t gdn_qk_arrive_n = 0;          // counters allocated
@@ -1300,6 +1302,7 @@ public:
     std::vector<PageAlignedBuffer<int32_t>> h_tok_stage;
     std::vector<PageAlignedBuffer<int32_t>> h_slot_stage;
     std::vector<PageAlignedBuffer<int32_t>> h_pos_stage;
+    std::vector<PageAlignedBuffer<int32_t>> h_chunk_meta_stage;
     std::vector<PageAlignedBuffer<int32_t>> h_mtp_tok_stage;
     PageAlignedBuffer<int32_t> h_draft_stage;
     PageAlignedBuffer<int32_t> h_qsa_top_blocks;  // shared TP QSA row-shard [prefill_mb_cap, n_top_pool] allgather staging
@@ -1340,12 +1343,19 @@ public:
     std::vector<sycl::event> tok_upload_evs;
     std::vector<sycl::event> slot_upload_evs;
     std::vector<sycl::event> pos_upload_evs;
+    std::vector<sycl::event> chunk_meta_upload_evs;
     std::vector<sycl::event> mtp_tok_upload_evs;
     std::vector<uint8_t> ple_ev_valid;
     std::vector<uint8_t> tok_ev_valid;
     std::vector<uint8_t> slot_ev_valid;
     std::vector<uint8_t> pos_ev_valid;
+    std::vector<uint8_t> chunk_meta_ev_valid;
     std::vector<uint8_t> mtp_tok_ev_valid;
+    bool wide_chunk_prefill_on = false;
+    bool wide_chunk_rows_ = false;
+    int wide_chunk_active_slots_ = 0;
+    int wide_chunk_max_seq_len_ = 1;
+    std::vector<int32_t> wide_chunk_meta_host_;
 
     bool prof_on = false;
     ProfAccum prof_prefill;
@@ -1374,6 +1384,11 @@ public:
                                      " wide slots (got " + std::to_string(num_slots) + ")");
         }
         wide_slots = std::max(1, num_slots);
+        wide_chunk_prefill_on = env_flag("B70_WIDE_CHUNK_PREFILL", false);
+        if (wide_chunk_prefill_on && wide_slots <= 1) {
+            throw std::runtime_error("B70_WIDE_CHUNK_PREFILL requires wide-slot mode (--slots > 1)");
+        }
+        wide_chunk_meta_host_.assign(static_cast<size_t>(2 * MAX_WIDE_SLOTS), 0);
         logit_batch_cap = std::max(MAX_LOGIT_BATCH, wide_slots);
         slot_token_history.resize(static_cast<size_t>(wide_slots));
         if (cfg.hc_mult <= 1 || cfg.hc_low_rank <= 0) {
@@ -1419,6 +1434,9 @@ public:
             mtp_draft = (has_mtp && wide_slots == 1) ? std::max(0, std::min(req_mtp_draft, MAX_MTP_DRAFT)) : 0;
         }
         apply_spec_request(req_mtp_draft, req_dflash_dir, req_spec_k);  // --dflash: mtp_draft = 0 (blk.40 not loaded)
+        if (wide_chunk_prefill_on && (mtp_draft > 0 || spec_max > 0 || xedraft_mode || !dflash_dir.empty())) {
+            throw std::runtime_error("B70_WIDE_CHUNK_PREFILL requires MTP and DFlash/XeDraft off (wide mode is dense-only)");
+        }
         mtp_adaptive = req_mtp_adaptive;
         if (mtp_draft <= 0) mtp_adaptive.enabled = false;
         if (mtp_adaptive.enabled) {
@@ -1626,11 +1644,14 @@ public:
         h_tok_stage.resize(tp);
         h_slot_stage.resize(tp);
         h_pos_stage.resize(tp);
+        h_chunk_meta_stage.resize(tp);
         h_mtp_tok_stage.resize(tp);
         for (int r = 0; r < tp; ++r) {
             h_tok_stage[r].resize(prefill_chunk_cap);
-            h_slot_stage[r].resize(MAX_WIDE_SLOTS);
-            h_pos_stage[r].resize(MAX_WIDE_SLOTS);
+            const int wide_row_cap = std::max(prefill_mb_cap, MAX_WIDE_SLOTS);
+            h_slot_stage[r].resize(wide_row_cap);
+            h_pos_stage[r].resize(wide_row_cap);
+            h_chunk_meta_stage[r].resize(2 * MAX_WIDE_SLOTS);
             h_mtp_tok_stage[r].resize(MAX_PREFILL_CHUNK);
         }
         h_draft_stage.resize(MAX_MTP_DRAFT);
@@ -1639,10 +1660,12 @@ public:
         tok_upload_evs.resize(tp);
         slot_upload_evs.resize(tp);
         pos_upload_evs.resize(tp);
+        chunk_meta_upload_evs.resize(tp);
         mtp_tok_upload_evs.resize(tp);
         tok_ev_valid.assign(tp, 0);
         slot_ev_valid.assign(tp, 0);
         pos_ev_valid.assign(tp, 0);
+        chunk_meta_ev_valid.assign(tp, 0);
         mtp_tok_ev_valid.assign(tp, 0);
 
         auto gpus = enumerate_intel_gpus();
@@ -2499,6 +2522,11 @@ public:
                                      " wide slots (got " + std::to_string(num_slots) + ")");
         }
         wide_slots = std::max(1, num_slots);
+        wide_chunk_prefill_on = env_flag("B70_WIDE_CHUNK_PREFILL", false);
+        if (wide_chunk_prefill_on && wide_slots <= 1) {
+            throw std::runtime_error("B70_WIDE_CHUNK_PREFILL requires wide-slot mode (--slots > 1)");
+        }
+        wide_chunk_meta_host_.assign(static_cast<size_t>(2 * MAX_WIDE_SLOTS), 0);
         logit_batch_cap = std::max(MAX_LOGIT_BATCH, wide_slots);
         slot_token_history.resize(static_cast<size_t>(wide_slots));
 
@@ -2517,6 +2545,9 @@ public:
             mtp_draft = (has_mtp && wide_slots == 1) ? std::max(0, std::min(req_mtp_draft, MAX_MTP_DRAFT)) : 0;
         }
         apply_spec_request(req_mtp_draft, req_dflash_dir, req_spec_k);  // --dflash: mtp_draft = 0 (blk.40 not loaded)
+        if (wide_chunk_prefill_on && (mtp_draft > 0 || spec_max > 0 || xedraft_mode || !dflash_dir.empty())) {
+            throw std::runtime_error("B70_WIDE_CHUNK_PREFILL requires MTP and DFlash/XeDraft off (wide mode is dense-only)");
+        }
         mtp_adaptive = req_mtp_adaptive;
         if (mtp_draft <= 0) mtp_adaptive.enabled = false;
         if (mtp_adaptive.enabled) {
@@ -2689,11 +2720,14 @@ public:
         h_tok_stage.resize(tp);
         h_slot_stage.resize(tp);
         h_pos_stage.resize(tp);
+        h_chunk_meta_stage.resize(tp);
         h_mtp_tok_stage.resize(tp);
         for (int r = 0; r < tp; ++r) {
             h_tok_stage[r].resize(prefill_chunk_cap);
-            h_slot_stage[r].resize(MAX_WIDE_SLOTS);
-            h_pos_stage[r].resize(MAX_WIDE_SLOTS);
+            const int wide_row_cap = std::max(prefill_mb_cap, MAX_WIDE_SLOTS);
+            h_slot_stage[r].resize(wide_row_cap);
+            h_pos_stage[r].resize(wide_row_cap);
+            h_chunk_meta_stage[r].resize(2 * MAX_WIDE_SLOTS);
             h_mtp_tok_stage[r].resize(MAX_PREFILL_CHUNK);
         }
         h_draft_stage.resize(MAX_MTP_DRAFT);
@@ -2702,10 +2736,12 @@ public:
         tok_upload_evs.resize(tp);
         slot_upload_evs.resize(tp);
         pos_upload_evs.resize(tp);
+        chunk_meta_upload_evs.resize(tp);
         mtp_tok_upload_evs.resize(tp);
         tok_ev_valid.assign(tp, 0);
         slot_ev_valid.assign(tp, 0);
         pos_ev_valid.assign(tp, 0);
+        chunk_meta_ev_valid.assign(tp, 0);
         mtp_tok_ev_valid.assign(tp, 0);
 
         auto gpus = enumerate_intel_gpus();
@@ -3976,8 +4012,10 @@ private:
                 }
             }
             rk.d_tokens          = devs[r].alloc_dev<int32_t>(prefill_chunk_cap);
-            rk.d_slots           = devs[r].alloc_dev<int32_t>(MAX_WIDE_SLOTS);
-            rk.d_pos             = devs[r].alloc_dev<int32_t>(MAX_WIDE_SLOTS);
+            const int wide_row_cap = std::max(prefill_mb_cap, MAX_WIDE_SLOTS);
+            rk.d_slots           = devs[r].alloc_dev<int32_t>(wide_row_cap);
+            rk.d_pos             = devs[r].alloc_dev<int32_t>(wide_row_cap);
+            rk.d_chunk_meta      = devs[r].alloc_dev<int32_t>(2 * MAX_WIDE_SLOTS);
             rk.d_json_mask       = devs[r].alloc_dev<uint32_t>(
                 json_mask_word_count(static_cast<uint32_t>(std::max(cfg.vocab_size, 1))));
             // [ids[cap], vals[cap], draft_vals[MV_MAX]]: the draft logits ride the argmax D2H (Wave-8E speed mode).
@@ -6640,7 +6678,7 @@ private:
         const int q_dim_loc = h_loc * cfg.head_dim;
         const int kv_dim_loc = kv_loc * cfg.head_dim;
         // Commit KV pages for the rows this launch writes before any KV kernel runs.
-        ensure_vmm_kv_rank(r, pos0 + M);
+        ensure_vmm_kv_rank(r, (wide && wide_chunk_rows_) ? wide_chunk_max_seq_len_ : pos0 + M);
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
         const char* l_idx  = prof_override ? prof_override : "qsa_indexer";
         const char* l_qkv  = prof_override ? prof_override : "qsa_qkv";
@@ -7283,14 +7321,22 @@ private:
         int in_stride = lw.fused_qkv_z ? qkvz_stride : conv_dim_loc;
         const bool conv_ring = (!wide) && save_snaps && (n_state_slabs > 1);
         if (wide) {
-            if (!try_gdn_fused_wide_rank(r, lw, M, g_buf, beta_buf, z_ptr, z_stride, z_off, in_stride)) {
+            if (wide_chunk_rows_ ||
+                !try_gdn_fused_wide_rank(r, lw, M, g_buf, beta_buf, z_ptr, z_stride, z_off, in_stride)) {
                 {
                     const double conv_bytes = static_cast<double>(M) * static_cast<double>(conv_dim_loc) * 8.0 * 4.0;
                     ScopedProfSink _(pr, "gdn_conv1d", conv_bytes);
-                    launch_conv1d_silu_split_strided_wide(q, rk.d_qkvz, in_stride, lw.ssm_conv1d,
-                                                          lw.conv_state, conv_snap_stride,
-                                                          q_buf, k_buf, v_buf,
-                                                          M, qk_dim, v_dim_loc, rk.d_slots, rk.d_pos);
+                    if (wide_chunk_rows_) {
+                        launch_conv1d_silu_split_strided_wide_chunk(
+                            q, rk.d_qkvz, in_stride, lw.ssm_conv1d, lw.conv_state, conv_snap_stride,
+                            q_buf, k_buf, v_buf, wide_chunk_active_slots_, qk_dim, v_dim_loc,
+                            rk.d_slots, rk.d_pos, rk.d_chunk_meta, rk.d_chunk_meta + MAX_WIDE_SLOTS);
+                    } else {
+                        launch_conv1d_silu_split_strided_wide(q, rk.d_qkvz, in_stride, lw.ssm_conv1d,
+                                                              lw.conv_state, conv_snap_stride,
+                                                              q_buf, k_buf, v_buf,
+                                                              M, qk_dim, v_dim_loc, rk.d_slots, rk.d_pos);
+                    }
                 }
                 {
                     ScopedProfSink _(pr, "gdn_conv1d", static_cast<double>(M) * qk_dim * 8.0);
@@ -7306,9 +7352,18 @@ private:
                     const int hv_off = gdn_shard_qk ? 0 : (r * hv_local);
                     const int hf_v_per_k = cfg.hf_gdn_grouped ? (H_v / H_k) : 0;
                     ScopedProfSink _(pr, "gdn_step", gdn_step_bytes);
-                    launch_gdn_step_qwen4_wide(q, q_buf, k_buf, v_buf, g_buf, beta_buf,
-                                               lw.ssm_state, ssm_snap_stride, rk.d_gdn_out,
-                                               M, hk_local, hv_local, S, hv_off, rk.d_slots, rk.d_pos, hf_v_per_k);
+                    if (wide_chunk_rows_) {
+                        launch_gdn_step_qwen4_wide_chunk(
+                            q, q_buf, k_buf, v_buf, g_buf, beta_buf,
+                            lw.ssm_state, ssm_snap_stride, rk.d_gdn_out,
+                            wide_chunk_active_slots_, hk_local, hv_local, S, hv_off,
+                            rk.d_slots, rk.d_pos, rk.d_chunk_meta, rk.d_chunk_meta + MAX_WIDE_SLOTS,
+                            hf_v_per_k);
+                    } else {
+                        launch_gdn_step_qwen4_wide(q, q_buf, k_buf, v_buf, g_buf, beta_buf,
+                                                   lw.ssm_state, ssm_snap_stride, rk.d_gdn_out,
+                                                   M, hk_local, hv_local, S, hv_off, rk.d_slots, rk.d_pos, hf_v_per_k);
+                    }
                 }
                 {
                     ScopedProfSink _(pr, "gdn_norm_sig", static_cast<double>(M) * v_dim_loc * 12.0);
@@ -9276,6 +9331,13 @@ private:
             std::memcpy(h_pos_stage[r].data(),  pos_arr, sizeof(int32_t) * static_cast<size_t>(M));
             enqueue_upload_slot(r, slot_upload_evs[r], rk.d_slots, h_slot_stage[r].data(), sizeof(int32_t) * static_cast<size_t>(M), &slot_ev_valid[r]);
             enqueue_upload_slot(r, pos_upload_evs[r],  rk.d_pos,   h_pos_stage[r].data(),  sizeof(int32_t) * static_cast<size_t>(M), &pos_ev_valid[r]);
+            if (wide_chunk_rows_) {
+                sync_upload_slot(r, chunk_meta_upload_evs[r], chunk_meta_ev_valid[r]);
+                const size_t meta_n = static_cast<size_t>(2 * MAX_WIDE_SLOTS);
+                std::memcpy(h_chunk_meta_stage[r].data(), wide_chunk_meta_host_.data(), meta_n * sizeof(int32_t));
+                enqueue_upload_slot(r, chunk_meta_upload_evs[r], rk.d_chunk_meta, h_chunk_meta_stage[r].data(),
+                                    meta_n * sizeof(int32_t), &chunk_meta_ev_valid[r]);
+            }
         }
         {
             ScopedProfSink _(pr, "embed_init", static_cast<double>(M) * static_cast<double>(rk.tok_embd.row_bytes));
@@ -9367,7 +9429,12 @@ private:
                         ? (static_cast<double>(M) * static_cast<double>(hc_dim) * 22.0 * 4.0)
                         : (static_cast<double>(hc_dim) * (18.0 + 4.0 * M + (ple_ring && M > 1 ? 9.0 * (M - 1) : 0.0)) * 4.0);
                     ScopedProfSink _(pr, "ple_conv_add", ple_conv_bytes);
-                    if (wide) {
+                    if (wide && wide_chunk_rows_) {
+                        launch_ple_dilated_conv1d_add_wide_chunk(
+                            q, rk.d_ple_norm, rk.d_ple_gated, lw.ple_conv1d,
+                            lw.ple_conv_state, rk.d_res_hc, wide_chunk_active_slots_, hc_dim,
+                            rk.d_slots, rk.d_pos, rk.d_chunk_meta, rk.d_chunk_meta + MAX_WIDE_SLOTS);
+                    } else if (wide) {
                         launch_ple_dilated_conv1d_add_wide(q, rk.d_ple_norm, rk.d_ple_gated, lw.ple_conv1d,
                                                            lw.ple_conv_state, rk.d_res_hc, M, hc_dim,
                                                            rk.d_slots, rk.d_pos);
@@ -9932,6 +9999,147 @@ public:
         if (own_prof) {
             for (int r = 0; r < tp; ++r) devs[r].q.wait();
             active_prof->collect((now_s() - step_t0) * 1e3, B);
+            active_prof = nullptr;
+        }
+    }
+
+    // Opt-in slot-aware multi-token dense wide prefill (#127). Wide mode stays dense-only
+    // (slot_ctx <= top_k); rows for a slot must be contiguous positions; canonical row
+    // order is slot-ascending then position-ascending. Outputs are written per active
+    // slot id; existing forward_wide_batch / single-slot paths are untouched.
+    bool supports_wide_prefill_chunk() const override { return wide_chunk_prefill_on; }
+
+    void forward_wide_prefill_chunk(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr,
+                                    int R, int32_t* out_next_by_slot) override {
+        if (!wide_chunk_prefill_on) {
+            throw std::runtime_error("Qwen4 wide chunk prefill requires opt-in B70_WIDE_CHUNK_PREFILL=1");
+        }
+        if (json_active()) throw std::invalid_argument("Qwen4 JSON output requires a single sequence");
+        if (!tokens || !slots || !pos_arr || !out_next_by_slot) {
+            throw std::invalid_argument("Null buffer passed to Qwen4Graph::forward_wide_prefill_chunk");
+        }
+        const int max_rows = std::min(prefill_mb_cap, prefill_chunk_cap);
+        const qsa_wide::ChunkPlan plan = qsa_wide::plan_wide_prefill_chunk(
+            slots, pos_arr, R, wide_slots, slot_ctx, max_rows, kpool, top_k, true);
+        if (plan.status != qsa_wide::Guard::ok) {
+            const std::string msg = std::string("Qwen4 wide chunk prefill rejected: ") +
+                                    qsa_wide::guard_name(plan.status) +
+                                    (plan.bad_row >= 0 ? (" (row " + std::to_string(plan.bad_row) + ")") : "");
+            if (plan.status == qsa_wide::Guard::slot_out_of_range ||
+                plan.status == qsa_wide::Guard::pos_out_of_range) {
+                throw std::out_of_range(msg);
+            }
+            throw std::invalid_argument(msg);
+        }
+        std::vector<int32_t> ctokens(static_cast<size_t>(plan.n_rows));
+        std::vector<int32_t> cslots(static_cast<size_t>(plan.n_rows));
+        std::vector<int32_t> cpos(static_cast<size_t>(plan.n_rows));
+        int64_t sum_pos = 0;
+        for (int r = 0; r < plan.n_rows; ++r) {
+            const auto& rp = plan.rows[r];
+            ctokens[static_cast<size_t>(r)] = tokens[rp.src_index];
+            cslots[static_cast<size_t>(r)] = rp.slot;
+            cpos[static_cast<size_t>(r)] = rp.pos;
+            sum_pos += rp.pos;
+        }
+        validate_token_ids(ctokens.data(), plan.n_rows, cfg.vocab_size);
+        if (has_ple) {
+            const size_t need_rows = static_cast<size_t>(plan.n_rows) * static_cast<size_t>(cfg.ple_n_heads);
+            if (need_rows > ple_rows_buf.size()) {
+                throw std::length_error("Qwen4 wide chunk prefill PLE rows exceed staging capacity");
+            }
+        }
+        wide_chunk_meta_host_.assign(static_cast<size_t>(2 * MAX_WIDE_SLOTS), 0);
+        for (int a = 0; a < plan.n_active_slots; ++a) {
+            const int s = plan.active_slots[a];
+            wide_chunk_meta_host_[static_cast<size_t>(a)] = plan.slot_row_start[s];
+            wide_chunk_meta_host_[static_cast<size_t>(MAX_WIDE_SLOTS + a)] = plan.slot_row_len[s];
+        }
+
+        const bool own_prof = prof_on && (active_prof == nullptr);
+        double step_t0 = 0.0;
+        if (own_prof) {
+            active_prof = (plan.n_rows > 1) ? &prof_prefill : &prof_decode;
+            step_t0 = now_s();
+        }
+        struct ChunkRowsGuard {
+            bool& flag;
+            int& active_slots;
+            int& max_seq;
+            bool prev_flag;
+            int prev_active;
+            int prev_max_seq;
+            ChunkRowsGuard(bool& f, int& a, int& m) noexcept
+                : flag(f), active_slots(a), max_seq(m), prev_flag(f), prev_active(a), prev_max_seq(m) {
+                flag = true;
+            }
+            ~ChunkRowsGuard() noexcept {
+                flag = prev_flag;
+                active_slots = prev_active;
+                max_seq = prev_max_seq;
+            }
+        } chunk_guard(wide_chunk_rows_, wide_chunk_active_slots_, wide_chunk_max_seq_len_);
+        wide_chunk_active_slots_ = plan.n_active_slots;
+        wide_chunk_max_seq_len_ = plan.max_seq_len;
+
+        const bool defer_ple_to_l0 = can_defer_ple_to_l0();
+        bool async_ple_started = false;
+        if (has_ple && ple_async_tp_enabled() && tp > 1) {
+            for (int r = 0; r < tp; ++r) sync_upload_slot(r, ple_upload_evs[r], ple_ev_valid[r]);
+        }
+        if (has_ple) {
+            const int n_ple_rows = plan.n_rows * cfg.ple_n_heads;
+            ple_compute_ngram_rows_wide(
+                slot_token_history, ctokens.data(), cslots.data(), cpos.data(), plan.n_rows,
+                cfg.ple_ngram_size, cfg.ple_heads_per_ngram, cfg.ple_eos_token_id,
+                cfg.ple_layer_multipliers.data(), cfg.ple_head_offsets.data(), cfg.ple_head_vocab_sizes.data(),
+                ple_rows_buf.data());
+            if (defer_ple_to_l0 && ple_pool.n_bg > 0 && (tp == 1 || plan.n_rows >= 16)) {
+                for (int r = 0; r < tp; ++r) sync_upload_slot(r, ple_upload_evs[r], ple_ev_valid[r]);
+                const bool use_pread_now = ple_use_pread;
+                const bool part_pages = ple_madvise && n_ple_rows > 16 && ple_owned_file != nullptr;
+                const bool pf_flag = use_pread_now ? ple_fadvise : ple_madvise;
+                ple_async_ctx.set(this, ple_rows_buf.data(), 0, n_ple_rows, pf_flag, use_pread_now, part_pages);
+                ple_pool.start_async(&ple_task_thunk, &ple_async_ctx, ple_pool.n_bg);
+                async_ple_started = true;
+            } else {
+                if (!ple_use_pread) prefetch_ple_rows(ple_rows_buf.data(), n_ple_rows);
+            }
+        }
+
+        const int avg_pos = static_cast<int>(sum_pos / plan.n_rows);
+        allreduce.run_parallel([&](int r) {
+            run_trunk_layers_rank(r, ctokens.data(), plan.n_rows, avg_pos, /*save_snaps=*/false,
+                                  has_ple ? ple_rows_buf.data() : nullptr,
+                                  /*ple_already_prefetched=*/!async_ple_started,
+                                  /*async_ple_inflight=*/async_ple_started,
+                                  cslots.data(), cpos.data(), /*wide=*/true);
+            int32_t local_out = -1;
+            for (int a = 0; a < plan.n_active_slots; ++a) {
+                const int s = plan.active_slots[a];
+                const int last_row = plan.slot_last_row[s];
+                run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, last_row, 1, &local_out, /*wide=*/true);
+                if (r == 0) out_next_by_slot[s] = local_out;
+            }
+        });
+
+        wide_state_dirty = true;
+        for (int a = 0; a < plan.n_active_slots; ++a) {
+            const int s = plan.active_slots[a];
+            auto& hist = slot_token_history[static_cast<size_t>(s)];
+            const int start = plan.slot_row_start[s];
+            const int len = plan.slot_row_len[s];
+            for (int k = 0; k < len; ++k) {
+                const int r = start + k;
+                const int p = cpos[static_cast<size_t>(r)];
+                if (p == 0) hist.clear();
+                if (hist.size() < static_cast<size_t>(p + 1)) hist.resize(static_cast<size_t>(p + 1), cfg.ple_eos_token_id);
+                hist[static_cast<size_t>(p)] = ctokens[static_cast<size_t>(r)];
+            }
+        }
+        if (own_prof) {
+            for (int r = 0; r < tp; ++r) devs[r].q.wait();
+            active_prof->collect((now_s() - step_t0) * 1e3, plan.n_rows);
             active_prof = nullptr;
         }
     }

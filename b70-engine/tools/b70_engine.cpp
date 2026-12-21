@@ -870,12 +870,55 @@ static int run_wide_bench(
     for (int b = 0; b < B; ++b) slots[static_cast<size_t>(b)] = b;
 
     auto t0 = std::chrono::steady_clock::now();
-    for (int p = 0; p < P; ++p) {
-        for (int b = 0; b < B; ++b) {
-            toks[static_cast<size_t>(b)] = slot_prompts[static_cast<size_t>(b)][static_cast<size_t>(p)];
-            pos_arr[static_cast<size_t>(b)] = p;
+    int chunk_calls = 0;
+    int chunk_rows_total = 0;
+    if (b70::env_flag("B70_WIDE_CHUNK_PREFILL", false) && eng.supports_wide_prefill_chunk()) {
+        const int max_rows = std::min(256, static_cast<int>(b70::qsa_wide::kMaxWideChunkRows));
+        std::vector<int> pos(static_cast<size_t>(B), 0);
+        std::vector<int32_t> out_by_slot;
+        while (true) {
+            int remaining_slots = 0;
+            for (int b = 0; b < B; ++b) if (pos[static_cast<size_t>(b)] < P) ++remaining_slots;
+            if (remaining_slots == 0) break;
+            const int share = std::max(1, max_rows / remaining_slots);
+            std::vector<int32_t> ct, cs, cp;
+            ct.reserve(static_cast<size_t>(max_rows));
+            cs.reserve(static_cast<size_t>(max_rows));
+            cp.reserve(static_cast<size_t>(max_rows));
+            for (int b = 0; b < B; ++b) {
+                int& pb = pos[static_cast<size_t>(b)];
+                if (pb >= P) continue;
+                const int take = std::min(share, P - pb);
+                for (int k = 0; k < take; ++k) {
+                    ct.push_back(slot_prompts[static_cast<size_t>(b)][static_cast<size_t>(pb + k)]);
+                    cs.push_back(static_cast<int32_t>(b));
+                    cp.push_back(static_cast<int32_t>(pb + k));
+                }
+                pb += take;
+            }
+            if (ct.empty()) break;
+            if (ct.size() > static_cast<size_t>(max_rows)) {
+                std::fprintf(stderr, "[b70_engine] ERROR: wide chunk prefill exceeded max rows\n");
+                return 1;
+            }
+            eng.prefill_wide_chunk(ct, cs, cp, out_by_slot);
+            chunk_rows_total += static_cast<int>(ct.size());
+            ++chunk_calls;
+            for (int b = 0; b < B; ++b) {
+                if (pos[static_cast<size_t>(b)] == P && out_by_slot[static_cast<size_t>(b)] >= 0) {
+                    out_next[static_cast<size_t>(b)] = out_by_slot[static_cast<size_t>(b)];
+                }
+            }
         }
-        eng.decode_wide(toks, slots, pos_arr, out_next);
+        std::printf("WIDE_CHUNK_PREFILL calls=%d rows=%d max_rows=%d\n", chunk_calls, chunk_rows_total, max_rows);
+    } else {
+        for (int p = 0; p < P; ++p) {
+            for (int b = 0; b < B; ++b) {
+                toks[static_cast<size_t>(b)] = slot_prompts[static_cast<size_t>(b)][static_cast<size_t>(p)];
+                pos_arr[static_cast<size_t>(b)] = p;
+            }
+            eng.decode_wide(toks, slots, pos_arr, out_next);
+        }
     }
     auto t1 = std::chrono::steady_clock::now();
     double pref_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -966,6 +1009,120 @@ static int run_wide_bench(
             std::printf("WIDE_PARITY_FIRST_DIFF slot=%d step=%d wide=%d ref=%d\n",
                         first_bad_slot, first_bad_step, first_bad_wide, first_bad_ref);
         }
+    }
+
+    if (b70::env_flag("B70_WIDE_BENCH_MIXED", false) && B >= 2) {
+        auto prefill_one_slot = [&](int slot, const std::vector<int32_t>& pt, int& next_tok) -> double {
+            auto t_start = std::chrono::steady_clock::now();
+            next_tok = -1;
+            const int PP = static_cast<int>(pt.size());
+            if (eng.supports_wide_prefill_chunk()) {
+                const int max_rows = std::min(256, static_cast<int>(b70::qsa_wide::kMaxWideChunkRows));
+                for (int p0 = 0; p0 < PP; p0 += max_rows) {
+                    const int take = std::min(max_rows, PP - p0);
+                    std::vector<int32_t> ct(static_cast<size_t>(take));
+                    std::vector<int32_t> cs(static_cast<size_t>(take), slot);
+                    std::vector<int32_t> cp(static_cast<size_t>(take));
+                    for (int k = 0; k < take; ++k) {
+                        ct[static_cast<size_t>(k)] = pt[static_cast<size_t>(p0 + k)];
+                        cp[static_cast<size_t>(k)] = p0 + k;
+                    }
+                    std::vector<int32_t> out_by_slot;
+                    eng.prefill_wide_chunk(ct, cs, cp, out_by_slot);
+                    next_tok = out_by_slot[static_cast<size_t>(slot)];
+                }
+            } else {
+                std::vector<int32_t> t1(1), s1(1), p1(1), o1(1);
+                s1[0] = slot;
+                for (int p = 0; p < PP; ++p) {
+                    t1[0] = pt[static_cast<size_t>(p)];
+                    p1[0] = p;
+                    eng.decode_wide(t1, s1, p1, o1);
+                    next_tok = o1[0];
+                }
+            }
+            auto t_end = std::chrono::steady_clock::now();
+            return std::chrono::duration<double, std::milli>(t_end - t_start).count();
+        };
+
+        const int mixed_gen = std::max(1, gen_n);
+        std::vector<int32_t> one_tok(1), one_slot(1), one_pos(1), one_out(1);
+        one_slot[0] = 0;
+
+        // Phase 1: slot 0 decodes while slot 1 stays dormant.
+        eng.reset();
+        int32_t cur0 = -1;
+        (void)prefill_one_slot(0, slot_prompts[0], cur0);
+        auto td0 = std::chrono::steady_clock::now();
+        double dormant_sum = 0.0;
+        for (int step = 0; step < mixed_gen; ++step) {
+            one_tok[0] = cur0;
+            one_pos[0] = P + step;
+            auto ts = std::chrono::steady_clock::now();
+            eng.decode_wide(one_tok, one_slot, one_pos, one_out);
+            auto te = std::chrono::steady_clock::now();
+            dormant_sum += std::chrono::duration<double, std::milli>(te - ts).count();
+            cur0 = one_out[0];
+        }
+        auto td1 = std::chrono::steady_clock::now();
+        const double dormant_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+        std::printf("WIDE_MIXED_DORMANT B=%d gen=%d slot0_itl_ms=%.2f slot0_step_ms=%.2f slot0_tok_s=%.2f total_ms=%.2f\n",
+                    B, mixed_gen, dormant_sum / mixed_gen, dormant_ms / mixed_gen,
+                    mixed_gen * 1000.0 / std::max(dormant_ms, 1e-3), dormant_ms);
+
+        // Phase 2: slot 0 decodes while slot 1 prefills in chunks (or token steps when chunk off).
+        eng.reset();
+        cur0 = -1;
+        (void)prefill_one_slot(0, slot_prompts[0], cur0);
+        int pos1 = 0;
+        int32_t slot1_next = -1;
+        const int P1 = P;
+        const int chunk_per_step = std::max(1, (P1 + mixed_gen - 1) / mixed_gen);
+        double active_decode_sum = 0.0;
+        double active_prefill_sum = 0.0;
+        int prefill_calls = 0;
+        for (int step = 0; step < mixed_gen; ++step) {
+            one_tok[0] = cur0;
+            one_pos[0] = P + step;
+            auto ts = std::chrono::steady_clock::now();
+            eng.decode_wide(one_tok, one_slot, one_pos, one_out);
+            auto te = std::chrono::steady_clock::now();
+            active_decode_sum += std::chrono::duration<double, std::milli>(te - ts).count();
+            cur0 = one_out[0];
+            if (pos1 < P1) {
+                const int take = std::min(chunk_per_step, P1 - pos1);
+                auto ps = std::chrono::steady_clock::now();
+                if (eng.supports_wide_prefill_chunk()) {
+                    std::vector<int32_t> ct(static_cast<size_t>(take));
+                    std::vector<int32_t> cs(static_cast<size_t>(take), 1);
+                    std::vector<int32_t> cp(static_cast<size_t>(take));
+                    for (int k = 0; k < take; ++k) {
+                        ct[static_cast<size_t>(k)] = slot_prompts[1][static_cast<size_t>(pos1 + k)];
+                        cp[static_cast<size_t>(k)] = pos1 + k;
+                    }
+                    std::vector<int32_t> out_by_slot;
+                    eng.prefill_wide_chunk(ct, cs, cp, out_by_slot);
+                    if (pos1 + take >= P1) slot1_next = out_by_slot[1];
+                } else {
+                    std::vector<int32_t> s1(1, 1), p1(1), o1(1);
+                    for (int k = 0; k < take; ++k) {
+                        std::vector<int32_t> t1(1, slot_prompts[1][static_cast<size_t>(pos1 + k)]);
+                        p1[0] = pos1 + k;
+                        eng.decode_wide(t1, s1, p1, o1);
+                        slot1_next = o1[0];
+                    }
+                }
+                auto pe = std::chrono::steady_clock::now();
+                active_prefill_sum += std::chrono::duration<double, std::milli>(pe - ps).count();
+                pos1 += take;
+                ++prefill_calls;
+            }
+        }
+        std::printf("WIDE_MIXED_PREFILL B=%d gen=%d slot0_itl_ms=%.2f slot0_step_ms=%.2f slot0_tok_s=%.2f "
+                    "slot1_chunk_ms=%.2f chunk_calls=%d slot1_next=%d\n",
+                    B, mixed_gen, active_decode_sum / mixed_gen, active_decode_sum / mixed_gen,
+                    mixed_gen * 1000.0 / std::max(active_decode_sum, 1e-3),
+                    active_prefill_sum / std::max(prefill_calls, 1), prefill_calls, slot1_next);
     }
 
     std::printf("SLOT0_TOKENS ");
@@ -1141,6 +1298,7 @@ int main(int argc, char** argv) {
     std::string xedraft_dir;  // #754: opt-in XeDraft v2/Glimpse drafter (mutually exclusive with --dflash)
     int spec_k = -1;
     bool force_wide = false;
+    bool wide_chunk_prefill = b70::env_flag("B70_WIDE_CHUNK_PREFILL", false);
     bool print_dispatch = false;
     int card = b70::env_int("B70_CARD", b70::env_int("INK_CARD", 0));
     std::string cards_csv;
@@ -1228,6 +1386,7 @@ int main(int argc, char** argv) {
         else if (a == "--xedraft" && i + 1 < argc) xedraft_dir = argv[++i];
         else if (a == "--spec" && i + 1 < argc) spec_k = std::atoi(argv[++i]);
         else if (a == "--wide") force_wide = true;
+        else if (a == "--wide-chunk-prefill") wide_chunk_prefill = true;
         else if (a == "--print-dispatch") print_dispatch = true;
         else if (a == "--mtp-head") {
             if (i + 1 >= argc || argv[i + 1][0] == '\0') {
@@ -1527,7 +1686,7 @@ int main(int argc, char** argv) {
                 "                  [--mtp-head <donor.gguf>]  qwen4exp GGUF: load blk.<N>.* MTP head from a head-only donor\n"
                 "                    GGUF (validated fail-closed; target file unchanged; --slots 1 and MTP enabled;\n"
                 "                    exclusive with --dflash/--xedraft)\n"
-                "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64] [--wide] [--kv f16|q8_0|q4v]\n"
+                "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64] [--wide] [--wide-chunk-prefill] [--kv f16|q8_0|q4v]\n"
                 "                  [--ckpt-slots 0..16]  --serve: Qwen4 running-state checkpoints kept in host RAM\n"
                 "                                        (default 4, 0 off; the KV stays positional and is not copied)\n"
                 "                  [--ckpt-budget-mb N]  --serve: host RAM cap for those checkpoints (default 1536, 0 off)\n"
@@ -1684,6 +1843,16 @@ int main(int argc, char** argv) {
     if (wide_bench > 0) {
         if (slots < wide_bench) slots = wide_bench;
         if (mtp_draft < 0) mtp_draft = 0;
+    }
+    if (wide_chunk_prefill) {
+        if (slots <= 1) {
+            std::fprintf(stderr, "ERROR: --wide-chunk-prefill requires --slots > 1 or --wide-bench >= 2\n");
+            return 2;
+        }
+        if (mtp_draft > 0 || !dflash_dir.empty() || !xedraft_dir.empty()) {
+            std::fprintf(stderr, "ERROR: --wide-chunk-prefill requires MTP and DFlash/XeDraft off (wide mode is dense-only)\n");
+            return 2;
+        }
     }
 
     // #90: opt-in pinned system-base map / startup AEB1 preload. Fail closed on invalid combos.
@@ -1889,6 +2058,9 @@ int main(int argc, char** argv) {
 #if defined(__linux__)
     if (mtp_min_nd_cli > 0) {
         setenv("B70_MTP_MIN_ND", std::to_string(mtp_min_nd_cli).c_str(), 1);
+    }
+    if (wide_chunk_prefill) {
+        setenv("B70_WIDE_CHUNK_PREFILL", "1", 1);
     }
     // On multi-card TP>1, disable UR L0 v2 cross-engine copy offload by default on primary compute
     // queues (pure CCS -> lowest decode TPAllReduce latency); q_copy binds directly to hardware BCS

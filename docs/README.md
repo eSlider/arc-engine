@@ -60,6 +60,8 @@ Reference material for `arc-engine`. Start with
 - [hc-chain.md](hc-chain.md) — HC chain notes.
 - [wide-sparse-qsa.md](wide-sparse-qsa.md) — wide-batch sparse QSA feasibility
   audit.
+- [wide-chunk-prefill.md](wide-chunk-prefill.md) — opt-in slot-aware dense
+  wide chunked prefill (#127): contract, parity gate and follow-up.
 - [launch-overhead.md](launch-overhead.md) — launch-overhead measurements.
 - [device-isa-audit.md](device-isa-audit.md) — device ISA audit.
 

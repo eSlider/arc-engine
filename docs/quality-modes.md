@@ -101,6 +101,13 @@ Not guaranteed:
 - **opt-in WY GDN recurrence (`B70_GDN_WY_XMX=1`).** It is a different BF16
   chunked recurrence rather than the exact sequential order; it is not part of
   the lossless exactness guarantee. Cover it with `-env B70_GDN_WY_XMX=1`.
+- **opt-in `--wide-chunk-prefill`.** Dense wide multi-token chunked prefill
+  (#127) keeps the short-fixture wide parity gate exact in lossless f16 (both
+  slots, identical token stream) and leaves one-token `W`/single-slot off paths
+  unchanged. Longer-prompt multi-token chunking is a different prefill
+  segmentation and stays reported-only like multi-chunk prefill; it never
+  enables sparse QSA and q8_0/q4v wide batching remains non-guaranteed/lossy.
+  See [docs/wide-chunk-prefill.md](wide-chunk-prefill.md).
 - **opt-in `--kv q4v`.** The V cache is block-32 4-bit with revision 1 (K stays
   q8_0; V is rotated with orthonormal FWHT-256 before quantisation and the
   attention output is un-rotated; exact BF16 attention sinks are kept for
