@@ -1199,3 +1199,31 @@ preproc/patch/merger <3 %. Full encode rows are bitwise identical between raw
 and prepack in exact and `FAST_FP16` modes; GPU parity test has 14 bit-exact
 cases. Verdict: keep raw transposed-load path as default; prepack adds load
 time and regresses wall time. Details: [vision-vit-prepack.md](vision-vit-prepack.md).
+
+## Qwen4 MTP-layer prompt-prefill audit — honest negative (#115, 2026-12-21)
+
+Setup: public `main` `57cea5b`, 2× Arc B580 AOT G21, Qwen4-35B-A3B XeBit3,
+TP=2, `--ctx 262144 --kv q8_0 --mode balanced --mtp 4 --mtp-adaptive
+--mtp-depth-decay 0.95 --mtp-tau-cum 0.10 --mtp-tau 0.9`, production-like
+`B70_*` flags, prefill-only `--serve` `F` requests on prompts of 5,957 /
+94,796 / 183,762 tokens. `B70_PROF=1` kernel budget (ms/step, 2048-token
+chunks):
+
+| bucket | 4K MTP4 | 60K MTP4 |
+|---|---:|---:|
+| `mtp_layer` (HC mix + KV-only QSA) | 2.684 | 2.715 |
+| `mtp_eh` (embed + MTP projection) | 2.590 | 2.623 |
+| MTP total | 5.275 | 5.339 |
+| launches/step | 6,236.7 (MTP0 6,033.0) | 6,252.6 (MTP0 6,052.2) |
+| MTP share of `gpu_busy` | 1.38 % | 1.19 % |
+
+MTP kernel time is 15.8 ms at 4K, 251 ms at 60K, ~486 ms at 190K:
+**1.15 % / 1.00 % / 0.91 %** of prefill wall. Same-process unprofiled A/B
+medians: 4K 1,460.5 → 1,493.0 ms (+2.2 %), 60K 28,189.9 → 28,388.2 ms
+(+0.7 %), within ±2–3 % shared-host noise. MTP adds only **4 B/token/rank**
+H2D (token-id re-upload; 0.72 MiB total both ranks at 60K) and no per-chunk
+weight H2D. The work is required for Layer-40 KV/indexer alignment
+(`mtp_pos == cur_pos`), already skips Q/attention/Wo/MoE/LM-head/allreduce;
+a token-reuse prototype and superchunk/overlap ideas had no resolved
+material win. Verdict: keep unchanged (below the ~1–2 % threshold).
+Details: [mtp-prefill-audit.md](mtp-prefill-audit.md).
