@@ -129,3 +129,9 @@ B70_PROF=1 B70_VIT_PROF=1 /tmp/vit_encode_bench /path/mmproj-F16.gguf 2
 `B70_VIT_PROF=1` requires `B70_PROF=1` (profiling queue); without it the flag
 prints a warning and disables phase barriers. `B70_VIT_PREPACK` is kept as an
 opt-in research switch for reproducing this negative; defaults are unchanged.
+
+The follow-up attention tiling / K-V reuse audit (#135) is also a clean
+negative: the existing prepacked attention kernel remains the hot path, an
+SLM-shared prototype regressed encode wall by 9–21 %, and the 256-GRF
+two-query-block variant spills under IGC 2.28.4. Baseline numbers, parity and
+measurements are in [benches.md](benches.md).

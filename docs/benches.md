@@ -1783,3 +1783,90 @@ read/write remain.
   => **0 new spills**.
 - `git diff --check` clean; GPU windows off-peak only; production restored
   healthy after every window.
+
+## Vision ViT attention tiling / K-V reuse audit — clean negative (#135, 2026-12-21)
+
+Research slice for epic #101 (external scan lead H4): can cold-image Qwen4 ViT
+attention be reduced by tiling query rows and reusing K/V tiles for HD=72?
+**Result: clean negative.** An opt-in workgroup-shared SLM K/V prototype is
+bit-exact but regresses encode wall time by 9–21 %, and the proposed 16-query
+256-GRF variant is blocked by the toolchain: IGC 2.28.4 keeps `grf_count=128`
+for `SYCL_ESIMD_KERNEL` despite `grf_size<256>` and spills 1,344 B (HD=64) /
+2,944 B (HD=72). No flag, kernel, or production-default change was kept;
+picture-cache and projector identity are unchanged.
+
+### Baseline (Arc B580, third card, isolated window)
+
+Setup: `mmproj-F16.gguf` Qwen3-VL `qwen3vl_merger` tower (27 blocks, 16 heads,
+HD=72), synthetic pictures 1024x768 -> 540 merged rows (2,160 patches) and
+512x512 -> 256 merged rows (1,024 patches); `vit_encode_bench.cpp` unprofiled
+exact and `FAST_FP16` modes, three independent runs x 15 warm same-geometry
+encodes (median of medians); model load 0.36–0.39 s, encoder device bytes
+1,032,950,720 B. The encoder scratch (`ff_bytes`) fits the prepacked attention
+buffers, so `PackQkvAttnKernel` + `FullAttentionPrepacked` is the production
+hot path; isolated attention timing at n=2160, nh=16, HD=72 is 1.106 ms/layer
+prepacked vs 2.62 ms/layer for the legacy `FullAttention` SLM path.
+
+| case | exact warm | `FAST_FP16` warm |
+| --- | ---: | ---: |
+| 1024x768 | 112.97 ms (112.89–113.15) | 102.59 ms (102.52–102.63) |
+| 512x512 | 45.69 ms (45.68–45.71) | 40.81 ms (40.77–40.84) |
+
+Unprofiled cold-geometry wall medians: exact 113.69 ms / 44.98 ms and
+`FAST_FP16` 104.51 ms / 40.95 ms for 1024x768 / 512x512.
+
+Phase profile (`B70_PROF=1 B70_VIT_PROF=1`, profiled barriers included):
+attention is the named bucket's wall share, not the unprofiled total.
+
+| case | total | attention | attention share |
+| --- | ---: | ---: | ---: |
+| 1024x768 exact | ~113.6 ms | 29.5–29.9 ms | ~26 % |
+| 1024x768 `FAST_FP16` | ~103.2 ms | 29.1–29.2 ms | ~28 % |
+| 512x512 exact | ~45.8 ms | 6.95–7.13 ms | ~15 % |
+| 512x512 `FAST_FP16` | ~41.4 ms | 6.91–6.95 ms | ~17 % |
+
+Attention time is the same in both quality modes (attention always uses FP16
+probabilities); `FAST_FP16` saves time in the ViT GEMMs (qkv/up/down/out).
+
+### Prototype 1: workgroup-shared SLM K/V tiling (rejected)
+
+`B70_VIT_ATTN_TILED` prototype: four 8-query items (32 query rows) per
+workgroup cooperatively copy four prepacked K/V key blocks (64 keys) into
+20,480 B (HD=72) / 16,384 B (HD=64) SLM once per batch, then each item runs the
+same FP32 DPAS/softmax sequence (`AttentionRows<HD>`) with 128 GRF. No new
+spills in standalone AOT G21 builds (0 spilling kernels, 0 B spill).
+
+| case (unprofiled warm median) | baseline | tiled | delta |
+| --- | ---: | ---: | ---: |
+| 1024x768 exact | 112.97 ms | 134.38 ms | +19.0 % |
+| 1024x768 `FAST_FP16` | 102.59 ms | 124.44 ms | +21.3 % |
+| 512x512 exact | 45.69 ms | 49.94 ms | +9.3 % |
+| 512x512 `FAST_FP16` | 40.81 ms | 45.90 ms | +12.5 % |
+
+Profiled 1024x768 exact attention rose from ~29.5 ms to 51.2 ms (+74 %) and
+the total from ~113.6 ms to ~134.6 ms; the explicit SLM copy + barriers cost
+more than cached `FullAttentionPrepacked` loads.
+
+### Prototype 2: 16 queries (two query blocks) per work-item at 256 GRF (spill-blocked)
+
+Two 8-query blocks sharing each K/V load in one work-item require two sets of
+Q tiles and `AttentionRows` accumulators. `grf_size<256>` is not honoured for
+`SYCL_ESIMD_KERNEL` by IGC 2.28.4 (the same limitation recorded in
+[moe-w3a8-prefill.md](moe-w3a8-prefill.md)); the compiled kernel reports
+`grf_count=128` with 1,344 B / 2,944 B private scratch spill for HD=64 / HD=72
+(both with Q in GRFs and with Q re-loaded per key block). Rejected at the
+0-spill / 256-GRF gate.
+
+### Parity and gates
+
+- Kernel parity of prototype 1 against the legacy prepacked kernel: bit-exact
+  (`memcmp`) for HD=64 and HD=72 over n = 1, 7, 8, 9, 15, 16, 17, 31, 33, 64,
+  100, 127, 512, 1024, 2160 (30 cases), including odd/partial query-block tails.
+- Full tower parity of prototype 1: bit-exact rows for 512x512, 1024x768,
+  320x224, 672x480, 401x257, 96x64, 480x832 in exact and `FAST_FP16` modes
+  (14 cases, identical row SHA-256; the 1024x768/512x512 runs also match the
+  unprofiled bench raw-output files in both modes).
+- Baseline prepacked kernels: 128 GRF, 0 spills. No production default,
+  `B70_VIT_PREPACK`, `B70_VIT_FAST_FP16`, picture-cache or projector identity
+  was changed. Attention remains on `PackQkvAttnKernel` +
+  `FullAttentionPrepacked` with `FullAttention` as the no-scratch fallback.
