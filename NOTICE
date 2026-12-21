@@ -117,7 +117,12 @@ Adapted portions:
   (orthonormal FWHT-256 V rotation with output unrotation and exact BF16
   attention sinks for positions 0..3), adapted from xe-serve's k8v4 /
   ManifoldKV layout (src/qwen4_kv_layout.hpp, kernels/qwen4_kv_manifold.cl
-  and docs/adr/ADR-003-compressed-kv-k8v4-no-dnr051.md).
+  and docs/adr/ADR-003-compressed-kv-k8v4-no-dnr051.md). Also the opt-in
+  C-RHT-2b QSA indexer key-pool design (FWHT-128 + diagonal signs, 2-bit
+  N(0,1) Lloyd-Max codes, FP16 RMS, asymmetric INT8 query with bias) from
+  xe-serve PR #257 (kernels/qwen4_qsa_crht2b.cl and src/qwen4_model.cpp),
+  adapted to arc-engine's FP32 QSA path in shared/qsa_crht2b.hpp,
+  shared/xe2_ops.hpp and b70-engine/src/models/qwen4_graph.hpp.
 - shared/xe2_gemv.hpp: XeBit3 W3A8 MoE prefill tile128 port
   (qwen4_moe_w3a8_dpas_tile128_bf16).
 - shared/safetensors.hpp: XeBit3 packing/dequant layout mirrors

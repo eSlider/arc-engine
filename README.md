@@ -70,6 +70,16 @@ context with margin on 2×12 GB. Details and budget math:
   **0.69 → 0.35 GiB/rank at 1M**. It is lossy (3 mantissa bits) and gates on
   prefill-logit KL vs F16 ≤ 0.02, needle 60K/190K not below F16, and decode
   within −2 %. Picture chunks work with either pool format.
+- **C-RHT-2b pool (opt-in, default off).** `B70_QSA_INDEX=crht2b` stores each
+  pooled indexer key group as 32 B 2-bit Lloyd-Max codes + 2 B FP16 RMS
+  (34 B vs 130 B E4M3 / 256 B F16; 3.82x / 7.53x smaller). Queries stay
+  asymmetric INT8 with the per-head bias path; top-k selection is exact over the
+  approximate scores. It is lossy 2-bit key quantization, currently requires
+  128-dim / 4-head / kpool 4 (no vision/M-RoPE/DDTree), and carries codec tag
+  `2` in base snapshots/checkpoints (older F16/E4M3 snapshots stay valid, cross
+  codec restore fails closed). Host snapshot evaluation shows lower Gaussian
+  rank1 than E4M3, so it stays opt-in and is not default; see
+  [docs/ctx-memory.md](docs/ctx-memory.md) for the measured parity/recall gate.
 - **XMX score path.** Without `B70_QSA_IDX_XMX=1`, the E4M3 score path falls
   back to the scalar kernel and cost **~2.4–2.7× prefill** at 262K. With the
   XMX path the E4M3 prefill cost returns to F16 parity:
