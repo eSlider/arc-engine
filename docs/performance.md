@@ -13,22 +13,26 @@ related:
 All numbers are measured on **2× Intel Arc B580 (TP=2)** with Qwen4-35B-A3B
 XeBit3 unless stated otherwise. The **production profile** is `--ctx 262144
 --kv q8_0 --mode balanced --mtp 4 --mtp-adaptive` with vision on card3 when
-attached. Opt-in flags and experimental context modes are marked explicitly;
-production defaults are unchanged.
+attached. The current deployed configuration additionally enables all shipped
+opt-in accelerations (listed below and mirrored in
+[`../docker-compose.yml`](../docker-compose.yml)); historical A/B rows keep
+their original conditions so before/after deltas stay comparable.
 
 ## Best verified results
 
 | Metric | Best verified result | Conditions |
 |---|---:|---|
-| Production-profile decode, 4K | **200.6 tok/s** | deployed production-profile A/B: 188.25 → 200.60 tok/s (+6.6%), md5 parity 6/6; documented baseline 190.2 tok/s (#64) |
-| Production-profile decode, 60K | **199.6 tok/s** | deployed A/B: 189.56 → 199.60 tok/s (+5.3%), md5 parity 6/6 |
+| Current all-flags config, 4K (live HTTP) | **216.5 tok/s peak** (median 213.3) | 2026-12-21: 4,229-token docs-corpus prompt, 192 generated, 5 greedy runs; prefill 0.918 s median (**4,607 tok/s**, peak 4,622) |
+| Current all-flags config, 60K (live HTTP) | **4,115 tok/s prefill peak** (median 4,092) | 60,452-token prompt, 128 generated, 4 cold runs; decode **166.0 tok/s median** (168.6 peak); 512-token run 177.4 tok/s |
+| Current all-flags config, 184K (live HTTP) | **3,312 tok/s prefill peak** | 184,533-token prompt (cold 55.72 s; repeat 64.02 s / 2,882 tok/s); decode 256-token 128.8 tok/s (64-token short interval 63.6) |
+| Prior deployed A/B decode, 4K / 60K | **200.6 / 199.6 tok/s** | earlier production-profile A/B: 188.25 → 200.60 (+6.6%) / 189.56 → 199.60 (+5.3%), md5 parity 6/6; historical baseline 190.2 tok/s (#64) |
 | Peak live `--serve` decode | **228.2 tok/s** | 21,986-token prompt, 254 generated; **194.1 tok/s** at 89K, **181.1 tok/s** at 163K (8,191 generated), **154.5 tok/s** at 212K (4,837 generated), **142.3 tok/s** at 227K cold |
 | Peak client-session decode, ≥100K context | **190.2 tok/s** | 102,476-token prompt, 136 generated; 165.5 tok/s at 106,245 (3,537 generated) |
-| Prefill | **4,834.9 / 4,197.4 tok/s** | 3,926 / 58,191 tokens, TTFT 814.7 / 13,996.8 ms (#64); live cold 225–227K prompts: 3,699–3,775 tok/s |
-| Context / VRAM | **262,144 / 21.99 GiB** | production default, 58 MiB/card free; 393,216 `q8_0` MTP0 and 524,288 `q4v` MTP0 are opt-in |
-| Warm prefix restore | **57.4 ms TTFT** | vs 1,652.8 ms cold, 6,743-token prompt (#64); A→B→A switch 82.3 / 103.8 ms at 5.9K / 11.3K prompts |
-| Checkpoint restore | **~8 ms** | vs ~65 s cold prefill after compaction 228,083 → 23,959 tokens; ~151 MiB/checkpoint at TP=2 |
-| Base snapshot restore | **119 / 286 / 589 ms warm TTFT** | 4K / 60K `q8_0` / 190K `q4v` vs 3.2 / 48.5 / 158.4 s cold (#90) |
+| Prior documented baseline prefill | **4,834.9 / 4,197.4 tok/s** | 3,926 / 58,191 tokens, TTFT 814.7 / 13,996.8 ms (#64); live cold 225–227K prompts: 3,699–3,775 tok/s |
+| Context / VRAM | **262,144 / 21.99 GiB** | production profile, 58 MiB/card free; 393,216 `q8_0` MTP0 and 524,288 `q4v` MTP0 are opt-in |
+| Warm prefix restore | **57 ms TTFT** | live current config: 4,224 / 4,241 tokens reused, **8 ms restore**, 49 ms prefill (68 ms total); #64 bench 57.4 ms vs 1,652.8 ms cold; A→B→A switch 82.3 / 103.8 ms at 5.9K / 11.3K prompts |
+| Checkpoint restore | **~8 ms** | live 68,213-token repeat: 65,536 tokens reused, 8 ms restore, 0.723 s suffix prefill; vs ~65 s cold prefill after compaction; ~151 MiB/checkpoint at TP=2 |
+| Base snapshot restore | **14–19 ms live** (119 / 286 / 589 ms warm TTFT bench) | live 6,082 / 6,715-token bases with `B70_BASE_COALESCE=1` (base ids 1/2, 14–19 ms restore); 4K / 60K `q8_0` / 190K `q4v` snapshot bench vs 3.2 / 48.5 / 158.4 s cold (#90) |
 | Live prefix-cache reuse | **75.8% of prompt tokens** | 2026-12-20 `--serve` traffic: 14.70M / 19.40M tokens; 64.3% over 2026-12-18..21 (407 requests) |
 | Sampled coding-agent workload | **184.0 tok/s coding / 171.5 natural** | MTP4 adaptive; opt-in DFlash2-v1/v2 ~193 coding / ~144 natural |
 
@@ -60,6 +64,64 @@ greedy; medians of 3 runs (#64):
 | Warm session switch A→B→A, 11.3K prompt | 2,663 ms TTFT | **103.8 ms TTFT** | ~26× |
 
 Greedy md5 parity was 6/6 across the deployment A/B.
+
+## Current all-flags production configuration (2026-12-21)
+
+Production profile as above, with all shipped opt-in accelerations enabled.
+The same values are in the public [`docker-compose.yml`](../docker-compose.yml)
+and the deployment `engine.env`; no default profile values changed.
+
+| Group | Enabled flags |
+|---|---|
+| XeBit3 / MoE decode | `B70_XEBIT3=1`, `B70_IQ_SIGN_XOR=1`, `B70_IQ3_MOE_DPAS=1`, `B70_MOE_PREFETCH=1`, `B70_MOE_DECODE_EXACT=1` |
+| QSA / attention | `B70_QSA_IDX_XMX=1`, `B70_QSA_IDX_DECODE_SCALAR=1`, `B70_QSA_ATTN_XMX=1`, `B70_QSA_ATTN_XMX_V2=1`, `B70_QSA_ATTN_DECODE_XMX=1`, `B70_QSA_FAST=1`, `B70_QSA_TOPK_AGG=1`, `B70_QSA_IDX_TP_SPLIT=1`, `B70_QSA_IDX_TP_P2P=1` |
+| Prefill / HC / GDN / MoE | `B70_MOE_W3A8_PREFILL=1`, `B70_MOE_W3A8_OPT=1`, `B70_GDN_WY_XMX=1`, `B70_HC_TRAFFIC=1` |
+| Decode / spec / TP | `B70_Q8P_ESIMD_M8=1`, `B70_GDN_FUSED=1`, `B70_PLE_ASYNC_TP=1`, `B70_SPEC_VERIFY_FAST=1`, `B70_TP_P2P=1`, `B70_TP_P2P_POSTED=1` |
+| Session restore | `B70_BASE_COALESCE=1` |
+| Memory | `B70_MEM_RESERVE_MB=64` |
+
+Newly enabled on 2026-12-21 (each default-off in code, exact/parity-gated):
+
+| Flag | Evidence / expected effect |
+|---|---|
+| `B70_BASE_COALESCE=1` (#121) | BL restore 4K/60K/190K −50/−53/−54%; warm TTFT 114.4/214.7/305.7 ms; live base restores 14–19 ms; byte/md5 parity |
+| `B70_QSA_TOPK_AGG=1` (#131) | 412K needle prefill −4.1% (3,095→3,228 tok/s), decode −3.0%; `qsa_idx_topk` −36.3%, `qsa_indexer` −10.9%; exact parity; 262K 4K/60K unchanged |
+| `B70_TP_P2P_POSTED=1` (#119) | greedy 4K/60K +2.8/+2.9%, sampled +1.2/+2.2%; md5 identical |
+| `B70_QSA_IDX_TP_SPLIT=1` (#88) | 393K `q8_0` decode +15.1%, 412K `q4v` decode up to +23.1% with `B70_QSA_FAST=1`; exact parity |
+| `B70_QSA_IDX_TP_P2P=1` (#92) | peer-VRAM exchange +1.2–1.6% at 412K decode over host staging; byte-exact; +24 KiB/rank VRAM |
+
+### Live HTTP measurements of the current configuration
+
+Measured against the running production `--serve` endpoint on 2026-12-21
+(after enabling the flags), greedy (`temperature=0`), prompts built from the
+public repo docs corpus (exact token counts from `usage`), no concurrent
+traffic during the runs. Decode rate is
+`completion_tokens / (seconds - prefill_seconds - restore_seconds)`.
+
+| Prompt tokens | Generated | Runs | Prefill | Prefill tok/s | Decode tok/s |
+|---:|---:|---:|---:|---:|---:|
+| 4,229 | 192 | 5 | 0.915–0.922 s (median 0.918 s) | **4,607 median / 4,622 peak** | **213.3 median / 216.5 peak** (206.2–216.5) |
+| 60,452 | 128 | 4 cold | 14.690–15.328 s (median 14.775 s) | **4,092 median / 4,115 peak** | **166.0 median / 168.6 peak** (163.3–168.6) |
+| 60,452 | 512 | 1 cold | 20.126 s | 3,004 | 177.4 |
+| 184,533 | 64 | 1 cold | 55.720 s | 3,312 | 63.6 (short interval) |
+| 184,533 | 256 | 1 | 64.024 s | 2,882 | 128.8 |
+
+Same-configuration warm-state observations from the same run:
+
+- 4,241-token prompt repeated with the same system prefix: 4,224 tokens
+  reused, checkpoint 0, restore **8 ms**, prefill **49 ms**, total **68 ms**
+  (~57 ms TTFT), 1 token generated.
+- 68,213-token prompt repeated: 65,536 tokens reused, checkpoint 11, restore
+  **8 ms**, suffix prefill 0.723 s, total 1.410 s for 128 tokens, decode
+  188.5 tok/s.
+- Live base snapshots (6,082 and 6,715-token bases, base ids 1/2) restored 24
+  times after restart with `B70_BASE_COALESCE=1`: `restore_seconds`
+  0.014–0.019 s (14–19 ms), prefix prefill 0.10–0.15 s for ~6.3K suffixes.
+
+The live HTTP numbers are field measurements with a different prompt/response
+distribution from the controlled A/B fixtures below; treat them as the current
+all-flags production baseline, not as a replacement for the historical
+before/after A/B tables.
 
 ### Opt-in prod-profile A/B (`B70_QSA_FAST=1`, #82)
 
@@ -153,6 +215,12 @@ process/prompt, greedy 32-token suffix:
 | Warm TTFT (BL + suffix) | **119.4 ms** | **285.8 ms** | **589.1 ms** |
 | Cold / warm md5 parity | true | true | true |
 
+With `B70_BASE_COALESCE=1` enabled in the current production configuration,
+the coalesced restore path (`#121`: bounded staging + scatter, overlapped TP
+ranks, concurrent CRC validation) cuts standalone BL restore to 13.5 / 95.0 /
+179.2 ms at 4K/60K/190K (warm TTFT 114.4 / 214.7 / 305.7 ms) and live base
+restores measured 14–19 ms for 6,082 / 6,715-token bases.
+
 Checkpoints (`--ckpt-slots`, default 4; `--ckpt-budget-mb` default 1536) store
 non-positional running state only, ~151 MiB/checkpoint at TP=2, and restore in
 **~8 ms** versus ~65 s cold prefill after compaction. Pinned bases
@@ -183,12 +251,14 @@ for the full flag contract, 1M discussion and quality gates.
 
 | Change | Result | Status / doc |
 |---|---|---|
-| `B70_QSA_FAST=1` (#82/#88) | +4.1% 4K / +10.9% 60K adaptive decode, md5 identical; long sparse attention to 524,288 | opt-in default off; [qsa-decode-pipeline.md](qsa-decode-pipeline.md) |
-| `B70_QSA_IDX_TP_SPLIT=1` + `B70_QSA_IDX_TP_P2P=1` (#88/#92) | 412K `q4v` decode 79.05 → 97.32 tok/s (+23.1% with fast attention); P2P exchange adds +1.2–1.6%, byte-exact | opt-in default off; [qsa-decode-pipeline.md](qsa-decode-pipeline.md) |
+| `B70_QSA_FAST=1` (#82/#88) | +4.1% 4K / +10.9% 60K adaptive decode, md5 identical; long sparse attention to 524,288 | enabled in production 2026-12-21; [qsa-decode-pipeline.md](qsa-decode-pipeline.md) |
+| `B70_QSA_IDX_TP_SPLIT=1` + `B70_QSA_IDX_TP_P2P=1` (#88/#92) | 412K `q4v` decode 79.05 → 97.32 tok/s (+23.1% with fast attention); P2P exchange adds +1.2–1.6%, byte-exact | enabled in production 2026-12-21; [qsa-decode-pipeline.md](qsa-decode-pipeline.md) |
 | Prefill top-k + TP QSA row sharding (#80) | 412K prefill 2,679 → 3,489 tok/s (154 → 118 s); 393K `q8_0` prefill +14.2% | default on in 512K opt-in setup; [ctx-memory.md](ctx-memory.md) |
-| `B70_GDN_FUSED=1` (#76) | 0-ULP, ~30 fewer launches/step, +0.4–1.3% decode | opt-in default off; [gdn-fusion.md](gdn-fusion.md) |
-| `B70_PLE_ASYNC_TP=1` (#86) | md5-identical, +0.4–1.1% decode; long-context parity | opt-in default off; [async-ple.md](async-ple.md) |
-| Posted TP P2P completion flags (#119) | greedy 4K/60K +2.8%/+2.9%, sampled +1.2/+2.2%; QSA exchange byte-exact no gain | opt-in default off; [benches.md](benches.md) |
+| `B70_QSA_TOPK_AGG=1` (#131) | 412K needle prefill 140.3→134.6 s (−4.1%), decode 436→423 ms (−3.0%), `qsa_idx_topk` −36.3%; exact parity | enabled in production 2026-12-21; [benches.md](benches.md) |
+| `B70_BASE_COALESCE=1` (#121) | BL restore 4K/60K/190K −50/−53/−54%; warm TTFT 114/215/306 ms; live base restore 14–19 ms; byte/md5 parity | enabled in production 2026-12-21; [benches.md](benches.md) |
+| `B70_GDN_FUSED=1` (#76) | 0-ULP, ~30 fewer launches/step, +0.4–1.3% decode | enabled in production 2026-12-21; [gdn-fusion.md](gdn-fusion.md) |
+| `B70_PLE_ASYNC_TP=1` (#86) | md5-identical, +0.4–1.1% decode; long-context parity | enabled in production 2026-12-21; [async-ple.md](async-ple.md) |
+| Posted TP P2P completion flags (#119) | greedy 4K/60K +2.8%/+2.9%, sampled +1.2/+2.2%; QSA exchange byte-exact no gain | enabled in production 2026-12-21; [benches.md](benches.md) |
 | Cooperative cancel + progress (#103) | prefill cancel ~0.41–0.45 s, decode cancel ~8–9 ms after opt-in | engine capability; [serve-cancel-progress.md](serve-cancel-progress.md) |
 | Donor MTP head (`--mtp-head`, #102) | loads refreshed `blk.<N>.*` donor layer without modifying target | opt-in; [mtp-head.md](mtp-head.md) |
 | DFlash2 v1/v2 (opt-in) | coding 193.3 / 191.3 tok/s, natural 143.7 / 145.0; natural ~15% slower than MTP4 adaptive | opt-in; [benches.md](benches.md) |
