@@ -17,6 +17,7 @@
 #include "xe2_ops.hpp"
 #include "xe2_gdn_fused.hpp"
 #include "xe2_qsa_decode.hpp"
+#include "qsa_wide_plan.hpp"
 #include "dispatch_m.hpp"
 #include "hc_plan.hpp"
 #include "checkpoint.hpp"
@@ -10092,6 +10093,223 @@ static void test_plan_rows_and_boundaries() {
                 "attention <=131072 tokens, top-k <=32768 blocks, parts budget, scratch, XMX decode composition\n");
 }
 
+static void test_qwen4_wide_sparse_qsa_contract() {
+    using namespace b70::qsa_wide;
+    const int kpool = 4, top_k = 2048, n_top_pool = 512;
+    const int slot_ctx = 60000;
+
+    // Guard conditions: geometry, batch, slot bounds/duplicates, position bounds.
+    int32_t sl[64], po[64];
+    sl[0] = 0; po[0] = 10;
+    assert(plan_wide_batch(sl, po, 0, 2, slot_ctx, kpool, top_k, true).status == Guard::bad_batch_size);
+    assert(plan_wide_batch(sl, po, 3, 2, slot_ctx, kpool, top_k, true).status == Guard::bad_batch_size);
+    assert(plan_wide_batch(nullptr, po, 1, 2, slot_ctx, kpool, top_k, true).status == Guard::bad_batch_size);
+    assert(plan_wide_batch(sl, po, 1, 65, slot_ctx, kpool, top_k, true).status == Guard::bad_geometry);
+    assert(plan_wide_batch(sl, po, 1, 2, 0, kpool, top_k, true).status == Guard::bad_geometry);
+    assert(plan_wide_batch(sl, po, 1, 2, slot_ctx, 4, 2050, true).status == Guard::bad_geometry);
+    sl[0] = 2; po[0] = 10;
+    assert(plan_wide_batch(sl, po, 1, 2, slot_ctx, kpool, top_k, true).status == Guard::slot_out_of_range);
+    sl[0] = 0; po[0] = -1;
+    assert(plan_wide_batch(sl, po, 1, 2, slot_ctx, kpool, top_k, true).status == Guard::pos_out_of_range);
+    po[0] = slot_ctx;
+    assert(plan_wide_batch(sl, po, 1, 2, slot_ctx, kpool, top_k, true).status == Guard::pos_out_of_range);
+    sl[0] = 0; sl[1] = 0; po[0] = 10; po[1] = 11;
+    {
+        const BatchPlan dup = plan_wide_batch(sl, po, 2, 2, slot_ctx, kpool, top_k, true);
+        assert(dup.status == Guard::duplicate_slot && dup.bad_row == 1);
+    }
+
+    // Dense/sparse threshold matches single-slot: pos 2050 (seq 2051, 512 blocks) dense,
+    // pos 2051 (seq 2052, 513 blocks) sparse. Wide sparse stays opt-in.
+    sl[0] = 0; po[0] = 2050;
+    sl[1] = 1; po[1] = 2051;
+    {
+        const BatchPlan off = plan_wide_batch(sl, po, 2, 2, slot_ctx, kpool, top_k, false);
+        assert(off.status == Guard::sparse_requires_opt_in && off.bad_row == 1);
+    }
+    sl[0] = 0; po[0] = 2050;
+    assert(plan_wide_batch(sl, po, 1, 2, slot_ctx, kpool, top_k, false).status == Guard::ok);
+
+    // slots=2 over >2K context: per-row plan, slot-isolated physical base, mixed batch.
+    sl[0] = 0; po[0] = 2047;   // seq 2048: dense (512 complete blocks)
+    sl[1] = 1; po[1] = 2051;   // seq 2052: sparse (513 complete blocks, tail 0)
+    {
+        const BatchPlan p = plan_wide_batch(sl, po, 2, 2, slot_ctx, kpool, top_k, true);
+        assert(p.status == Guard::ok && p.n_rows == 2);
+        assert(p.dense_rows == 1 && p.sparse_rows == 1 && p.mixed_paths);
+        assert(p.needs_indexer && p.needs_topk && p.max_seq_len == 2052);
+        assert(p.rows[0].slot_base == 0 && p.rows[1].slot_base == slot_ctx);
+        assert(p.rows[0].seq_len == 2048 && p.rows[0].nv_blocks == 512 && p.rows[0].n_tail == 0);
+        assert(!p.rows[0].sparse && p.rows[0].n_attend == 2048 && p.rows[0].top_blocks == 0);
+        const auto qr0 = qd::row_plan(2048, true, kpool, n_top_pool);
+        assert(p.rows[0].n_chains == qr0.n_chains && p.rows[0].blk == qr0.blk);
+        assert(p.rows[1].seq_len == 2052 && p.rows[1].nv_blocks == 513 && p.rows[1].n_tail == 0);
+        assert(p.rows[1].sparse && p.rows[1].n_chains == qd::kStreams);
+        assert(p.rows[1].n_attend == top_k && p.rows[1].blk == 0);
+        assert(p.rows[1].top_blocks == n_top_pool);
+    }
+
+    // Sparse rows in two slots at 4K / 12K: independent block selection per slot and
+    // physical key mapping inside each slot's KV region (never crossing slot_ctx).
+    sl[0] = 0; po[0] = 4096;   // seq 4097 -> 1024 complete blocks, tail 1
+    sl[1] = 1; po[1] = 12000;  // seq 12001 -> 3000 complete blocks, tail 1
+    {
+        const BatchPlan p = plan_wide_batch(sl, po, 2, 2, slot_ctx, kpool, top_k, true);
+        assert(p.status == Guard::ok && p.sparse_rows == 2 && !p.mixed_paths);
+        assert(p.rows[0].nv_blocks == 1024 && p.rows[0].n_tail == 1 &&
+               p.rows[0].n_attend == top_k + 1 && p.rows[0].n_chains == 16);
+        assert(p.rows[1].nv_blocks == 3000 && p.rows[1].n_tail == 1 &&
+               p.rows[1].n_attend == top_k + 1 && p.rows[1].n_chains == 16);
+
+        const int nv0 = p.rows[0].nv_blocks;
+        const int nv1 = p.rows[1].nv_blocks;
+        std::vector<float> s0(static_cast<size_t>(nv0), 0.1f);
+        std::vector<float> s1(static_cast<size_t>(nv1), 0.1f);
+        s0[37] = 5.0f; s0[900] = 4.0f;
+        s1[2999] = 6.0f; s1[12] = 3.0f;
+        std::vector<int32_t> b0(static_cast<size_t>(n_top_pool)), b1(static_cast<size_t>(n_top_pool));
+        std::vector<int32_t> top2_0(2), top2_1(2);
+        assert(select_row_blocks(s0.data(), nv0, 2, top2_0.data()) == 2);
+        assert(select_row_blocks(s1.data(), nv1, 2, top2_1.data()) == 2);
+        assert((top2_0 == std::vector<int32_t>{37, 900}));
+        assert((top2_1 == std::vector<int32_t>{12, 2999}));
+        assert(select_row_blocks(s0.data(), nv0, n_top_pool, b0.data()) == n_top_pool);
+        assert(select_row_blocks(s1.data(), nv1, n_top_pool, b1.data()) == n_top_pool);
+        auto contains = [](const std::vector<int32_t>& v, int32_t x) {
+            return std::find(v.begin(), v.end(), x) != v.end();
+        };
+        assert(contains(b0, 37) && contains(b0, 900));
+        assert(contains(b1, 2999) && contains(b1, 12));
+        for (int i = 0; i < n_top_pool; ++i) {
+            if (i) assert(b0[static_cast<size_t>(i)] > b0[static_cast<size_t>(i - 1)]);
+            assert(b0[static_cast<size_t>(i)] >= 0 && b0[static_cast<size_t>(i)] < nv0);
+            assert(b1[static_cast<size_t>(i)] >= 0 && b1[static_cast<size_t>(i)] < nv1);
+            const size_t k0 = block_key_index(0, slot_ctx, b0[static_cast<size_t>(i)], kpool);
+            const size_t k1 = block_key_index(1, slot_ctx, b1[static_cast<size_t>(i)], kpool);
+            assert(k0 == static_cast<size_t>(b0[static_cast<size_t>(i)]) * kpool);
+            assert(k0 + kpool <= static_cast<size_t>(slot_ctx));
+            assert(k1 == static_cast<size_t>(slot_ctx) + static_cast<size_t>(b1[static_cast<size_t>(i)]) * kpool);
+            assert(k1 >= static_cast<size_t>(slot_ctx) && k1 + kpool <= 2u * static_cast<size_t>(slot_ctx));
+        }
+        std::vector<int32_t> out(8);
+        assert(select_row_blocks(s0.data(), 512, n_top_pool, out.data()) == 0);  // dense rows select nothing
+    }
+
+    // Wide features stay fail-closed until each has per-slot state.
+    WideFeatures none{};
+    assert(wide_feature_guard(2, none) == FeatureGuard::ok);
+    WideFeatures f{};
+    f.mtp = true; assert(wide_feature_guard(2, f) == FeatureGuard::mtp_unsupported);
+    f = {}; f.vision = true; assert(wide_feature_guard(2, f) == FeatureGuard::vision_unsupported);
+    f = {}; f.dflash = true; assert(wide_feature_guard(2, f) == FeatureGuard::dflash_unsupported);
+    f = {}; f.checkpoints = true; assert(wide_feature_guard(2, f) == FeatureGuard::checkpoint_unsupported);
+    f = {}; f.base_snapshots = true; assert(wide_feature_guard(2, f) == FeatureGuard::base_snapshot_unsupported);
+    f = {}; f.mtp = f.vision = f.checkpoints = f.base_snapshots = f.dflash = true;
+    assert(wide_feature_guard(1, f) == FeatureGuard::ok);
+
+    // Capacity / VRAM accounting: exact per-component bytes and slot/codec scaling.
+    assert(kv_row_bytes_per_head(0, 256) == 1024 && kv_row_bytes_per_head(1, 256) == 544 &&
+           kv_row_bytes_per_head(2, 256) == 416);
+    assert(indexer_block_bytes(0, 128) == 256 && indexer_block_bytes(1, 128) == 130 &&
+           indexer_block_bytes(2, 128) == 34);
+    auto expect_invalid = [](auto&& fn) {
+        bool threw = false;
+        try { fn(); } catch (const std::invalid_argument&) { threw = true; }
+        assert(threw);
+    };
+    expect_invalid([] { (void)kv_row_bytes_per_head(3, 256); });
+    expect_invalid([] { (void)kv_row_bytes_per_head(1, 250); });
+    expect_invalid([] { (void)indexer_block_bytes(3, 128); });
+    expect_invalid([&]() {
+        WideCapacityInputs bad;
+        bad.slots = 0;
+        (void)compute_wide_capacity(bad);
+    });
+
+    WideCapacityInputs in;
+    in.slots = 2; in.slot_ctx = 60000; in.kpool = kpool; in.top_k = top_k;
+    in.idx_dim = 128; in.idx_n_head = 4; in.n_idx_layers = 10; in.kv_heads_local = 1;
+    in.head_dim = 256; in.kv_mode = 1; in.idx_pool_codec = 0; in.raw_ring_cap = 1024;
+    in.raw_ring_per_slot = true; in.scratch_rows = 256; in.score_chunk_cap = 0; in.tp = 2;
+    {
+        const WideCapacity c = compute_wide_capacity(in);
+        assert(c.blocks_per_slot == 15001);
+        assert(c.kv_bytes_per_rank == 2ull * 60000ull * 10ull * 544ull);
+        assert(c.sink_bytes_per_rank == 0);
+        assert(c.indexer_pool_bytes_per_rank ==
+               2ull * 10ull * (15001ull * 256ull + 32ull * 128ull * 2ull));
+        assert(c.raw_ring_bytes_per_rank == 2ull * 10ull * 1024ull * 128ull * 4ull);
+        assert(c.score_bytes_per_rank == 256ull * 15001ull * 4ull);
+        assert(c.top_blocks_bytes_per_rank == 256ull * n_top_pool * 4ull);
+        assert(c.idx_q_bytes_per_rank == 256ull * 4ull * 128ull * 4ull);
+        assert(c.candidate_bytes_per_rank == 0);
+        assert(c.per_rank_total() ==
+               c.kv_bytes_per_rank + c.sink_bytes_per_rank + c.indexer_pool_bytes_per_rank +
+               c.raw_ring_bytes_per_rank + c.score_bytes_per_rank +
+               c.top_blocks_bytes_per_rank + c.idx_q_bytes_per_rank +
+               c.candidate_bytes_per_rank);
+        assert(c.all_ranks_total(2) == 2ull * c.per_rank_total());
+        // 2x60K q8_0 fits a 22 GiB wall with 16 GiB fixed overhead; 2x524K does not.
+        const size_t gib = 1024ull * 1024ull * 1024ull;
+        const size_t fixed = 16ull * gib;
+        assert(capacity_fits(fixed, c, 2, 22ull * gib));
+        assert(!capacity_fits(fixed, c, 2, 16ull * gib + c.all_ranks_total(2) - 1ull));
+
+        WideCapacityInputs long_ctx = in;
+        long_ctx.slot_ctx = 524288;
+        const WideCapacity lc = compute_wide_capacity(long_ctx);
+        assert(!capacity_fits(fixed, lc, 2, 22ull * gib));
+
+        // 8 slots at 60K: pool/raw/KV scale with slots, scratch does not.
+        WideCapacityInputs wide8 = in;
+        wide8.slots = 8;
+        const WideCapacity c8 = compute_wide_capacity(wide8);
+        assert(c8.blocks_per_slot == c.blocks_per_slot);
+        assert(c8.kv_bytes_per_rank == 4ull * c.kv_bytes_per_rank);
+        assert(c8.indexer_pool_bytes_per_rank == 4ull * c.indexer_pool_bytes_per_rank);
+        assert(c8.raw_ring_bytes_per_rank == 4ull * c.raw_ring_bytes_per_rank);
+        assert(c8.score_bytes_per_rank == c.score_bytes_per_rank);
+        assert(capacity_fits(fixed, c8, 2, 22ull * gib));
+        assert(!capacity_fits(fixed, c8, 2, 21ull * gib));
+
+        // Raw ring shared vs per-slot.
+        WideCapacityInputs shared = in;
+        shared.raw_ring_per_slot = false;
+        assert(compute_wide_capacity(shared).raw_ring_bytes_per_rank * 2ull == c.raw_ring_bytes_per_rank);
+
+        // Pool codecs shrink per-block bytes: F16 > E4M3 > C-RHT-2b.
+        WideCapacityInputs fp8 = in;
+        fp8.idx_pool_codec = 1;
+        const WideCapacity cf = compute_wide_capacity(fp8);
+        assert(cf.indexer_pool_bytes_per_rank < c.indexer_pool_bytes_per_rank);
+        WideCapacityInputs crht = in;
+        crht.idx_pool_codec = 2;
+        const WideCapacity cc = compute_wide_capacity(crht);
+        assert(cc.indexer_pool_bytes_per_rank < cf.indexer_pool_bytes_per_rank);
+
+        // KV codecs: f16 > q8_0 > q4v; q4v adds per-slot sink buffers.
+        WideCapacityInputs q4v = in;
+        q4v.kv_mode = 2;
+        const WideCapacity cq4v = compute_wide_capacity(q4v);
+        assert(cq4v.kv_bytes_per_rank < c.kv_bytes_per_rank);
+        assert(cq4v.sink_bytes_per_rank == 2ull * 10ull * 2ull * 4ull * 1ull * 256ull * 2ull);
+        WideCapacityInputs f16 = in;
+        f16.kv_mode = 0;
+        assert(compute_wide_capacity(f16).kv_bytes_per_rank > c.kv_bytes_per_rank);
+
+        // Chunked score scratch trades score columns for candidate buffers; 8K cap = 2 chunks.
+        WideCapacityInputs chunked = in;
+        chunked.score_chunk_cap = 8192;
+        const WideCapacity ck = compute_wide_capacity(chunked);
+        assert(ck.score_bytes_per_rank == 256ull * 8192ull * 4ull);
+        assert(ck.score_bytes_per_rank < c.score_bytes_per_rank);
+        assert(ck.candidate_bytes_per_rank == 256ull * (512ull + 512ull) * 8ull);
+    }
+
+    std::printf("[PASS] Qwen4 wide sparse-QSA host contract: per-slot row plan at 2K/4K/12K, slot-isolated "
+                "block selection and KV mapping, opt-in/feature guards, per-slot capacity and codec accounting\n");
+}
+
 static void test_unified_update_bits() {
     std::mt19937 rng(8);
     const float specials[] = {0.0f, -0.0f, 1.0f, -1.0f, 1e-45f, -1e-45f, 1e-38f, 3e38f, -3e38f,
@@ -10190,6 +10408,7 @@ int main() {
     test_gdn_beta_alpha_fusion_host_ref();
     wave8x::run();
     test_wave8y_qsa_decode();
+    wave8y::test_qwen4_wide_sparse_qsa_contract();
     test_wave16l_mtp_deadwork_conditions();
     test_e28_e4m3_pool_codec();
     test_qsa_crht2b_host_codec_and_tags();
