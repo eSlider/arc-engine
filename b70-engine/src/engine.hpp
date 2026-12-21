@@ -462,7 +462,9 @@ public:
     // Full-vocabulary logits row of the last forward_chunk(compute_logits=true) — used by the --ppl gate.
     bool copy_last_logits(std::vector<float>& out) { return graph->copy_last_logits(out); }
 
-    int32_t prefill(const std::vector<int32_t>& toks) {
+    int32_t prefill(const std::vector<int32_t>& toks,
+                    bool (*cancel_requested)(void* control) = nullptr, void* control = nullptr,
+                    void (*progress)(void* control, int committed, int total, double elapsed_ms) = nullptr) {
         PrefillContext ctx;
         ctx.graph = graph.get();
         ctx.cur_pos = cur_pos;
@@ -472,6 +474,9 @@ public:
         ctx.forward_chunk = [](void* self, const int32_t* tokens, int M, bool compute_logits) -> int32_t {
             return static_cast<UniversalEngine*>(self)->forward_chunk(tokens, M, compute_logits);
         };
+        ctx.cancel_requested = cancel_requested;
+        ctx.progress = progress;
+        ctx.control = control;
         return prefill_backend->run(toks, ctx);
     }
 
