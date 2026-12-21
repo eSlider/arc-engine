@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -998,6 +999,76 @@ inline AdaptiveMtpStepDecision adaptive_mtp_step_decision(
     dec.continue_next = (d + 1 < max_nd);
     return dec;
 }
+
+// Opt-in per-request MTP decode diagnostics (B70_MTP_STATS=1): draft-depth histogram,
+// per-draft-position acceptance, and how often the adaptive depth changed between steps.
+struct MtpRequestStats {
+    static constexpr int kMaxDraft = 7;
+    long long steps = 0;
+    long long drafted = 0;
+    long long accepted = 0;
+    long long depth_hist[kMaxDraft + 1]{};
+    long long pos_drafted[kMaxDraft]{};
+    long long pos_accepted[kMaxDraft]{};
+    long long depth_switches = 0;
+    long long tau_switches = 0;   // session-level: runtime `O mtp_tau_milli` / `O mtp_tau_cum_milli` changes
+    int prev_nd = -1;
+
+    void reset_request() {
+        steps = drafted = accepted = 0;
+        for (int i = 0; i <= kMaxDraft; ++i) depth_hist[i] = 0;
+        for (int i = 0; i < kMaxDraft; ++i) pos_drafted[i] = pos_accepted[i] = 0;
+        depth_switches = 0;
+        prev_nd = -1;
+    }
+
+    void observe(int nd, int accepted_n) {
+        if (nd < 0) nd = 0;
+        if (nd > kMaxDraft) nd = kMaxDraft;
+        if (accepted_n < 0) accepted_n = 0;
+        if (accepted_n > nd) accepted_n = nd;
+        if (prev_nd >= 0 && nd != prev_nd) ++depth_switches;
+        prev_nd = nd;
+        ++steps;
+        ++depth_hist[nd];
+        drafted += nd;
+        accepted += accepted_n;
+        for (int d = 0; d < nd; ++d) {
+            ++pos_drafted[d];
+            if (d < accepted_n) ++pos_accepted[d];
+        }
+    }
+
+    void note_tau_change() { ++tau_switches; }
+
+    std::string format(const AdaptiveMtpConfig& cfg, int max_nd) const {
+        if (max_nd < 0) max_nd = 0;
+        if (max_nd > kMaxDraft) max_nd = kMaxDraft;
+        const double avg_nd = steps > 0 ? static_cast<double>(drafted) / static_cast<double>(steps) : 0.0;
+        const double tok_step = steps > 0 ? static_cast<double>(steps + accepted) / static_cast<double>(steps) : 0.0;
+        char buf[1024];
+        int pos = std::snprintf(buf, sizeof(buf),
+                                "adaptive=%d max_nd=%d steps=%lld drafted=%lld accepted=%lld "
+                                "avg_nd=%.2f tok_per_step=%.2f nd_hist=",
+                                cfg.enabled ? 1 : 0, max_nd, steps, drafted, accepted, avg_nd, tok_step);
+        for (int d = 0; d <= max_nd && pos > 0 && static_cast<size_t>(pos) < sizeof(buf); ++d) {
+            pos += std::snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos),
+                                 "%s%d:%lld", d ? "," : "", d, depth_hist[d]);
+        }
+        pos += std::snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos), " pos_accept=");
+        for (int d = 0; d < max_nd && pos > 0 && static_cast<size_t>(pos) < sizeof(buf); ++d) {
+            pos += std::snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos),
+                                 "%s%d:%lld/%lld", d ? "," : "", d, pos_accepted[d], pos_drafted[d]);
+        }
+        std::snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos),
+                      " depth_switches=%lld tau=%.3f tau_cum=%.3f decay=%.3f tau_skip=%.3f "
+                      "drop_tail=%d tau_switches=%lld",
+                      depth_switches, static_cast<double>(cfg.tau_step), static_cast<double>(cfg.tau_cum),
+                      static_cast<double>(cfg.depth_decay), static_cast<double>(cfg.tau_skip),
+                      cfg.drop_tail ? 1 : 0, tau_switches);
+        return std::string(buf);
+    }
+};
 
 // -----------------------------------------------------------------------------
 // Wave-8I DDTree verify plan (host + device). A DFlash-2 verify block of n <= 8 rows may be a draft TREE in DFS
