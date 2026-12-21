@@ -298,10 +298,11 @@ inline uint32_t base_snapshot_payload_crc(const BaseSnapshot& s) {
     return crc;
 }
 
-// validate_base_snapshot checks the encoded header CRC, the declared buffer sizes and the payload
-// CRC. A corrupt snapshot is rejected whole; the caller falls back to a cold prefill.
-inline bool validate_base_snapshot(const BaseSnapshot& s, BaseSnapshotHeader* hdr_out = nullptr,
-                                   std::string* why = nullptr, const uint32_t* payload_crc = nullptr) {
+// Cheap snapshot structure check: encoded header CRC, geometry and declared payload sizes. The
+// payload CRC32C is checked by validate_base_snapshot (or concurrently by the opt-in coalesced
+// restore), so a corrupt snapshot is still rejected whole and the caller falls back to cold prefill.
+inline bool validate_base_snapshot_structure(const BaseSnapshot& s, BaseSnapshotHeader* hdr_out = nullptr,
+                                             std::string* why = nullptr) {
     BaseSnapshotHeader h;
     if (!decode_base_snapshot_header(s.header.data(), s.header.size(), &h, why)) return false;
     if (h.pos <= 0 || h.pos > h.max_ctx || h.max_ctx <= 0 || h.tp <= 0) {
@@ -317,6 +318,16 @@ inline bool validate_base_snapshot(const BaseSnapshot& s, BaseSnapshotHeader* hd
         if (why) *why = "payload size mismatch";
         return false;
     }
+    if (hdr_out) *hdr_out = h;
+    return true;
+}
+
+// validate_base_snapshot checks the snapshot structure and the payload CRC32C. A corrupt snapshot
+// is rejected whole; the caller falls back to a cold prefill.
+inline bool validate_base_snapshot(const BaseSnapshot& s, BaseSnapshotHeader* hdr_out = nullptr,
+                                   std::string* why = nullptr, const uint32_t* payload_crc = nullptr) {
+    BaseSnapshotHeader h;
+    if (!validate_base_snapshot_structure(s, &h, why)) return false;
     const uint32_t got_crc = payload_crc ? *payload_crc : base_snapshot_payload_crc(s);
     if (got_crc != h.payload_crc32c) {
         if (why) *why = "payload crc mismatch";

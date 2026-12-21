@@ -22,6 +22,7 @@
 #include "hc_plan.hpp"
 #include "checkpoint.hpp"
 #include "base_snapshot.hpp"
+#include "base_restore_plan.hpp"
 #include "deadwork.hpp"
 #include "vision_card.hpp"
 #include "vit_pack.hpp"
@@ -5235,6 +5236,12 @@ static void test_base_snapshot_store_and_integrity() {
     auto trunc = s;
     trunc.kv.pop_back();
     assert(!b70::validate_base_snapshot(trunc, nullptr, &why));
+    assert(b70::validate_base_snapshot_structure(s, nullptr, &why));
+    assert(b70::validate_base_snapshot_structure(corrupt, nullptr, &why));
+    assert(!b70::validate_base_snapshot_structure(trunc, nullptr, &why));
+    auto badhdr = s;
+    badhdr.header[0] ^= 1;
+    assert(!b70::validate_base_snapshot_structure(badhdr, nullptr, &why));
 
     // Store: LRU rotation (no pinned root), slot cap, byte budget and refusal when a single snapshot
     // cannot fit. Touching an entry makes it the newest.
@@ -5304,6 +5311,102 @@ static void test_base_snapshot_store_and_integrity() {
     assert(real.put(2, one, &ev) != nullptr && ev.size() == 1 && ev[0] == 0 && real.size() == 2);
     std::printf("[PASS] base snapshot header/payload CRC, LRU store and byte budget (%zu MiB/base)\n",
                 one / (1024u * 1024u));
+}
+
+// #121: coalesced base-restore plan: bounded batches, exact byte placement and deterministic merge.
+static void test_base_restore_plan() {
+    auto apply = [](const std::vector<b70::BaseRestoreBatch>& batches) {
+        for (const auto& b : batches)
+            for (const auto& pl : b.placements)
+                std::memcpy(pl.dst, b.host + pl.src_off, pl.bytes);
+    };
+    // Contiguous segments merge into one batch when they fit the staging bound.
+    {
+        std::vector<uint8_t> src(96);
+        for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<uint8_t>(i * 7 + 3);
+        std::vector<uint8_t> d0(16, 0), d1(32, 0), d2(48, 0);
+        std::vector<b70::BaseRestoreSegment> segs{
+            {src.data(), d0.data(), d0.size()},
+            {src.data() + d0.size(), d1.data(), d1.size()},
+            {src.data() + d0.size() + d1.size(), d2.data(), d2.size()},
+        };
+        auto b = b70::plan_base_restore_batches(segs, 128);
+        assert(b.size() == 1 && b[0].bytes == src.size() && b[0].host == src.data());
+        assert(b[0].placements.size() == 3);
+        assert(b[0].placements[1].src_off == d0.size() && b[0].placements[2].src_off == d0.size() + d1.size());
+        apply(b);
+        assert(std::memcmp(d0.data(), src.data(), d0.size()) == 0);
+        assert(std::memcmp(d1.data(), src.data() + d0.size(), d1.size()) == 0);
+        assert(std::memcmp(d2.data(), src.data() + d0.size() + d1.size(), d2.size()) == 0);
+    }
+    // A segment larger than the staging bound splits into bounded pieces with exact destination offsets.
+    {
+        std::vector<uint8_t> src(257);
+        for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<uint8_t>(i * 13 + 5);
+        std::vector<uint8_t> dst(src.size(), 0);
+        auto b = b70::plan_base_restore_batches({{src.data(), dst.data(), src.size()}}, 64);
+        assert(b.size() == 5);
+        size_t covered = 0;
+        for (const auto& batch : b) {
+            assert(batch.bytes <= 64 && batch.placements.size() == 1);
+            assert(batch.placements[0].dst == dst.data() + covered);
+            covered += batch.bytes;
+        }
+        assert(covered == src.size());
+        apply(b);
+        assert(dst == src);
+    }
+    // Separate host allocations with non-adjacent addresses never get bridged into one upload.
+    {
+        std::vector<uint8_t> a(32, 0x11), gap(64, 0x99), c(32, 0x22);
+        std::vector<uint8_t> da(32, 0), dc(32, 0);
+        auto b = b70::plan_base_restore_batches(
+            {{a.data(), da.data(), a.size()}, {c.data(), dc.data(), c.size()}}, 256);
+        assert(b.size() == 2);
+        for (const auto& batch : b) assert(batch.bytes == 32 && batch.placements.size() == 1);
+        apply(b);
+        assert(da == a && dc == c);
+        assert(gap[0] == 0x99);
+    }
+    // Multiple vectors and odd lengths reconstruct every destination byte exactly; order is deterministic.
+    {
+        std::vector<uint8_t> s0(53), s1(129), s2(17);
+        for (size_t i = 0; i < s0.size(); ++i) s0[i] = static_cast<uint8_t>(i + 1);
+        for (size_t i = 0; i < s1.size(); ++i) s1[i] = static_cast<uint8_t>(i * 3);
+        for (size_t i = 0; i < s2.size(); ++i) s2[i] = static_cast<uint8_t>(255 - i);
+        std::vector<uint8_t> d0(53, 0), d1(40, 0), d2(50, 0), d3(39, 0), d4(17, 0);
+        std::vector<b70::BaseRestoreSegment> segs{
+            {s0.data(), d0.data(), d0.size()},
+            {s1.data() + 7, d1.data(), d1.size()},
+            {s1.data() + 7 + d1.size(), d2.data(), d2.size()},
+            {s1.data() + 97, d3.data(), d3.size()},
+            {s2.data(), d4.data(), d4.size()},
+        };
+        auto p1 = b70::plan_base_restore_batches(segs, 48);
+        auto p2 = b70::plan_base_restore_batches(segs, 48);
+        assert(p1.size() == p2.size());
+        for (size_t i = 0; i < p1.size(); ++i) {
+            assert(p1[i].bytes <= 48 && p1[i].host == p2[i].host && p1[i].bytes == p2[i].bytes);
+            assert(p1[i].placements.size() == p2[i].placements.size());
+            for (size_t j = 0; j < p1[i].placements.size(); ++j) {
+                assert(p1[i].placements[j].src_off == p2[i].placements[j].src_off);
+                assert(p1[i].placements[j].dst == p2[i].placements[j].dst);
+                assert(p1[i].placements[j].bytes == p2[i].placements[j].bytes);
+            }
+        }
+        apply(p1);
+        assert(std::memcmp(d0.data(), s0.data(), d0.size()) == 0);
+        assert(std::memcmp(d1.data(), s1.data() + 7, d1.size()) == 0);
+        assert(std::memcmp(d2.data(), s1.data() + 47, d2.size()) == 0);
+        assert(std::memcmp(d3.data(), s1.data() + 97, d3.size()) == 0);
+        assert(std::memcmp(d4.data(), s2.data(), d4.size()) == 0);
+    }
+    // Empty/zero segments and a zero staging bound produce no work.
+    assert(b70::plan_base_restore_batches({}, 64).empty());
+    assert(b70::plan_base_restore_batches({{nullptr, nullptr, 0}}, 64).empty());
+    std::vector<uint8_t> one(4, 1);
+    assert(b70::plan_base_restore_batches({{one.data(), one.data(), one.size()}}, 0).empty());
+    std::printf("[PASS] base restore coalescing plan (bounded batches, exact placement, deterministic)\n");
 }
 
 // #761: AEB1 NVMe/SSD container: header/payload CRC, atomic write (+0600), O_DIRECT/fallback read,
@@ -10424,6 +10527,7 @@ int main() {
     test_base_snapshot_store_and_integrity();
     test_base_snapshot_aeb1_file();
     test_base_snapshot_pinned_map_and_preload();
+    test_base_restore_plan();
     test_moe_router_determinism();
     test_moe_grouping_tile_bounds();
     test_qwen4_ple_ngram_hash();
