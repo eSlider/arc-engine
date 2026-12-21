@@ -44,6 +44,8 @@ Reference material for `arc-engine`. Start with
 
 - [qsa-decode-pipeline.md](qsa-decode-pipeline.md) — QSA decode/verify fast
   path, radix top-k, long sparse attention and TP index split.
+- [qsa-virtual-pages.md](qsa-virtual-pages.md) — offline recall/scan gate for
+  training-free virtual-page QSA indexer grouping (no-go).
 - [gdn-fusion.md](gdn-fusion.md) — fused single-launch GDN decode/verify.
 - [async-ple.md](async-ple.md) — async TP PLE staging.
 - [mtp-deadwork.md](mtp-deadwork.md) — MTP dead-work skips.
