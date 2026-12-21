@@ -79,13 +79,17 @@ to 217-432 GB/s (profile `moe_down` 179 -> 225 GB/s at 4K, 185 -> 232 at 60K).
 
 ## Findings / not done
 
-- **Duplicate experts are common in verify.** A trace of adaptive MTP4 at 4K
-  (r==0, 41 MoE layers/step) measured duplicate share of routed pair slots:
-  M=2 18.8 % (3200 pairs), M=3 27.2 % (15360), M=4 32.0 % (3840), max
-  multiplicity 2/3/4. That is a future opportunity (~30 % of routed MoE weight
-  traffic) but needs cross-row weight reuse plus a per-row deterministic
-  reduction without extra plan/reduce launches; the earlier W8G grouped x3
-  port failed exactly on extra launches + arithmetic order.
+- **Duplicate experts are common in verify, but cross-row weight reuse is not
+  profitable.** A 4K/60K MTP4 trace on public main (see
+  [decode-moe-verify-rowreuse.md](decode-moe-verify-rowreuse.md)) measured
+  routed pair-slot duplicate shares of 20-22 % at M=2, 28-31 % at M=3,
+  31-36 % at M=4 and 40-42 % at M=5 (max multiplicity up to M). An opt-in
+  bit-exact cross-row prototype kept the per-row arithmetic order, added no
+  launches and no spills, but was slower (+1.9 % 60K adaptive MTP4, +3.7 % 4K
+  adaptive MTP4, +4.7 % fixed M=4, +11.0 % fixed M=5): duplicate rows already
+  hit L2, while sharing weights cut down occupancy and added down SLM
+  barriers. Not merged; do not retry row reuse without preserving down
+  occupancy.
 - **Fused gate_up+FWHT on TP2** (existing `MoeGateUpSwigluFwhtXeBit4EsimdKernel`)
   is bit-exact (parity test M=1/M=5) but slower in isolation: 0.0253 vs
   0.0215 + 0.0018 ms (old gate_up + separate FWHT) at M=1 and 0.0886 vs
