@@ -102,6 +102,7 @@ jobs:
           /tmp/serve_control_cpu_test
           g++ -std=c++20 -O2 -Wall -Wextra b70-engine/tests/prefill_backend_cpu_test.cpp -o /tmp/prefill_backend_cpu_test
           /tmp/prefill_backend_cpu_test
+          g++ -std=c++20 -O2 -I shared b70-engine/tests/qsa_crht2b_eval.cpp -o /tmp/qsa_crht2b_eval
 
       - name: Spill-gate Go tests (no GPU)
         run: |

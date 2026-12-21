@@ -16,6 +16,8 @@
 #include <type_traits>
 #include <vector>
 
+#include "qsa_crht2b.hpp"
+
 namespace b70 {
 // KV cache block-32 codec ids (used by the templated QSA V2 kernels included below).
 constexpr int B70_KV_F16 = 0;
@@ -8665,6 +8667,207 @@ inline void qsa_pool_block_128_fp8_sg(const sycl::sub_group& sg, int lane, const
     #pragma unroll
     for (int p = 0; p < N_P; ++p) dst_q[lane + p * SG] = e4m3_encode(val[p] * inv);
     if (lane == 0) dst_scale[0] = static_cast<sycl::half>(scale);
+}
+
+// C-RHT-2b 34 B/group indexer pool (opt-in B70_QSA_INDEX=crht2b, adapted from xe-serve PR #257).
+// See shared/qsa_crht2b.hpp for the host reference, constants and lane-major packing contract.
+inline int qsa_crht2b_decode_s8(uint32_t code) {
+    return code == 0u ? -50 : code == 1u ? -15 : code == 2u ? 15 : 50;
+}
+
+inline int qsa_crht2b_dot_lane(sycl::uint2 q, uint16_t pk) {
+    const uint32_t qw[2] = {q.x(), q.y()};
+    int acc = 0;
+    #pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        const int qv = static_cast<int>(static_cast<int8_t>((qw[p >> 2] >> (8 * (p & 3))) & 0xFFu));
+        acc += qv * qsa_crht2b_decode_s8((static_cast<uint32_t>(pk) >> (2 * p)) & 3u);
+    }
+    return acc;
+}
+
+// prepare_q: [M, 4, 128] FP32 query -> lane-major INT8 + per-(row,head) scale/bias.
+// One 16-lane subgroup per (row, head); 4 subgroups per 64-work-item work-group.
+inline void launch_qsa_crht2b_prepare_q(
+    sycl::queue& q,
+    const float* q_idx,      // [M, 4, 128] FP32
+    const float* mu,         // [128] FP32 (zero in this slice; exact bias is still applied)
+    const float* rht_signs,  // [128] FP32 {-1, +1}
+    int8_t* q_i8,            // [M, 4, 128] lane-major INT8
+    float* q_scale,          // [M, 4] FP32
+    float* q_bias,           // [M, 4] FP32
+    int M
+) {
+    if (M <= 0) return;
+    constexpr int SG = 16;
+    constexpr int WG = 64;
+    constexpr int SG_PER_WG = WG / SG;
+    const int total = M * qsa_crht2b::kHeads;
+    const int num_wgs = (total + SG_PER_WG - 1) / SG_PER_WG;
+    prof_emit(q.parallel_for(
+        sycl::nd_range<1>(static_cast<size_t>(num_wgs) * WG, WG),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            auto sg = it.get_sub_group();
+            const int sg_id = static_cast<int>(sg.get_group_linear_id());
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+            const int idx = static_cast<int>(it.get_group(0)) * SG_PER_WG + sg_id;
+            if (idx >= total) return;
+            const float* qh = q_idx + static_cast<size_t>(idx) * qsa_crht2b::kDim;
+            float qr[8];
+            float qmu = 0.0f;
+            #pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const int d = lane + p * 16;
+                const float qv = qh[d];
+                qmu += qv * mu[d];
+                qr[p] = qv * rht_signs[d];
+            }
+            qmu = sycl::reduce_over_group(sg, qmu, sycl::plus<float>()) * qsa_crht2b::kInvSqrtD;
+            fwht_128_sg16_inplace(sg, lane, qr);
+            float qmax = 0.0f;
+            #pragma unroll
+            for (int p = 0; p < 8; ++p) qmax = sycl::max(qmax, sycl::fabs(qr[p]));
+            qmax = sycl::max(sycl::reduce_over_group(sg, qmax, sycl::maximum<float>()), 1e-20f);
+            const float qsc = qmax * (1.0f / 127.0f);
+            const float inv = 127.0f / qmax;
+            int8_t* dst = q_i8 + static_cast<size_t>(idx) * qsa_crht2b::kDim + static_cast<size_t>(lane) * 8u;
+            #pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const float v = sycl::clamp(sycl::rint(qr[p] * inv), -127.0f, 127.0f);
+                dst[p] = static_cast<int8_t>(static_cast<int>(v));
+            }
+            if (lane == 0) {
+                q_scale[idx] = qsc * qsa_crht2b::kCb2I8Scale * qsa_crht2b::kInvSqrtD;
+                q_bias[idx] = qmu;
+            }
+        }));
+}
+
+// Pool + RMSNorm + partial RoPE (existing reference arithmetic) -> center -> diag signs ->
+// FWHT-128 -> RMS + 2-bit Lloyd-Max -> 32 B codes + FP16 RMS per block group.
+inline void launch_qsa_pool_blocks_128_crht2b(
+    sycl::queue& q,
+    const float* k_raw_ring, int raw_ring,
+    const float* k_norm_w,
+    const float* mu,
+    const float* rht_signs,
+    uint8_t* codes_out,       // [max_blocks, 32]
+    sycl::half* rms_out,      // [max_blocks]
+    int b_first, int n_new, int kpool,
+    float eps, float theta
+) {
+    if (n_new <= 0) return;
+    constexpr int SG = 16;
+    constexpr int WG_SG = 16;
+    const int num_wgs = (n_new + WG_SG - 1) / WG_SG;
+    const float inv_kp = 1.0f / static_cast<float>(kpool);
+    prof_emit(q.parallel_for(
+        sycl::nd_range<1>(static_cast<size_t>(num_wgs) * WG_SG * SG,
+                          static_cast<size_t>(WG_SG) * SG),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            auto sg = it.get_sub_group();
+            const int sg_id = static_cast<int>(sg.get_group_linear_id());
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+            const int bi = static_cast<int>(it.get_group(0)) * WG_SG + sg_id;
+            if (bi >= n_new) return;
+            const int b = b_first + bi;
+            const int pos_first = b * kpool;
+            float val[8];
+            qsa_pool_block_128_vals_sg(sg, lane, k_raw_ring, k_norm_w, val, pos_first, kpool,
+                                       inv_kp, eps, theta, [=](int t) { return t % raw_ring; });
+            float kr[8];
+            #pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const int d = lane + p * 16;
+                kr[p] = (val[p] - mu[d]) * rht_signs[d];
+            }
+            fwht_128_sg16_inplace(sg, lane, kr);
+            float ss = 0.0f;
+            #pragma unroll
+            for (int p = 0; p < 8; ++p) ss += kr[p] * kr[p];
+            const float rms = sycl::sqrt(sycl::reduce_over_group(sg, ss, sycl::plus<float>()) *
+                                         qsa_crht2b::kInvD + 1e-20f);
+            const float inv_rms = 1.0f / rms;
+            uint16_t pk = 0;
+            #pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const float z = kr[p] * inv_rms;
+                const float a = sycl::fabs(z);
+                const uint32_t hi = (a > qsa_crht2b::kLloyd2Threshold) ? 1u : 0u;
+                const uint32_t code = (z < 0.0f) ? (1u - hi) : (2u + hi);
+                pk = static_cast<uint16_t>(pk | (static_cast<uint16_t>(code) << (2 * p)));
+            }
+            uint8_t* cdst = codes_out + static_cast<size_t>(b) * qsa_crht2b::kCodeBytes;
+            cdst[lane * 2] = static_cast<uint8_t>(pk & 0xFFu);
+            cdst[lane * 2 + 1] = static_cast<uint8_t>(pk >> 8);
+            if (lane == 0) rms_out[b] = static_cast<sycl::half>(rms);
+        }));
+}
+
+// Asymmetric INT8-Q x 2-bit-K score kernel for the C-RHT-2b pool. One work-group handles one
+// row and up to 128 blocks (8 subgroups x 16 blocks). Q is prepared once per score pass.
+inline void launch_qsa_score_128_crht2b(
+    sycl::queue& q,
+    const int8_t* q_i8,       // [M, 4, 128] lane-major
+    const float* q_scale,     // [M, 4]
+    const float* q_bias,      // [M, 4]
+    const uint8_t* k_codes,   // [max_blocks, 32]
+    const sycl::half* k_rms,  // [max_blocks]
+    float* scores,            // [M, stride]
+    int M, int pos0, int kpool, int n_top_pool, int scan_w, int stride, int b_lo
+) {
+    if (M <= 0 || scan_w <= 0) return;
+    constexpr int SG = 16;
+    constexpr int WG = 128;
+    constexpr int SG_PER_WG = WG / SG;   // 8
+    const int n_wg_x = (scan_w + WG - 1) / WG;
+    prof_emit(q.parallel_for(
+        sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(n_wg_x) * WG, static_cast<size_t>(M)),
+                          sycl::range<2>(WG, 1)),
+        [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(SG)]] {
+            auto sg = it.get_sub_group();
+            const int sg_id = static_cast<int>(sg.get_group_linear_id());
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+            const int m = static_cast<int>(it.get_group(1));
+            const int nv = (pos0 + m + 1) / kpool;
+            if (nv <= n_top_pool) return;
+            const int g0 = static_cast<int>(it.get_group(0)) * WG + sg_id * SG;
+            const int vis_end = std::min(scan_w, nv - b_lo);
+            if (g0 >= vis_end) return;
+            const int count = std::min(SG, vis_end - g0);
+            const size_t qbase = static_cast<size_t>(m) * qsa_crht2b::kHeads * qsa_crht2b::kDim;
+            const auto* qv = reinterpret_cast<const sycl::uint2*>(q_i8 + qbase);
+            const sycl::uint2 qh0 = qv[0 * 16 + lane];
+            const sycl::uint2 qh1 = qv[1 * 16 + lane];
+            const sycl::uint2 qh2 = qv[2 * 16 + lane];
+            const sycl::uint2 qh3 = qv[3 * 16 + lane];
+            const float qsc0 = q_scale[m * 4 + 0], qsc1 = q_scale[m * 4 + 1];
+            const float qsc2 = q_scale[m * 4 + 2], qsc3 = q_scale[m * 4 + 3];
+            const float qb0 = q_bias[m * 4 + 0], qb1 = q_bias[m * 4 + 1];
+            const float qb2 = q_bias[m * 4 + 2], qb3 = q_bias[m * 4 + 3];
+            float* dst = scores + static_cast<size_t>(m) * stride + g0;
+            for (int i = 0; i < count; ++i) {
+                const int b = b_lo + g0 + i;
+                const uint16_t pk = reinterpret_cast<const uint16_t*>(
+                    k_codes + static_cast<size_t>(b) * qsa_crht2b::kCodeBytes)[lane];
+                int d0 = qsa_crht2b_dot_lane(qh0, pk);
+                int d1 = qsa_crht2b_dot_lane(qh1, pk);
+                int d2 = qsa_crht2b_dot_lane(qh2, pk);
+                int d3 = qsa_crht2b_dot_lane(qh3, pk);
+                d0 = sycl::reduce_over_group(sg, d0, sycl::plus<int>());
+                d1 = sycl::reduce_over_group(sg, d1, sycl::plus<int>());
+                d2 = sycl::reduce_over_group(sg, d2, sycl::plus<int>());
+                d3 = sycl::reduce_over_group(sg, d3, sycl::plus<int>());
+                if (lane == 0) {
+                    const float rms = static_cast<float>(k_rms[b]);
+                    const float s0 = sycl::fmax(0.0f, sycl::fma(static_cast<float>(d0) * qsc0, rms, qb0));
+                    const float s1 = sycl::fmax(0.0f, sycl::fma(static_cast<float>(d1) * qsc1, rms, qb1));
+                    const float s2 = sycl::fmax(0.0f, sycl::fma(static_cast<float>(d2) * qsc2, rms, qb2));
+                    const float s3 = sycl::fmax(0.0f, sycl::fma(static_cast<float>(d3) * qsc3, rms, qb3));
+                    dst[i] = (s0 + s1) + (s2 + s3);
+                }
+            }
+        }));
 }
 
 // QSA Indexer: pool newly completed blocks [b_first .. b_last_excl - 1]

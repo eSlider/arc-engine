@@ -34,6 +34,7 @@ struct RunningStateLayout {
     std::size_t ple_bytes = 0;        // active PLE conv slab of every PLE layer
     std::size_t idx_layer_bytes = 0;  // one QSA layer's raw-key tail
     int idx_layers = 0;               // number of QSA layers
+    int32_t idx_pool_tag = 0;         // QSA pool codec tag (0 F16, 1 E4M3, 2 C-RHT-2b)
     std::size_t last_h_bytes = 0;     // MTP pending hidden state (0 without MTP)
 
     std::size_t idx_tail_bytes() const { return idx_layer_bytes * static_cast<std::size_t>(idx_layers); }
@@ -57,6 +58,7 @@ struct RunningStateLayout {
 // it (the server matches on them) and the copied running state.
 struct RunningState {
     int pos = 0;
+    int32_t idx_pool_tag = -1;        // written from RunningStateLayout::idx_pool_tag on put()
     std::vector<int32_t> history;
     std::vector<uint8_t> bytes;
 };
@@ -116,6 +118,7 @@ public:
             e->state.pos = 0;
             e->state.history.clear();
         }
+        e->state.idx_pool_tag = layout_.idx_pool_tag;
         // resize, not assign: every byte is overwritten by the device copies that follow.
         e->state.bytes.resize(total);
         e->used = ++clock_;

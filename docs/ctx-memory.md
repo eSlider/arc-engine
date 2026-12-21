@@ -120,6 +120,119 @@ This one **is** lossy: 3 mantissa bits bound the relative error at 2^-4 of the v
 zero), and the score kernel is a dot product of 128 such values. Ship it only with the quality gate
 (prefill-logit KL vs F16 ≤ 0.02, needle at 60K/190K not below the F16 baseline, decode within −2 %).
 
+## `B70_QSA_INDEX=crht2b` — opt-in C-RHT-2b indexer pool (34 B/group, default off)
+
+`B70_QSA_INDEX` selects the QSA indexer key-pool codec explicitly:
+
+| value | pool codec | bytes/group |
+|---|---|---:|
+| unset / `auto` / `legacy` | legacy `B70_IDX_POOL_FP8` (`0` = F16, `1` = E4M3) | 256 / 130 |
+| `f16` (alias `bf16`) | 128 FP16 values | 256 |
+| `e4m3` (alias `fp8`) | 128 E4M3 codes + FP16 row scale | 130 |
+| `crht2b` (alias `crht-2b`) | 32 B 2-bit Lloyd-Max codes + FP16 RMS | **34** |
+
+Unknown values fail closed with a startup error. Defaults are unchanged: the legacy F16/E4M3 paths
+and `B70_IDX_POOL_FP8` behavior are byte-for-byte identical to before; `crht2b` is opt-in and requires
+`indexer_head_dim=128`, `indexer_n_head=4` and `kpool=4`. M-RoPE/vision pooling and DDTree tree
+verification fail closed under `crht2b` (not implemented in this slice).
+
+Design (adapted from public xe-serve PR #257, Apache-2.0, see `NOTICE`):
+
+- pool write: the existing pooled+RMSNorm+partial-RoPE block arithmetic feeds `center(mu) * sign ->
+  orthonormal FWHT-128 -> per-group RMS -> N(0,1) 2-bit Lloyd-Max` (codes `{-1.5104,-0.4528,0.4528,
+  1.5104}` represented as signed-int8 levels `{-50,-15,15,50}`, FP16 RMS). No SLM, no barriers.
+- query/score: queries stay asymmetric with per-head max-abs INT8 (`RHT(Q)`), exact bias
+  `(Q_h . mu) / sqrt(128)` inside QSA ReLU; scoring uses the INT8 query bytes x 2-bit key codes and
+  the FP16 RMS. Selection is the existing exact radix top-k over the approximate scores, so chunking
+  and TP row/chunk splits keep their exact semantics.
+- audit note: the public xe-serve PR allocates `mu` zero and never updates it, so its claimed
+  mean-centering bias is effectively zero in that implementation. This port uses the same `mu=0`
+  layout (buffers exist, exact bias path exercised by the host tests) and does not yet implement a
+  running-mean update; the host evaluation below also measures a per-layer mean-centering oracle.
+
+Packing contract: the 16-lane subgroup layout owns dims `d = lane + 16*p` (p=0..7), codes stored in
+the little-endian uint16 at bytes `[2*lane, 2*lane+1]` and queries in matching lane-major bytes
+`[lane*8+p]`; both sides are identical so lane dot products are exact. The host reference is
+`shared/qsa_crht2b.hpp`; the SYCL kernels are `launch_qsa_pool_blocks_128_crht2b`,
+`launch_qsa_crht2b_prepare_q` and `launch_qsa_score_128_crht2b` in `shared/xe2_ops.hpp`.
+
+Snapshots: the existing 32-bit `BaseSnapshotHeader::idx_pool_fp8` field is kept at the same offset
+and width and now carries the pool codec tag (`0` F16, `1` E4M3, `2` C-RHT-2b). Existing snapshots
+with 0/1 stay valid; unknown tags and cross-codec restores fail closed in header decode, geometry
+check, key hash, and payload-size checks. The base snapshot save/restore path copies the 32 B code
+plane and 2 B RMS plane. Running-state checkpoints remain process-local and carry the pool tag in
+`RunningStateLayout`/`RunningState`; restore rejects a tag mismatch.
+
+Memory: 34 B/group is 3.82x smaller than the E4M3 pool and 7.53x smaller than F16. Across 10 trunk +
+1 MTP QSA layers per rank the E4M3 -> C-RHT-2b saving is ~69 MiB at 262K, ~138 MiB at 512K and
+~277 MiB at 1M (pool itself: 89.3/178.6/357.2 MiB E4M3 vs 23.4/46.8/93.6 MiB C-RHT-2b). This is
+still thin for the 512K MTP fit gap and mainly reduces indexer score read bandwidth.
+
+### Host evaluation (real F16-pool base snapshots, CPU reference)
+
+Input: 19 available F16-pool base snapshots (kpool 4, 11 QSA layers, TP 2; rank-0 pooled keys),
+209 layers and 409,112 block rows, 418 Gaussian queries and 418 perturbed-key queries
+(`sigma=0.5`, target-block retrieval). `b70-engine/tests/qsa_crht2b_eval.cpp` reports:
+
+| metric (vs exact F16 pool) | E4M3 + FP32 Q | C-RHT-2b mu=0 | C-RHT-2b mu=layer mean |
+|---|---:|---:|---:|
+| key reconstruction SQNR | 32.01 dB | 9.38 dB | 11.19 dB |
+| key reconstruction cosine | 0.9995 | 0.8863 | 0.9248 |
+| Gaussian top-512 overlap | 0.9849 | 0.8104 | 0.8393 |
+| Gaussian rank1 retention | 0.9354 | 0.3038 | 0.3684 |
+| Gaussian score rel-L2 | 0.0204 | 0.2655 | 0.2191 |
+| perturbed-key top-512 overlap | 0.9896 | 0.8887 | 0.9109 |
+| perturbed-key target top-1 | 1.0000 | 1.0000 | 0.9976 |
+| perturbed-key score rel-L2 | 0.0088 | 0.1439 | 0.0820 |
+
+The pooled keys are anisotropic (mean pairwise cosine ~0.33; per-dim RMS max/min ~56 before RHT and
+~2.6 after RHT). Two-bit key distortion is visible in Gaussian score rank1 (0.30/0.37 vs 0.94 for
+E4M3) even though a strongly matching needle-like target key stays top-1; top-512 overlap drops from
+0.98-0.99 to 0.81-0.91. `mu=layer mean` improves all C-RHT-2b metrics but requires a running mean
+not present in the upstream PR.
+
+### GPU parity / gates
+
+`b70-engine/tests/qsa_crht2b_gpu_test.cpp` (AOT G21, Arc B580) compares pool encode, query prepare
+and scoring against `shared/qsa_crht2b.hpp`: codes/RMS byte-identical (0/32 B mismatches over 8 and
+37 groups), prepared INT8 0/2560 byte mismatches, score max-abs ~5e-7, relative L2 <1e-7, masked
+cells untouched. AOT spill gate: 3 new kernels, 0 spilling; the 3 pre-existing spills (Fa2 x2 and
+QSA XMX decode x1, total 63488 B) are unchanged.
+
+PPL/KL on real-model sparse context (Qwen4-35B-A3B XeBit3, TP=2, ctx 8192, `q8_0`, MTP 0,
+balanced; corpus from public `README.md` + `docs/ctx-memory.md` + `docs/benches.md`, prefill 4096 +
+512 scored positions so the sparse indexer is active; reference logits from the F16 arm):
+
+| arm (all 512 rows) | PPL | PPL point delta | PPL upper95 | mean KL | max KL | top1 match | loop tok/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| F16 | 7.1776 | — | — | — | — | — | 75.84 |
+| E4M3 (`B70_IDX_POOL_FP8=1`) | 7.2502 | +1.01 % | +2.44 % | 0.00738 | 1.09011 | 97.07 % | 72.17 |
+| C-RHT-2b (`B70_QSA_INDEX=crht2b`) | 7.2051 | +0.38 % | +1.63 % | 0.00759 | 0.35563 | 94.73 % | 68.18 |
+
+This single-seed 512-token corpus passes the `mean_kl <= 0.02` gate for both lossy pools, but the
+C-RHT-2b top1 match is 2.3 pp below E4M3 and the host pooled-key rank1 drop above is much larger;
+this is evidence to keep C-RHT-2b opt-in, not a default promotion. `loop tok/s` is the M=1 PPL loop
+rate at ~4.6K active context (not the production MTP4 profile); the 68.2 vs 72.2/75.8 difference
+mixes indexer cost and run noise and does not establish a decode-regression claim.
+
+### 104K needle gate (single greedy run per arm)
+
+Qwen4-35B-A3B XeBit3, TP=2, ctx 262144, `q8_0`, MTP 0, balanced; 104,272-token prompt built from
+public repo docs with three six-digit facts at 45k/110k/175k byte offsets and a trailing question;
+32 greedy tokens. All three arms used the same binary and prompt; E4M3 ran the legacy scalar score
+path (`B70_QSA_IDX_XMX` unset).
+
+| arm | prefill tok/s | decode tok/s (32 tok) | VRAM banner | three codes answered |
+|---|---:|---:|---:|---|
+| F16 | 2377.4 | 79.01 | 17.80 GiB | 3/3 |
+| E4M3 (`B70_IDX_POOL_FP8=1`) | 2145.8 | 81.22 | 17.65 GiB | 3/3 |
+| C-RHT-2b (`B70_QSA_INDEX=crht2b`) | 2590.5 | 82.05 | 17.53 GiB | **0/3** |
+
+C-RHT-2b was not slower here (single-run MTP0 prefill/decode), but it **failed the needle**: it
+repeated the question and drifted into document text instead of emitting the three codes. Combined
+with the rank1/top512 drop on real pooled keys, this keeps C-RHT-2b default-off. Higher-context
+412K/512K needle and MTP4 production-profile runs were not measured in this slice.
+
 ## `--kv q4v` — V-side 4-bit KV cache (opt-in)
 
 `--kv q4v` (alias `--kv k8v4`) keeps K in the q8_0 block-32 cache (int8 + f16 scale) and stores V as
