@@ -110,7 +110,51 @@ prefilled continuously.
   under an id; the engine does not check that the session's current tokens
   still have that checkpoint's history as a prefix. The server discards
   non-prefix checkpoints. Base snapshots carry no prompt key beyond the header;
-  the server matches base keys before calling `BL`.
+  the server matches base keys before calling `BL`. An opt-in host helper
+  (`shared/checkpoint.hpp`, #139) can validate histories/geometry and select
+  the longest valid prefix candidate for the caller; default `--serve` behavior,
+  protocol commands and the single-root/LRU store are unchanged when it is off.
+
+### Opt-in LCP checkpoint helper (#139)
+
+`CheckpointStore` keeps its original constructor and default behavior: id 0 is
+the only pinned root, everything else rotates by LRU, and `pin()` is rejected
+unless `LcpRetentionPolicy::enabled` is true. The opt-in host helper adds:
+
+- **Deterministic LCP boundary:** `lcp_history_length(a, b, limit)` returns the
+  exact common prefix length clipped to `limit` (empty/identical/divergent and
+  length-limited cases are covered by host tests). `history_lcp_boundary(id,
+  incoming, max_ctx)` exposes the boundary against a stored checkpoint for
+  save-boundary planning; it is diagnostic only and never authorizes a restore.
+- **Fail-closed validation / matching:** `validate_checkpoint_state` checks
+  positive/in-range `pos`, `history.size() == pos`, exact running-state byte
+  size, indexer pool tag and non-negative token ids.
+  `validate_checkpoint_prefix_restore` additionally requires the stored history
+  to be an exact prefix of the incoming history (never a non-prefix restore).
+  `select_lcp_candidate` applies the same checks (with `max_history` and query
+  `max_ctx` caps), rejects entries whose stored history is not a full prefix,
+  picks the longest prefix and breaks ties by the smallest id. It is a pure
+  query (LRU untouched); `find_lcp` selects and marks the chosen entry used.
+- **Bounded multi-root retention:** with `LcpRetentionPolicy{enabled=true,
+  max_pinned=N, max_history=M}`, up to `N` roots in total (including id 0) can
+  be pinned; extra roots are capped at `N - 1`. `pin`/`unpin` are
+  deterministic; pinning beyond the cap releases the oldest extra root and
+  reports its id. Pinned roots are never LRU-evicted: a `put` that cannot fit
+  after evicting unpinned entries is refused, pinned entries still count toward
+  the slot and byte budgets, and root id 0 retains its existing over-budget
+  allowance. Evicted ids are still reported for server bookkeeping.
+- **Caller/server contract (no protocol change in this slice):** matching stays
+  server-owned. Before `L`, the caller must validate that the saved history is
+  a prefix of the incoming session and that positional KV/pooled cells below
+  `pos` still hold its tokens; it must drop checkpoints invalidated by
+  divergence/overwrite and honor evicted ids returned by `S`. The caller marks
+  shared-prefix roots (system/tools, project/context, task) with `pin` when
+  saving them and calls `select_lcp_candidate`/`find_lcp` for lookup, never
+  restoring a candidate that fails validation. Base snapshots (`BS`/`BL`)
+  remain the separate full-KV path for cross-project/restart reuse; the pinned
+  base map (#90) already retains multiple bases. Any future serve flag or
+  `S` pin extension exposing this policy is a separate protocol change; no
+  default serve/config/format behavior changes here.
 - **Sampling and lossy modes.** The gate covers greedy decoding. Sampled
   requests depend on the seed/penalty configuration (`K`), and `speed` mode
   relaxed acceptance or MoE pruning is lossy by design.
@@ -164,6 +208,12 @@ enables MTP, checkpoints and base snapshots only when `wide_slots == 1`
 (`supports_checkpoints`/`supports_base_snapshots`), with `--slots 2` the tool
 runs the single-sequence gate on a `--slots 1` engine and the wide-slot reuse
 cases on a second `--slots 2` engine.
+
+The #139 host fixtures add `test_lcp_checkpoint_helper` (LCP edge cases,
+deterministic tie-break, fail-closed state/prefix validation, multi-root
+pin/LRU/slot/byte budget accounting and off-policy backward compatibility) and
+`test_lcp_checkpoint_trace` (deterministic agent/subagent trace replay through
+`S/L` and `BS/BL` semantics with baseline vs opt-in LCP totals).
 
 Existing related coverage: `test_checkpoint_store_and_layout`,
 `test_base_snapshot_store_and_integrity`, `test_base_snapshot_aeb1_file`,
