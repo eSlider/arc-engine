@@ -243,6 +243,18 @@ wall within ±0.8 % noise. Quality bit-exact: GPU P2P stress 4320 collectives
 `867d11d4…`, greedy MTP4 195/195, short md5, needle 60K 3/3 (`16fe2a29…`),
 PPL 1.8041 → 1.8041.
 
+`B70_TP_P2P_POSTED=1` (default **off**) selects the posted completion-flag
+variant for both this BF16 allreduce and the QSA index-split exchange
+(`B70_QSA_IDX_TP_P2P=1`): payload stores are ordered by a system-scope group
+barrier and the flag is an ordinary posted store bracketed by system-scope
+release fences (AOT disasm: `store.ugm` vs `atomic_store.ugm`), while the
+waiter still spins on a system-scope acquire load. Stress tests cover both
+completion paths (`b70-engine/tests/tp_p2p_gpu_test.cpp`); the same-binary
+A/B (small ~1-3 % 4K/60K median decode gain, noisy 190K, QSA parity/no gain),
+protocol audit and gates are recorded in
+[benches.md](benches.md#posted-tp-p2p-completion-flags-audit-and-qsa-exchange-119-2026-12-21).
+Production configuration is unchanged.
+
 ## Parity
 
 No engine behaviour changed (defaults untouched). Lossless f16 with `--mtp 0` vs

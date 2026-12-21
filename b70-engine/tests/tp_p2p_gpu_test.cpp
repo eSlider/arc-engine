@@ -1,6 +1,8 @@
 // tp_p2p_gpu_test.cpp — GPU parity test for the B70_TP_P2P TP=2 BF16 decode allreduce
-// (TpP2PArBf16Kernel / TPAllReduce::init_p2p + p2p_bf16_rank). Runs real P2P exchanges
-// between two peer-capable cards and checks every output bit against the existing host
+// (TpP2PArBf16Kernel / TPAllReduce::init_p2p + p2p_bf16_rank) and the exact QSA
+// index-split exchange (TpP2PQsaIdxExchangeKernel / p2p_qsa_idx_exchange_rank). Runs real
+// P2P exchanges between two peer-capable cards for both completion-flag paths
+// (B70_TP_P2P_POSTED=0 and =1) and checks every output bit against the existing host
 // BF16 wire reduction (tp_reduce_bf16_slice + unpack), including NaN/Inf/-0/subnormal edges.
 // Build (JIT):
 //   icpx -fsycl -fsycl-targets=spir64 -O2 -std=c++20 -fp-model=precise -ffp-contract=off b70-engine/tests/tp_p2p_gpu_test.cpp -o /tmp/tp_p2p_gpu_test
@@ -17,7 +19,6 @@
 
 int main() {
     setenv("B70_TP_P2P", "1", 1);
-    setenv("B70_TP_P2P_POSTED", "0", 1);
     auto gpus = b70::enumerate_intel_gpus();
     if (gpus.size() < 2) {
         std::printf("[SKIP] TP P2P GPU test: need 2 GPUs (got %zu)\n", gpus.size());
@@ -34,11 +35,14 @@ int main() {
     devs.emplace_back(gpus[0], 0, false, &ctx);
     devs.emplace_back(gpus[1], 1, false, &ctx);
 
+    for (int posted = 0; posted <= 1; ++posted) {
+    setenv("B70_TP_P2P_POSTED", posted ? "1" : "0", 1);
+    std::printf("=== TP P2P completion flag path: posted=%d ===\n", posted);
     b70::TPAllReduce ar;
     ar.init(2, 65536, 16384);
     (void)ar.init_l0(devs);
     if (!ar.init_p2p(devs, 16384)) {
-        std::printf("FAIL: init_p2p did not enable P2P\n");
+        std::printf("FAIL: init_p2p did not enable P2P (posted=%d)\n", posted);
         return 1;
     }
     constexpr int H = 2048;
@@ -101,8 +105,8 @@ int main() {
             }
         }
     }
-    std::printf("[PASS] TP P2P BF16 decode allreduce GPU parity: M=1,2,3,5,8 x 3 epochs (%u collectives), "
-                "bit-exact vs host BF16 wire incl. NaN/Inf/-0 edges\n", epochs);
+    std::printf("[PASS] TP P2P BF16 decode allreduce GPU parity (posted=%d): M=1,2,3,5,8 x 3 epochs "
+                "(%u collectives), bit-exact vs host BF16 wire incl. NaN/Inf/-0 edges\n", posted, epochs);
 
     // Queue-ahead stress: one decode run is ~54 steps x 80 collectives. Queue thousands of independent
     // collectives back-to-back on both in-order queues (no host waits) and verify every output slice.
@@ -159,8 +163,8 @@ int main() {
             }
         }
         const double us = std::chrono::duration<double, std::micro>(st1 - st0).count() / static_cast<double>(K);
-        std::printf("%s TP P2P stress: %zu back-to-back collectives, %.2f us/collective, mismatches=%d\n",
-                    bad == 0 ? "[PASS]" : "[FAIL]", K, us, bad);
+        std::printf("%s TP P2P stress (posted=%d): %zu back-to-back collectives, %.2f us/collective, mismatches=%d\n",
+                    bad == 0 ? "[PASS]" : "[FAIL]", posted, K, us, bad);
         if (bad != 0) return 1;
     }
     // #92: exact QSA index-split P2P exchange (float scores + int32 block ids), byte-exact vs host staging.
@@ -250,7 +254,7 @@ int main() {
         devs[1].q.memcpy(cb[1], qb.data(), cand_n * sizeof(int32_t));
         devs[0].q.wait();
         devs[1].q.wait();
-        constexpr int kStress = 64;
+        constexpr int kStress = 128;
         for (int s = 0; s < kStress; ++s) {
             if (!ar.p2p_qsa_idx_exchange_rank(0, devs[0].q, cs[0], cb[0], n_chunks, nv, cap, n_top, nullptr) ||
                 !ar.p2p_qsa_idx_exchange_rank(1, devs[1].q, cs[1], cb[1], n_chunks, nv, cap, n_top, nullptr)) {
@@ -271,9 +275,10 @@ int main() {
                 if (std::bit_cast<uint32_t>(got_s[i]) != std::bit_cast<uint32_t>(qs[i]) || got_b[i] != qb[i]) ++bad;
             }
         }
-        std::printf("%s TP P2P QSA index-split exchange: 8 rounds + %d queue-ahead, mismatches=%d\n",
-                    bad == 0 ? "[PASS]" : "[FAIL]", kStress, bad);
+        std::printf("%s TP P2P QSA index-split exchange (posted=%d): 8 rounds + %d queue-ahead, mismatches=%d\n",
+                    bad == 0 ? "[PASS]" : "[FAIL]", posted, kStress, bad);
         if (bad != 0) return 1;
+    }
     }
     return 0;
 }

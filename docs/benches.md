@@ -1227,3 +1227,162 @@ weight H2D. The work is required for Layer-40 KV/indexer alignment
 a token-reuse prototype and superchunk/overlap ideas had no resolved
 material win. Verdict: keep unchanged (below the ~1–2 % threshold).
 Details: [mtp-prefill-audit.md](mtp-prefill-audit.md).
+
+## Posted TP P2P completion flags audit and QSA exchange (#119, 2026-12-21)
+
+Part of epic #101. Audits the existing opt-in `B70_TP_P2P_POSTED=1` branch
+for the TP=2 decode BF16 allreduce, extends the same opt-in completion path
+to the exact QSA index-split P2P exchange (`TpP2PQsaIdxExchangeKernel`), and
+measures same-binary A/B on 2× Arc B580. Defaults, production configuration,
+unit and release artifacts are unchanged; `B70_TP_P2P_POSTED` remains **off**
+by default.
+
+### Protocol audit
+
+`TpP2PArBf16Kernel` and `TpP2PQsaIdxExchangeKernel` now share one inline
+completion-flag protocol in `shared/tp_allreduce.hpp`:
+
+- **Publication / ordering.** Each rank writes its payload, executes a
+  system-scope group barrier, then publishes a monotonic per-rank uint32 epoch
+  into the peer's flag slot. Non-posted uses a system-scope release
+  `atomic_ref` store. Posted uses an ordinary `volatile` store bracketed by
+  system-scope release fences (one before and one after the store). The waiter
+  spins with a system-scope acquire load; a system-scope group barrier after
+  the wait (plus the explicit acquire fence in the QSA kernel) makes the peer
+  payload visible to every work-item in the group. AOT `ocloc disasm` of the
+  G21 binary confirms the difference: non-posted emits
+  `atomic_store.ugm.d32.a64`, posted emits `store.ugm.d32x1t.a64` between
+  system-scope fence operations; the waiter remains an acquire atomic loop.
+  The posted flag path deliberately uses the hardware posted store rather
+  than `atomic_ref` release, so it relies on the system-scope fences and
+  uncompressed resident peer allocations; it stays opt-in and default off.
+- **Epoch reuse / queue-ahead.** Epochs start at 1 and are per rank and per
+  kernel (allreduce and QSA epochs are separate); payloads use two ping-pong
+  slots selected by `epoch & 1`. The wait condition is the signed modular
+  difference `(int32_t)(flag - epoch) < 0`, so it waits through 32-bit wrap.
+  Queue-ahead slot reuse is safe: both ranks submit the same epoch sequence on
+  in-order queues; rank A can only start epoch `e+2` (same slot as `e`) after
+  epoch `e+1` completes on A's queue, and epoch `e+1` completes only after the
+  peer's flag `e+1` is observed; the peer publishes flag `e+1` only after its
+  in-order queue completed epoch `e`, so the peer has finished reading slot
+  `e` before A can overwrite it. No host round trip or per-epoch allocation is
+  added.
+- **Error / timeout fail-closed.** The 50,000,000-spin limit sets the
+  rank-local sticky error word. The kernel then returns before reading the
+  peer payload or writing the result; later collectives on that rank observe
+  the same error and take the same early return, so a timed-out rank never
+  consumes a stale peer payload. The error is not host-visible and the peer
+  may still complete its side of the timed-out exchange; a timeout requires a
+  process restart. The QSA exchange keeps the same timeout path and the exact
+  candidate copy layout (byte-exact floats and int32 block ids), only choosing
+  the posted publication when `B70_TP_P2P_POSTED=1`.
+- **Initialization.** `p2p_posted` is read once in `init_p2p`; the QSA stage
+  reuses the existing 160-word resident flags allocation and 24 KiB/rank
+  stage, with no new kernel symbols or flags. The engine's ready banners now
+  print `posted=0/1` for both P2P paths.
+
+### GPU stress gate (2× Arc B580, JIT)
+
+`b70-engine/tests/tp_p2p_gpu_test.cpp` now runs every parity and stress case
+for both `B70_TP_P2P_POSTED=0` and `=1`:
+
+| check | posted=0 | posted=1 |
+|---|---|---|
+| BF16 parity M=1,2,3,5,8 × 3 epochs incl. NaN/Inf/-0 | PASS (15 collectives) | PASS (15 collectives) |
+| BF16 queue-ahead stress | 4,320 collectives, 0 mismatches, 7.13 µs/collective | 4,320 collectives, 0 mismatches, 6.03 µs/collective |
+| QSA exchange 8 rounds + 128 queue-ahead | 0 mismatches (byte-exact) | 0 mismatches (byte-exact) |
+
+### A/B measurements (same binary)
+
+Setup: public `389b015` + this change, AOT G21, Qwen4-35B-A3B XeBit3 + int8
+PLE, TP=2, `--ctx 262144 --kv q8_0 --mode balanced --mtp 4 --mtp-adaptive
+--mtp-tau 0.90 --mtp-tau-cum 0.10 --mtp-depth-decay 0.95`, production `B70_*`
+environment flags (`B70_TP_P2P=1`) with only `B70_TP_P2P_POSTED` toggled.
+Unprofiled decode, deterministic prose prompt, single-slot serve protocol,
+128 generated tokens (64 at 190K). 5 runs per 4K/60K cell across two windows
+with arm order reversed in the second window (2+3); 3 runs per 190K cell.
+Medians with observed `[min..max]`; shared-host noise is reported honestly.
+
+| case | posted=0 tok/s | posted=1 tok/s | Δ tok/s | ITL ms 0 → 1 | token md5 (both) |
+|---|---:|---:|---:|---:|---|
+| greedy 4K | 175.33 [168.68..180.06] | 180.24 [176.04..186.97] | +2.8 % | 5.704 → 5.548 | `95d9baa1a7` |
+| greedy 60K | 144.83 [134.84..146.93] | 149.10 [148.07..151.14] | +2.9 % | 6.904 → 6.707 | `7512c7fd64` |
+| greedy 190K | 134.19 [120.88..135.48] | 143.20 [118.77..144.69] | +6.7 % (noisy) | 7.452 → 6.983 | `1d85653285` |
+| sampled 4K | 137.50 [135.86..147.81] | 139.09 [135.60..142.10] | +1.2 % | 7.273 → 7.190 | `bea0129921` |
+| sampled 60K | 134.06 [129.55..139.60] | 137.08 [120.26..143.05] | +2.2 % | 7.460 → 7.295 | `438b217df9` |
+
+Greedy 4K/60K acceptance counters are identical between arms (4K 61/90 =
+67.78 %, 60K 53/97 = 54.64 %, 190K 29/46 = 63.04 %); sampled counters are
+also identical (4K 56/97 = 57.73 %, 60K 57/94 = 60.64 %). The 4K/60K gain is
+small and consistent in medians (60K greedy ranges do not overlap), while the
+190K spread is wide (±10 %, including the slowest run in the posted=1 arm) and
+is treated as unresolved rather than a firm gain. The prefill path is not
+modified by the flag.
+
+`B70_PROF=1` `tp_allreduce` decode bucket (single run per cell, host-starved
+run: use it for kernel bucket only; profiled wall is not a speed metric):
+
+| size | posted=0 `tp_allreduce_attn`+`_moe` ms/step | posted=1 ms/step | launches/step |
+|---|---:|---:|---:|
+| 4K | 3.520 + 3.444 = 6.964 | 3.935 + 3.543 = 7.478 | 1,065.9 both |
+| 60K | 3.922 + 3.723 = 7.645 | 3.771 + 3.404 = 7.175 | 1,068.0 both |
+| 190K | 2.465 + 2.124 = 4.589 | 1.967 + 1.889 = 3.856 | 1,068.1 both |
+
+The profiled bucket swings in both directions across sizes (and disagrees
+with the unprofiled 4K direction), consistent with single-run event timing and
+peer-skew noise; prefill `tp_allreduce` buckets are the host-staged path and
+are unchanged within noise.
+
+### QSA index-split exchange A/B and needle parity
+
+QSA exchange setup: `--ctx 393216 --kv q8_0 --mode balanced --mtp 0`,
+production `B70_*` flags + `B70_QSA_IDX_TP_SPLIT=1 B70_QSA_IDX_TP_P2P=1
+B70_QSA_SCORE_CHUNK=65536 B70_IDX_POOL_FP8=0 B70_QSA_IDX_XMX=1`, 292,822-token
+prompt (two active index chunks; ready banner reports the exchange stage with
+`posted=0/1`, 32 KiB total at two chunks), 40 generated tokens, 2 interleaved
+repeats per arm:
+
+| arm | decode ms | tok/s | md5 |
+|---|---:|---:|---|
+| posted=0 r1 / r2 | 406.37 / 430.74 | 98.43 / 92.86 (median 95.65) | `87cda9032324ce2e` |
+| posted=1 r1 / r2 | 441.90 / 423.07 | 90.52 / 94.55 (median 92.54) | `87cda9032324ce2e` |
+
+The QSA posted path is byte-exact and functional, but shows no measurable
+decode gain at this profile (delta within ±4 % run noise, median slightly
+lower); VRAM banner 18.05 GiB both arms. Needle parity at 59,711 prompt tokens
+(24 greedy generated tokens, MTP4 adaptive) is identical: both arms return the
+same token ids, md5 `e80f4e9078daa6a0`, decoded text `ALPHA-7419, BRAVO-2836,
+CHARLIE-9152` (3/3 facts), decode 137.9 vs 141.7 ms (noise).
+
+### Gates
+
+- Host CPU suite (`g++ -std=c++20 -O2 -DB70_SHARED_HOST_ONLY
+  shared/test_shared_cpu.cpp`): PASS, including TP P2P QSA stage geometry and
+  BF16 wire math.
+- Go tools: `go test -race ./...` and `go vet ./...` in `tools/`: PASS.
+- GPU P2P gate (above): PASS for both posted paths, 0 mismatches.
+- AOT G21 build (`scripts/build.sh`) + `scripts/verify-aot.sh`: PASS
+  (`intel_gpu_bmg_g21`).
+- Spill gate: 18 images, 2,003 kernels, 3 spilling, total 63,488 B. The three
+  spilling kernels are the pre-existing GqaFlashAttn256Fa2 (f16/q8) and
+  128-GRF QsaSparseAttn256XmxQ8 kernels; both changed P2P kernels report 0 B
+  spill (128 GRF, SIMD32). The change adds no kernel symbols, so there are 0
+  new spills. (The kernel count differs from earlier release binaries because
+  of unrelated main-branch kernels already present in `389b015`.)
+- Parity: greedy and sampled token md5 identical across arms for every cell
+  measured; 60K needle 3/3 with identical token ids; QSA exchange md5 identical
+  across all four runs; decode acceptance counters identical.
+
+### Verdict / limitations
+
+Posted completion flags give a small consistent median decode gain of about
+**+1-3 %** at 4K/60K with exact bit parity and no new spills, while the 190K
+observation is noisy and unresolved and the QSA exchange at 393K q8_0 MTP0
+shows parity with no clear gain. Keep `B70_TP_P2P_POSTED` default **off** and
+production configuration/unit/dist unchanged; it remains an opt-in lever with
+the posted path now also available to the QSA exchange behind the same flag.
+Limitations: TP=2 only; posted publication relies on system-scope fences around
+an ordinary posted store rather than an `atomic_ref` release store; the
+timeout error is rank-local and not host-visible (process restart required);
+the shared-host measurements have order/thermal variance, especially at 190K
+and 393K.
