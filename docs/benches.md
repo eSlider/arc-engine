@@ -1909,3 +1909,79 @@ earlier controlled A/B fixtures; the historical A/B tables above remain the
 before/after source for individual flag deltas, and the 262K context still fits
 in the production 21.99 GiB budget (`B70_QSA_IDX_TP_P2P=1` adds only
 24 KiB/rank).
+
+## LCP-aware checkpoint root retention and history-prefix helper (#139, 2026-12-21)
+
+Part of epic #101 (H2). Public baseline `1084b41`. This is a host-only,
+opt-in helper and trace audit: no default `--serve` behavior, production
+configuration, checkpoint/snapshot format, or GPU kernel changed. Existing
+`CheckpointStore` behavior (single pinned root id 0, plain LRU for all other
+ids) is preserved exactly when the opt-in policy is off.
+
+### Deterministic host trace replay
+
+A deterministic 12-request agent/subagent trace was replayed on host through
+the current `S/L` checkpoint and `BS/BL` base-snapshot semantics
+(`shared/test_shared_cpu.cpp::test_lcp_checkpoint_trace`):
+
+- Shared system+tools root 4,096 tokens (root id 0); project A root 6,144
+  tokens; task/subagent root 8,192 tokens; project B root 8,192 tokens
+  (diverging after the 4,096-token system+tools root).
+- Divergent short subagent branches, long 24,576-token turns (which save
+  rolling checkpoints at every 2,048-token boundary and prompt end), project-A
+  compaction to project root + 2,048-token summary, and A -> B -> A project
+  switches.
+- 4 checkpoint slots (slot count binding, analogous to the production default
+  of 4 slots under the 1,536 MiB cap); checkpoint saves at 2,048-token
+  boundaries and prompt end; server drops non-prefix checkpoints after
+  divergence and restores the longest valid prefix.
+- Opt-in LCP policy pins root id 0 plus shared project/task roots
+  (`max_pinned=3`); BS/BL uses the existing pinned base map (`pin_slots=2`)
+  with bases saved at the two project roots (6,144 and 8,192 tokens).
+- Token/restore/eviction totals are host-modeled counts; host selection time
+  is measured on CPU. Device checkpoint/base restore latency is not
+  re-measured here: prior measured production checkpoint restore is ~8 ms and
+  live base restore is 14-19 ms (with coalesced restore enabled).
+
+| replay policy | prompt tokens | reused | re-prefilled | ckpt restores | base restores | checkpoint evictions | shared-root evictions | pin events | host select total / max |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| S/L baseline (single root + LRU) | 160,768 | 67,584 | 93,184 | 11 | 0 | 21 | 6 | 0 | n/a |
+| S/L opt-in LCP + multi-root pins | 160,768 | **73,728** | **87,040** | 11 | 0 | 22 | **0** | 7 | 0.13 ms / 20 us |
+| S/L baseline + BS/BL pinned map | 160,768 | 77,824 | 82,944 | 6 | 5 | 19 | 4 | 0 | n/a |
+| S/L opt-in LCP + BS/BL pinned map | 160,768 | **79,872** | **80,896** | 9 | 2 | 22 | **0** | 5 | 0.09 ms / 12 us |
+
+- Opt-in LCP checkpoint retention reuses 6,144 more prompt tokens
+  (67,584 -> 73,728, +9.1%) and re-prefills 6,144 fewer tokens
+  (93,184 -> 87,040, -6.6% of baseline re-prefill) with zero shared-root
+  evictions (baseline: 6) and negligible host matching cost (~0.13 ms across all
+  12 requests). Eviction counts include rolling tail churn and are not lower
+  under pinning because pinned roots occupy slots; the relevant change is that
+  shared project/task roots survive long-turn churn and are dropped only when
+  genuinely invalidated by divergence/compaction.
+- Adding the existing pinned BS/BL map covers cross-project A -> B -> A
+  switches: combined opt-in LCP + BS/BL re-prefills 80,896 tokens (-12,288 vs
+  baseline, -2,048 vs LCP checkpoints alone) while keeping checkpoints as the
+  low-cost branch/compaction path.
+- Replaying the same policy twice produces identical reused, re-prefilled,
+  restore, eviction and pin totals. Every restore in the trace passes the
+  fail-closed prefix validation.
+
+### Helper contract and verification
+
+`shared/checkpoint.hpp` adds the opt-in host API: `lcp_history_length`,
+`LcpRetentionPolicy`, `validate_checkpoint_state`,
+`validate_checkpoint_prefix_restore`, `LcpCandidate`,
+`CheckpointStore::pin`/`unpin`/`pinned_count`,
+`CheckpointStore::select_lcp_candidate`/`find_lcp`/`history_lcp_boundary`.
+Matching remains server-owned and no engine/protocol command changed; the
+caller contract is documented in [warm-state-determinism.md](warm-state-determinism.md).
+
+Host CPU coverage (`shared/test_shared_cpu.cpp`, compiles with
+`g++ -std=c++20 -O2 -DB70_SHARED_HOST_ONLY`): empty/identical/divergent/
+prefix/limited LCP cases, negative-token and history/geometry/tag/size
+fail-closed rejection, non-prefix restore rejection, longest-prefix selection
+with smallest-id tie-break, LRU-untouched pure queries, max-history/max-context
+caps, multi-root pin cap release, pinned-root protection from LRU, all-pinned
+`put` refusal, slot/byte budget accounting (including root-over-budget
+compatibility), and policy-off backward compatibility. The full host suite and
+Go tools tests/vet pass; CI static + G21 AOT gates verify the unchanged build.

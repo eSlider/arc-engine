@@ -16,11 +16,14 @@
 // Host RAM is bounded by two caps, whichever binds first: the slot count and a byte budget. The
 // pinned root (id 0) is the one point that is kept even when it alone is over budget: it is the
 // prefix every request shares, so dropping it would turn each new session into a full prefill.
+// An opt-in LCP retention/matching helper (#139) adds deterministic prefix validation, candidate
+// selection and bounded multi-root pinning; default off preserves the single-root/LRU behavior.
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <string>
 #include <vector>
 
 namespace b70 {
@@ -63,27 +66,128 @@ struct RunningState {
     std::vector<uint8_t> bytes;
 };
 
+// Deterministic longest-common-prefix length of two token histories, clipped to `limit`.
+inline std::size_t lcp_history_length(
+        const std::vector<int32_t>& a, const std::vector<int32_t>& b,
+        std::size_t limit = std::numeric_limits<std::size_t>::max()) {
+    const std::size_t n = std::min({a.size(), b.size(), limit});
+    std::size_t i = 0;
+    while (i < n && a[i] == b[i]) ++i;
+    return i;
+}
+
+// Fail-closed validation of a stored checkpoint point: positive in-range position, exact history
+// length, running-state byte size and indexer pool tag geometry, and non-negative token ids.
+// max_history <= 0 disables the explicit length cap (the graph still enforces its context).
+inline bool validate_checkpoint_state(const RunningState& state,
+                                      const RunningStateLayout& layout,
+                                      int max_history = 0,
+                                      std::string* why = nullptr) {
+    auto fail = [&](const char* msg) {
+        if (why) *why = msg;
+        return false;
+    };
+    if (state.pos <= 0) return fail("non-positive checkpoint position");
+    if (state.history.size() != static_cast<std::size_t>(state.pos))
+        return fail("checkpoint history length mismatch");
+    if (max_history > 0 && state.pos > max_history)
+        return fail("checkpoint position exceeds history limit");
+    if (layout.total() == 0 || state.bytes.size() != layout.total())
+        return fail("checkpoint running-state size mismatch");
+    if (state.idx_pool_tag != layout.idx_pool_tag)
+        return fail("checkpoint indexer pool tag mismatch");
+    for (int32_t token : state.history) {
+        if (token < 0) return fail("negative checkpoint history token");
+    }
+    return true;
+}
+
+// Fail-closed check before a checkpoint restore: the stored state must validate and its full
+// history must be an exact prefix of the incoming session history (a non-prefix restore is never
+// allowed). Incoming token ids are validated as non-negative as well.
+inline bool validate_checkpoint_prefix_restore(const RunningState& state,
+                                               const std::vector<int32_t>& incoming_history,
+                                               const RunningStateLayout& layout,
+                                               int max_ctx = 0,
+                                               std::string* why = nullptr) {
+    if (!validate_checkpoint_state(state, layout, max_ctx, why)) return false;
+    for (int32_t token : incoming_history) {
+        if (token < 0) {
+            if (why) *why = "negative incoming history token";
+            return false;
+        }
+    }
+    if (state.history.size() > incoming_history.size()) {
+        if (why) *why = "checkpoint history longer than incoming history";
+        return false;
+    }
+    if (lcp_history_length(state.history, incoming_history, state.history.size()) !=
+        state.history.size()) {
+        if (why) *why = "checkpoint history is not a prefix of incoming history";
+        return false;
+    }
+    return true;
+}
+
+// Opt-in LCP-aware retention policy. Default off: id 0 is the only pinned root and every other
+// entry rotates by plain LRU exactly as before. When enabled, callers may pin up to max_pinned
+// shared-prefix roots in total (including root id 0) and use deterministic history-prefix matching;
+// max_history bounds accepted checkpoint positions (0 = no explicit cap).
+struct LcpRetentionPolicy {
+    bool enabled = false;
+    int max_pinned = 1;
+    int max_history = 0;
+};
+
+// Result of history-prefix candidate selection. id == -1 means no valid prefix checkpoint exists.
+struct LcpCandidate {
+    int id = -1;
+    int prefix_len = 0;
+    int lcp_len = 0;
+    bool found() const { return id >= 0; }
+};
+
 // CheckpointStore is the small LRU of saved points. id 0 is the root (the end of the system prompt
 // every request shares) and is pinned: the rest rotate by last use, and a put that would exceed
 // either cap evicts the least recently used non-root points first (reporting each id so the serve
-// loop can drop its own record).
+// loop can drop its own record). With the opt-in LcpRetentionPolicy enabled, additional shared-
+// prefix roots may be pinned, bounded by max_pinned, and matching can select the longest valid
+// stored history prefix deterministically.
 class CheckpointStore {
 public:
     static constexpr int kRootId = 0;
 
     // budget_bytes == 0 disables the byte cap (the slot count still applies).
-    CheckpointStore(int slots, std::size_t budget_bytes, RunningStateLayout layout)
-        : slots_(std::max(0, slots)), budget_(budget_bytes), layout_(layout) {}
+    CheckpointStore(int slots, std::size_t budget_bytes, RunningStateLayout layout,
+                    LcpRetentionPolicy lcp = {})
+        : slots_(std::max(0, slots)), budget_(budget_bytes), layout_(layout), lcp_(lcp) {
+        if (lcp_.enabled) {
+            lcp_.max_pinned = std::max(1, std::min(lcp_.max_pinned, std::max(1, slots_)));
+        } else {
+            lcp_.max_pinned = 1;
+        }
+        if (lcp_.max_history < 0) lcp_.max_history = 0;
+    }
 
     int slots() const { return slots_; }
     const RunningStateLayout& layout() const { return layout_; }
     std::size_t layout_bytes() const { return layout_.total(); }
     std::size_t budget_bytes() const { return budget_; }
     int size() const { return static_cast<int>(entries_.size()); }
+    const LcpRetentionPolicy& lcp_policy() const { return lcp_; }
+    bool lcp_enabled() const { return lcp_.enabled; }
     // Allocated host bytes: what the engine holds for the checkpoints right now.
     std::size_t bytes() const {
         std::size_t n = 0;
         for (const Entry& e : entries_) n += e.state.bytes.size();
+        return n;
+    }
+    // Pinned entries currently resident (root id 0 plus any extra pinned roots).
+    int pinned_count() const {
+        int n = 0;
+        for (const Entry& e : entries_) {
+            if (e.id == kRootId || (lcp_.enabled && e.pinned)) ++n;
+        }
         return n;
     }
 
@@ -103,12 +207,15 @@ public:
                     int victim = lru_victim();
                     if (victim < 0) return nullptr;   // only the root is left
                     if (evicted) evicted->push_back(entries_[static_cast<std::size_t>(victim)].id);
+                    unpin_entry(entries_[static_cast<std::size_t>(victim)]);
                     entries_.erase(entries_.begin() + victim);
                 }
             } else if (static_cast<int>(entries_.size()) >= slots_) {
                 int victim = lru_victim();
+                if (victim < 0 && lcp_.enabled) victim = oldest_extra_pinned();
                 if (victim >= 0) {
                     if (evicted) evicted->push_back(entries_[static_cast<std::size_t>(victim)].id);
+                    unpin_entry(entries_[static_cast<std::size_t>(victim)]);
                     entries_.erase(entries_.begin() + victim);
                 }
             }
@@ -143,6 +250,118 @@ public:
         return nullptr;
     }
 
+    // pin marks a stored checkpoint as an additional shared-prefix root when LCP retention is
+    // enabled. The root id 0 is always pinned; extra roots are bounded to max_pinned - 1 and
+    // pinning beyond the cap unpins the oldest extra root (reported in *unpinned). Invalid
+    // state/geometry is rejected fail-closed.
+    bool pin(int id, int* unpinned = nullptr) {
+        if (!lcp_.enabled) return false;
+        if (id == kRootId) return find_entry(kRootId) != nullptr;
+        Entry* target = find_entry(id);
+        if (target == nullptr) return false;
+        if (!validate_checkpoint_state(target->state, layout_, lcp_.max_history)) return false;
+        if (target->pinned) {
+            target->pin_tick = ++pin_clock_;
+            return true;
+        }
+        const int max_extra = std::max(0, lcp_.max_pinned - 1);
+        if (max_extra <= 0) return false;
+        while (extra_pinned_count() >= max_extra) {
+            int victim = oldest_extra_pinned();
+            if (victim < 0) break;
+            Entry& v = entries_[static_cast<std::size_t>(victim)];
+            if (unpinned) *unpinned = v.id;
+            unpin_entry(v);
+        }
+        target = find_entry(id);   // vector is stable here, but re-fetch after loop for clarity
+        if (target == nullptr) return false;
+        target->pinned = true;
+        target->pin_tick = ++pin_clock_;
+        return true;
+    }
+
+    // unpin releases an additional pinned root (never the permanent root id 0).
+    bool unpin(int id) {
+        if (!lcp_.enabled || id == kRootId) return false;
+        Entry* e = find_entry(id);
+        if (e == nullptr || !e->pinned) return false;
+        unpin_entry(*e);
+        return true;
+    }
+
+    // Deterministic history-prefix candidate selection. Only checkpoints that validate (history,
+    // size/tag geometry and max history cap) and whose stored history is an exact prefix of
+    // `incoming_history` qualify. Longest prefix wins; ties break to the smallest id. Pure query:
+    // the LRU is not touched (call find(id) to restore and mark used).
+    LcpCandidate select_lcp_candidate(const std::vector<int32_t>& incoming_history,
+                                      int max_ctx = 0, std::string* why = nullptr) const {
+        for (int32_t token : incoming_history) {
+            if (token < 0) {
+                if (why) *why = "negative incoming history token";
+                return {};
+            }
+        }
+        int cap = lcp_.max_history > 0 ? lcp_.max_history : 0;
+        if (max_ctx > 0) cap = (cap > 0) ? std::min(cap, max_ctx) : max_ctx;
+        int best_id = -1;
+        int best_prefix = 0;
+        std::string reject_why;
+        for (const Entry& e : entries_) {
+            std::string local_why;
+            if (!validate_checkpoint_state(e.state, layout_, cap, &local_why)) {
+                if (reject_why.empty()) reject_why = local_why;
+                continue;
+            }
+            if (e.state.history.size() > incoming_history.size()) {
+                if (reject_why.empty()) reject_why = "checkpoint history longer than incoming";
+                continue;
+            }
+            if (!incoming_history.empty() &&
+                lcp_history_length(e.state.history, incoming_history, e.state.history.size()) !=
+                    e.state.history.size()) {
+                if (reject_why.empty()) reject_why = "checkpoint history is not a prefix";
+                continue;
+            }
+            const int prefix = e.state.pos;
+            if (prefix > best_prefix || (prefix == best_prefix && (best_id < 0 || e.id < best_id))) {
+                best_prefix = prefix;
+                best_id = e.id;
+            }
+        }
+        if (best_id < 0) {
+            if (why) *why = reject_why.empty() ? "no matching checkpoint prefix" : reject_why;
+            return {};
+        }
+        return LcpCandidate{best_id, best_prefix, best_prefix};
+    }
+
+    // Convenience wrapper: select the deterministic LCP candidate and mark it used.
+    RunningState* find_lcp(const std::vector<int32_t>& incoming_history,
+                           LcpCandidate* match = nullptr, int max_ctx = 0) {
+        const LcpCandidate c = select_lcp_candidate(incoming_history, max_ctx);
+        if (!c.found()) return nullptr;
+        RunningState* state = find(c.id);
+        if (state == nullptr) return nullptr;
+        if (match) *match = c;
+        return state;
+    }
+
+    // Longest-common-prefix boundary between a stored checkpoint's history and an incoming history,
+    // regardless of whether the checkpoint is a valid prefix. -1 for an unknown id. Diagnostic /
+    // save-boundary planning helper; never a restore authorization.
+    int history_lcp_boundary(int id, const std::vector<int32_t>& incoming_history,
+                             int max_ctx = 0) const {
+        const RunningState* state = peek(id);
+        if (state == nullptr) return -1;
+        for (int32_t token : incoming_history) {
+            if (token < 0) return -1;
+        }
+        int cap = lcp_.max_history > 0 ? lcp_.max_history : 0;
+        if (max_ctx > 0) cap = (cap > 0) ? std::min(cap, max_ctx) : max_ctx;
+        if (!validate_checkpoint_state(*state, layout_, cap)) return -1;
+        return static_cast<int>(lcp_history_length(state->history, incoming_history));
+    }
+
     bool drop(int id) {
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
             if (it->id != id) continue;
@@ -158,6 +377,8 @@ private:
     struct Entry {
         int id = -1;
         uint64_t used = 0;
+        uint64_t pin_tick = 0;
+        bool pinned = false;   // extra pinned root when lcp_.enabled; root id 0 is always pinned
         RunningState state;
     };
 
@@ -176,14 +397,46 @@ private:
         return nullptr;
     }
 
-    // Oldest non-root entry; -1 when every entry is the pinned root.
+    int extra_pinned_count() const {
+        int n = 0;
+        for (const Entry& e : entries_) {
+            if (e.id != kRootId && e.pinned) ++n;
+        }
+        return n;
+    }
+
+    int oldest_extra_pinned() const {
+        int best = -1;
+        uint64_t best_tick = std::numeric_limits<uint64_t>::max();
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            const Entry& e = entries_[i];
+            if (e.id == kRootId || !e.pinned) continue;
+            if (e.pin_tick < best_tick ||
+                (e.pin_tick == best_tick && best >= 0 && e.id < entries_[static_cast<std::size_t>(best)].id)) {
+                best_tick = e.pin_tick;
+                best = static_cast<int>(i);
+            }
+        }
+        return best;
+    }
+
+    void unpin_entry(Entry& e) {
+        e.pinned = false;
+        e.pin_tick = 0;
+    }
+
+    // Oldest evictable entry. Policy off: oldest non-root by LRU (original behavior). Policy on:
+    // oldest unpinned non-root; pinned roots are never evicted, so -1 is returned when every
+    // remaining entry is pinned and a new non-root point is refused.
     int lru_victim() const {
         int best = -1;
         uint64_t best_used = std::numeric_limits<uint64_t>::max();
         for (std::size_t i = 0; i < entries_.size(); ++i) {
-            if (entries_[i].id == kRootId) continue;
-            if (entries_[i].used < best_used) {
-                best_used = entries_[i].used;
+            const Entry& e = entries_[i];
+            if (e.id == kRootId) continue;
+            if (lcp_.enabled && e.pinned) continue;
+            if (e.used < best_used) {
+                best_used = e.used;
                 best = static_cast<int>(i);
             }
         }
@@ -193,7 +446,9 @@ private:
     int slots_ = 0;
     std::size_t budget_ = 0;
     uint64_t clock_ = 0;
+    uint64_t pin_clock_ = 0;
     RunningStateLayout layout_;
+    LcpRetentionPolicy lcp_;
     std::vector<Entry> entries_;
 };
 

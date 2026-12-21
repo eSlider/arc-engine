@@ -38,6 +38,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <iterator>
 #include <limits>
@@ -9333,6 +9334,629 @@ static void test_vision_picture_cache_slab_and_residency() {
     std::printf("[PASS] vision picture cache slab/residency (LRU slab victim materialization, tp=1 resident skip, external host rows, tp>1 shadow budget)\n");
 }
 
+// #139: opt-in LCP-aware checkpoint retention/history-prefix helper. Covers deterministic LCP
+// boundary calculation, fail-closed validation, candidate selection/tie-breaking, multi-root
+// pinning/budget accounting and backward compatibility when the policy is off.
+static void test_lcp_checkpoint_helper() {
+    using Hist = std::vector<int32_t>;
+    assert(b70::lcp_history_length({}, {}) == 0);
+    assert(b70::lcp_history_length({}, {1, 2}) == 0);
+    assert(b70::lcp_history_length({1, 2, 3}, {1, 2, 3}) == 3);
+    assert(b70::lcp_history_length({1, 2, 3}, {1, 2, 4}) == 2);
+    assert(b70::lcp_history_length({1, 2, 3}, {9, 2, 3}) == 0);
+    assert(b70::lcp_history_length({1, 2, 3, 4}, {1, 2, 3}) == 3);
+    assert(b70::lcp_history_length({1, 2, 3, 4}, {1, 2, 3, 4}, 2) == 2);
+    assert(b70::lcp_history_length({1, 2}, {1, 2}, 0) == 0);
+    assert(b70::lcp_history_length({1, 2}, {1, 2, 3}, 99) == 2);
+
+    b70::RunningStateLayout L;
+    L.tp = 1;
+    L.conv_bytes = 64;
+    L.idx_layers = 1;
+    L.idx_layer_bytes = 16;
+    L.idx_pool_tag = 1;
+    const std::size_t total = L.total();
+    assert(total == 80);
+    auto fill_state = [&](b70::RunningState* s, const Hist& hist) {
+        s->pos = static_cast<int>(hist.size());
+        s->history = hist;
+        s->bytes.assign(total, 0x5A);
+    };
+
+    // Fail-closed state and prefix-restore validation.
+    {
+        b70::RunningState st;
+        st.pos = 4;
+        st.history = {1, 2, 3, 4};
+        st.bytes.assign(total, 0);
+        st.idx_pool_tag = L.idx_pool_tag;
+        std::string why;
+        assert(b70::validate_checkpoint_state(st, L, 0, &why));
+        assert(b70::validate_checkpoint_state(st, L, 4, &why));
+        assert(!b70::validate_checkpoint_state(st, L, 3, &why) && !why.empty());
+        auto bad = st;
+        bad.pos = 3;
+        assert(!b70::validate_checkpoint_state(bad, L));
+        bad = st;
+        bad.pos = 0;
+        bad.history.clear();
+        assert(!b70::validate_checkpoint_state(bad, L));
+        bad = st;
+        bad.pos = -1;
+        assert(!b70::validate_checkpoint_state(bad, L));
+        bad = st;
+        bad.bytes.pop_back();
+        assert(!b70::validate_checkpoint_state(bad, L));
+        bad = st;
+        bad.idx_pool_tag = 9;
+        assert(!b70::validate_checkpoint_state(bad, L));
+        bad = st;
+        bad.history[2] = -1;
+        assert(!b70::validate_checkpoint_state(bad, L));
+        assert(b70::validate_checkpoint_prefix_restore(st, Hist{1, 2, 3, 4, 5, 6}, L, 16, &why));
+        assert(b70::validate_checkpoint_prefix_restore(st, Hist{1, 2, 3, 4}, L, 4, &why));
+        assert(!b70::validate_checkpoint_prefix_restore(st, Hist{1, 2, 3}, L, 16, &why));
+        assert(!b70::validate_checkpoint_prefix_restore(st, Hist{1, 2, 9, 4, 5}, L, 16, &why));
+        assert(!b70::validate_checkpoint_prefix_restore(st, Hist{1, 2, 3, 4, 5}, L, 3, &why));
+        assert(!b70::validate_checkpoint_prefix_restore(st, Hist{1, 2, 3, 4, -2}, L, 16, &why));
+    }
+
+    // Policy off: original single-root/LRU behavior, pin rejected, root-over-budget preserved.
+    {
+        b70::LcpRetentionPolicy off;
+        off.enabled = false;
+        off.max_pinned = 3;
+        b70::CheckpointStore st(3, 0, L, off);
+        assert(!st.lcp_enabled() && st.lcp_policy().max_pinned == 1);
+        std::vector<int> ev;
+        auto* r0 = st.put(0, &ev);
+        assert(r0 != nullptr && ev.empty());
+        fill_state(r0, Hist{1, 2, 3, 4});
+        auto* r1 = st.put(1, &ev);
+        fill_state(r1, Hist{1, 2, 3, 4, 5});
+        auto* r2 = st.put(2, &ev);
+        fill_state(r2, Hist{1, 2, 3, 4, 5, 6});
+        assert(!st.pin(1));
+        assert(st.pinned_count() == 1);
+        auto* r3 = st.put(3, &ev);
+        assert(r3 != nullptr && ev == std::vector<int>({1}));
+        assert(st.peek(0) && st.peek(2) && st.peek(3) && !st.peek(1));
+        b70::CheckpointStore tight(8, total - 1, L, off);
+        std::vector<int> tev;
+        assert(tight.put(0, &tev) != nullptr && tev.empty());
+        assert(tight.put(1, &tev) == nullptr && tev.empty());
+        assert(tight.size() == 1 && tight.peek(0) != nullptr);
+    }
+
+    // Candidate selection: longest full prefix, deterministic smallest-id tie-break, non-prefix
+    // rejection, malformed entries skipped, max-history/max_ctx caps, negative token rejection,
+    // pure query (LRU untouched).
+    {
+        b70::LcpRetentionPolicy p;
+        p.enabled = true;
+        p.max_pinned = 3;
+        p.max_history = 16;
+        b70::CheckpointStore st(5, 0, L, p);
+        std::string why;
+        assert(!st.select_lcp_candidate({}, 0, &why).found());
+        auto* r0 = st.put(0);
+        fill_state(r0, Hist{1, 2, 3, 4});
+        auto* r1 = st.put(1);
+        fill_state(r1, Hist{1, 2, 3, 4, 5, 6});
+        auto c = st.select_lcp_candidate(Hist{1, 2, 3, 4, 5, 6, 7}, 0, &why);
+        assert(c.found() && c.id == 1 && c.prefix_len == 6 && c.lcp_len == 6);
+        assert(st.select_lcp_candidate(Hist{1, 2, 3, 4, 5, 6}, 0).id == 1);
+        c = st.select_lcp_candidate(Hist{1, 2, 3, 4, 9, 9}, 0, &why);
+        assert(c.found() && c.id == 0 && c.prefix_len == 4);
+        assert(!st.select_lcp_candidate(Hist{}, 0).found());
+        assert(!st.select_lcp_candidate(Hist{1, 2, 3, 4, -1}, 0).found());
+        assert(st.history_lcp_boundary(1, Hist{1, 2, 3, 4, 9, 9}) == 4);
+        assert(st.history_lcp_boundary(9, Hist{1, 2}) == -1);
+        assert(st.history_lcp_boundary(1, Hist{1, -1}) == -1);
+        assert(st.find_lcp(Hist{1, 2, 3, 4, 5, 6, 7}, &c) != nullptr);
+        assert(c.id == 1 && c.prefix_len == 6);
+        b70::CheckpointStore tie(4, 0, L, p);
+        auto* t5 = tie.put(5);
+        fill_state(t5, Hist{1, 2, 3});
+        auto* t2 = tie.put(2);
+        fill_state(t2, Hist{1, 2, 3});
+        for (int i = 0; i < 3; ++i) {
+            auto ct = tie.select_lcp_candidate(Hist{1, 2, 3, 4});
+            assert(ct.found() && ct.id == 2 && ct.prefix_len == 3);
+        }
+        b70::CheckpointStore capped(8, 0, L, p);
+        auto* k0 = capped.put(0);
+        fill_state(k0, Hist{1, 2, 3, 4});
+        auto* k1 = capped.put(1);
+        fill_state(k1, Hist{1, 2, 3, 4, 5, 6});
+        auto ck = capped.select_lcp_candidate(Hist{1, 2, 3, 4, 5, 6, 7}, 4);
+        assert(ck.found() && ck.id == 0 && ck.prefix_len == 4);
+        assert(!capped.select_lcp_candidate(Hist{1, 2, 3, 4, 5, 6, 7}, 3).found());
+        b70::LcpRetentionPolicy tiny;
+        tiny.enabled = true;
+        tiny.max_history = 4;
+        b70::CheckpointStore capstore(8, 0, L, tiny);
+        auto* c0 = capstore.put(0);
+        fill_state(c0, Hist{1, 2, 3, 4});
+        auto* c1 = capstore.put(1);
+        fill_state(c1, Hist{1, 2, 3, 4, 5, 6});
+        auto ccap = capstore.select_lcp_candidate(Hist{1, 2, 3, 4, 5, 6, 7});
+        assert(ccap.found() && ccap.id == 0 && ccap.prefix_len == 4);
+        b70::CheckpointStore invalid(8, 0, L, p);
+        auto* v0 = invalid.put(0);
+        fill_state(v0, Hist{1, 2, 3, 4});
+        auto* v1 = invalid.put(1);
+        fill_state(v1, Hist{1, 2, 3, 4, 5, 6});
+        v1->pos = 5;   // malformed history length
+        auto* v2 = invalid.put(2);
+        fill_state(v2, Hist{1, 2, 3, 4, 5, 6});
+        v2->bytes.pop_back();
+        auto* v3 = invalid.put(3);
+        fill_state(v3, Hist{1, 2, 3, 4, 5, 6});
+        v3->idx_pool_tag = 99;
+        auto* v4 = invalid.put(4);
+        fill_state(v4, Hist{1, 2, 3, 4, 5, 6});
+        v4->history[0] = -3;
+        auto cv = invalid.select_lcp_candidate(Hist{1, 2, 3, 4, 5, 6, 7});
+        assert(cv.found() && cv.id == 0 && cv.prefix_len == 4);
+        b70::CheckpointStore pure(3, 0, L);
+        auto* p0 = pure.put(0);
+        fill_state(p0, Hist{1, 2, 3});
+        auto* p1 = pure.put(1);
+        fill_state(p1, Hist{1, 2, 3, 4});
+        auto* p2 = pure.put(2);
+        fill_state(p2, Hist{1, 2, 3, 4, 5});
+        for (int i = 0; i < 5; ++i) (void)pure.select_lcp_candidate(Hist{1, 2, 3, 4, 5, 6});
+        std::vector<int> pev;
+        assert(pure.put(3, &pev) != nullptr && pev == std::vector<int>({1}));
+    }
+
+    // Multi-root pinning, deterministic pin-cap release, budget accounting and fail-closed pin.
+    {
+        b70::LcpRetentionPolicy p;
+        p.enabled = true;
+        p.max_pinned = 3;
+        b70::CheckpointStore st(4, 0, L, p);
+        std::vector<int> ev;
+        auto* r0 = st.put(0);
+        fill_state(r0, Hist{1, 2, 3, 4});
+        assert(st.pinned_count() == 1);
+        assert(st.pin(0));
+        assert(!st.pin(9));
+        auto* r1 = st.put(1);
+        fill_state(r1, Hist{1, 2, 3, 4, 5});
+        assert(st.pin(1) && st.pinned_count() == 2);
+        auto* r2 = st.put(2);
+        fill_state(r2, Hist{1, 2, 3, 4, 5, 6});
+        assert(st.pin(2) && st.pinned_count() == 3);
+        auto* r3 = st.put(3);
+        fill_state(r3, Hist{1, 2, 3, 4, 5, 6, 7});
+        assert(st.size() == 4);
+        auto* r4 = st.put(4, &ev);
+        assert(r4 != nullptr && ev == std::vector<int>({3}));
+        assert(st.peek(0) && st.peek(1) && st.peek(2) && !st.peek(3));
+        fill_state(r4, Hist{1, 2, 3, 4, 5, 6, 7, 8});
+        int unpinned = -1;
+        assert(st.pin(4, &unpinned));
+        assert(unpinned == 1 && st.pinned_count() == 3);
+        assert(st.peek(1) != nullptr);   // released from pinning, still resident
+        assert(!st.unpin(0));
+        assert(!st.unpin(1));   // already unpinned by the cap release
+        assert(st.unpin(2));
+        assert(!st.unpin(2));
+        assert(st.pin(4));   // refreshing an existing pin is deterministic and idempotent
+
+        b70::LcpRetentionPolicy p3;
+        p3.enabled = true;
+        p3.max_pinned = 3;
+        b70::CheckpointStore full(3, 0, L, p3);
+        std::vector<int> fev;
+        auto* f0 = full.put(0);
+        fill_state(f0, Hist{1, 2, 3, 4});
+        auto* f1 = full.put(1);
+        fill_state(f1, Hist{1, 2, 3, 4, 5});
+        assert(full.pin(1));
+        auto* f2 = full.put(2);
+        fill_state(f2, Hist{1, 2, 3, 4, 5, 6});
+        assert(full.pin(2));
+        assert(full.size() == 3 && full.pinned_count() == 3);
+        assert(full.put(3, &fev) == nullptr && fev.empty());
+        assert(full.peek(0) && full.peek(1) && full.peek(2));
+        assert(full.drop(1) && full.pinned_count() == 2);
+
+        b70::LcpRetentionPolicy bp;
+        bp.enabled = true;
+        bp.max_pinned = 2;
+        b70::CheckpointStore budget(8, 170, L, bp);
+        std::vector<int> bev;
+        auto* b0 = budget.put(0, &bev);
+        assert(b0 != nullptr);
+        fill_state(b0, Hist{1, 2, 3, 4});
+        auto* b1 = budget.put(1, &bev);
+        assert(b1 != nullptr && bev.empty());
+        fill_state(b1, Hist{1, 2, 3, 4, 5});
+        assert(budget.pin(1) && budget.bytes() == 2 * total);
+        // Root + pinned extra (160 <= 170); a third point cannot fit and must not evict pinned.
+        assert(budget.put(2, &bev) == nullptr && bev.empty());
+        assert(budget.size() == 2 && budget.pinned_count() == 2);
+        assert(budget.unpin(1));
+        auto* b2 = budget.put(2, &bev);
+        assert(b2 != nullptr && bev == std::vector<int>({1}));
+        assert(budget.size() == 2 && budget.bytes() == 2 * total);
+        b70::CheckpointStore btight(4, 50, L, bp);
+        auto* tr = btight.put(0);
+        assert(tr != nullptr);
+        fill_state(tr, Hist{1, 2, 3, 4});
+        assert(btight.put(1) == nullptr && btight.size() == 1);
+
+        b70::LcpRetentionPolicy pinvalid;
+        pinvalid.enabled = true;
+        pinvalid.max_pinned = 2;
+        b70::CheckpointStore badpin(4, 0, L, pinvalid);
+        auto* bad = badpin.put(1);
+        assert(!badpin.pin(1));   // pos 0 / history empty is invalid
+        bad->pos = 2;
+        bad->history = {1, 2};
+        bad->bytes.assign(total, 0);
+        bad->idx_pool_tag = 99;
+        assert(!badpin.pin(1));   // geometry/tag mismatch
+    }
+
+    std::printf("[PASS] LCP checkpoint helper (edge cases, fail-closed validation, tie-break, pin/LRU budget, off compat)\n");
+}
+
+// #139 trace replay: deterministic agent/subagent trace (shared system+tools root, project root,
+// task root, divergent short branches, a long turn, compaction and a project switch) replayed
+// through S/L checkpoint semantics and BS/BL base-snapshot semantics on host. Counts are modeled
+// token/restore/eviction totals; restore latency is host selection cost plus the previously
+// measured ~8 ms device checkpoint restore (not re-measured here).
+static void test_lcp_checkpoint_trace() {
+    using Hist = std::vector<int32_t>;
+    auto seg = [](int32_t base, int n) {
+        Hist h(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i) h[static_cast<std::size_t>(i)] = base + i;
+        return h;
+    };
+    auto cat = [](std::initializer_list<Hist> parts) {
+        Hist out;
+        for (const Hist& p : parts) out.insert(out.end(), p.begin(), p.end());
+        return out;
+    };
+    const Hist sys = seg(1, 2048);
+    const Hist tools = seg(10000, 2048);
+    const Hist projA = seg(20000, 2048);
+    const Hist projB = seg(30000, 4096);
+    const Hist taskA = seg(40000, 2048);
+    const Hist branchA0 = seg(50000, 2048);
+    const Hist branchA1 = seg(60000, 3072);
+    const Hist branchA2 = seg(70000, 1024);
+    const Hist long_tail = seg(80000, 16384);
+    const Hist summary = seg(100000, 2048);
+    const Hist branchA3 = seg(110000, 2048);
+    const Hist branchB0 = seg(120000, 2048);
+    const Hist branchA4 = seg(130000, 1024);
+    const Hist branchB1 = seg(140000, 1024);
+    const Hist branchA5 = seg(150000, 1024);
+    const Hist root0 = cat({sys, tools});
+    const Hist projA_root = cat({root0, projA});
+    const Hist taskA_root = cat({projA_root, taskA});
+    const Hist projB_root = cat({root0, projB});
+    assert(root0.size() == 4096 && projA_root.size() == 6144 && taskA_root.size() == 8192 &&
+           projB_root.size() == 8192);
+    struct Req { Hist prompt; };
+    const std::vector<Req> trace = {
+        {cat({taskA_root, branchA0})},        // A0 cold agent turn
+        {cat({taskA_root, branchA1})},        // A1 divergent subagent branch
+        {cat({taskA_root, branchA2})},        // A2 short branch
+        {cat({taskA_root, long_tail})},       // Long1: long turn (24,576 tokens)
+        {cat({taskA_root, branchA3})},        // A3 branch after long turn
+        {cat({taskA_root, long_tail})},       // Long2
+        {cat({projA_root, summary})},         // Compact: compaction at project root
+        {cat({taskA_root, branchA4})},        // A4 branch after compaction
+        {cat({taskA_root, long_tail})},       // Long3
+        {cat({projB_root, branchB0})},        // B0 switch to project B
+        {cat({taskA_root, branchA5})},        // A5 switch back to project A
+        {cat({projB_root, branchB1})},        // B1 switch back to project B
+    };
+
+    b70::RunningStateLayout L;
+    L.tp = 1;
+    L.conv_bytes = 1024;
+    L.idx_layers = 1;
+    L.idx_layer_bytes = 0;
+    L.idx_pool_tag = 1;
+    const std::size_t total = L.total();
+    assert(total == 1024);
+    const int slots = 4;
+    const std::size_t budget = 8 * total;   // slot count binds, like the 4-slot production default
+    const int max_ctx = 262144;
+
+    struct Result {
+        long prompt_tokens = 0;
+        long reused = 0;
+        long reprefilled = 0;
+        int ckpt_restores = 0;
+        int base_restores = 0;
+        int cold_prefills = 0;
+        int evictions = 0;
+        int root_evictions = 0;
+        int refused = 0;
+        int nonprefix_drops = 0;
+        int pin_events = 0;
+        int unpin_events = 0;
+        int base_saves = 0;
+        int base_evictions = 0;
+        long long select_ns = 0;
+        long long select_max_ns = 0;
+        int max_entries = 0;
+    };
+    auto is_prefix = [](const Hist& h, const Hist& p) {
+        return h.size() <= p.size() &&
+               b70::lcp_history_length(h, p, h.size()) == h.size();
+    };
+    auto make_base_snapshot = [&](const Hist& hist, int seed) {
+        b70::BaseSnapshot s;
+        s.history = hist;
+        s.running.assign(8, static_cast<uint8_t>(seed));
+        s.kv.assign(16, 0x33);
+        s.pooled.assign(4, 0x44);
+        b70::BaseSnapshotHeader h;
+        h.pos = static_cast<int>(hist.size());
+        h.max_ctx = max_ctx;
+        h.tp = 1;
+        h.kv_q8 = 1;
+        h.kv_layers = 1;
+        h.idx_layers = 0;
+        h.idx_pool_fp8 = 0;
+        h.kpool = 1;
+        h.running_bytes = s.running.size();
+        h.kv_bytes = s.kv.size();
+        h.pooled_bytes = s.pooled.size();
+        h.payload_crc32c = b70::base_snapshot_payload_crc(s);
+        const auto enc = b70::encode_base_snapshot_header(h);
+        s.header.assign(enc.begin(), enc.end());
+        std::string why;
+        assert(b70::validate_base_snapshot(s, nullptr, &why));
+        return s;
+    };
+    auto base_query_header = [&](std::size_t pos) {
+        b70::BaseSnapshotHeader h;
+        h.pos = static_cast<int>(pos);
+        h.max_ctx = max_ctx;
+        h.tp = 1;
+        h.kv_q8 = 1;
+        h.kv_layers = 1;
+        h.idx_layers = 0;
+        h.idx_pool_fp8 = 0;
+        h.kpool = 1;
+        h.running_bytes = 8;
+        h.kv_bytes = 16;
+        h.pooled_bytes = 4;
+        return h;
+    };
+
+    auto run = [&](bool lcp_on, bool use_bases, const char* label, bool print = true) {
+        Result res;
+        b70::LcpRetentionPolicy pol;
+        pol.enabled = lcp_on;
+        pol.max_pinned = lcp_on ? 3 : 1;   // root0 + project + task roots
+        pol.max_history = max_ctx;
+        b70::CheckpointStore ck(slots, budget, L, pol);
+        b70::BaseSnapshotStore bases(2, 0, 2);   // pinned base map (#90)
+        std::map<int, Hist> ck_hist;
+        std::map<int, Hist> base_hist;
+        int next_id = 1;
+        auto shared_project_root = [&](const Hist& hist) {
+            return hist == projA_root || hist == taskA_root || hist == projB_root;
+        };
+        auto save_checkpoint = [&](const Hist& prompt, int pos) {
+            Hist hist(prompt.begin(), prompt.begin() + pos);
+            for (const auto& kv : ck_hist) {
+                if (kv.second.size() == hist.size() &&
+                    b70::lcp_history_length(kv.second, hist, hist.size()) == hist.size()) {
+                    ck.find(kv.first);
+                    return kv.first;
+                }
+            }
+            int id = next_id++;
+            if (pos == static_cast<int>(root0.size()) && hist == root0 && ck.peek(0) == nullptr) {
+                id = 0;
+                --next_id;
+            }
+            std::vector<int> ev;
+            b70::RunningState* st = ck.put(id, &ev);
+            for (int e : ev) {
+                ++res.evictions;
+                auto it = ck_hist.find(e);
+                if (it != ck_hist.end() &&
+                    (it->second == projA_root || it->second == taskA_root ||
+                     it->second == projB_root || it->second == root0)) {
+                    ++res.root_evictions;
+                }
+                ck_hist.erase(e);
+            }
+            if (st == nullptr) {
+                ++res.refused;
+                return -1;
+            }
+            st->pos = pos;
+            st->history = hist;
+            st->bytes.assign(total, static_cast<uint8_t>(id & 0xff));
+            ck_hist[id] = std::move(hist);
+            res.max_entries = std::max(res.max_entries, ck.size());
+            if (lcp_on && id != 0 && shared_project_root(ck_hist[id])) {
+                int unp = -1;
+                assert(ck.pin(id, &unp));
+                ++res.pin_events;
+                if (unp >= 0) ++res.unpin_events;
+            }
+            return id;
+        };
+        auto save_base = [&](const Hist& hist) {
+            if (!use_bases) return;
+            if (!(hist == projA_root || hist == projB_root)) return;
+            for (const auto& kv : base_hist) {
+                if (kv.second == hist) return;
+            }
+            const int id = (hist == projA_root) ? 1 : 2;
+            b70::BaseSnapshot snap = make_base_snapshot(hist, id);
+            std::vector<int> bev;
+            b70::BaseSnapshot* ptr = bases.put(id, snap.ram_bytes(), &bev);
+            for (int e : bev) {
+                ++res.base_evictions;
+                base_hist.erase(e);
+            }
+            assert(ptr != nullptr);
+            *ptr = std::move(snap);
+            assert(bases.bind_key(id, true));
+            base_hist[id] = hist;
+            ++res.base_saves;
+        };
+        auto find_base = [&](const Hist& prompt, int* out_pos) {
+            int best = -1;
+            int best_len = 0;
+            for (const auto& kv : base_hist) {
+                const Hist& h = kv.second;
+                if (!is_prefix(h, prompt)) continue;
+                if (static_cast<int>(h.size()) < best_len) continue;
+                if (static_cast<int>(h.size()) == best_len && best >= 0 && kv.first > best) continue;
+                const auto q = base_query_header(h.size());
+                if (bases.lookup_by_history(q, h) != kv.first) continue;
+                best = kv.first;
+                best_len = static_cast<int>(h.size());
+            }
+            *out_pos = best_len;
+            return best;
+        };
+        int prev_ckpt_id = -1;
+        int prev_base_id = -1;
+        for (const Req& req : trace) {
+            const Hist& prompt = req.prompt;
+            res.prompt_tokens += static_cast<long>(prompt.size());
+            // Server keeps only checkpoints that are prefixes of the new prompt; dropping them
+            // reflects positional KV overwrite beyond the LCP boundary.
+            for (auto it = ck_hist.begin(); it != ck_hist.end();) {
+                if (!is_prefix(it->second, prompt)) {
+                    ck.drop(it->first);
+                    it = ck_hist.erase(it);
+                    ++res.nonprefix_drops;
+                } else {
+                    ++it;
+                }
+            }
+            int baseline_id = -1;
+            int baseline_len = 0;
+            for (const auto& kv : ck_hist) {
+                const int len = static_cast<int>(kv.second.size());
+                if (len > baseline_len ||
+                    (len == baseline_len && (baseline_id < 0 || kv.first < baseline_id))) {
+                    baseline_id = kv.first;
+                    baseline_len = len;
+                }
+            }
+            int ckpt_id = baseline_id;
+            int ckpt_len = baseline_len;
+            if (lcp_on) {
+                const auto t0 = std::chrono::steady_clock::now();
+                const auto c = ck.select_lcp_candidate(prompt, max_ctx);
+                const auto t1 = std::chrono::steady_clock::now();
+                const long long ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+                res.select_ns += ns;
+                res.select_max_ns = std::max(res.select_max_ns, ns);
+                assert(c.found() == (baseline_id >= 0));
+                assert(!c.found() || (c.id == baseline_id && c.prefix_len == baseline_len));
+                ckpt_id = c.id;
+                ckpt_len = c.prefix_len;
+            }
+            int base_id = -1;
+            int base_len = 0;
+            if (use_bases) base_id = find_base(prompt, &base_len);
+            int reuse_pos = 0;
+            const bool pick_base = use_bases && base_id >= 0 && base_len > ckpt_len;
+            if (pick_base) {
+                b70::BaseSnapshot* held = bases.find(base_id);
+                assert(held != nullptr);
+                b70::BaseSnapshotHeader hdr;
+                std::string why;
+                assert(b70::validate_base_snapshot(*held, &hdr, &why));
+                assert(hdr.pos == base_len && is_prefix(held->history, prompt));
+                reuse_pos = base_len;
+                ++res.base_restores;
+                prev_base_id = base_id;
+                prev_ckpt_id = -1;
+            } else if (ckpt_id >= 0) {
+                b70::RunningState* st = ck.find(ckpt_id);
+                assert(st != nullptr);
+                std::string why;
+                assert(b70::validate_checkpoint_prefix_restore(*st, prompt, L, max_ctx, &why));
+                reuse_pos = ckpt_len;
+                ++res.ckpt_restores;
+                prev_ckpt_id = ckpt_id;
+                prev_base_id = -1;
+            } else {
+                ++res.cold_prefills;
+                prev_ckpt_id = -1;
+                prev_base_id = -1;
+            }
+            (void)prev_ckpt_id;
+            (void)prev_base_id;
+            res.reused += reuse_pos;
+            res.reprefilled += static_cast<long>(prompt.size()) - reuse_pos;
+
+            const int end = static_cast<int>(prompt.size());
+            for (int pos = ((reuse_pos / 2048) + 1) * 2048; pos <= end; pos += 2048) {
+                if (pos < 4096) continue;
+                save_checkpoint(prompt, pos);
+                save_base(Hist(prompt.begin(), prompt.begin() + pos));
+            }
+            if (end % 2048 != 0 && end > reuse_pos) {
+                save_checkpoint(prompt, end);
+                save_base(Hist(prompt.begin(), prompt.end()));
+            }
+        }
+        if (print) {
+            std::printf("[TRACE] %s requests=%zu prompt_tokens=%ld reused=%ld reprefilled=%ld ckpt_restores=%d "
+                        "base_restores=%d cold=%d evictions=%d root_evictions=%d refused=%d drops=%d pins=%d "
+                        "unpins=%d max_entries=%d select_total_us=%.2f select_max_us=%.2f\n",
+                        label, trace.size(), res.prompt_tokens, res.reused, res.reprefilled,
+                        res.ckpt_restores, res.base_restores, res.cold_prefills, res.evictions,
+                        res.root_evictions, res.refused, res.nonprefix_drops, res.pin_events,
+                        res.unpin_events, res.max_entries,
+                        static_cast<double>(res.select_ns) / 1000.0,
+                        static_cast<double>(res.select_max_ns) / 1000.0);
+        }
+        return res;
+    };
+
+    const Result baseline = run(false, false, "S/L baseline");
+    const Result lcp = run(true, false, "S/L lcp opt-in");
+    const Result bases = run(false, true, "S/L baseline + BS/BL pinned");
+    const Result combined = run(true, true, "S/L lcp + BS/BL pinned");
+
+    assert(baseline.prompt_tokens == lcp.prompt_tokens && baseline.prompt_tokens == bases.prompt_tokens);
+    assert(baseline.prompt_tokens == combined.prompt_tokens);
+    assert(baseline.reused + baseline.reprefilled == baseline.prompt_tokens);
+    assert(lcp.reused + lcp.reprefilled == lcp.prompt_tokens);
+    assert(lcp.reprefilled < baseline.reprefilled);
+    assert(baseline.root_evictions > 0 && lcp.root_evictions == 0);
+    assert(lcp.ckpt_restores >= 1 && baseline.ckpt_restores >= 1);
+    assert(bases.base_restores >= 1 && combined.base_restores >= 1);
+    assert(combined.reprefilled <= lcp.reprefilled && combined.reprefilled <= bases.reprefilled);
+    assert(lcp.pin_events >= 1 && lcp.unpin_events >= 0);
+    assert(baseline.refused == 0 && lcp.refused == 0 && bases.refused == 0 && combined.refused == 0);
+    // Deterministic replay: same policy twice gives identical token/restore/eviction totals.
+    const Result baseline2 = run(false, false, "S/L baseline repeat", false);
+    const Result lcp2 = run(true, false, "S/L lcp repeat", false);
+    assert(baseline2.reused == baseline.reused && baseline2.reprefilled == baseline.reprefilled &&
+           baseline2.evictions == baseline.evictions && baseline2.root_evictions == baseline.root_evictions &&
+           baseline2.ckpt_restores == baseline.ckpt_restores);
+    assert(lcp2.reused == lcp.reused && lcp2.reprefilled == lcp.reprefilled &&
+           lcp2.evictions == lcp.evictions && lcp2.ckpt_restores == lcp.ckpt_restores &&
+           lcp2.pin_events == lcp.pin_events && lcp2.unpin_events == lcp.unpin_events);
+
+    std::printf("[PASS] LCP checkpoint trace replay (baseline vs opt-in multi-root + BS/BL semantics)\n");
+}
+
 // #62: cross-request warm-state determinism and reset parity fixtures.
 // Drives the host-side primitives used by consecutive --serve requests (ngram
 // lookup drafter, adaptive MTP gating, greedy speculative acceptance, PLE slot
@@ -11001,6 +11625,8 @@ int main() {
     test_tp_q16_block_reduce();
     test_tp_worker_pool_and_simd_bit_exact();
     test_checkpoint_store_and_layout();
+    test_lcp_checkpoint_helper();
+    test_lcp_checkpoint_trace();
     test_base_snapshot_store_and_integrity();
     test_base_snapshot_aeb1_file();
     test_base_snapshot_pinned_map_and_preload();
