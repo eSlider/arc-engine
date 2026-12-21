@@ -12358,10 +12358,59 @@ static void test_tree_plan_check() {
                 "accepted for every final row, %d single-field corruptions rejected\n", shapes, branching, rejected);
 }
 
+static void test_f16_state_helpers() {
+    using b70::gdn_fused::f16_to_f32;
+    using b70::gdn_fused::f32_to_f16_rne;
+    // Known encodings: +0, -0, 1, -2, max finite, +/-inf, NaN.
+    assert(f32_to_f16_rne(0.0f) == 0x0000u);
+    assert(f32_to_f16_rne(-0.0f) == 0x8000u);
+    assert(f32_to_f16_rne(1.0f) == 0x3C00u);
+    assert(f32_to_f16_rne(-2.0f) == 0xC000u);
+    assert(f32_to_f16_rne(65504.0f) == 0x7BFFu);
+    assert(f32_to_f16_rne(std::numeric_limits<float>::infinity()) == 0x7C00u);
+    assert(f32_to_f16_rne(-std::numeric_limits<float>::infinity()) == 0xFC00u);
+    assert((f32_to_f16_rne(std::numeric_limits<float>::quiet_NaN()) & 0x7FFFu) > 0x7C00u);
+    // Round trip of representable half values, including subnormals.
+    for (uint32_t h = 0; h < 0x7C00u; h += 37u) {
+        const uint16_t hb = static_cast<uint16_t>(h);
+        assert(f32_to_f16_rne(f16_to_f32(hb)) == hb);
+    }
+    // RNE tie cases: 1 + 2^-11 rounds to even (0x3C00); +2^-10 steps to 0x3C01; overflow saturates to inf.
+    assert(f32_to_f16_rne(1.0f + 1.0f / 2048.0f) == 0x3C00u);
+    assert(f32_to_f16_rne(1.0f + 3.0f / 2048.0f) == 0x3C02u);
+    assert(f32_to_f16_rne(131008.0f) == 0x7C00u);
+    assert(f16_to_f32(0x3C00u) == 1.0f && f16_to_f32(0x0001u) == std::ldexp(1.0f, -24));
+    // FP16 launch checks: the FP16 state pointer is required and the FP32 final-state pointer is rejected.
+    const Plan p = Plan::make(128, 16, 32, 0, 2);
+    using b70::gdn_fused::check_step_args;
+    using b70::gdn_fused::check_wide_args;
+    static uint16_t hstate[4];
+    {
+        StepArgs a = good_step(p, 4);
+        a.ssm_state = nullptr;
+        assert(throws_with([&] { check_step_args(p, a, 128, true); }, "missing buffer"));
+        a.ssm_state_f16 = hstate;
+        a.final_only_dst_f16 = hstate;
+        check_step_args(p, a, 128, true);
+        a.final_only_dst = g_dummy;
+        assert(throws_with([&] { check_step_args(p, a, 128, true); }, "final_only_dst_f16"));
+    }
+    {
+        WideArgs a = good_wide(p, 8);
+        a.ssm_state = nullptr;
+        assert(throws_with([&] { check_wide_args(p, a, 128, true); }, "missing wide buffer"));
+        a.ssm_state_f16 = hstate;
+        check_wide_args(p, a, 128, true);
+    }
+    std::printf("[PASS] #149 FP16 GDN state helpers: deterministic RNE/known encodings, subnormal round trip, "
+                "FP16 step/wide buffer checks\n");
+}
+
 static void run() {
     test_plan_and_heads();
     test_launch_checks();
     test_tree_plan_check();
+    test_f16_state_helpers();
 }
 } // namespace wave8x
 
