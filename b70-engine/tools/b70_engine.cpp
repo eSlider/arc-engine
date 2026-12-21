@@ -675,6 +675,7 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                 return false;
             };
 
+            if (eng.graph) eng.graph->reset_mtp_stats();
             auto t0 = std::chrono::steady_clock::now();
             int gen_n = 0;
             int32_t cur = pending_tok;
@@ -792,6 +793,13 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                             total_accepted, total_drafted,
                             100.0 * total_accepted / std::max(total_drafted, 1), mode_s.c_str());
                 std::fflush(stdout);
+            }
+            if (mtp_steps > 0 && b70::env_flag("B70_MTP_STATS", false) && eng.graph) {
+                const std::string stats = eng.graph->mtp_stats_desc();
+                if (!stats.empty()) {
+                    std::printf("MTP_STATS %s\n", stats.c_str());
+                    std::fflush(stdout);
+                }
             }
             if (constrained) {
                 std::printf("@@DONE %d %.2f json_complete=%d\n", gen_n, ms, json.complete() ? 1 : 0);
@@ -2131,6 +2139,7 @@ int main(int argc, char** argv) {
         std::vector<int32_t> gen;
         gen.reserve(gen_n);
         int total_drafted = 0, total_accepted = 0, mtp_steps = 0;
+        if (eng.graph) eng.graph->reset_mtp_stats();
         auto t2 = std::chrono::steady_clock::now();
         int32_t cur = next_tok;
         if (gen_n > 0) {
@@ -2190,6 +2199,10 @@ int main(int argc, char** argv) {
             std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, mtp=%d, %s]\n",
                         gen.size(), dec_ms, dec_steps * 1000.0 / std::max(dec_ms, 1e-3),
                         eng.kv_name(), cards.size(), slots, eng.mtp_draft_count(), mode_s.c_str());
+        }
+        if (mtp_steps > 0 && b70::env_flag("B70_MTP_STATS", false) && eng.graph) {
+            const std::string stats = eng.graph->mtp_stats_desc();
+            if (!stats.empty()) std::printf("MTP_STATS %s\n", stats.c_str());
         }
         std::printf("TOKENS ");
         for (size_t i = 0; i < gen.size(); ++i) std::printf("%s%d", i ? "," : "", gen[i]);

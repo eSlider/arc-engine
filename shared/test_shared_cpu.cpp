@@ -3435,6 +3435,43 @@ static void test_w4a_argmax_prob_and_adaptive_mtp() {
         assert(!b70::set_adaptive_mtp_tau_milli(rt, "unknown_key", 500));
     }
 
+    // 4. Per-request MTP diagnostics counters (draft-depth histogram, per-position acceptance, depth switches).
+    {
+        b70::MtpRequestStats st{};
+        st.observe(2, 1);
+        st.observe(2, 2);
+        st.observe(4, 0);
+        st.observe(0, 0);
+        assert(st.steps == 4);
+        assert(st.drafted == 8);
+        assert(st.accepted == 3);
+        assert(st.depth_hist[0] == 1 && st.depth_hist[1] == 0 && st.depth_hist[2] == 2 &&
+               st.depth_hist[3] == 0 && st.depth_hist[4] == 1);
+        assert(st.pos_drafted[0] == 3 && st.pos_drafted[1] == 3 &&
+               st.pos_drafted[2] == 1 && st.pos_drafted[3] == 1);
+        assert(st.pos_accepted[0] == 2 && st.pos_accepted[1] == 1 &&
+               st.pos_accepted[2] == 0 && st.pos_accepted[3] == 0);
+        assert(st.depth_switches == 2);
+        b70::AdaptiveMtpConfig cfg{};
+        cfg.enabled = true;
+        cfg.tau_step = 0.90f;
+        cfg.tau_cum = 0.10f;
+        cfg.depth_decay = 0.95f;
+        const std::string desc = st.format(cfg, 4);
+        assert(desc.find("steps=4") != std::string::npos);
+        assert(desc.find("drafted=8") != std::string::npos);
+        assert(desc.find("accepted=3") != std::string::npos);
+        assert(desc.find("nd_hist=0:1,1:0,2:2,3:0,4:1") != std::string::npos);
+        assert(desc.find("pos_accept=0:2/3,1:1/3,2:0/1,3:0/1") != std::string::npos);
+        assert(desc.find("depth_switches=2") != std::string::npos);
+        assert(desc.find("tau=0.900") != std::string::npos);
+        st.note_tau_change();
+        assert(st.tau_switches == 1);
+        st.reset_request();
+        assert(st.steps == 0 && st.drafted == 0 && st.accepted == 0 && st.depth_switches == 0 &&
+               st.prev_nd == -1 && st.tau_switches == 1);
+    }
+
     std::printf("[PASS] W4-A Milakov-Gimelshein global TP=1/2/4 p_max + Adaptive MTP stopping policy + runtime tau\n");
 }
 

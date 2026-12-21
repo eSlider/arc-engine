@@ -633,6 +633,7 @@ public:
     int mtp_draft = 0;
     std::vector<uint32_t> json_step_mask_;   // E32: host copy of the current allowed-token row for rank uploads
     AdaptiveMtpConfig mtp_adaptive{};
+    MtpRequestStats mtp_stats_{};
     int mtp_min_nd = 1;
     int mtp_drop_tail_min_d = 1;
     int n_state_slabs = 1;
@@ -5249,6 +5250,8 @@ public:
     bool supports_json_schema() const override { return true; }
     int mtp_draft_count() const override { return (spec_max > 0) ? spec_max : mtp_draft; }
     void set_spec_stats(bool on) override { df2_stats = df2_stats || on; }
+    void reset_mtp_stats() override { mtp_stats_.reset_request(); }
+    std::string mtp_stats_desc() const override { return mtp_stats_.format(mtp_adaptive, mtp_draft_count()); }
 
 private:
     // Wave-15K layout is qualified only for the Qwen4 IQ3_S/IQ3_XXS shapes: E = 2048,
@@ -5354,7 +5357,20 @@ private:
 
 public:
     bool set_runtime_option(const std::string& key, int val) override {
-        if (set_adaptive_mtp_tau_milli(mtp_adaptive, key.c_str(), val)) return true;
+        if (key == "mtp_adaptive") {
+            const bool on = val != 0;
+            if (on && mtp_draft <= 0) return false;
+            mtp_adaptive.enabled = on;
+            return true;
+        }
+        if (key == "mtp_tau_milli" || key == "mtp_tau_cum_milli") {
+            const float old_step = mtp_adaptive.tau_step;
+            const float old_cum = mtp_adaptive.tau_cum;
+            if (!set_adaptive_mtp_tau_milli(mtp_adaptive, key.c_str(), val)) return false;
+            if (old_step != mtp_adaptive.tau_step || old_cum != mtp_adaptive.tau_cum)
+                mtp_stats_.note_tau_change();
+            return true;
+        }
         // Control-vector strength: 0 disables steering (nullptr direction on every layer),
         // 1000 is the loaded scale, up to 4000. Without --cvec the option is a safe no-op.
         if (key == "cvec_scale_milli") {
@@ -9689,6 +9705,7 @@ public:
         }
         if (spec_sample) ensure_spec_logits_host();
         if (mtp_draft <= 0 || cur_pos <= 0) {
+            if (mtp_draft > 0) mtp_stats_.observe(0, 0);
             if (out_drafted) *out_drafted = 0;
             if (out_accepted) *out_accepted = 0;
             if (spec_sample) out_tokens.assign(1, sample_single_step(cur_tok, *sp, *sampler));
@@ -9701,6 +9718,7 @@ public:
         const int nd = qsa_cap_verify_draft(
             cur_pos, std::min(mtp_draft, std::min(max_new - 1, max_ctx - cur_pos - 1)), kpool, top_k);
         if (nd <= 0) {
+            mtp_stats_.observe(0, 0);
             if (out_drafted) *out_drafted = 0;
             if (out_accepted) *out_accepted = 0;
             if (spec_sample) out_tokens.assign(1, sample_single_step(cur_tok, *sp, *sampler));
@@ -9980,6 +9998,7 @@ public:
             out_tokens.assign(emit, emit + k_accept);
             if (out_drafted) *out_drafted = cur_nd;
             if (out_accepted) *out_accepted = k_accept - 1;
+            mtp_stats_.observe(cur_nd, k_accept - 1);
             for (int j = 0; j < M_ver_cur; ++j) final_ver_toks[j] = ver_toks[j];
             final_k_accept = k_accept;
 
@@ -10165,6 +10184,7 @@ public:
                     out_tokens.assign(emit, emit + k_accept);
                     if (out_drafted) *out_drafted = cur_nd;
                     if (out_accepted) *out_accepted = k_accept - 1;
+                    mtp_stats_.observe(cur_nd, k_accept - 1);
                     for (int j = 0; j < M_ver_cur; ++j) final_ver_toks[j] = ver_toks[j];
                     final_k_accept = k_accept;
                     final_relaxed = n_relaxed;
