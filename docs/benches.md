@@ -1496,3 +1496,147 @@ separate NIAH needle prompt was run); rank bandwidth asymmetry makes 190K
 baseline runs noisy; the coalesced path adds one scatter kernel symbol (CPU
 compile/launch cost is negligible at these sizes); VMM first-restore page
 commit preparation is still paid on a fresh preload load.
+
+## QSA radix top-k subgroup-aggregated histograms (#131, 2026-12-21)
+
+Part of epic #101. The chunked/legacy QSA radix top-k kernels issue a SLM
+`atomic_ref` per active score element into a 256-bin (or 16-bin) histogram.
+This slice measures the histogram concentration on deterministic engine-like
+QSA score rows, adds an opt-in subgroup-aggregated histogram atomic path
+(`B70_QSA_TOPK_AGG=1`, default **off**; legacy fallback unchanged), proves exact
+selection parity, and tests whether the atomic reduction pays off in the
+chunk-persg and legacy single-shot kernels and in the engine.
+
+### Histogram concentration census
+
+`b70-engine/tests/qsa_topk_census.cpp` (host-only, kpool=4, k=512) generates
+the deterministic engine-like QSA score row: four 128-dim Gaussian query/key
+dot products, per-head ReLU, sum, 1/sqrt(128) scale, one normalized pooled key
+per block. It reports the row-wide and per-16-lane-subgroup max-bin fraction
+on the only heavy 8-bit radix pass (pass 0): engine-like rows put 45-52 % of
+scores in one top-byte bin and the top two bins cover 84 % (`0x3e` 45 %,
+`0x3d` 39 % at 412K), with 4.9-6.6 % non-positive scores; the 4-bit first
+pass is 93-95 % concentrated. Tie-heavy rows reach 71-72 % in one pass-0 bin,
+all-zero rows 100 %, and uniform-positive rows 50 % (`0x3f`), with a second
+bin `0x3e` 38 %. NaN/inf rows behave as non-positive for ranking and show
+48 % pass-0 concentration.
+
+| row (412K tokens, 103,000 blocks) | zero/nonpos | pass-0 8-bit max bin | pass-0 8-bit SG max bin | 4-bit pass-0 max bin |
+|---|---:|---:|---:|---:|
+| engine-like | 0.064 | 0.453 | 0.477 | 0.936 |
+| uniform positive | 0.000 | 0.502 | 0.518 | 1.000 |
+| tie-heavy | 0.142 | 0.716 | 0.731 | 0.858 |
+| all-zero | 1.000 | 1.000 | 1.000 | 1.000 |
+| NaN/inf | 0.031 | 0.478 | 0.498 | 0.953 |
+
+### Opt-in kernel and exactness
+
+- `B70_QSA_TOPK_AGG=1` (default off; read at launch) selects a
+  subgroup-aggregated pass-0 histogram in `qsa_radix_select_wg<8>` (single-shot
+  legacy and merge) and in the per-SG 8-bit `chunk/block decode-persg` kernels;
+  the 16-bin `qsa_radix_select_wg<4>` path aggregates all passes. Each subgroup
+  step (32 lanes for M > 8 and the shared-histogram kernels, 16 lanes for
+  per-SG M <= 8 decode/verify) finds the two highest distinct active bins with
+  two subgroup max reductions, adds each bucket's lane count with one leader
+  atomic, and falls back to one atomic per remaining lane. The group is the
+  same for all elements, so the integer histogram is identical; later radix
+  passes keep the original per-element atomic loop (their active bins are
+  spread and do not concentrate).
+- The per-SG M > 8 agg path uses 32-lane hardware subgroups (16 x 256-bin SLM
+  histograms, 16 KiB/WG instead of 32 KiB), matching the native SIMD32 width;
+  the 16-lane M <= 8 agg path keeps the 32 x 256-bin layout. The legacy
+  kernels, `B70_QSA_FAST` register-resident `QsaTopkKernel`, production
+  defaults/config/unit and chunk/merge order are unchanged.
+- GPU parity gate (`b70-engine/tests/qsa_decode_gpu_test.cpp agg`): `TOPKAGG
+  cases=136 failed=0 rows=1554 mismatching_entries=0 => PASS`, covering
+  uniform, tie-heavy, all-zero, NaN/inf and engine-like rows, M=1/4/5/8/64,
+  single-shot/chunk/merge and DDTree paths, both bit widths and both 16/32-lane
+  agg layouts, byte-identical to the legacy kernels and the host
+  `qsa_topk_global_ref`/`qsa_topk_chunked_ref` references.
+
+### Microbench (one B580, exact kernels, event GPU us)
+
+Warm event-profiled GPU time per launch (30 iterations after warmup), legacy
+(`B70_QSA_TOPK_AGG=0`) vs agg (`=1`) on the same binary and rows:
+
+| kernel / shape | M | legacy us | agg us | speedup |
+|---|---:|---:|---:|---:|
+| chunk-persg n=65,500 engine-like | 1 | 157.71 | 152.45 | 1.03x |
+| chunk-persg n=65,500 tie-heavy | 1 | 174.23 | 162.75 | 1.07x |
+| chunk-persg n=65,500 uniform | 1 | 162.97 | 159.66 | 1.02x |
+| chunk-persg n=65,500 engine-like | 256 | 1364.96 | 1013.13 | **1.35x** |
+| chunk-persg n=65,500 tie-heavy | 256 | 1647.33 | 1182.32 | **1.39x** |
+| chunk-persg n=65,500 uniform | 256 | 1359.13 | 1111.04 | **1.22x** |
+| `qsa_radix_select_wg<8>` n=32,750 engine-like | 1 | 152.48 | 123.82 | **1.23x** |
+| `qsa_radix_select_wg<8>` n=32,750 tie-heavy | 1 | 221.15 | 166.39 | **1.33x** |
+| `qsa_radix_select_wg<8>` n=32,750 uniform | 1 | 134.14 | 127.94 | 1.05x |
+| `qsa_radix_select_wg<8>` n=32,814 engine-like | 256 | 857.07 | 515.54 | **1.66x** |
+| `qsa_radix_select_wg<8>` n=32,814 tie-heavy | 256 | 1312.54 | 866.52 | **1.51x** |
+| `qsa_radix_select_wg<8>` n=32,814 uniform | 256 | 716.54 | 591.73 | **1.21x** |
+
+### Engine A/B
+
+Same-binary A/B with `B70_QSA_TOPK_AGG=0` vs `1` on 2x Arc B580 TP=2 AOT
+G21, `B70_QSA_FAST=1 B70_QSA_IDX_TP_SPLIT=1` plus production env flags
+(off-peak windows, production restored after each window). The 262K q8_0
+MTP4 cells (4K/60K prompts, 64 greedy tokens; 4K=4,014 tokens, 60K=60,706
+tokens) exercise the unchanged fast register single-shot top-k, so they are
+parity controls:
+
+| cell | arm 0 | arm 1 | delta | token md5 |
+|---|---:|---:|---:|---|
+| 262K q8_0 MTP4 4K prefill | 913.96 ms / 4,391.9 tok/s | 938.83 ms / 4,275.5 tok/s | −2.7 % tok/s (noise, unchanged path) | `c650782e…` both |
+| 262K q8_0 MTP4 4K decode 64 tok | 429.63 ms / 148.97 tok/s | 373.53 ms / 171.34 tok/s | run noise (unchanged path) | same |
+| 262K q8_0 MTP4 60K prefill | 16,951.0 ms / 3,593.1 tok/s | 16,469.1 ms / 3,698.3 tok/s | +2.9 % tok/s (noise, unchanged path) | `77c41f6e…` both |
+| 262K q8_0 MTP4 60K decode 64 tok | 438.25 ms / 146.04 tok/s | 400.54 ms / 159.78 tok/s | run noise (unchanged path) | same |
+
+Long-context 512K q4v MTP0 (`--ctx 524288 --kv q4v --mode balanced
+--mtp 0`, plus `B70_QSA_SCORE_CHUNK=65536 B70_IDX_POOL_FP8=1 B70_VMM_KV=0`),
+434,371-token three-code needle prompt (3/3 facts, identical token md5
+`199e9ca4…`), two interleaved A/B rounds, 40 greedy decode tokens:
+
+| round | arm | prefill ms / tok/s | decode 40 tok ms / tok/s | facts / md5 |
+|---|---|---:|---:|---|
+| 1 | 0 | 139,667.1 / 3,110.0 | 433.55 / 92.26 | 3/3, `199e9ca4…` |
+| 1 | 1 | **134,268.4 / 3,235.1** | 426.52 / 93.78 | 3/3, same |
+| 2 | 0 | 140,988.9 / 3,080.9 | 439.18 / 91.08 | 3/3, `199e9ca4…` |
+| 2 | 1 | **134,872.5 / 3,220.6** | 419.67 / 95.31 | 3/3, same |
+| median | 0 -> 1 | 140,328.0 -> 134,570.4 ms (**−4.1 %**, 3,095.5 -> 3,227.9 tok/s, **+4.3 %**) | 436.37 -> 423.10 ms (**−3.0 %**, 91.67 -> 94.55 tok/s) | identical |
+
+`B70_PROF=1` buckets (profiled wall is host/sync dominated; compare bucket
+ms/step only; profiled token md5 was also identical across arms in each cell):
+
+| profiled bucket | 262K q8_0 60K arm 0 -> 1 | 512K q4v 434K needle arm 0 -> 1 |
+|---|---:|---:|
+| prefill `qsa_idx_topk` | 11.613 -> 11.609 (−0.03 %, unchanged fast path) | 61.127 -> **38.964** (−36.3 %) |
+| prefill `qsa_idx_score` | 4.630 -> 4.632 | 28.168 -> 28.172 |
+| prefill `qsa_idx_merge` | — | 1.649 -> 1.183 |
+| prefill `gpu_busy` | 437.491 -> 437.543 | 557.397 -> 534.699 |
+| decode `qsa_indexer` | 0.890 -> 0.890 | 3.095 -> **2.758** (−10.9 %) |
+| decode `gpu_busy` | 14.237 -> 16.200 (run noise) | 12.339 -> 10.782 |
+
+The long-context prefill speedup is accounted for by the chunk-persg
+`qsa_idx_topk` bucket drop (−22.2 ms/step of the 1,039.7-1,048.7 ms/step
+profiled wall); the 262K q8_0 4K/60K cells stay on `B70_QSA_FAST`'s register
+selector and show unchanged `qsa_idx_topk`/`qsa_indexer` buckets. The
+profiled long-context token stream differs from the unprofiled stream as in
+earlier profiled runs (both profiled arms identical `045d75ac…`); the
+unprofiled run is the quality reference (3/3 facts, `199e9ca4…` identical).
+
+### Gates / verdict
+
+- Host CPU suite (`g++ -std=c++20 -O2 -DB70_SHARED_HOST_ONLY
+  shared/test_shared_cpu.cpp`): PASS; census compiles/runs; Go `tools`
+  `go test -race ./...` + `go vet ./...`: PASS.
+- AOT G21 (`scripts/build.sh` + `scripts/verify-aot.sh`): PASS
+  (`contains intel_gpu_bmg_g21 (AOT G21)`). Spill gate: 19 images, 2,019
+  kernels, 3 spilling, total 63,488 B; the three spilling kernels are the same
+  pre-existing `GqaFlashAttn256Fa2Kernel` x2 and 128-GRF
+  `QsaSparseAttn256XmxQ8Kernel<128,false>` as the production baseline (18
+  images, 1,996 kernels, 3 spilling, 63,488 B) => **0 new spills**.
+- GPU parity gate `TOPKAGG cases=136 failed=0 rows=1554 mismatching_entries=0
+  => PASS`; engine token md5 identical across arms in every measured cell
+  (4K/60K q8_0 and 434K q4v needle, facts 3/3 in both arms).
+- Off-peak GPU windows only; production restored healthy after every window;
+  no production config/unit/dist changes. Keep `B70_QSA_TOPK_AGG` opt-in
+  default **off**; the legacy fallback and fast register top-k are unchanged.
