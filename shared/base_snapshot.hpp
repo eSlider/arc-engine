@@ -842,22 +842,43 @@ inline bool verify_aeb1_header_file(const std::string& path,
     return true;
 }
 
+// Opt-in retention policy for BaseSnapshotStore. Default off preserves the original LRU /
+// pin behavior exactly. When second_chance is enabled, a caller marks an entry after a
+// successful restore (mark_restored); the one-bit flag lets that entry survive one eviction
+// sweep at the LRU front (the bit is cleared and the entry moved to the newest position)
+// before ordinary LRU eviction applies again. Pinned entries and slot/byte budgets are
+// unchanged, and when every eligible unpinned entry is protected ordinary LRU wins.
+struct BaseSnapshotRetentionPolicy {
+    bool second_chance = false;
+};
+
 // Bounded system-prefix base snapshot store with optional pinned system-base map and
 // preloaded AEB1 entries. Existing callers use slots/budget only (pin_slots == 0 keeps
 // the #760 LRU-only behavior byte-for-byte). With pin_slots > 0, up to N bases are pinned
 // against LRU eviction; pinned entries still count toward the slot and byte budgets, and
 // a new pinned base beyond N releases the oldest pinned entry (which stays resident until
 // LRU picks it). Preloaded disk entries are addressed by a private negative id until the
-// serve protocol promotes one by path to a caller id.
+// serve protocol promotes one by path to a caller id. The optional default-off
+// BaseSnapshotRetentionPolicy adds second-chance retention without changing formats,
+// validation, budgets or the default path.
 class BaseSnapshotStore {
 public:
-    BaseSnapshotStore(int slots, std::size_t budget_bytes, int pin_slots = 0)
+    BaseSnapshotStore(int slots, std::size_t budget_bytes, int pin_slots = 0,
+                      BaseSnapshotRetentionPolicy retention = {})
         : slots_(std::max(0, slots)), budget_(budget_bytes),
-          pin_slots_(std::max(0, std::min(pin_slots, std::max(0, slots)))) {}
+          pin_slots_(std::max(0, std::min(pin_slots, std::max(0, slots)))),
+          retention_(retention) {}
 
     int slots() const { return slots_; }
     int pin_slots() const { return pin_slots_; }
     int pinned_count() const { return pinned_count_; }
+    const BaseSnapshotRetentionPolicy& retention_policy() const { return retention_; }
+    bool second_chance_enabled() const { return retention_.second_chance; }
+    int second_chance_count() const {
+        int n = 0;
+        for (const Entry& e : entries_) if (e.second_chance) ++n;
+        return n;
+    }
     int preloaded_count() const {
         int n = 0;
         for (const Entry& e : entries_) if (e.preloaded) ++n;
@@ -882,6 +903,7 @@ public:
             const std::size_t old = existing->reserved;
             remove_key_locked(id, existing->key_hex);
             existing->key_hex.clear();
+            existing->second_chance = false;
             if (budget_ == 0 || bytes() - old + need <= budget_) {
                 existing->reserved = need;
                 existing->snap = BaseSnapshot{};
@@ -893,7 +915,7 @@ public:
             existing->reserved = 0;
             existing->snap = BaseSnapshot{};
             while (budget_ > 0 && bytes() + need > budget_) {
-                const int victim = lru_victim(id);
+                const int victim = pick_victim(id);
                 if (victim < 0) break;
                 drop_entry_at(static_cast<std::size_t>(victim), evicted, true);
             }
@@ -909,7 +931,7 @@ public:
         }
         while (static_cast<int>(entries_.size()) >= slots_ ||
                (budget_ > 0 && bytes() + need > budget_)) {
-            const int victim = lru_victim(id);
+            const int victim = pick_victim(id);
             if (victim < 0) return nullptr;
             drop_entry_at(static_cast<std::size_t>(victim), evicted, true);
         }
@@ -968,6 +990,22 @@ public:
         return nullptr;
     }
 
+    // Marks a stored entry as restored (one-bit second chance). Inert unless the store was
+    // constructed with BaseSnapshotRetentionPolicy{second_chance=true}. Call after validation
+    // and copy succeeded; unknown ids or the policy-off path return false without changes.
+    bool mark_restored(int id) {
+        if (!retention_.second_chance) return false;
+        Entry* e = find_entry(id);
+        if (!e) return false;
+        e->second_chance = true;
+        return true;
+    }
+
+    bool is_restored(int id) const {
+        const Entry* e = find_entry_const(id);
+        return e && e->second_chance;
+    }
+
     const BaseSnapshot* peek(int id) const {
         for (const Entry& e : entries_) {
             if (e.id == id) return &e.snap;
@@ -1010,7 +1048,7 @@ public:
         const std::string key = base_snapshot_key_hex(h, snap.history);
         while (static_cast<int>(entries_.size()) >= slots_ ||
                (budget_ > 0 && bytes() + need > budget_)) {
-            const int victim = lru_victim(std::numeric_limits<int>::max());
+            const int victim = pick_victim(std::numeric_limits<int>::max());
             if (victim < 0) return false;
             drop_entry_at(static_cast<std::size_t>(victim), evicted, true);
         }
@@ -1018,6 +1056,7 @@ public:
         e.id = next_preload_id_--;
         e.used = ++clock_;
         e.reserved = need;
+        e.second_chance = false;
         e.preloaded = true;
         e.path = path;
         e.ident = ident;
@@ -1086,6 +1125,7 @@ public:
         pe.id = id;
         pe.preloaded = false;
         pe.path.clear();
+        pe.second_chance = false;
         pe.used = ++clock_;
         key_ids_[pe.key_hex].push_back(id);
         if (pin_slots_ > 0) pin_entry(pe);
@@ -1102,6 +1142,7 @@ private:
         std::size_t reserved = 0;
         bool pinned = false;
         bool preloaded = false;
+        bool second_chance = false;
         std::string path;
         std::string key_hex;
         base_detail::BaseSnapshotFileIdentity ident;
@@ -1203,6 +1244,44 @@ private:
         return best;
     }
 
+    int oldest_unpinned(int keep) const {
+        int best = -1;
+        uint64_t oldest = std::numeric_limits<uint64_t>::max();
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].id == keep) continue;
+            if (entries_[i].pinned) continue;
+            if (entries_[i].used < oldest) {
+                oldest = entries_[i].used;
+                best = static_cast<int>(i);
+            }
+        }
+        return best;
+    }
+
+    // Victim selection. With second_chance off this is exactly the original LRU / pin path.
+    // With second_chance on, protected restored entries that reach the eviction front spend
+    // their bit once (cleared and moved to newest); an unprotected oldest entry is evicted.
+    // When every eligible unpinned entry is protected, ordinary LRU picks the oldest one.
+    int pick_victim(int keep) {
+        if (!retention_.second_chance) return lru_victim(keep);
+        int eligible = 0, unprotected = 0;
+        for (const Entry& e : entries_) {
+            if (e.id == keep || e.pinned) continue;
+            ++eligible;
+            if (!e.second_chance) ++unprotected;
+        }
+        if (eligible == 0) return lru_victim(keep);
+        if (unprotected == 0) return oldest_unpinned(keep);
+        for (;;) {
+            const int idx = oldest_unpinned(keep);
+            if (idx < 0) return lru_victim(keep);
+            Entry& e = entries_[static_cast<std::size_t>(idx)];
+            if (!e.second_chance) return idx;
+            e.second_chance = false;
+            e.used = ++clock_;
+        }
+    }
+
     int slots_ = 0;
     std::size_t budget_ = 0;
     int pin_slots_ = 0;
@@ -1210,6 +1289,7 @@ private:
     uint64_t clock_ = 0;
     uint64_t pin_clock_ = 0;
     int next_preload_id_ = -1;
+    BaseSnapshotRetentionPolicy retention_{};
     std::vector<Entry> entries_;
     std::unordered_map<std::string, std::vector<int>> key_ids_;
 };

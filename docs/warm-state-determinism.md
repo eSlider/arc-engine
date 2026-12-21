@@ -224,6 +224,47 @@ helper adds:
   not guarantees: eviction lists stay authoritative. No `S`/`L`/`U` command,
   checkpoint layout, snapshot format or default serve configuration changed.
 
+### Opt-in second-chance base-snapshot retention (#147)
+
+`BaseSnapshotStore` keeps its original 3-argument constructor and default
+LRU/pin path unchanged. The default-off `BaseSnapshotRetentionPolicy{second_chance=false}`
+adds no state transitions; with it off, eviction victim selection is exactly the
+existing LRU/pin path. When opted in (fourth constructor argument), the host
+helper adds:
+
+- **Restored-entry tracking / one-bit second chance:** `mark_restored(id)` marks
+  an entry after a successful restore (unknown ids or the policy-off path return
+  false). `is_restored`, `second_chance_count`, `retention_policy` and
+  `second_chance_enabled` expose the bookkeeping. `find(id)` still only touches
+  the LRU clock; the bit is reset when an id is replaced by `put`, when a
+  preload entry is added or promoted, and on `drop`/`clear`. The bit adds no
+  bytes and changes no header, CRC, AEB1 payload or validation path.
+- **Deterministic eviction order:** pinned entries are excluded exactly as
+  before (pinned entries still count toward slot/byte budgets and the existing
+  oldest-pin fallback is unchanged). Among eligible unpinned entries, the
+  oldest unprotected entry (bit clear, oldest `used`, lowest entry index on a
+  tie) is evicted first. A protected restored entry that reaches the eviction
+  front spends its bit once: the bit is cleared and `used` is refreshed to the
+  newest clock tick, so it moves behind the other entries; a later eviction can
+  select it normally. When every eligible unpinned entry is protected, ordinary
+  LRU picks the oldest eligible entry rather than looping.
+- **Preserved contracts:** explicit `--base-pin` behavior, slot/byte budgets,
+  preload/promotion file-identity and 512-byte header checks, fail-closed
+  geometry/header/CRC/payload validation, AEB1 format, restore payloads and
+  coalesced restore (#121) semantics are unchanged. Evicted caller ids are
+  still reported back and remain authoritative. The policy only changes which
+  eligible unpinned id is selected under pressure.
+- **Caller/server contract (no protocol/format/default serve change):** opt-in
+  callers construct `BaseSnapshotStore(slots, budget, pin_slots,
+  BaseSnapshotRetentionPolicy{true})` and call `mark_restored(id)` only after
+  the restore path has validated and copied the snapshot; `Qwen4Graph::base_snapshot_restore`
+  makes that call, which is a no-op when the policy is off. No serve flag or
+  command exposes the policy in this slice, no default serve configuration
+  changed, and callers must still match token histories/geometry fail-closed
+  and honor evicted ids. Keep the policy off for one-off streams where a newer
+  unprotected base is more valuable than an older restored one: second chance
+  can retain an old restored base at the expense of a newer unpinned one-off.
+
 ### Opt-in incremental session snapshot cache (#141)
 
 The existing AEB1 base-snapshot container (`shared/base_snapshot.hpp`,
@@ -390,6 +431,12 @@ slot/byte budget accounting, anchor-last eviction, neighbor-closeness
 tie-breaks) and `test_prompt_boundary_checkpoint_trace` (reasoning-stripped
 multi-turn, tool-transcript stripping, mixed compaction and project-switch
 traces replayed through checkpoint and pinned base semantics with deterministic
+repeat checks). The #147 fixtures add `test_base_snapshot_second_chance_helper`
+(default-off compatibility, restored-entry tracking, one-shot refresh and
+deterministic tie-break, slot/byte budgets, pin/all-protected fallback, preload
+identity and changed-file rejection) and `test_base_snapshot_second_chance_trace`
+(4-slot/1536 MiB periodic system-base reuse with 20K/60K one-offs under LRU,
+pin1/pin2 and second-chance, plus exact one-off-stream parity and deterministic
 repeat checks).
 
 Existing related coverage: `test_checkpoint_store_and_layout`,

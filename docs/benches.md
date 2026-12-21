@@ -2259,3 +2259,83 @@ rejection) and `test_prompt_boundary_checkpoint_trace` (the four variants
 above with/without pinned BS/BL bases, server/prompt-end/#139/PB rows,
 deterministic repeat checks). The full host CPU suite passes; Go tools tests/vet
 pass; `git diff --check` clean; CI static + G21 AOT verify the unchanged build.
+
+## Base-snapshot second-chance retention (#147, 2026-12-21)
+
+Part of epic #101 (H4). Public baseline `8a1e718`. Host-only opt-in helper and
+deterministic trace audit: no default `--serve` behavior, production
+configuration, protocol command, AEB1/BSN1 format, restore payload, coalesced
+restore or GPU kernel changed. With the retention policy off,
+`BaseSnapshotStore` keeps its original LRU/pin/byte-budget path exactly.
+
+### Deterministic host trace replay
+
+The host trace (`shared/test_shared_cpu.cpp::test_base_snapshot_second_chance_trace`)
+replays base access/lookup/save/restore/eviction at the public
+`--base-slots 4 --base-budget-mb 1536` budget with Qwen4 TP=2 logical sizes
+(66,552,832 B running state + 6,528 B/KV token + pooled/history):
+system/tools base 6,144 tokens (~102.1 MiB) and one-off bases of 60,000 tokens
+(~440.9 MiB) or 20,000 tokens (~189.3 MiB). Payloads are compact stubs for
+budget/eviction accounting; keys, header/CRC validation, pinning and eviction
+use the real `BaseSnapshotStore` paths. Two warm-up system requests are
+followed by five cycles of four unique one-off bases and a system-base request
+(27 requests). Rows compare baseline LRU, existing `--base-pin` rolling pin
+caps, second-chance, and second-chance combined with `--base-pin 1`.
+
+| scenario / policy | hits | misses | sys hits / misses | evictions | restored MiB | saved / evicted MiB | sys cold tokens | select total / max ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| periodic sys + 4x60K, LRU | 1 | 26 | 1 / 6 | 22 | 102.1 | 9,430.6 / 8,005.8 | 36,864 | 0.021 / 0.003 |
+| periodic sys + 4x60K, pin1 | 1 | 26 | 1 / 6 | 22 | 102.1 | 9,430.6 / 8,005.8 | 36,864 | 0.017 / 0.003 |
+| periodic sys + 4x60K, pin2 | 1 | 26 | 1 / 6 | 22 | 102.1 | 9,430.6 / 8,005.8 | 36,864 | 0.019 / 0.003 |
+| periodic sys + 4x60K, **second-chance** | **6** | **21** | **6 / 1** | **17** | **612.7** | **8,920.0 / 7,495.2** | **6,144** | 0.028 / 0.003 |
+| periodic sys + 4x60K, second-chance+pin1 | 6 | 21 | 6 / 1 | 17 | 612.7 | 8,920.0 / 7,495.2 | 6,144 | 0.036 / 0.003 |
+| periodic sys + 4x20K, LRU | 1 | 26 | 1 / 6 | 22 | 102.1 | 4,398.3 / 3,728.3 | 36,864 | 0.010 / 0.002 |
+| periodic sys + 4x20K, pin1 | 1 | 26 | 1 / 6 | 22 | 102.1 | 4,398.3 / 3,728.3 | 36,864 | 0.009 / 0.003 |
+| periodic sys + 4x20K, pin2 | 1 | 26 | 1 / 6 | 22 | 102.1 | 4,398.3 / 3,728.3 | 36,864 | 0.011 / 0.003 |
+| periodic sys + 4x20K, **second-chance** | **6** | **21** | **6 / 1** | **17** | **612.7** | **3,887.7 / 3,217.7** | **6,144** | 0.019 / 0.002 |
+| periodic sys + 4x20K, second-chance+pin1 | 6 | 21 | 6 / 1 | 17 | 612.7 | 3,887.7 / 3,217.7 | 6,144 | 0.018 / 0.002 |
+| one-off stream (16 unique), LRU | 0 | 16 | 0 / 0 | 12 | 0.0 | 5,544.6 / 4,284.3 | 0 | 0.009 / 0.001 |
+| one-off stream (16 unique), second-chance | 0 | 16 | 0 / 0 | 12 | 0.0 | 5,544.6 / 4,284.3 | 0 | 0.009 / 0.001 |
+
+- **Material, repeatable gain on periodic system-base reuse:** second chance
+  keeps the restored system base across four interleaved one-off saves, taking
+  system hits from 1/7 to **6/7**, system misses from 6 to 1 (warm-up only),
+  avoided cold system tokens from 36,864 to **6,144 (-83.3 %)**, evictions from
+  22 to 17, and saved/evicted bytes down by ~5.4 % / ~6.4 %. Restored system
+  bytes rise from 102.1 MiB to 612.7 MiB (five avoided ~102 MiB cold base
+  saves/prefills). The win is identical at 60K (budget-bound) and 20K
+  (slot-bound) one-off sizes, and identical with `--base-pin 1` combined.
+- **Explicit pin comparison:** existing `--base-pin` pins the newest saved bases
+  via `bind_key(id, true)`; pin1/pin2 release older pins as subsequent one-off
+  saves arrive, so the older system base became unpinned and was still the LRU
+  victim at pressure. Explicit selective pinning of a known system key is an
+  alternative when the caller knows that key; second chance needs no key
+  selection knowledge.
+- **No one-off-stream regression:** 16 unique one-off bases never restored have
+  zero bits set, so second chance produces the exact same hit/miss/eviction
+  counts, saved/evicted bytes and evicted-id sequence as baseline LRU
+  (asserted in the host test).
+- **Selection cost at 4 slots:** store/victim selection is 0.009-0.036 ms total
+  over the 27 requests (max 3 us), negligible against the production base
+  restore (14-19 ms coalesced, 34 ms live median) and ~1.5 s cold prefill for a
+  6K-token base. Trace restore path time (find + stub validation + mark) is
+  0.002-0.016 ms total; the restored-bytes column is the logical 102.1 MiB
+  payload size per hit, with actual host payload transfer/validation cost
+  unchanged from the existing AEB1/coalesced restore benchmarks. Lookup time
+  (4.6-14.8 ms total, <= 1.1 ms max) is SHA-256/geometry verification over the
+  history and is unchanged by the policy.
+- **Trade-off / default off:** a restored old base can outlive a newer
+  unprotected one-off base under pressure, which is why the policy is opt-in
+  and off by default, why no serve flag/default changed, and why explicit
+  `--base-pin` remains the tool for known hot roots. No GPU/SYCL window was
+  required for this host-only helper and trace; all snapshot payload bytes,
+  headers, CRCs and coalesced restore semantics are untouched.
+
+Host CPU coverage (`shared/test_shared_cpu.cpp`, compiles with
+`g++ -std=c++20 -O2 -DB70_SHARED_HOST_ONLY`):
+`test_base_snapshot_second_chance_helper` (default-off parity, tracking,
+one-shot refresh, deterministic tie-break, pins and all-protected fallback,
+slot/byte budgets, preload identity and changed-file rejection) and
+`test_base_snapshot_second_chance_trace` (the rows above plus deterministic
+repeat checks). The full host CPU suite passes; Go tools tests/vet pass;
+`git diff --check` clean; CI static + G21 AOT verify the unchanged build.
