@@ -17,6 +17,7 @@
 #include "xe2_ops.hpp"
 #include "xe2_gdn_fused.hpp"
 #include "xe2_qsa_decode.hpp"
+#include "qsa_crht2b.hpp"
 #include "dispatch_m.hpp"
 #include "hc_plan.hpp"
 #include "checkpoint.hpp"
@@ -46,6 +47,138 @@
 #include <random>
 #include <thread>
 #include <vector>
+
+static void test_qsa_crht2b_codec_and_score() {
+    namespace cr = b70::qsa_crht2b;
+    static_assert(cr::kBytesPerGroup == 34);
+    static_assert(cr::kDim == 128 && cr::kHeads == 4);
+
+    // Deterministic signs and orthonormal FWHT-128 (self-inverse, Parseval).
+    float signs[cr::kDim], signs2[cr::kDim];
+    cr::make_signs(signs);
+    cr::make_signs(signs2);
+    for (int i = 0; i < cr::kDim; ++i) {
+        assert(signs[i] == signs2[i]);
+        assert(signs[i] == 1.0f || signs[i] == -1.0f);
+    }
+    std::mt19937 rng(0x106u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    float x[cr::kDim], x0[cr::kDim];
+    double n0 = 0.0;
+    for (int i = 0; i < cr::kDim; ++i) { x[i] = nd(rng); x0[i] = x[i]; n0 += double(x[i]) * x[i]; }
+    cr::fwht128(x);
+    double n1 = 0.0;
+    for (int i = 0; i < cr::kDim; ++i) n1 += double(x[i]) * x[i];
+    assert(std::fabs(n1 - n0) / n0 < 1e-5);
+    cr::fwht128(x);
+    for (int i = 0; i < cr::kDim; ++i) assert(std::fabs(x[i] - x0[i]) < 1e-5f);
+
+    // FP16 helpers must match the shared host conversion bit-for-bit (including subnormals/zero/overflow).
+    for (uint32_t i = 0; i < 20000u; ++i) {
+        const int e = static_cast<int>(rng() % 60u) - 30;
+        const float v = std::ldexp((static_cast<float>(rng() & 0xFFFFu) / 65536.0f) * 2.0f - 1.0f, e);
+        const uint16_t a = cr::f32_to_f16_bits(v);
+        const uint16_t b = b70::qdf2::f32_to_f16_bits(v);
+        assert(a == b);
+        const float back = cr::f16_bits_to_f32(a);
+        const float ref = b70::qdf2::f16_to_f32(a);
+        uint32_t ab = 0, rb = 0;
+        std::memcpy(&ab, &back, 4);
+        std::memcpy(&rb, &ref, 4);
+        assert(ab == rb);
+    }
+    assert(cr::f32_to_f16_bits(0.0f) == 0 && cr::f16_bits_to_f32(0) == 0.0f);
+    assert(cr::f16_bits_to_f32(cr::f32_to_f16_bits(1.0f)) == 1.0f);
+    assert(cr::f16_bits_to_f32(cr::f32_to_f16_bits(-2.5f)) == -2.5f);
+
+    // 2-bit Lloyd-Max quantizer boundaries and code permutation.
+    assert(cr::quant_2b(0.0f) == 2u);
+    assert(cr::quant_2b(0.9815988f) == 2u);
+    assert(cr::quant_2b(0.9815989f) == 3u);
+    assert(cr::quant_2b(-0.9815988f) == 1u);
+    assert(cr::quant_2b(-0.9815989f) == 0u);
+    for (uint32_t q = 0; q < 4; ++q) {
+        const float cb = cr::kCb2[q];
+        const float approx = float(cr::kCb2S8[q]) * cr::kCb2I8Scale;
+        assert(std::fabs(cb - approx) < 0.001f);
+    }
+
+    // Key encode/decode roundtrip, packing order and deterministic bytes.
+    float keys[32][cr::kDim];
+    for (auto& row : keys) {
+        for (int d = 0; d < cr::kDim; ++d) row[d] = nd(rng);
+    }
+    uint8_t codes[cr::kCodeBytes], codes2[cr::kCodeBytes];
+    uint16_t rms_bits = 0, rms_bits2 = 0;
+    cr::encode_key(keys[0], nullptr, signs, codes, &rms_bits);
+    cr::encode_key(keys[0], nullptr, signs, codes2, &rms_bits2);
+    assert(std::memcmp(codes, codes2, cr::kCodeBytes) == 0 && rms_bits == rms_bits2);
+    float dec[cr::kDim];
+    double cos_sum = 0.0;
+    for (int b = 0; b < 32; ++b) {
+        cr::encode_key(keys[b], nullptr, signs, codes, &rms_bits);
+        cr::decode_key(codes, rms_bits, signs, nullptr, dec);
+        double dot = 0.0, nk = 0.0, ndec = 0.0;
+        for (int d = 0; d < cr::kDim; ++d) {
+            dot += double(keys[b][d]) * dec[d];
+            nk += double(keys[b][d]) * keys[b][d];
+            ndec += double(dec[d]) * dec[d];
+        }
+        cos_sum += dot / std::sqrt(nk * ndec);
+    }
+    const double mean_cos = cos_sum / 32.0;
+    assert(mean_cos > 0.92 && std::isfinite(mean_cos));
+
+    // All-zero key stays finite (no NaN from RMS).
+    float zero[cr::kDim] = {};
+    cr::encode_key(zero, nullptr, signs, codes, &rms_bits);
+    cr::decode_key(codes, rms_bits, signs, nullptr, dec);
+    for (int d = 0; d < cr::kDim; ++d) assert(dec[d] == 0.0f || std::fabs(dec[d]) < 1e-6f);
+
+    // Query prepare: exact unrotated mean-centering bias, INT8 range, finite scales.
+    float q[cr::kHeads][cr::kDim];
+    for (int h = 0; h < cr::kHeads; ++h) {
+        for (int d = 0; d < cr::kDim; ++d) q[h][d] = nd(rng);
+    }
+    float mu[cr::kDim];
+    for (int d = 0; d < cr::kDim; ++d) mu[d] = 0.25f * std::sin(0.1f * static_cast<float>(d));
+    cr::PreparedQuery pq{};
+    cr::prepare_query(q, mu, signs, &pq);
+    for (int h = 0; h < cr::kHeads; ++h) {
+        float want_bias = 0.0f;
+        for (int d = 0; d < cr::kDim; ++d) want_bias += q[h][d] * mu[d];
+        want_bias *= cr::kInvSqrtD;
+        assert(std::fabs(pq.bias[h] - want_bias) < 1e-5f);
+        assert(pq.scale[h] > 0.0f && std::isfinite(pq.scale[h]));
+        for (int i = 0; i < cr::kDim; ++i) assert(pq.q[h][i] >= -127 && pq.q[h][i] <= 127);
+    }
+
+    // Exact bias inside ReLU: key == mu (zero residual) must reproduce exact_score(q, mu).
+    cr::encode_key(mu, mu, signs, codes, &rms_bits);
+    const float got_mu = cr::score_block(pq, codes, rms_bits);
+    const float want_mu = cr::exact_score(q, mu);
+    assert(std::fabs(got_mu - want_mu) < 1e-4f * (1.0f + std::fabs(want_mu)));
+
+    // Quantized CRHT score tracks the exact key score, and zero-mean vs oracle-mean both work.
+    double rel2 = 0.0, ref2 = 0.0;
+    float max_abs = 0.0f;
+    for (int b = 0; b < 32; ++b) {
+        cr::encode_key(keys[b], nullptr, signs, codes, &rms_bits);
+        const float got = cr::score_block(pq, codes, rms_bits);
+        const float ref = cr::exact_score(q, keys[b]);
+        const double diff = double(got) - ref;
+        rel2 += diff * diff;
+        ref2 += double(ref) * ref;
+        max_abs = std::max(max_abs, std::fabs(got - ref));
+    }
+    const double rel_l2 = std::sqrt(rel2 / (ref2 + 1e-20));
+    assert(rel_l2 < 0.25 && std::isfinite(max_abs));
+    cr::prepare_query(q, nullptr, signs, &pq);
+    for (int h = 0; h < cr::kHeads; ++h) assert(pq.bias[h] == 0.0f);
+
+    std::printf("[PASS] QSA C-RHT-2b CPU reference: FWHT-128, FP16 RMS, 2-bit packing, INT8 query bias, score parity "
+                "(rel_l2=%.4f)\n", rel_l2);
+}
 
 static void test_bf16_split3() {
     std::mt19937 rng(42);
@@ -10043,6 +10176,7 @@ int main() {
     test_wave8y_qsa_decode();
     test_wave16l_mtp_deadwork_conditions();
     test_e28_e4m3_pool_codec();
+    test_qsa_crht2b_codec_and_score();
     test_qwen4_split_gguf_autodiscovery();
     test_qwen4_mtp_head_donor_validation_and_merge();
     test_qwen4_p0_bounds_and_metadata_validation();
