@@ -505,6 +505,23 @@ public:
         out_next.resize(B);
         graph->forward_wide_batch(tokens.data(), slots.data(), pos_arr.data(), B, out_next.data());
     }
+
+    // Opt-in dense wide prefill chunk (#127): R token rows (may repeat slots) -> next
+    // token per active slot, indexed by slot id.
+    bool supports_wide_prefill_chunk() const {
+        return graph && graph->supports_wide_prefill_chunk();
+    }
+
+    void prefill_wide_chunk(const std::vector<int32_t>& tokens, const std::vector<int32_t>& slots,
+                            const std::vector<int32_t>& pos_arr, std::vector<int32_t>& out_by_slot) {
+        if (slots.size() != tokens.size() || pos_arr.size() != tokens.size() || tokens.empty() ||
+            tokens.size() > static_cast<size_t>(b70::qsa_wide::kMaxWideChunkRows)) {
+            throw std::invalid_argument("prefill_wide_chunk: invalid token, slot or position vector length");
+        }
+        const int R = static_cast<int>(tokens.size());
+        out_by_slot.assign(static_cast<size_t>(wide_slots), -1);
+        graph->forward_wide_prefill_chunk(tokens.data(), slots.data(), pos_arr.data(), R, out_by_slot.data());
+    }
 };
 
 } // namespace b70

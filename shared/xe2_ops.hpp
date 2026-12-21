@@ -309,6 +309,10 @@ inline void ple_compute_ngram_rows_wide(
 ) {
     const int n_heads = (ngram_size - 1) * heads_per_ngram;
     std::vector<int32_t> win(static_cast<size_t>(ngram_size));
+    // Rows for the same slot may carry consecutive chunk tokens; pending holds tokens
+    // already consumed in this batch so later rows see the in-chunk history.
+    std::vector<std::vector<int32_t>> pending(slot_histories.size());
+    std::vector<int> pending_start(slot_histories.size(), -1);
     for (int b = 0; b < B; ++b) {
         const int s = slots[b];
         const int pos = pos_arr[b];
@@ -319,10 +323,20 @@ inline void ple_compute_ngram_rows_wide(
             throw std::out_of_range("PLE wide position negative");
         }
         const auto& hist = slot_histories[static_cast<size_t>(s)];
+        auto& pend = pending[static_cast<size_t>(s)];
+        int& pstart = pending_start[static_cast<size_t>(s)];
+        if (pstart < 0) pstart = pos;
+        auto read_hist = [&](int hp) -> int32_t {
+            if (hp >= pstart) {
+                const size_t pi = static_cast<size_t>(hp - pstart);
+                if (pi < pend.size()) return pend[pi];
+            }
+            const size_t h = static_cast<size_t>(hp);
+            return (h < hist.size()) ? hist[h] : eos_token_id;
+        };
         const int pre_len = std::min(pos, ngram_size - 1);
         for (int i = 0; i < pre_len; ++i) {
-            const size_t hp = static_cast<size_t>(pos - pre_len + i);
-            win[static_cast<size_t>(i)] = (hp < hist.size()) ? hist[hp] : eos_token_id;
+            win[static_cast<size_t>(i)] = read_hist(pos - pre_len + i);
         }
         win[static_cast<size_t>(pre_len)] = tokens[b];
         ple_compute_ngram_rows(
@@ -331,6 +345,11 @@ inline void ple_compute_ngram_rows_wide(
             layer_multipliers, head_offsets, head_vocab_sizes,
             out_rows + static_cast<size_t>(b) * n_heads
         );
+        if (pos >= pstart) {
+            const size_t pi = static_cast<size_t>(pos - pstart);
+            if (pend.size() <= pi) pend.resize(pi + 1, eos_token_id);
+            pend[pi] = tokens[b];
+        }
     }
 }
 
@@ -5821,6 +5840,60 @@ inline void launch_ple_dilated_conv1d_add_wide(
     }));
 }
 
+// Slot-aware multi-token dense wide prefill twin: rows [slot_start[a], +slot_len[a])
+// advance one slot's PLE conv state sequentially in position order (bit-exact with
+// repeated one-token launches). Only selected by the #127 opt-in chunk path.
+inline void launch_ple_dilated_conv1d_add_wide_chunk(
+    sycl::queue& q,
+    const float* norm_conv_in, // [R, hc_dim]
+    const float* gated_in,     // [R, hc_dim]
+    const float* conv_w,       // [hc_dim, 4]
+    float* conv_state,         // [wide_slots, hc_dim, 9]
+    float* res_hc,             // [R, hc_dim] updated in-place
+    int n_active_slots, int hc_dim,
+    const int32_t* d_slots, const int32_t* d_pos,
+    const int32_t* d_slot_start, const int32_t* d_slot_len
+) {
+    if (n_active_slots <= 0 || hc_dim <= 0) return;
+    constexpr int WG = 256;
+    const size_t total = static_cast<size_t>(n_active_slots) * static_cast<size_t>(hc_dim);
+    const size_t glob = ((total + WG - 1) / WG) * WG;
+    const size_t slot_stride = static_cast<size_t>(hc_dim) * 9;
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, WG), [=](sycl::nd_item<1> it) {
+        size_t idx = it.get_global_id(0);
+        if (idx >= total) return;
+        int a = static_cast<int>(idx / static_cast<size_t>(hc_dim));
+        int c = static_cast<int>(idx % static_cast<size_t>(hc_dim));
+        int row0 = d_slot_start[a];
+        int len = d_slot_len[a];
+        int s = d_slots[row0];
+        int p0 = d_pos[row0];
+
+        const float* cw = conv_w + static_cast<size_t>(c) * 4;
+        float w0 = cw[0], w1 = cw[1], w2 = cw[2], w3 = cw[3];
+        float* st = conv_state + static_cast<size_t>(s) * slot_stride + static_cast<size_t>(c) * 9;
+
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f;
+        float s5 = 0.0f, s6 = 0.0f, s7 = 0.0f, s8 = 0.0f;
+        if (p0 > 0) {
+            s0 = st[0]; s1 = st[1]; s2 = st[2]; s3 = st[3]; s4 = st[4];
+            s5 = st[5]; s6 = st[6]; s7 = st[7]; s8 = st[8];
+        }
+        for (int k = 0; k < len; ++k) {
+            size_t row = static_cast<size_t>(row0 + k);
+            size_t ridx = row * static_cast<size_t>(hc_dim) + static_cast<size_t>(c);
+            float cur = norm_conv_in[ridx];
+            float y = s0 * w0 + s3 * w1 + s6 * w2 + cur * w3;
+            float act = y / (1.0f + sycl::exp(-y));
+            res_hc[ridx] += gated_in[ridx] + act;
+            s0 = s1; s1 = s2; s2 = s3; s3 = s4; s4 = s5;
+            s5 = s6; s6 = s7; s7 = s8; s8 = cur;
+        }
+        st[0] = s0; st[1] = s1; st[2] = s2; st[3] = s3; st[4] = s4;
+        st[5] = s5; st[6] = s6; st[7] = s7; st[8] = s8;
+    }));
+}
+
 // Qwen4 GDN beta & gate from merged [M, 2*H_v] (rows 0..H_v-1 = beta, H_v..2*H_v-1 = alpha)
 inline void launch_gdn_beta_g_merged(
     sycl::queue& q,
@@ -5936,6 +6009,53 @@ inline void launch_conv1d_silu_split_strided_wide(
         else                     v_out[static_cast<size_t>(b) * v_dim  + (c - 2 * qk_dim)] = act;
 
         st[0] = s1; st[1] = s2; st[2] = cur;
+    }));
+}
+
+// Slot-aware multi-token dense wide prefill twin of the wide GDN conv split.
+inline void launch_conv1d_silu_split_strided_wide_chunk(
+    sycl::queue& q,
+    const float* qkvz_in, int in_row_stride,
+    const float* conv_w, float* conv_state_base,
+    size_t slot_stride_elems,
+    float* q_out, float* k_out, float* v_out,
+    int n_active_slots, int qk_dim, int v_dim,
+    const int32_t* d_slots, const int32_t* d_pos,
+    const int32_t* d_slot_start, const int32_t* d_slot_len
+) {
+    if (n_active_slots <= 0 || qk_dim <= 0 || v_dim <= 0) return;
+    const int conv_dim = 2 * qk_dim + v_dim;
+    const size_t total = static_cast<size_t>(n_active_slots) * static_cast<size_t>(conv_dim);
+    constexpr int WG = 256;
+    const size_t glob = ((total + WG - 1) / WG) * WG;
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, WG), [=](sycl::nd_item<1> it) {
+        size_t idx = it.get_global_id(0);
+        if (idx >= total) return;
+        int a = static_cast<int>(idx / static_cast<size_t>(conv_dim));
+        int c = static_cast<int>(idx % static_cast<size_t>(conv_dim));
+        int row0 = d_slot_start[a];
+        int len = d_slot_len[a];
+        int s = d_slots[row0];
+        int p0 = d_pos[row0];
+
+        const float* cw = conv_w + static_cast<size_t>(c) * 4;
+        float w0 = cw[0], w1 = cw[1], w2 = cw[2], w3 = cw[3];
+        float* st = conv_state_base + static_cast<size_t>(s) * slot_stride_elems + static_cast<size_t>(c) * 3;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+        if (p0 > 0) {
+            s0 = st[0]; s1 = st[1]; s2 = st[2];
+        }
+        for (int k = 0; k < len; ++k) {
+            size_t b = static_cast<size_t>(row0 + k);
+            float cur = qkvz_in[b * static_cast<size_t>(in_row_stride) + static_cast<size_t>(c)];
+            float y = s0 * w0 + s1 * w1 + s2 * w2 + cur * w3;
+            float act = y / (1.0f + sycl::exp(-y));
+            if (c < qk_dim)          q_out[b * static_cast<size_t>(qk_dim) + static_cast<size_t>(c)] = act;
+            else if (c < 2 * qk_dim) k_out[b * static_cast<size_t>(qk_dim) + static_cast<size_t>(c - qk_dim)] = act;
+            else                     v_out[b * static_cast<size_t>(v_dim) + static_cast<size_t>(c - 2 * qk_dim)] = act;
+            s0 = s1; s1 = s2; s2 = cur;
+        }
+        st[0] = s0; st[1] = s1; st[2] = s2;
     }));
 }
 
@@ -7378,6 +7498,115 @@ inline void launch_gdn_step_qwen4_wide(
     } else {
         launch_gdn_step_qwen4_wide_impl<64>(q, Q, K, V, g, beta, ssm_state_base, slot_stride_elems, out,
                                             B, H_k, H_v, hv_offset, d_slots, d_pos, hf_v_per_k);
+    }
+}
+
+// Slot-aware multi-token dense wide prefill twin of the wide GDN recurrence.
+// One WG per (active slot, H_v); the state registers carry across the slot's chunk
+// rows in position order, matching repeated one-token launches bit-for-bit.
+template <int S_CONST>
+inline void launch_gdn_step_qwen4_wide_chunk_impl(
+    sycl::queue& q,
+    const float* Q, const float* K, const float* V,
+    const float* g, const float* beta,
+    float* ssm_state_base, size_t slot_stride_elems, float* out,
+    int n_active_slots, int H_k, int H_v, int hv_offset,
+    const int32_t* d_slots, const int32_t* d_pos,
+    const int32_t* d_slot_start, const int32_t* d_slot_len,
+    int hf_v_per_k = 0
+) {
+    constexpr int SG = 16;
+    constexpr int WG_SG = 16;
+    constexpr int N_P = S_CONST / SG;
+    const int num_wgs = n_active_slots * H_v;
+    const float q_scale = 1.0f / std::sqrt(static_cast<float>(S_CONST));
+
+    prof_emit(q.parallel_for(
+        sycl::nd_range<1>(static_cast<size_t>(num_wgs) * WG_SG * SG, WG_SG * SG),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            auto sg = it.get_sub_group();
+            int wg_id = static_cast<int>(it.get_group(0));
+            int sg_id = static_cast<int>(sg.get_group_linear_id());
+            int lane  = static_cast<int>(sg.get_local_linear_id());
+            int a     = wg_id / H_v;
+            int h_v   = wg_id % H_v;
+            int h_k   = (hf_v_per_k > 0) ? (((hv_offset + h_v) / hf_v_per_k) % H_k) : ((hv_offset + h_v) % H_k);
+            int row0  = d_slot_start[a];
+            int len   = d_slot_len[a];
+            int s     = d_slots[row0];
+            int p0    = d_pos[row0];
+            float* state_h = ssm_state_base + static_cast<size_t>(s) * slot_stride_elems
+                            + static_cast<size_t>(h_v) * S_CONST * S_CONST;
+
+            for (int j = sg_id; j < S_CONST; j += WG_SG) {
+                float* mptr = state_h + static_cast<size_t>(j) * S_CONST;
+                float m_reg[N_P];
+                if (p0 > 0) {
+                    #pragma unroll
+                    for (int p = 0; p < N_P; ++p) m_reg[p] = mptr[lane + p * SG];
+                } else {
+                    #pragma unroll
+                    for (int p = 0; p < N_P; ++p) m_reg[p] = 0.0f;
+                }
+                for (int k = 0; k < len; ++k) {
+                    const size_t row = static_cast<size_t>(row0 + k);
+                    float decay = sycl::exp(g[row * static_cast<size_t>(H_v) + static_cast<size_t>(h_v)]);
+                    float bv    = beta[row * static_cast<size_t>(H_v) + static_cast<size_t>(h_v)];
+                    const float* kp = K + (row * static_cast<size_t>(H_k) + static_cast<size_t>(h_k)) * S_CONST;
+                    const float* qp = Q + (row * static_cast<size_t>(H_k) + static_cast<size_t>(h_k)) * S_CONST;
+                    const float* vp = V + (row * static_cast<size_t>(H_v) + static_cast<size_t>(h_v)) * S_CONST;
+                    float* op       = out + (row * static_cast<size_t>(H_v) + static_cast<size_t>(h_v)) * S_CONST;
+
+                    float k_reg[N_P];
+                    float q_reg[N_P];
+                    #pragma unroll
+                    for (int p = 0; p < N_P; ++p) {
+                        int d = lane + p * SG;
+                        k_reg[p] = kp[d];
+                        q_reg[p] = qp[d];
+                    }
+                    float dot_mk = 0.0f;
+                    #pragma unroll
+                    for (int p = 0; p < N_P; ++p) {
+                        m_reg[p] *= decay;
+                        dot_mk += m_reg[p] * k_reg[p];
+                    }
+                    float pred = sycl::reduce_over_group(sg, dot_mk, sycl::plus<float>());
+                    float delta = (vp[j] - pred) * bv;
+                    float dot_mq = 0.0f;
+                    #pragma unroll
+                    for (int p = 0; p < N_P; ++p) {
+                        m_reg[p] += delta * k_reg[p];
+                        dot_mq += m_reg[p] * q_reg[p];
+                    }
+                    float o = sycl::reduce_over_group(sg, dot_mq, sycl::plus<float>()) * q_scale;
+                    if (lane == 0) op[j] = o;
+                }
+                #pragma unroll
+                for (int p = 0; p < N_P; ++p) mptr[lane + p * SG] = m_reg[p];
+            }
+        }
+    ));
+}
+
+inline void launch_gdn_step_qwen4_wide_chunk(
+    sycl::queue& q,
+    const float* Q, const float* K, const float* V,
+    const float* g, const float* beta,
+    float* ssm_state_base, size_t slot_stride_elems, float* out,
+    int n_active_slots, int H_k, int H_v, int S, int hv_offset,
+    const int32_t* d_slots, const int32_t* d_pos,
+    const int32_t* d_slot_start, const int32_t* d_slot_len,
+    int hf_v_per_k = 0
+) {
+    if (S == 128) {
+        launch_gdn_step_qwen4_wide_chunk_impl<128>(q, Q, K, V, g, beta, ssm_state_base, slot_stride_elems, out,
+                                                   n_active_slots, H_k, H_v, hv_offset, d_slots, d_pos,
+                                                   d_slot_start, d_slot_len, hf_v_per_k);
+    } else {
+        launch_gdn_step_qwen4_wide_chunk_impl<64>(q, Q, K, V, g, beta, ssm_state_base, slot_stride_elems, out,
+                                                  n_active_slots, H_k, H_v, hv_offset, d_slots, d_pos,
+                                                  d_slot_start, d_slot_len, hf_v_per_k);
     }
 }
 

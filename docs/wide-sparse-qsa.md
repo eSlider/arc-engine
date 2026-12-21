@@ -13,6 +13,10 @@ row-plan/state-accounting contract (`shared/qsa_wide_plan.hpp`, covered by
 slices. No engine default, production configuration, unit or kernel dispatch was
 changed. No GPU workload was run.
 
+Dense wide-mode follow-up #127 (opt-in slot-aware multi-token chunked prefill)
+is documented in [wide-chunk-prefill.md](wide-chunk-prefill.md); per-slot sparse
+QSA remains the separate large follow-up below.
+
 ## Current behavior (public `main` `1c30586`)
 
 - **Geometry clamp.** Both `Qwen4Graph` constructors clamp wide-batch context to

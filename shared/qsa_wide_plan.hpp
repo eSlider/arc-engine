@@ -22,6 +22,7 @@ namespace qsa_wide {
 
 inline constexpr int kMaxWideSlots = 64;
 inline constexpr int kMaxWideRows = kMaxWideSlots;
+inline constexpr int kMaxWideChunkRows = 256;  // matches Qwen4 wide prefill scratch rows
 
 enum class Guard : int {
     ok = 0,
@@ -31,6 +32,11 @@ enum class Guard : int {
     slot_out_of_range,
     pos_out_of_range,
     sparse_requires_opt_in,
+    prefill_requires_opt_in,
+    duplicate_row,
+    non_contiguous_chunk,
+    chunk_rows_exceeded,
+    sparse_unsupported,
 };
 
 inline const char* guard_name(Guard g) noexcept {
@@ -42,6 +48,11 @@ inline const char* guard_name(Guard g) noexcept {
         case Guard::slot_out_of_range: return "slot_out_of_range";
         case Guard::pos_out_of_range: return "pos_out_of_range";
         case Guard::sparse_requires_opt_in: return "sparse_requires_opt_in";
+        case Guard::prefill_requires_opt_in: return "prefill_requires_opt_in";
+        case Guard::duplicate_row: return "duplicate_row";
+        case Guard::non_contiguous_chunk: return "non_contiguous_chunk";
+        case Guard::chunk_rows_exceeded: return "chunk_rows_exceeded";
+        case Guard::sparse_unsupported: return "sparse_unsupported";
     }
     return "unknown";
 }
@@ -157,6 +168,183 @@ inline BatchPlan plan_wide_batch(const int32_t* slots, const int32_t* pos, int B
     }
     bp.mixed_paths = bp.dense_rows > 0 && bp.sparse_rows > 0;
     return bp;
+}
+
+// Opt-in slot-aware multi-token dense wide prefill chunk plan (#127). Rows for the same
+// slot must cover a contiguous, strictly ascending position range; canonical output
+// orders rows by ascending slot then ascending position and keeps src_index so the
+// engine can reorder its token buffer deterministically. Wide chunk prefill stays
+// dense-only (positions below min(slot_ctx, top_k + kpool - 1)) and never shares the
+// single-token duplicate-slot restriction.
+struct ChunkRowPlan {
+    int row = 0;            // canonical row index (slot ascending, position ascending)
+    int src_index = 0;      // caller row index
+    int slot = 0;
+    int pos = 0;
+    int slot_base = 0;      // physical KV offset slot * slot_ctx
+    int seq_len = 0;        // logical keys visible to this row (pos + 1)
+    int in_chunk = 0;       // token offset inside this slot's chunk
+    int chunk_len = 0;      // number of tokens for this slot in the chunk
+    bool first_in_slot = false;
+    bool last_in_slot = false;
+};
+
+struct ChunkPlan {
+    Guard status = Guard::ok;
+    int bad_row = -1;
+    int n_rows = 0;
+    int n_active_slots = 0;
+    int max_chunk_len = 0;
+    int max_seq_len = 0;
+    int max_slot_base = 0;
+    int active_slots[kMaxWideSlots]{};   // ascending slot ids
+    int slot_row_start[kMaxWideSlots]{}; // indexed by slot id
+    int slot_row_len[kMaxWideSlots]{};   // indexed by slot id
+    int slot_last_row[kMaxWideSlots]{};  // indexed by slot id
+    ChunkRowPlan rows[kMaxWideChunkRows]{};
+};
+
+inline int wide_dense_pos_limit(int slot_ctx, int kpool, int top_k) noexcept {
+    const int dense_limit = top_k + kpool - 1;  // exclusive position bound, matches forward_wide_batch
+    return slot_ctx < dense_limit ? slot_ctx : dense_limit;
+}
+
+inline ChunkPlan plan_wide_prefill_chunk(const int32_t* slots, const int32_t* pos, int R,
+                                         int wide_slots, int slot_ctx, int max_rows,
+                                         int kpool, int top_k, bool opt_in) {
+    ChunkPlan cp;
+    if (wide_slots <= 0 || wide_slots > kMaxWideSlots || slot_ctx <= 0 ||
+        max_rows <= 0 || max_rows > kMaxWideChunkRows ||
+        kpool <= 0 || top_k <= 0 || (top_k % kpool) != 0) {
+        cp.status = Guard::bad_geometry;
+        return cp;
+    }
+    if (!opt_in) {
+        cp.status = Guard::prefill_requires_opt_in;
+        return cp;
+    }
+    if (!slots || !pos || R <= 0) {
+        cp.status = Guard::bad_batch_size;
+        return cp;
+    }
+    if (R > max_rows || R > kMaxWideChunkRows) {
+        cp.status = Guard::chunk_rows_exceeded;
+        return cp;
+    }
+
+    const int pos_limit = wide_dense_pos_limit(slot_ctx, kpool, top_k);
+    int slot_counts[kMaxWideSlots]{};
+    int slot_pos_min[kMaxWideSlots]{};
+    int seen_pos[kMaxWideChunkRows]{};
+    int seen_slot[kMaxWideChunkRows]{};
+    for (int i = 0; i < R; ++i) {
+        const int s = slots[i];
+        const int p = pos[i];
+        if (s < 0 || s >= wide_slots) {
+            cp.status = Guard::slot_out_of_range;
+            cp.bad_row = i;
+            return cp;
+        }
+        if (p < 0 || p >= slot_ctx) {
+            cp.status = Guard::pos_out_of_range;
+            cp.bad_row = i;
+            return cp;
+        }
+        if (p >= pos_limit) {
+            cp.status = Guard::sparse_unsupported;
+            cp.bad_row = i;
+            return cp;
+        }
+        for (int j = 0; j < i; ++j) {
+            if (seen_slot[j] == s && seen_pos[j] == p) {
+                cp.status = Guard::duplicate_row;
+                cp.bad_row = i;
+                return cp;
+            }
+        }
+        seen_slot[i] = s;
+        seen_pos[i] = p;
+        if (slot_counts[s] == 0) slot_pos_min[s] = p;
+        else slot_pos_min[s] = std::min(slot_pos_min[s], p);
+        ++slot_counts[s];
+    }
+
+    // Validate every active slot's chunk is contiguous and build canonical row order.
+    int row = 0;
+    for (int s = 0; s < wide_slots; ++s) {
+        const int count = slot_counts[s];
+        if (count == 0) continue;
+        bool used[kMaxWideChunkRows]{};
+        const int p_min = slot_pos_min[s];
+        for (int k = 0; k < count; ++k) {
+            const int want = p_min + k;
+            int found = -1;
+            for (int i = 0; i < R; ++i) {
+                if (slots[i] == s && pos[i] == want) { found = i; break; }
+            }
+            if (found < 0) {
+                cp.status = Guard::non_contiguous_chunk;
+                cp.bad_row = -1;
+                for (int i = 0; i < R; ++i) {
+                    if (slots[i] == s && !used[i]) { cp.bad_row = i; break; }
+                }
+                return cp;
+            }
+            used[found] = true;
+            ChunkRowPlan rp;
+            rp.row = row;
+            rp.src_index = found;
+            rp.slot = s;
+            rp.pos = want;
+            rp.slot_base = s * slot_ctx;
+            rp.seq_len = want + 1;
+            rp.in_chunk = k;
+            rp.chunk_len = count;
+            rp.first_in_slot = (k == 0);
+            rp.last_in_slot = (k == count - 1);
+            cp.rows[row++] = rp;
+            cp.max_seq_len = std::max(cp.max_seq_len, rp.seq_len);
+            cp.max_slot_base = std::max(cp.max_slot_base, rp.slot_base);
+        }
+        cp.slot_row_start[s] = row - count;
+        cp.slot_row_len[s] = count;
+        cp.slot_last_row[s] = row - 1;
+        cp.active_slots[cp.n_active_slots++] = s;
+        cp.max_chunk_len = std::max(cp.max_chunk_len, count);
+    }
+    cp.n_rows = row;
+    return cp;
+}
+
+// Per-forward row/work accounting for a dense wide chunk. State slabs stay per wide
+// slot; only compute rows scale with the chunk length.
+struct ChunkAccounting {
+    int rows = 0;
+    int active_slots = 0;
+    int state_slabs = 0;
+    int ple_rows = 0;
+    int kv_write_rows = 0;
+    int gdn_rows = 0;
+    int lm_head_rows = 0;
+};
+
+inline ChunkAccounting compute_chunk_accounting(const ChunkPlan& p, int wide_slots,
+                                                int ple_n_heads, int n_qsa_layers,
+                                                int n_gdn_layers) {
+    if (p.status != Guard::ok || wide_slots <= 0 || wide_slots > kMaxWideSlots ||
+        ple_n_heads < 0 || n_qsa_layers < 0 || n_gdn_layers < 0 || p.n_rows <= 0 ||
+        p.n_active_slots <= 0 || p.n_active_slots > wide_slots) {
+        throw std::invalid_argument("qsa_wide: invalid chunk accounting inputs");
+    }
+    ChunkAccounting a;
+    a.rows = p.n_rows;
+    a.active_slots = p.n_active_slots;
+    a.state_slabs = wide_slots;  // per-slot KV/GDN/PLE slabs are not multiplied by chunk rows
+    a.ple_rows = p.n_rows * ple_n_heads;
+    a.kv_write_rows = p.n_rows * n_qsa_layers;
+    a.gdn_rows = p.n_rows * n_gdn_layers;
+    a.lm_head_rows = p.n_active_slots;  // only the last row of each active slot emits logits
+    return a;
 }
 
 // Physical KV row for a logical position inside a slot. The wide kernels already use

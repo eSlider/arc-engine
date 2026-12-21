@@ -10556,6 +10556,123 @@ static void test_qwen4_wide_sparse_qsa_contract() {
                 "block selection and KV mapping, opt-in/feature guards, per-slot capacity and codec accounting\n");
 }
 
+static void test_qwen4_wide_chunk_prefill_contract() {
+    using namespace b70::qsa_wide;
+    const int kpool = 4, top_k = 2048;
+    int32_t sl[kMaxWideChunkRows], po[kMaxWideChunkRows];
+
+    // Opt-in, geometry, batch and row-count guards.
+    sl[0] = 0; po[0] = 0;
+    assert(plan_wide_prefill_chunk(sl, po, 1, 2, 2048, 256, kpool, top_k, false).status ==
+           Guard::prefill_requires_opt_in);
+    assert(plan_wide_prefill_chunk(sl, po, 1, 0, 2048, 256, kpool, top_k, true).status ==
+           Guard::bad_geometry);
+    assert(plan_wide_prefill_chunk(sl, po, 1, 2, 0, 256, kpool, top_k, true).status ==
+           Guard::bad_geometry);
+    assert(plan_wide_prefill_chunk(sl, po, 1, 2, 2048, 0, kpool, top_k, true).status ==
+           Guard::bad_geometry);
+    assert(plan_wide_prefill_chunk(sl, po, 1, 2, 2048, 257, kpool, top_k, true).status ==
+           Guard::bad_geometry);
+    assert(plan_wide_prefill_chunk(sl, po, 1, 2, 2048, 4, kpool, 2050, true).status ==
+           Guard::bad_geometry);
+    assert(plan_wide_prefill_chunk(nullptr, po, 1, 2, 2048, 256, kpool, top_k, true).status ==
+           Guard::bad_batch_size);
+    assert(plan_wide_prefill_chunk(sl, po, 0, 2, 2048, 256, kpool, top_k, true).status ==
+           Guard::bad_batch_size);
+    assert(plan_wide_prefill_chunk(sl, po, 5, 2, 2048, 4, kpool, top_k, true).status ==
+           Guard::chunk_rows_exceeded);
+    sl[0] = 2; po[0] = 0;
+    assert(plan_wide_prefill_chunk(sl, po, 1, 2, 2048, 256, kpool, top_k, true).status ==
+           Guard::slot_out_of_range);
+    sl[0] = 0; po[0] = -1;
+    assert(plan_wide_prefill_chunk(sl, po, 1, 2, 2048, 256, kpool, top_k, true).status ==
+           Guard::pos_out_of_range);
+    po[0] = 2048;
+    assert(plan_wide_prefill_chunk(sl, po, 1, 2, 2048, 256, kpool, top_k, true).status ==
+           Guard::pos_out_of_range);
+    // Wide chunk prefill stays dense-only: pos=2050 ok, pos=2051 is sparse and rejected.
+    sl[0] = 0; po[0] = 2050;
+    assert(plan_wide_prefill_chunk(sl, po, 1, 2, 60000, 256, kpool, top_k, true).status ==
+           Guard::ok);
+    po[0] = 2051;
+    assert(plan_wide_prefill_chunk(sl, po, 1, 2, 60000, 256, kpool, top_k, true).status ==
+           Guard::sparse_unsupported);
+
+    // Duplicate row and non-contiguous slot chunk guards.
+    sl[0] = 0; po[0] = 10; sl[1] = 0; po[1] = 10;
+    {
+        const ChunkPlan d = plan_wide_prefill_chunk(sl, po, 2, 2, 2048, 256, kpool, top_k, true);
+        assert(d.status == Guard::duplicate_row && d.bad_row == 1);
+    }
+    sl[0] = 0; po[0] = 10; sl[1] = 0; po[1] = 12;
+    assert(plan_wide_prefill_chunk(sl, po, 2, 2, 2048, 256, kpool, top_k, true).status ==
+           Guard::non_contiguous_chunk);
+
+    // Shuffled input canonicalizes to slot-ascending, position-ascending rows with deterministic
+    // src mapping, metadata and per-slot chunk flags.
+    sl[0] = 1; po[0] = 5;
+    sl[1] = 0; po[1] = 10;
+    sl[2] = 1; po[2] = 4;
+    sl[3] = 0; po[3] = 11;
+    sl[4] = 2; po[4] = 3;
+    {
+        const ChunkPlan cp = plan_wide_prefill_chunk(sl, po, 5, 4, 2048, 256, kpool, top_k, true);
+        assert(cp.status == Guard::ok && cp.bad_row == -1);
+        assert(cp.n_rows == 5 && cp.n_active_slots == 3 && cp.max_chunk_len == 2);
+        assert(cp.max_seq_len == 12 && cp.max_slot_base == 2 * 2048);
+        assert(cp.active_slots[0] == 0 && cp.active_slots[1] == 1 && cp.active_slots[2] == 2);
+        assert(cp.slot_row_start[0] == 0 && cp.slot_row_len[0] == 2 && cp.slot_last_row[0] == 1);
+        assert(cp.slot_row_start[1] == 2 && cp.slot_row_len[1] == 2 && cp.slot_last_row[1] == 3);
+        assert(cp.slot_row_start[2] == 4 && cp.slot_row_len[2] == 1 && cp.slot_last_row[2] == 4);
+        assert(cp.rows[0].src_index == 1 && cp.rows[0].slot == 0 && cp.rows[0].pos == 10);
+        assert(cp.rows[1].src_index == 3 && cp.rows[1].slot == 0 && cp.rows[1].pos == 11);
+        assert(cp.rows[2].src_index == 2 && cp.rows[2].slot == 1 && cp.rows[2].pos == 4);
+        assert(cp.rows[3].src_index == 0 && cp.rows[3].slot == 1 && cp.rows[3].pos == 5);
+        assert(cp.rows[4].src_index == 4 && cp.rows[4].slot == 2 && cp.rows[4].pos == 3);
+        for (int r = 0; r < 5; ++r) {
+            assert(cp.rows[r].row == r);
+            assert(cp.rows[r].slot_base == cp.rows[r].slot * 2048);
+            assert(cp.rows[r].seq_len == cp.rows[r].pos + 1);
+            assert(cp.rows[r].chunk_len == cp.slot_row_len[cp.rows[r].slot]);
+            assert(cp.rows[r].first_in_slot == (cp.rows[r].in_chunk == 0));
+            assert(cp.rows[r].last_in_slot == (cp.rows[r].in_chunk + 1 == cp.rows[r].chunk_len));
+        }
+        assert(cp.rows[0].first_in_slot && !cp.rows[0].last_in_slot);
+        assert(!cp.rows[1].first_in_slot && cp.rows[1].last_in_slot);
+        assert(cp.rows[2].first_in_slot && !cp.rows[2].last_in_slot);
+        assert(cp.rows[3].last_in_slot && cp.rows[4].first_in_slot && cp.rows[4].last_in_slot);
+
+        const ChunkAccounting a = compute_chunk_accounting(cp, 4, 16, 10, 30);
+        assert(a.rows == 5 && a.active_slots == 3 && a.state_slabs == 4);
+        assert(a.ple_rows == 5 * 16 && a.kv_write_rows == 5 * 10 &&
+               a.gdn_rows == 5 * 30 && a.lm_head_rows == 3);
+    }
+
+    // One slot with a full scratch-sized chunk: rows scale, state slabs do not.
+    for (int i = 0; i < 200; ++i) { sl[i] = 1; po[i] = i; }
+    {
+        const ChunkPlan cp = plan_wide_prefill_chunk(sl, po, 200, 2, 2048, 256, kpool, top_k, true);
+        assert(cp.status == Guard::ok && cp.n_rows == 200 && cp.n_active_slots == 1);
+        assert(cp.active_slots[0] == 1 && cp.slot_row_start[1] == 0 && cp.slot_last_row[1] == 199);
+        assert(cp.max_chunk_len == 200 && cp.max_seq_len == 200 && cp.max_slot_base == 2048);
+        const ChunkAccounting a = compute_chunk_accounting(cp, 2, 16, 10, 30);
+        assert(a.rows == 200 && a.state_slabs == 2 && a.ple_rows == 3200 && a.lm_head_rows == 1);
+        bool threw = false;
+        try { (void)compute_chunk_accounting(cp, 0, 16, 10, 30); }
+        catch (const std::invalid_argument&) { threw = true; }
+        assert(threw);
+        ChunkPlan bad = cp;
+        bad.status = Guard::bad_geometry;
+        threw = false;
+        try { (void)compute_chunk_accounting(bad, 2, 16, 10, 30); }
+        catch (const std::invalid_argument&) { threw = true; }
+        assert(threw);
+    }
+
+    std::printf("[PASS] Qwen4 wide dense chunked-prefill host contract: opt-in/geometry/dense/duplicate/contiguity "
+                "guards, deterministic slot/row canonicalization, row-work and per-slot state accounting\n");
+}
+
 static void test_unified_update_bits() {
     std::mt19937 rng(8);
     const float specials[] = {0.0f, -0.0f, 1.0f, -1.0f, 1e-45f, -1e-45f, 1e-38f, 3e38f, -3e38f,
@@ -10656,6 +10773,7 @@ int main() {
     wave8x::run();
     test_wave8y_qsa_decode();
     wave8y::test_qwen4_wide_sparse_qsa_contract();
+    wave8y::test_qwen4_wide_chunk_prefill_contract();
     test_wave16l_mtp_deadwork_conditions();
     test_e28_e4m3_pool_codec();
     test_qsa_crht2b_host_codec_and_tags();
