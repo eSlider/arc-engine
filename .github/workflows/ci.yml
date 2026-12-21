@@ -111,6 +111,10 @@ jobs:
           d=$(mktemp -d)
           /tmp/session_cache_bench --smoke --dir "$d/cache"
           rm -rf "$d"
+          g++ -std=c++20 -O2 -DB70_SHARED_HOST_ONLY -I shared b70-engine/tests/snapshot_thp_bench.cpp -o /tmp/snapshot_thp_bench
+          d=$(mktemp -d)
+          /tmp/snapshot_thp_bench --smoke --dir "$d/thp"
+          rm -rf "$d"
 
       - name: Spill-gate Go tests (no GPU)
         run: |

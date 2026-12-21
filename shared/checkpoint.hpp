@@ -19,6 +19,8 @@
 // An opt-in LCP retention/matching helper (#139) adds deterministic prefix validation, candidate
 // selection and bounded multi-root pinning; default off preserves the single-root/LRU behavior.
 
+#include "host_buffer.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -63,7 +65,7 @@ struct RunningState {
     int pos = 0;
     int32_t idx_pool_tag = -1;        // written from RunningStateLayout::idx_pool_tag on put()
     std::vector<int32_t> history;
-    std::vector<uint8_t> bytes;
+    HostBytes bytes;
 };
 
 // Deterministic longest-common-prefix length of two token histories, clipped to `limit`.

@@ -22,6 +22,7 @@
 #include "wide_prefix_snapshot.hpp"
 #include "dispatch_m.hpp"
 #include "hc_plan.hpp"
+#include "host_buffer.hpp"
 #include "checkpoint.hpp"
 #include "base_snapshot.hpp"
 #include "session_snapshot_cache.hpp"
@@ -12083,6 +12084,392 @@ static void test_wave8y_qsa_decode() {
     wave8y::test_unified_update_bits();
 }
 
+namespace thp_test {
+struct EnvGuard {
+    std::string name;
+    bool had = false;
+    std::string old;
+    EnvGuard(const char* n, const char* v) : name(n) {
+        const char* cur = std::getenv(n);
+        if (cur) { had = true; old = cur; }
+        if (v) ::setenv(n, v, 1);
+        else ::unsetenv(n);
+    }
+    ~EnvGuard() {
+        if (had) ::setenv(name.c_str(), old.c_str(), 1);
+        else ::unsetenv(name.c_str());
+    }
+};
+} // namespace thp_test
+
+// #143: opt-in THP host byte buffer: alignment/size, fallback on mmap/madvise failure, vector-like
+// byte semantics, bounded mapping overhead, move/copy and deterministic munmap release.
+static void test_host_buffer_thp() {
+    using b70::HostBytes;
+    namespace hb = b70::host_buffer_detail;
+    const char* kEnv = "B70_SNAP_HUGEPAGE";
+    const size_t big = hb::kHugePageBytes + 12345;
+    const size_t page = 4096;
+
+    // Default off: ordinary heap path, no mmap/madvise, unchanged byte semantics.
+    hb::reset_test_state();
+    {
+        thp_test::EnvGuard env(kEnv, nullptr);
+        HostBytes b;
+        b.resize(big);
+        assert(b.size() == big && !b.hugepage_backed() && b.mapped_span_bytes() == 0);
+        assert(b.data() != nullptr && b[0] == 0 && b[big - 1] == 0);
+        for (size_t i = 0; i < big; i += 4096) b[i] = static_cast<uint8_t>(i / 4096);
+        HostBytes copy = b;
+        assert(!copy.hugepage_backed() && copy == b && copy.data() != b.data());
+        copy.assign(17, 0xAB);
+        assert(copy.size() == 17 && copy[0] == 0xAB && copy[16] == 0xAB);
+        copy.clear();
+        assert(copy.empty());
+        assert(hb::test_state().mapped_allocs.load() == 0);
+        assert(hb::test_state().mapped_live.load() == 0);
+    }
+
+    // Enabled: 2 MiB aligned anonymous mmap + MADV_HUGEPAGE, vector-like ops, move/copy, release.
+    hb::reset_test_state();
+    uint64_t allocs = 0;
+    {
+        thp_test::EnvGuard env(kEnv, "1");
+        const size_t rounded = ((big + page - 1) / page) * page;
+        HostBytes b;
+        b.resize(big);
+        assert(b.size() == big && b.hugepage_backed());
+        assert((reinterpret_cast<uintptr_t>(b.data()) % hb::kHugePageBytes) == 0);
+        assert(b.capacity() == rounded);
+        assert(b.mapped_span_bytes() == rounded);
+        assert(hb::test_state().mapped_allocs.load() == 1);
+        assert(hb::test_state().mapped_live.load() == 1);
+        for (size_t i = 0; i < big; i += 251) assert(b[i] == 0);
+        for (size_t i = 0; i < big; i += 1024) b[i] = static_cast<uint8_t>((i / 1024) * 13u + 7u);
+
+        HostBytes c = b;
+        assert(c.hugepage_backed() && c == b && c.data() != b.data());
+        assert((reinterpret_cast<uintptr_t>(c.data()) % hb::kHugePageBytes) == 0);
+        assert(hb::test_state().mapped_live.load() == 2);
+        const uint64_t a_before = hb::test_state().mapped_allocs.load();
+        HostBytes m = std::move(c);
+        assert(hb::test_state().mapped_allocs.load() == a_before);
+        assert(m.hugepage_backed() && m == b && c.empty() && !c.hugepage_backed());
+
+        m.resize(100);
+        assert(m.size() == 100);
+        for (size_t i = 0; i < 100; ++i) m[i] = 0x11;
+        m.resize(200);
+        for (size_t i = 100; i < 200; ++i) assert(m[i] == 0);
+        m.assign(33, 0x5A);
+        assert(m.size() == 33 && m[0] == 0x5A && m[32] == 0x5A);
+        m.resize(64, 0x33);
+        assert(m[32] == 0x5A && m[33] == 0x33 && m[63] == 0x33);
+        m.push_back(0x7E);
+        assert(m.size() == 65 && m.back() == 0x7E);
+        m.pop_back();
+        assert(m.size() == 64);
+        m.clear();
+        assert(m.empty());
+        m.resize(16);
+        for (size_t i = 0; i < 16; ++i) assert(m[i] == 0);
+
+        b.resize(big + 3 * 1024 * 1024);
+        assert(b.hugepage_backed() && b.size() == big + 3 * 1024 * 1024);
+        assert((reinterpret_cast<uintptr_t>(b.data()) % hb::kHugePageBytes) == 0);
+        for (size_t i = 0; i < big; i += 1024)
+            assert(b[i] == static_cast<uint8_t>((i / 1024) * 13u + 7u));
+        for (size_t i = big; i < b.size(); i += 4096) assert(b[i] == 0);
+
+        HostBytes d;
+        d = b;
+        assert(d == b && d.hugepage_backed() && d.data() != b.data());
+        const uint8_t* p = d.data();
+        d = *&d;
+        assert(d.data() == p);
+        m = HostBytes{};
+        assert(!m.hugepage_backed());
+        assert(hb::test_state().mapped_live.load() == 2);
+        allocs = hb::test_state().mapped_allocs.load();
+    }
+    assert(hb::test_state().mapped_live.load() == 0);
+    assert(hb::test_state().mapped_releases.load() == allocs);
+
+    // Injected mmap failure: ordinary fallback, valid contents and no mapping retained.
+    hb::reset_test_state();
+    {
+        thp_test::EnvGuard env(kEnv, "1");
+        hb::test_state().fail_mode.store(1);
+        HostBytes b;
+        b.resize(big, 0x42);
+        assert(!b.hugepage_backed() && b.size() == big && b[0] == 0x42 && b[big - 1] == 0x42);
+        assert(hb::test_state().mmap_failures.load() == 1);
+        assert(hb::test_state().mapped_allocs.load() == 0 && hb::test_state().fallbacks.load() == 1);
+        b.resize(big / 2);
+        assert(!b.hugepage_backed() && b.size() == big / 2);
+    }
+    assert(hb::test_state().mapped_live.load() == 0 && hb::test_state().mapped_releases.load() == 0);
+
+    // Injected madvise failure: alignment mapping is unmapped and ordinary allocation succeeds.
+    hb::reset_test_state();
+    {
+        thp_test::EnvGuard env(kEnv, "1");
+        hb::test_state().fail_mode.store(2);
+        HostBytes b;
+        b.resize(big, 0x43);
+        assert(!b.hugepage_backed() && b.size() == big && b[0] == 0x43 && b[big - 1] == 0x43);
+        assert(hb::test_state().madvise_failures.load() == 1);
+        assert(hb::test_state().mapped_allocs.load() == 0 && hb::test_state().mapped_live.load() == 0);
+        assert(hb::test_state().fallbacks.load() == 1);
+    }
+
+    // Below-threshold buffers stay ordinary; mapped grow failure falls back preserving old bytes.
+    hb::reset_test_state();
+    {
+        thp_test::EnvGuard env(kEnv, "1");
+        HostBytes small;
+        small.resize(4096, 0x55);
+        assert(!small.hugepage_backed() && small.size() == 4096 && small[0] == 0x55);
+        assert(hb::test_state().mapped_allocs.load() == 0);
+        HostBytes bigb;
+        bigb.resize(hb::kHugePageBytes + 4096, 0x66);
+        assert(bigb.hugepage_backed());
+        hb::test_state().fail_mode.store(1);
+        bigb.resize(2 * hb::kHugePageBytes + 8192);
+        assert(!bigb.hugepage_backed() && bigb.size() == 2 * hb::kHugePageBytes + 8192);
+        assert(bigb[0] == 0x66 && bigb[hb::kHugePageBytes] == 0x66 && bigb.back() == 0);
+        assert(hb::test_state().mapped_live.load() == 0);
+        assert(hb::test_state().mapped_releases.load() == 1);
+    }
+    std::printf("[PASS] #143 opt-in THP host buffer: 2 MiB alignment/overhead, vector semantics, mmap/madvise fallback, munmap release\n");
+}
+
+// #143: byte/CRC/AEB1/checkpoint equivalence with hugepage payloads on versus off.
+static void test_host_buffer_snapshot_roundtrip() {
+    using namespace b70;
+    const char* kEnv = "B70_SNAP_HUGEPAGE";
+    const std::string path = "/tmp/b70_thp_roundtrip_" + std::to_string(static_cast<long long>(::getpid())) + ".aeb1";
+    ::unlink(path.c_str());
+    const std::size_t kRun = 2u * 1024u * 1024u + 64u;
+    const std::size_t kKv = 2u * 1024u * 1024u + 123u;
+    const std::size_t kPool = 2u * 1024u * 1024u + 7u;
+    auto make_snap = [&](int pos, uint8_t seed) {
+        BaseSnapshot s;
+        s.history.resize(static_cast<std::size_t>(pos));
+        for (int i = 0; i < pos; ++i) s.history[static_cast<std::size_t>(i)] = 100 + i;
+        s.running.assign(kRun, static_cast<uint8_t>(seed + 1));
+        s.kv.assign(kKv, seed);
+        s.pooled.assign(kPool, static_cast<uint8_t>(seed + 2));
+        BaseSnapshotHeader h;
+        h.pos = pos;
+        h.max_ctx = 4096;
+        h.tp = 2;
+        h.kv_q8 = 1;
+        h.kv_layers = 11;
+        h.idx_layers = 11;
+        h.idx_pool_fp8 = 0;
+        h.kpool = 4;
+        h.running_bytes = s.running.size();
+        h.kv_bytes = s.kv.size();
+        h.pooled_bytes = s.pooled.size();
+        h.payload_crc32c = base_snapshot_payload_crc(s);
+        const auto enc = encode_base_snapshot_header(h);
+        s.header.assign(enc.begin(), enc.end());
+        return s;
+    };
+    std::array<uint8_t, 32> key{}, fp{};
+    for (size_t i = 0; i < 32; ++i) {
+        key[i] = static_cast<uint8_t>(0x20 + i);
+        fp[i] = static_cast<uint8_t>(0x60 + i);
+    }
+    RunningStateLayout L;
+    L.tp = 2;
+    L.conv_bytes = 4096;
+    L.ssm_bytes = 2u * 1024u * 1024u + 64u;
+    L.idx_layers = 1;
+    L.idx_layer_bytes = 64;
+    L.idx_pool_tag = 1;
+    auto fill_running = [](RunningState* st) {
+        for (size_t i = 0; i < st->bytes.size(); ++i)
+            st->bytes[i] = static_cast<uint8_t>(((i * 131u) + 17u) >> 3);
+    };
+    uint32_t crc_off = 0, crc_on = 0, run_crc_off = 0, run_crc_on = 0;
+    std::vector<uint8_t> file_off;
+    host_buffer_detail::reset_test_state();
+    {
+        thp_test::EnvGuard env(kEnv, nullptr);
+        BaseSnapshot s = make_snap(64, 0x31);
+        assert(!s.running.hugepage_backed() && !s.kv.hugepage_backed() && !s.pooled.hugepage_backed());
+        crc_off = base_snapshot_payload_crc(s);
+        std::string why;
+        assert(write_base_snapshot_aeb1(path, s, key, fp, &why));
+        std::ifstream in(path, std::ios::binary);
+        file_off.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        CheckpointStore ck(2, 0, L);
+        std::vector<int> ev;
+        RunningState* st = ck.put(0, &ev);
+        assert(st != nullptr && st->bytes.size() == L.total() && !st->bytes.hugepage_backed());
+        fill_running(st);
+        run_crc_off = base_detail::crc32c_update(0, st->bytes.data(), st->bytes.size());
+        st->pos = 64;
+        st->history.assign(64, 3);
+        st->idx_pool_tag = L.idx_pool_tag;
+        assert(validate_checkpoint_state(*st, L));
+    }
+    {
+        thp_test::EnvGuard env(kEnv, "1");
+        BaseSnapshot loaded;
+        Aeb1Header ah;
+        std::string why;
+        assert(read_base_snapshot_aeb1(path, &loaded, &ah, &why));
+        assert(loaded.running.hugepage_backed() && loaded.kv.hugepage_backed() &&
+               loaded.pooled.hugepage_backed());
+        assert((reinterpret_cast<uintptr_t>(loaded.kv.data()) % host_buffer_detail::kHugePageBytes) == 0);
+        crc_on = base_snapshot_payload_crc(loaded);
+        assert(crc_on == crc_off && ah.payload_crc32c == crc_off);
+        const std::string path_on = path + ".on";
+        ::unlink(path_on.c_str());
+        assert(write_base_snapshot_aeb1(path_on, loaded, key, fp, &why));
+        std::ifstream in(path_on, std::ios::binary);
+        std::vector<uint8_t> file_on((std::istreambuf_iterator<char>(in)),
+                                     std::istreambuf_iterator<char>());
+        assert(file_on == file_off);
+        ::unlink(path_on.c_str());
+        BaseSnapshot copy = loaded;
+        assert(copy.running.hugepage_backed() && copy.running == loaded.running &&
+               copy.kv == loaded.kv && copy.pooled == loaded.pooled);
+        CheckpointStore ck(2, 0, L);
+        RunningState* st = ck.put(0);
+        assert(st != nullptr && st->bytes.size() == L.total() && st->bytes.hugepage_backed());
+        assert((reinterpret_cast<uintptr_t>(st->bytes.data()) % host_buffer_detail::kHugePageBytes) == 0);
+        fill_running(st);
+        run_crc_on = base_detail::crc32c_update(0, st->bytes.data(), st->bytes.size());
+        assert(run_crc_on == run_crc_off);
+        st->pos = 64;
+        st->history.assign(64, 3);
+        st->idx_pool_tag = L.idx_pool_tag;
+        assert(validate_checkpoint_state(*st, L));
+    }
+    ::unlink(path.c_str());
+    assert(host_buffer_detail::test_state().mapped_live.load() == 0);
+    std::printf("[PASS] #143 THP payloads preserve AEB1 bytes/CRC and checkpoint bytes/CRC (CRC %08x)\n",
+                crc_off);
+}
+
+// #143: concurrent preloader reads and store eviction/promotion with hugepage payload buffers.
+static void test_host_buffer_concurrent_preload() {
+    using namespace b70;
+    const char* kEnv = "B70_SNAP_HUGEPAGE";
+    thp_test::EnvGuard env(kEnv, "1");
+    host_buffer_detail::reset_test_state();
+    const std::string dir = "/tmp/b70_thp_concurrent_" +
+                            std::to_string(static_cast<long long>(::getpid()));
+    ::mkdir(dir.c_str(), 0700);
+    const std::size_t kRun = 2u * 1024u * 1024u + 64u;
+    const std::size_t kKv = 3u * 1024u * 1024u + 111u;
+    const std::size_t kPool = 2u * 1024u * 1024u + 9u;
+    std::array<uint8_t, 32> key{}, fp{};
+    for (size_t i = 0; i < 32; ++i) {
+        key[i] = static_cast<uint8_t>(0x30 + i);
+        fp[i] = static_cast<uint8_t>(0x70 + i);
+    }
+    struct FileSpec {
+        std::string path;
+        uint8_t seed;
+    };
+    std::vector<FileSpec> specs;
+    for (int idx = 0; idx < 3; ++idx) {
+        BaseSnapshot s;
+        s.history.resize(128);
+        for (int i = 0; i < 128; ++i) s.history[static_cast<std::size_t>(i)] = 700 + i;
+        const uint8_t seed = static_cast<uint8_t>(0x40 + idx);
+        s.running.assign(kRun, seed);
+        s.kv.assign(kKv, static_cast<uint8_t>(seed + 1));
+        s.pooled.assign(kPool, static_cast<uint8_t>(seed + 2));
+        BaseSnapshotHeader h;
+        h.pos = 128;
+        h.max_ctx = 4096;
+        h.tp = 2;
+        h.kv_q8 = 1;
+        h.kv_layers = 11;
+        h.idx_layers = 11;
+        h.idx_pool_fp8 = 0;
+        h.kpool = 4;
+        h.running_bytes = s.running.size();
+        h.kv_bytes = s.kv.size();
+        h.pooled_bytes = s.pooled.size();
+        h.payload_crc32c = base_snapshot_payload_crc(s);
+        const auto enc = encode_base_snapshot_header(h);
+        s.header.assign(enc.begin(), enc.end());
+        std::string why;
+        const std::string p = dir + "/snap_" + std::to_string(idx) + ".aeb1";
+        assert(write_base_snapshot_aeb1(p, s, key, fp, &why));
+        specs.push_back(FileSpec{p, seed});
+    }
+    std::string why;
+    auto pre = BaseSnapshotPreloader::start(dir, 8, 0, 2, &why);
+    assert(pre && pre->valid());
+    std::atomic<bool> ok{true};
+    std::thread churn([&]() {
+        RunningStateLayout L;
+        L.tp = 1;
+        L.ssm_bytes = kRun - 64u;
+        CheckpointStore ck(2, 0, L);
+        for (int i = 0; i < 8 && ok.load(); ++i) {
+            RunningState* st = ck.put(i % 3, nullptr);
+            if (!st || st->bytes.size() != L.total() || !st->bytes.hugepage_backed()) {
+                ok.store(false);
+                break;
+            }
+            if ((reinterpret_cast<uintptr_t>(st->bytes.data()) %
+                 host_buffer_detail::kHugePageBytes) != 0) {
+                ok.store(false);
+                break;
+            }
+            for (size_t j = 0; j < st->bytes.size(); j += 4096)
+                st->bytes[j] = static_cast<uint8_t>(i + j / 4096);
+            if (i % 2 == 0) ck.drop(i % 3);
+        }
+    });
+    pre->wait();
+    auto loaded = pre->take_loaded();
+    churn.join();
+    assert(ok.load());
+    assert(loaded.size() == 3 && pre->rejected() == 0 && pre->scanned() == 3);
+
+    BaseSnapshotStore store(2, 0, 1);
+    std::vector<int> ev;
+    for (auto& f : loaded) {
+        BaseSnapshotHeader h;
+        assert(validate_base_snapshot(f.snap, &h, &why));
+        assert(f.snap.running.hugepage_backed() && f.snap.kv.hugepage_backed() &&
+               f.snap.pooled.hugepage_backed());
+        assert(store.add_preloaded(f.path, f.ident, f.header, std::move(f.snap), &ev));
+    }
+    assert(store.preloaded_count() == 2 && store.pinned_count() == 1);
+    std::string keep;
+    for (const auto& spec : specs) {
+        if (store.has_preloaded_path(spec.path)) {
+            keep = spec.path;
+            break;
+        }
+    }
+    assert(!keep.empty());
+    BaseSnapshot* promoted = nullptr;
+    assert(store.promote_preloaded(7, keep, &ev, &promoted, &why) && promoted != nullptr);
+    BaseSnapshotHeader ph;
+    assert(validate_base_snapshot(*promoted, &ph, &why) && ph.pos == 128);
+    assert(promoted->running.hugepage_backed());
+    assert(promoted->running.size() == kRun && promoted->kv.size() == kKv &&
+           promoted->pooled.size() == kPool);
+    store.clear();
+    pre.reset();
+    for (const auto& spec : specs) ::unlink(spec.path.c_str());
+    ::rmdir(dir.c_str());
+    assert(host_buffer_detail::test_state().mapped_live.load() == 0);
+    std::printf("[PASS] #143 concurrent preloader + store eviction/promotion with THP payloads (3 files)\n");
+}
+
 int main() {
     test_kv_q4_codec_and_roundtrip();
     test_kv_q4_rotation_sinks_snapshot();
@@ -12110,6 +12497,9 @@ int main() {
     test_base_snapshot_store_and_integrity();
     test_base_snapshot_aeb1_file();
     test_base_snapshot_pinned_map_and_preload();
+    test_host_buffer_thp();
+    test_host_buffer_snapshot_roundtrip();
+    test_host_buffer_concurrent_preload();
     test_session_snapshot_file_and_validation();
     test_session_snapshot_bytes_and_lru();
     test_base_restore_plan();

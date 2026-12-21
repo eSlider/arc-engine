@@ -136,9 +136,9 @@ void run_scenario(const Scenario& s, const std::string& dir, int reps) {
     b70::SessionSnapshotDelta first;
     first.pos = s.pos;
     first.history_append = std::move(snap.history);
-    first.running = std::move(snap.running);
-    first.kv_append = std::move(snap.kv);
-    first.pooled_append = std::move(snap.pooled);
+    first.running.assign(snap.running.begin(), snap.running.end());
+    first.kv_append.assign(snap.kv.begin(), snap.kv.end());
+    first.pooled_append.assign(snap.pooled.begin(), snap.pooled.end());
     b70::SessionSnapshotInfo info;
     const double s_create_ms = median_ms(reps, [&]() {
         if (!b70::SessionSnapshotFile::create(ses_path, geom, fp, key, first, &info, &why))
@@ -233,9 +233,9 @@ void run_trajectory(const std::string& dir) {
     b70::SessionSnapshotDelta delta;
     delta.pos = positions[0];
     delta.history_append = std::move(snap0.history);
-    delta.running = std::move(snap0.running);
-    delta.kv_append = std::move(snap0.kv);
-    delta.pooled_append = std::move(snap0.pooled);
+    delta.running.assign(snap0.running.begin(), snap0.running.end());
+    delta.kv_append.assign(snap0.kv.begin(), snap0.kv.end());
+    delta.pooled_append.assign(snap0.pooled.begin(), snap0.pooled.end());
     const std::string spath = dir + "/traj.aes1";
     ::unlink(spath.c_str());
     const auto t0 = Clock::now();

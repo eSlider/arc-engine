@@ -2043,3 +2043,94 @@ the opt-in `AES1` helper is landed default-off with fail-closed validation,
 previous-copy fallback, bounded LRU and backward-compatible AEB1 bridge. No
 serve flag/protocol/default integration in this slice; ownership and caller
 contract are documented in [warm-state-determinism.md](warm-state-determinism.md).
+
+## Opt-in transparent huge pages for snapshot/checkpoint host buffers (#143, 2026-12-21)
+
+Part of epic #101 (H1 from external scan 4, inspired by llama.cpp PR #32758).
+Public baseline `c384211`. Host-only opt-in helper and benchmark; no
+production defaults/config/unit/dist, snapshot/checkpoint format, header/CRC,
+arithmetic or GPU scheduling change.
+
+- `shared/host_buffer.hpp` adds `HostBytes` with default-off
+  `B70_SNAP_HUGEPAGE=1`: ordinary pageable heap storage when off or below
+  2 MiB; when on and size >= 2 MiB, a 2 MiB-aligned anonymous private `mmap`
+  with `madvise(MADV_HUGEPAGE)` (no `MAP_HUGETLB`/`MAP_LOCKED`/mlock/USM/pinned
+  memory), page-rounded retained VMA with deterministic `munmap` release, and
+  clean fallback to ordinary storage on any `mmap`/`madvise` failure.
+- Integrated for the large host payload vectors only: checkpoint
+  `RunningState::bytes` and base-snapshot `RunningState`/`kv`/`pooled` fields
+  (`BaseSnapshot::running`, `kv`, `pooled`); encoded headers and token history
+  remain ordinary vectors, and `AES1`/wide-prefix vectors are unchanged in
+  this slice. Byte interface, AEB1/BSN1 headers, CRC32C/SHA-256 identity,
+  checks, geometry, LRU/pin/preload/promotion and restore semantics are
+  unchanged.
+- Host benchmark harness: `b70-engine/tests/snapshot_thp_bench.cpp` (standard
+  library/`getrusage`; `--smoke` is run by CI). Public payload shapes match
+  #90/#121/#141: 4K q8_0 = 125,813,760 B, 60K q8_0 = 934,632,832 B, 190K q4v
+  = 1,771,626,144 B. One process per arm, `getrusage(RUSAGE_SELF)` `ru_minflt`
+  deltas per operation and peak `ru_maxrss`; median of 3 reps for 4K, 2 reps
+  for 60K and 1 rep for 190K, host tmpfs scratch.
+
+| measurement (ordinary -> hugepage) | 4K q8_0 | 60K q8_0 | 190K q4v |
+|---|---:|---:|---:|
+| alloc+touch ms | 63.18 -> **10.25** | 447.14 -> **122.47** | 805.60 -> 3324.53 |
+| alloc+touch minor faults | 30,717 -> **1,075** (-96.5 %) | 228,125 -> **11,461** (-95.0 %) | 432,344 -> 419,058 (-3.1 %) |
+| payload CRC32C ms / minor faults | 9.21 -> 9.36 / 0 | 70.44 -> 70.88 / 0 | 131.75 -> 132.54 / 0 |
+| full copy ms / minor faults | 71.74 -> **18.37** / 30,010 -> **1,075** | 507.94 -> **194.07** / 228,184 -> **11,520** | 915.71 -> 3271.49 / 432,528 -> 418,731 |
+| AEB1 write ms | 72.40 -> 70.34 | 524.61 -> 512.76 | 803.82 -> 784.69 |
+| AEB1 read+validate ms / minor faults | 90.70 -> **39.65** / 30,268 -> **1,332** | 631.08 -> **500.80** / 228,382 -> **11,718** | 1119.12 -> 3962.04 / 432,785 -> 418,988 |
+| peak RSS KB | 249,872 -> 250,712 | 1,829,396 -> 1,830,224 | 3,464,460 -> 3,464,288 |
+
+Host results: at 4K/60K payload sizes, THP cuts allocation/copy/read minor
+faults by ~95-96 % and cuts alloc/copy/read wall time (CRC and AEB1 format
+bytes unchanged, RSS essentially unchanged). The 4K/60K minor-fault count
+includes ordinary 4 KiB tail pages below each 2 MiB boundary and some
+`madvise`-defrag partial huge-page allocation failures; the reduction is
+still ~95 %. At the 1.77 GB 190K q4v payload on this host (THP enabled=madvise,
+defrag=madvise, heavily fragmented free order-9 blocks), most 2 MiB faults
+failed and fell back to 4 KiB pages, making allocation/copy/read slower:
+**clean negative for 190K under this host state**. The flag stays opt-in and
+default off; the 190K q4v base also exceeds the default 1536 MiB base budget,
+so default production behavior is unchanged.
+
+GPU parity and save/restore check (off-peak window on 2× Arc B580, AOT G21,
+GSQ IQ3_S lossless f16, ctx 4096, MTP4 adaptive, TP=2, `--slots 1`, one run
+per arm, `B70_SNAP_HUGEPAGE=0` vs `1`; a 128-token prefix gave a base payload
+of 68,216,144 B and checkpoint running state of 66,552,832 B; production
+service stopped and restored healthy by the window wrapper):
+
+| measurement (ordinary -> hugepage) | arm 0 | arm 1 |
+|---|---:|---:|
+| checkpoint `S` save ms / bytes | 39.86 / 66,552,832 | **12.73** / 66,552,832 |
+| checkpoint `L` restore ms | 8.44 | 8.68 |
+| base `BS` save ms / bytes | 43.84 / 68,216,144 | **19.15** / 68,216,144 |
+| base `BL` restore ms | 14.72 | 14.90 |
+| suffix prefill ms (64 tokens) | 123.56 | 140.48 |
+| warm TTFT ms (`BL` + suffix) | 138.28 | 155.38 |
+| greedy token md5 (cold / checkpoint / base) | `387ef7d3…` / same / same | `387ef7d3…` / same / same |
+
+GPU result: the first host allocation of a 63.5 MiB checkpoint/base buffer is
+substantially cheaper with THP (checkpoint save -68 %, base save -56 %), while
+steady `L`/`BL` restore is essentially unchanged and warm TTFT did **not**
+improve in this one-run lossless fixture (suffix prefill noise; clean negative
+for live TTFT/restore latency). Exact snapshot bytes and greedy token md5
+match across arms and restoration paths. `tools/serve-determinism` live gate
+(lossless f16, ctx 8192, MTP4 adaptive, checkpoints + 2 base slots, 9 cases)
+passed 9/9 with both `B70_SNAP_HUGEPAGE=0` and `=1`, including repeat,
+`A->B->A`/`B->A->B`, checkpoint prefix restore, base prefix restore, adaptive
+MTP parity, MTP option restore, and cancel prefill/decode recovery.
+
+Host tests (`shared/test_shared_cpu.cpp`, CI static):
+`test_host_buffer_thp` (default-off ordinary path, 2 MiB alignment/overhead,
+zero-initialized resize and vector-like assign/push/pop/clear/copy/move,
+bounded mapping span, deterministic munmap release, injected mmap/madvise
+failure fallback preserving old bytes), `test_host_buffer_snapshot_roundtrip`
+(AEB1 file bytes and payload CRC identical on/off, checkpoint RunningState
+bytes/CRC identical), and `test_host_buffer_concurrent_preload` (background
+preloader + concurrent checkpoint churn + store eviction/promotion with
+hugepage payloads, leak-free release). AOT G21 build (`scripts/build.sh`) +
+`scripts/verify-aot.sh` PASS; spill gate 19 images / 2,019 kernels / 3
+spilling / 63,488 B = unchanged vs baseline (the same three pre-existing
+spilling kernels, **0 new spills**). `git diff --check` clean; host CPU suite
+passes; Go tools tests/vet pass; CI static + G21 AOT verify the unchanged
+build.

@@ -1243,9 +1243,9 @@ inline bool write_session_snapshot_from_base(const std::string& path, const Base
     SessionSnapshotDelta first;
     first.pos = h.pos;
     first.history_append = snap.history;
-    first.running = snap.running;
-    first.kv_append = snap.kv;
-    first.pooled_append = snap.pooled;
+    first.running.assign(snap.running.begin(), snap.running.end());
+    first.kv_append.assign(snap.kv.begin(), snap.kv.end());
+    first.pooled_append.assign(snap.pooled.begin(), snap.pooled.end());
     const SessionSnapshotGeometry geom = session_geometry_from_base_header(h);
     return SessionSnapshotFile::create(path, geom, fingerprint, session_key, first, info, why);
 }
@@ -1266,9 +1266,9 @@ inline bool load_session_snapshot_as_base(const SessionSnapshot& s,
     }
     BaseSnapshot b;
     b.history = s.history;
-    b.running = s.running;
-    b.kv = s.kv;
-    b.pooled = s.pooled;
+    b.running.assign(s.running.begin(), s.running.end());
+    b.kv.assign(s.kv.begin(), s.kv.end());
+    b.pooled.assign(s.pooled.begin(), s.pooled.end());
     BaseSnapshotHeader h;
     h.pos = s.pos;
     h.max_ctx = geom.max_ctx;
