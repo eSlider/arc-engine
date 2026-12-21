@@ -14,7 +14,7 @@
 //	  -mtp 4 -mtp-adaptive -mtp-tau 0.9 -mtp-tau-cum 0.10 -mtp-depth-decay 0.95 \
 //	  -policies adaptive4,fixed1,fixed2,fixed3,fixed4 \
 //	  -classes code,prose,agent -sizes 4k,60k -gen 128 -reps 2 -long-reps 1 \
-//	  -out /tmp/opencode/mtp-depth-audit
+//	  -out /tmp/mtp-depth-audit
 package main
 
 import (
@@ -475,7 +475,7 @@ func main() {
 	topK := flag.Int("top-k", 0, "sampling top-k")
 	seed := flag.Int("seed", 0, "sampling seed")
 	envFile := flag.String("env-file", "", "optional KEY=VALUE env file (e.g. production B70_* flags)")
-	outDir := flag.String("out", "/tmp/opencode/mtp-depth-audit", "output directory")
+	outDir := flag.String("out", "/tmp/mtp-depth-audit", "output directory")
 	timeout := flag.Duration("timeout", 240*time.Second, "engine load timeout")
 	flag.Parse()
 
