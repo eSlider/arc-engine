@@ -1640,3 +1640,146 @@ unprofiled run is the quality reference (3/3 facts, `199e9ca4…` identical).
 - Off-peak GPU windows only; production restored healthy after every window;
   no production config/unit/dist changes. Keep `B70_QSA_TOPK_AGG` opt-in
   default **off**; the legacy fallback and fast register top-k are unchanged.
+
+## HC prefill traffic profile and write-fusion audit (#133, 2026-12-21)
+
+Part of epic #101. Profiles the Qwen4 HC/GatedResidual prefill chain on 2×
+Arc B580 TP=2 (AOT G21), evaluates the existing opt-in `B70_HC_TRAFFIC=1`, and
+audits whether further residual/P-plane/write-fusion or packed-weight traffic
+can be removed bit-exactly.
+
+### Sub-bucket profiler and byte ledger
+
+`B70_PROF=1` prefill now reports explicit HC sub-buckets
+(`hc_combine`, `hc_down_split_x`, `hc_down_gemm`, `hc_down_reduce`, `hc_norm`,
+`hc_up`) instead of folding the down launches into `hc_down_inject`, and adds
+`[B70_PROF:prefill:bytes]` with logical issued read/write byte buckets. The byte
+ledger is exposed from the same HC traffic formulas used by the launchers
+(`hc_combine_traffic`, `hc_down_gemm_traffic`, `hc_down_reduce_traffic`,
+`hc_up_prefill_traffic` in `shared/hc_plan.hpp`, host-tested in
+`shared/test_shared_cpu.cpp`). It counts issued bytes, including weight re-reads
+per M tile (`gm = Mpad / m_tile`) and in-register Q8 -> FP16 unpack expansion;
+it is not a hardware DRAM counter. Decode buckets and the existing `hc_*`
+aggregate are unchanged; the new split is prefill-only.
+
+### A/B `B70_HC_TRAFFIC=0` vs `1` (same binary, unprofiled)
+
+Setup: Qwen4-35B-A3B XeBit3 + int8 PLE, TP=2, production-profile flags
+(`--ctx 262144 --kv q8_0 --mode balanced --mtp 4 --mtp-adaptive
+--mtp-depth-decay 0.95 --mtp-tau-cum 0.10 --mtp-tau 0.9`, cvec layers 1 39),
+greedy 64 tokens. 4K = 4,032 tokens, 60K = 58,385 tokens. Same-binary A/B; no
+production defaults changed:
+
+| cell | `=0` | `=1` | delta | token md5 (both) |
+|---|---:|---:|---:|---|
+| 262K q8_0 MTP4 4K prefill | 881.43 ms / 4,574.4 tok/s | **853.48 ms / 4,724.2 tok/s** | −3.2 % ms / +3.3 % tok/s | `a72f6cdb7069c7c958b6b978861614bf` |
+| 262K q8_0 MTP4 4K decode 64 tok | 199.63 tok/s | 202.35 tok/s | noise (unchanged path) | same |
+| 262K q8_0 MTP4 60K prefill | 15,356.88 ms / 3,801.9 tok/s | **14,518.28 ms / 4,021.5 tok/s** | −5.5 % ms / +5.8 % tok/s | `5961e06b649b6c7f8ce119f4cbc56302` |
+| 262K q8_0 MTP4 60K decode 64 tok | 176.34 tok/s | 175.97 tok/s | noise (unchanged path) | same |
+
+`B70_PROF=1` bucket comparison (ms/step; profiled wall is host/sync dominated,
+so compare buckets, not wall):
+
+| bucket | 4K `=0 → =1` | 60K `=0 → =1` | 512K q4v 413K `=0 → =1` |
+|---|---:|---:|---:|
+| `hc_combine` | 46.44 → **32.89** (−29.2 %) | 46.28 → **32.89** (−28.9 %) | 46.55 → **32.97** (−29.2 %) |
+| `hc_up` | 36.53 → 37.09 | 36.55 → 36.97 | 36.98 → 37.53 |
+| `hc_down_gemm` | 25.93 → 25.54 | 27.05 → 26.67 | 27.30 → 27.09 |
+| `hc_down_reduce` | 1.953 → 1.925 | 1.960 → 1.929 | 1.942 → 1.943 |
+| `hc_norm` + `hc_down_split_x` | 1.288 → 1.297 | 1.294 → 1.293 | 1.316 → 1.316 |
+| HC total (`hc_*`) | 112.14 → **98.75** (−11.9 %) | 113.14 → **99.76** (−11.8 %) | 114.08 → **100.85** (−11.6 %) |
+| `gpu_busy` | 400.40 → 386.95 | 449.12 → 436.06 | 576.88 → 563.88 |
+| `qsa_idx_topk` control | 2.048 → 2.047 | 11.385 → 11.385 | 59.471 → 59.462 |
+
+Profiled token streams were identical across arms per cell (`4K`
+`a72f6cdb…`; `60K` `89f38dea…`, which differs from the unprofiled stream as
+documented for `B70_PROF`; `413K` `97bd578a…`). The profiled 413,530-token run
+is a control for token-md5 parity; unprofiled 512K q4v MTP0 needle run below is
+the quality reference.
+
+### 512K q4v MTP0 413K needle A/B (unprofiled)
+
+Setup: `--ctx 524288 --kv q4v --mode balanced --mtp 0`, production env flags
+plus `B70_QSA_SCORE_CHUNK=65536 B70_IDX_POOL_FP8=1 B70_QSA_IDX_XMX=1
+B70_QSA_FAST=1 B70_QSA_IDX_TP_SPLIT=1 B70_VMM_KV=0`. Needle prompt 413,526
+tokens, three passcodes; 24 greedy tokens (decode timing is not a gate here):
+
+| arm | prefill ms / tok/s | facts | decoded text | token md5 |
+|---|---:|---:|---|---|
+| `B70_HC_TRAFFIC=0` | 140,654.35 ms / 2,940.0 tok/s | 3/3 | `ALALPHA-7419, BRAVO-2836, CHARLIE-9152` | `21de13a8d6515d0d59bdd78ee1a8784d` |
+| `B70_HC_TRAFFIC=1` | **137,770.37 ms / 3,001.6 tok/s** | 3/3 | identical | same |
+
+Delta **−2.1 % prefill ms / +2.1 % tok/s**, with bit-identical token ids and
+3/3 needle facts in both arms. The smaller gain at 413K than at 60K is expected:
+long-context attention/indexer work dominates prefill, while `hc_combine` is a
+fixed per-token saving (−13.6 ms/step).
+
+### Byte ledger at 60K (58,385 tokens/step)
+
+`=1` unless noted; MB/step and share of total logical bytes:
+
+| byte bucket | MB/step | share |
+|---|---:|---:|
+| `hc_down_weight_unpack` | 21,446 | 22.2 % |
+| `hc_up_weight_unpack` | 21,151 | 21.9 % |
+| `hc_down_weight_read` | 11,393 | 11.8 % |
+| `hc_up_weight_read` | 11,236 | 11.6 % |
+| `hc_combine_residual_rw` | 10,291 | 10.7 % |
+| `hc_combine_norm_read` | 5,146 | 5.3 % |
+| `hc_up_residual_read` | 5,146 | 5.3 % |
+| `hc_combine_p_write` | 2,573 | 2.7 % |
+| `hc_down_act_read` | 2,639 | 2.7 % |
+| `hc_combine_block_read` | 1,286 | 1.3 % |
+| `hc_up_cur_write` | 1,319 | 1.4 % |
+| `hc_down_partial_write` / `_read` | 670 / 670 | 1.4 % |
+| `hc_up_p_rot_write` | 661 | 0.7 % |
+| `hc_down_split_x` | 198 | 0.2 % |
+| `hc_down_lo_write` | 165 | 0.2 % |
+| `hc_up_p_lo_read` / `hc_down_p_lo_write` | 82 / 82 | 0.2 % |
+| `hc_down_inject_write` | 2.6 | 0.0 % |
+
+With `B70_HC_TRAFFIC=0` the ledger instead shows `hc_combine_xn_write`
+5,146 MB/step and `hc_up_xn_read` 5,278 MB/step; `=1` removes the FP32 Xn write
+and replaces the Xn read with `hc_up_residual_read` (5,146 MB/step) plus a
+2.5 MB/step `hc_combine_inv_write`. The P-plane write/read and residual
+read/write remain.
+
+### Audit: OpenVINO #41357 analogy and verdict (no new flag)
+
+- **Residual / P-plane traffic.** There is no separate OpenVINO-style `R'`
+  write/read pass. `res_hc` is the persistent residual state updated by
+  combine and read by `hc_up`; the FP16 P-plane is the down GEMM input and is
+  already shared via `reuse_xn_p` without a split_x launch on most calls
+  (`hc_down_split_x` is ~0.6 ms/step, 0.2 % of bytes, and only ~2.5 % of down
+  calls where P-plane reuse does not apply). Recomputing the down input from FP32 `res_hc` in-kernel would
+  replace 16 KB/token P-write + 16 KB/token P-read with a 32 KB/token residual
+  read plus norm reads and change the FP16 activation rounding path; it is not
+  bit-exact and does not reduce bytes.
+- **Weight unpack / packing.** `W_up` and down weights are Q8_0_P planar
+  row-major; both prefill kernels use coalesced 2D LSC block loads and
+  in-register `int8 * scale -> FP16` unpack (the repeated per-M-tile logical
+  reads/unpacks above are L2-served; `hc_up`/`hc_down_gemm` stay ~37/~27
+  ms/step). Packing pre-dequantized FP16 weights would double weight bytes and
+  require extra storage (~2.23 MB/mix × 80 mixes), which does not fit the 262K
+  production profile's tight VRAM margin (~58 MiB/card free). A loader-only
+  layout repack would not reduce the coalesced read pattern or the FP32
+  rounding contract.
+- **Verdict.** No bounded bit-exact opt-in write-fusion/packed-`W_up` variant
+  beat the current chain, so this slice adds no new `B70_HC_*` flag and records
+  this clean negative with the sub-bucket/byte evidence above. `B70_HC_TRAFFIC`
+  remains opt-in default **off** (its unprofiled A/B is bit-identical and
+  positive on every measured cell); production defaults/config/unit/dist are
+  unchanged. Decode/QSA/MTP/vision paths are untouched.
+
+### Gates
+
+- Host CPU suite (`shared/test_shared_cpu.cpp`): PASS, including new
+  `hc_combine_traffic` / `hc_down_*_traffic` / `hc_up_prefill_traffic`
+  invariants; `serve_control_cpu_test`, `prefill_backend_cpu_test`, QSA eval
+  compiles PASS; Go `tools` `go test -race ./...` + `go vet ./...` PASS.
+- AOT G21 (`scripts/build.sh` + `scripts/verify-aot.sh`): PASS.
+  Spill gate: 19 images, 2,019 kernels, 3 spilling, total 63,488 B — same
+  pre-existing three spilling kernels as baseline #131 (19/2,019/3/63,488 B)
+  => **0 new spills**.
+- `git diff --check` clean; GPU windows off-peak only; production restored
+  healthy after every window.

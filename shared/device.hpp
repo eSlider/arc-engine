@@ -74,6 +74,10 @@ struct ProfAccum {
         double ms = 0.0;
         long count = 0;
     };
+    struct ByteRow {
+        double bytes = 0.0;
+        long calls = 0;
+    };
 
     bool on = false;
     std::string tag;
@@ -81,6 +85,7 @@ struct ProfAccum {
     std::map<std::string, Row> rows;
     std::map<std::string, HostRow> host_rows;
     std::map<std::string, GapRow> gap_rows;
+    std::map<std::string, ByteRow> byte_rows;
     double busy_ms = 0.0;
     double sync_ms = 0.0;
     double span_ms = 0.0;
@@ -99,6 +104,7 @@ struct ProfAccum {
         rows.clear();
         host_rows.clear();
         gap_rows.clear();
+        byte_rows.clear();
         busy_ms = 0.0;
         sync_ms = 0.0;
         span_ms = 0.0;
@@ -124,6 +130,13 @@ struct ProfAccum {
         auto& hr = host_rows[label];
         hr.ms += ms;
         hr.calls++;
+    }
+
+    void add_bytes(const char* label, double bytes) {
+        if (!on || bytes <= 0.0) return;
+        auto& br = byte_rows[label];
+        br.bytes += bytes;
+        br.calls++;
     }
 
     // Fold pending GPU events into summary buckets AFTER q.wait().
@@ -249,6 +262,24 @@ struct ProfAccum {
             );
         }
 
+        if (!byte_rows.empty()) {
+            double total_bytes = 0.0;
+            for (const auto& kv : byte_rows) total_bytes += kv.second.bytes;
+            std::vector<std::pair<std::string, ByteRow>> bsorted(byte_rows.begin(), byte_rows.end());
+            std::sort(bsorted.begin(), bsorted.end(), [](const auto& a, const auto& b) {
+                return a.second.bytes > b.second.bytes;
+            });
+            std::fprintf(f, "[B70_PROF:%s:bytes] %-28s %10s %8s %9s\n",
+                         tag.c_str(), "byte_bucket", "MB/step", "%bytes", "calls/stp");
+            for (const auto& [lbl, br] : bsorted) {
+                double mb_s = br.bytes * inv_s * 1e-6;
+                double pct = total_bytes > 0.0 ? (100.0 * br.bytes / total_bytes) : 0.0;
+                double calls_s = static_cast<double>(br.calls) * inv_s;
+                std::fprintf(f, "[B70_PROF:%s:bytes] %-28s %10.3f %7.1f%% %9.1f\n",
+                             tag.c_str(), lbl.c_str(), mb_s, pct, calls_s);
+            }
+        }
+
         if (!host_rows.empty()) {
             std::vector<std::pair<std::string, HostRow>> hsorted(host_rows.begin(), host_rows.end());
             std::sort(hsorted.begin(), hsorted.end(), [](const auto& a, const auto& b) {
@@ -317,12 +348,23 @@ struct ScopedProfSink {
     }
 };
 
+inline bool prof_sink_active() {
+    const auto& s = prof_sub_sink();
+    return s.acc != nullptr && s.label != nullptr;
+}
+
 inline void prof_set_sub_phase(const char* sub_lbl, double bytes) {
     auto& s = prof_sub_sink();
-    if (s.acc && s.label && std::strcmp(s.label, "moe_ffn_xmx") == 0) {
+    if (s.acc && s.label &&
+        (std::strcmp(s.label, "moe_ffn_xmx") == 0 || std::strncmp(s.label, "hc_", 3) == 0)) {
         s.sub_label = sub_lbl;
         s.pending_bytes = bytes;
     }
+}
+
+inline void prof_add_bytes(const char* label, double bytes) {
+    auto& s = prof_sub_sink();
+    if (s.acc && label && bytes > 0.0) s.acc->add_bytes(label, bytes);
 }
 
 inline sycl::event prof_emit(sycl::event ev) {

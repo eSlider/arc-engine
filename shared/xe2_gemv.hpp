@@ -4969,10 +4969,39 @@ inline void launch_hc_down_inject_silu_xmx_typed(
     float* dSX = nullptr;
     float* dKS = nullptr;
     xmx_scratch_pool().acquire(q, need_p, need_sx, dP, dSX, need_ks, &dKS);
-    if (!reuse_p || HAS_DMIN || (A_PARTS != 1 && WType != GGML_BF16)) {
+    const bool split_x = (!reuse_p || HAS_DMIN || (A_PARTS != 1 && WType != GGML_BF16));
+    const bool quant_unpack = (WType == GGML_Q8_0_P || WType == GGML_Q8_0 || WType == GGML_Q5_K);
+    const size_t prof_row_bytes = ggml_row_bytes(WType, K);
+    const int prof_p_bytes = A_PARTS * 2;  // 1-part FP16 = 2 B, 2/3-part BF16 = 4/6 B
+    if (prof_sink_active()) {
+        const auto gt = hc_down_gemm_traffic(M, K, N, k_splits, M_TILE, static_cast<int>(prof_row_bytes),
+                                             prof_p_bytes, reuse_p, quant_unpack);
+        prof_add_bytes("hc_down_split_x", gt.split_x_read + gt.split_x_write);
+        prof_add_bytes("hc_down_act_read", gt.act_read);
+        prof_add_bytes("hc_down_weight_read", gt.weight_read);
+        prof_add_bytes("hc_down_weight_unpack", gt.weight_unpack);
+        prof_add_bytes("hc_down_partial_write", gt.partial_write);
+        const auto rt = hc_down_reduce_traffic(M, N, hc_lr, hc, k_splits, inject_out != nullptr,
+                                               emit_up_p1, WType == GGML_BF16 ? 4 : 2);
+        prof_add_bytes("hc_down_partial_read", rt.partial_read);
+        prof_add_bytes("hc_down_lo_write", rt.lo_write);
+        prof_add_bytes("hc_down_inject_write", rt.inject_write);
+        prof_add_bytes("hc_down_p_lo_write", rt.p_lo_write);
+    }
+    if (split_x) {
+        if (prof_sink_active()) {
+            const auto gt = hc_down_gemm_traffic(M, K, N, k_splits, M_TILE, static_cast<int>(prof_row_bytes),
+                                                 prof_p_bytes, reuse_p, quant_unpack);
+            prof_set_sub_phase("hc_down_split_x", gt.split_x_read + gt.split_x_write);
+        }
         launch_xmx_split_x<A_PARTS>(q, X, dP, HAS_DMIN ? dSX : nullptr, M, Mpad, K);
     }
 
+    if (prof_sink_active()) {
+        const auto gt = hc_down_gemm_traffic(M, K, N, k_splits, M_TILE, static_cast<int>(prof_row_bytes),
+                                             prof_p_bytes, reuse_p, quant_unpack);
+        prof_set_sub_phase("hc_down_gemm", gt.act_read + gt.weight_read + gt.partial_write);
+    }
     if (!try_launch_esimd_xmx_q8p_fp16<WType, MT, NSG, true, FORCE_FP16>(q, W, dP, dKS, nullptr, N, K, M, Mpad, false, k_splits) &&
         !try_launch_esimd_xmx_bf16<WType, MT, NSG, true>(q, W, dP, dKS, nullptr, plane, N, K, M, Mpad, false, k_splits)) {
         const size_t row_bytes = ggml_row_bytes(WType, K);
@@ -4998,6 +5027,11 @@ inline void launch_hc_down_inject_silu_xmx_typed(
     sycl::half* dP_up_h = (emit_up_p1 && WType != GGML_BF16) ? reinterpret_cast<sycl::half*>(dP) : nullptr;
     sycl::ext::oneapi::bfloat16* dP_up_b0 = (emit_up_p1 && WType == GGML_BF16) ? (dP + bf_up_off) : nullptr;
     sycl::ext::oneapi::bfloat16* dP_up_b1 = (emit_up_p1 && WType == GGML_BF16) ? (dP + bf_up_off + up_plane) : nullptr;
+    if (prof_sink_active()) {
+        const auto rt = hc_down_reduce_traffic(M, N, hc_lr, hc, k_splits, inject_out != nullptr,
+                                               emit_up_p1, WType == GGML_BF16 ? 4 : 2);
+        prof_set_sub_phase("hc_down_reduce", rt.partial_read + rt.lo_write + rt.inject_write + rt.p_lo_write);
+    }
     prof_emit(q.parallel_for(sycl::nd_range<1>(glob, WG), [=](sycl::nd_item<1> it) {
         const size_t idx = it.get_global_id(0);
         if (idx >= total) return;

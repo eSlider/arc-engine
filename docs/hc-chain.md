@@ -123,6 +123,82 @@ Also note the gain is workload-shaped: it is proportional to how many decode
 steps actually reach the widest fold, which is why the continuation profile (low
 accept, deep drafts) gains more than templated prose.
 
+## Prefill traffic profile (#133)
+
+`B70_PROF=1` prefill now splits the HC chain into explicit sub-buckets:
+`hc_combine` (post-combine + grouped RMSNorm + P-plane pack), `hc_down_split_x`
+(only when the P-plane reuse does not apply, ~2.5 % of down calls), `hc_down_gemm` (down/inject XMX
+GEMM), `hc_down_reduce` (k-split reduce + `1/hc` + SiLU + inject split +
+P_lo emit), `hc_norm` (standalone norm when not fused) and `hc_up` (fused up
+GEMM + exact sigmoid + pre-gated mean + FWHT). All split launches still start
+with `hc_`, so the existing HC aggregate still works. Each row keeps its
+logical bytes and GB/s.
+
+The profiler also prints a logical traffic ledger under
+`[B70_PROF:prefill:bytes]` (`byte_bucket`, `MB/step`, `%bytes`, `calls/step`):
+`hc_combine_residual_rw`, `hc_combine_norm_read`, `hc_combine_p_write`,
+`hc_combine_xn_write` or `hc_combine_inv_write`, `hc_down_weight_read`,
+`hc_down_weight_unpack`, `hc_down_act_read`, `hc_down_partial_write`/`_read`,
+`hc_down_lo_write`/`p_lo_write`, `hc_up_weight_read`, `hc_up_weight_unpack`,
+`hc_up_p_lo_read`, `hc_up_xn_read` or `hc_up_residual_read`, `hc_up_cur_write`
+and `hc_up_p_rot_write`. The counts are issued reads/writes, not measured DRAM
+traffic: weight tiles are re-read once per M tile (`gm = Mpad / m_tile`) and
+`*_weight_unpack` counts the in-register Q8 -> FP16 expansion work, so the
+ledger exposes weight reuse/unpack headroom rather than claiming HBM bytes.
+
+Same-binary 2× Arc B580 TP=2 A/B (`B70_HC_TRAFFIC=0` vs `1`, AOT G21) with
+production-profile flags (`--ctx 262144 --kv q8_0 --mode balanced --mtp 4
+--mtp-adaptive --mtp-depth-decay 0.95 --mtp-tau-cum 0.10 --mtp-tau 0.9`, cvec):
+
+| cell | `B70_HC_TRAFFIC=0` | `B70_HC_TRAFFIC=1` | delta | token md5 (both) |
+|---|---:|---:|---:|---|
+| 262K q8_0 MTP4 4K prefill (4,032 tok) | 881.43 ms / 4,574.4 tok/s | 853.48 ms / 4,724.2 tok/s | −3.2 % ms / **+3.3 % tok/s** | `a72f6cdb7069c7c958b6b978861614bf` |
+| 262K q8_0 MTP4 60K prefill (58,385 tok) | 15,356.88 ms / 3,801.9 tok/s | 14,518.28 ms / 4,021.5 tok/s | −5.5 % ms / **+5.8 % tok/s** | `5961e06b649b6c7f8ce119f4cbc56302` |
+| 512K q4v MTP0 413K needle prefill (413,526 tok) | 140,654.35 ms / 2,940.0 tok/s | 137,770.37 ms / 3,001.6 tok/s | −2.1 % ms / **+2.1 % tok/s** | `21de13a8d6515d0d59bdd78ee1a8784d` |
+
+The 512K q4v cells use `B70_QSA_SCORE_CHUNK=65536 B70_IDX_POOL_FP8=1
+B70_QSA_IDX_XMX=1 B70_QSA_FAST=1 B70_QSA_IDX_TP_SPLIT=1 B70_VMM_KV=0`; both
+arms decoded the three passcodes 3/3 with identical text. Profiled prefill
+(`B70_PROF=1`, compare bucket ms/step only; profiled wall is host/sync
+dominated) isolates the gain to `hc_combine`:
+
+| bucket (ms/step) | 4K `=0 → =1` | 60K `=0 → =1` | 512K q4v 413K `=0 → =1` |
+|---|---:|---:|---:|
+| `hc_combine` | 46.44 → **32.89** | 46.28 → **32.89** | 46.55 → **32.97** |
+| `hc_up` | 36.53 → 37.09 | 36.55 → 36.97 | 36.98 → 37.53 |
+| `hc_down_gemm` | 25.93 → 25.54 | 27.05 → 26.67 | 27.30 → 27.09 |
+| `hc_down_reduce` | 1.953 → 1.925 | 1.960 → 1.929 | 1.942 → 1.943 |
+| HC total (`hc_*`) | 112.1 → **98.7** | 113.1 → **99.8** | 114.1 → **100.8** |
+
+Byte ledger at 58,385 tokens/step (`=1` unless noted): `hc_combine_residual_rw`
+10,291 MB/step, `hc_combine_norm_read` 5,146 MB/step, `hc_combine_p_write`
+2,573 MB/step, `hc_up_residual_read` 5,146 MB/step; with `=0`
+`hc_combine_xn_write` 5,146 MB/step and `hc_up_xn_read` 5,278 MB/step are paid
+instead (the flag replaces the 32 KB/token FP32 write with a 16 B/token inv
+write). Weight traffic dominates the logical ledger: `hc_down_weight_read`
+11,393 MB/step / `hc_down_weight_unpack` 21,446 MB/step and
+`hc_up_weight_read` 11,236 MB/step / `hc_up_weight_unpack` 21,151 MB/step,
+with `hc_down_act_read` 2,639 MB/step and the k-split partial write/read
+670 MB/step each.
+
+### Write-fusion / packed W_up audit (negative)
+
+OpenVINO #41357 fuses a separate `R'` write into read-DPAS and packs
+pre-dequantized `W_up` for Qwen4 GatedResidual. The public XeBit3 prefill path
+has no analogous extra residual pass: combine's `res_hc` update is the residual
+state itself, and the FP16 P-plane is the down GEMM input, not a duplicated
+buffer. Removing the P-plane would make down read the FP32 residual + norm and
+convert it in-kernel, replacing 16 KB/token write + 16 KB/token read with a
+32 KB/token residual read plus norm reads and changing the FP16 activation
+rounding path; that is not bit-exact against the current P-plane input.
+`W_up`/down weights are Q8_0_P planar row-major and already use coalesced 2D
+LSC block loads with in-register int8×scale -> FP16 unpack; pre-dequantized
+packed FP16 weights would double weight bytes and need extra storage (~2.23 MB
+per mix × 80 mixes) while the 262K production profile has little VRAM margin.
+No bounded bit-exact opt-in variant beat the current chain, so no new
+`B70_HC_*` flag was added; `B70_HC_TRAFFIC` stays opt-in default **off** and the
+existing production defaults/configs are unchanged.
+
 
 ## Measuring
 
