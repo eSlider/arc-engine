@@ -14,8 +14,10 @@ slices. No engine default, production configuration, unit or kernel dispatch was
 changed. No GPU workload was run.
 
 Dense wide-mode follow-up #127 (opt-in slot-aware multi-token chunked prefill)
-is documented in [wide-chunk-prefill.md](wide-chunk-prefill.md); per-slot sparse
-QSA remains the separate large follow-up below.
+is documented in [wide-chunk-prefill.md](wide-chunk-prefill.md), and #129
+(opt-in per-slot dense wide prefix snapshot/restore) in
+[wide-prefix-snapshot.md](wide-prefix-snapshot.md); per-slot sparse QSA remains
+the separate large follow-up below.
 
 ## Current behavior (public `main` `1c30586`)
 

@@ -814,6 +814,234 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
     }
 }
 
+static int run_wide_prefix_bench(
+    b70::UniversalEngine& eng, int B, const std::vector<std::vector<int32_t>>& slot_prompts, int gen_n
+) {
+    if (!eng.supports_wide_prefix_snapshots()) {
+        std::fprintf(stderr, "[b70_engine] ERROR: B70_WIDE_PREFIX_BENCH requires --wide-prefix-snapshots "
+                             "(B70_WIDE_PREFIX_SNAPSHOTS=1)\n");
+        return 1;
+    }
+    const int P = static_cast<int>(slot_prompts[0].size());
+    if (P < 2) {
+        std::fprintf(stderr, "[b70_engine] ERROR: wide prefix bench needs a prompt of at least 2 tokens\n");
+        return 1;
+    }
+    const int split_req = b70::env_int("B70_WIDE_PREFIX_SPLIT", std::max(1, P / 2));
+    const int prefix_len = std::max(1, std::min(P - 1, split_req));
+    const int suffix_len = P - prefix_len;
+    const int vocab = std::max(1, eng.cfg.vocab_size);
+    auto safe_tok = [&](int64_t raw) -> int32_t {
+        int32_t t = static_cast<int32_t>(((raw % vocab) + vocab) % vocab);
+        while (t == eng.cfg.eos_id || t == eng.cfg.eot_id) {
+            t = static_cast<int32_t>((static_cast<int64_t>(t) + 1) % vocab);
+        }
+        return t;
+    };
+    std::vector<int32_t> slots(static_cast<size_t>(B));
+    std::vector<int32_t> pos_arr(static_cast<size_t>(B));
+    std::vector<int32_t> toks(static_cast<size_t>(B));
+    std::vector<int32_t> out_next(static_cast<size_t>(B));
+    for (int b = 0; b < B; ++b) slots[static_cast<size_t>(b)] = b;
+
+    auto run_token_prompt = [&](const std::vector<std::vector<int32_t>>& seqs, int len, int start_pos,
+                                std::vector<std::vector<int32_t>>* gen_out, int gen_steps,
+                                std::vector<std::vector<int32_t>>* first_tokens = nullptr) -> double {
+        auto t0 = std::chrono::steady_clock::now();
+        for (int p = 0; p < len; ++p) {
+            for (int b = 0; b < B; ++b) {
+                toks[static_cast<size_t>(b)] = seqs[static_cast<size_t>(b)][static_cast<size_t>(start_pos + p)];
+                pos_arr[static_cast<size_t>(b)] = start_pos + p;
+            }
+            eng.decode_wide(toks, slots, pos_arr, out_next);
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        if (first_tokens) {
+            first_tokens->assign(static_cast<size_t>(B), {});
+            for (int b = 0; b < B; ++b)
+                (*first_tokens)[static_cast<size_t>(b)].push_back(out_next[static_cast<size_t>(b)]);
+        }
+        if (gen_out) {
+            gen_out->assign(static_cast<size_t>(B), {});
+            std::vector<int32_t> cur = out_next;
+            for (int b = 0; b < B; ++b)
+                (*gen_out)[static_cast<size_t>(b)].push_back(cur[static_cast<size_t>(b)]);
+            for (int step = 0; step < gen_steps; ++step) {
+                for (int b = 0; b < B; ++b) {
+                    toks[static_cast<size_t>(b)] = cur[static_cast<size_t>(b)];
+                    pos_arr[static_cast<size_t>(b)] = P + step;
+                }
+                eng.decode_wide(toks, slots, pos_arr, out_next);
+                for (int b = 0; b < B; ++b) {
+                    cur[static_cast<size_t>(b)] = out_next[static_cast<size_t>(b)];
+                    (*gen_out)[static_cast<size_t>(b)].push_back(cur[static_cast<size_t>(b)]);
+                }
+            }
+        }
+        auto t2 = std::chrono::steady_clock::now();
+        (void)t1; (void)t2;
+        return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    };
+
+    // Cold token-by-token wide reference: full prompt + gen greedy tokens.
+    eng.reset();
+    std::vector<std::vector<int32_t>> cold_gen;
+    (void)run_token_prompt(slot_prompts, P, 0, &cold_gen, gen_n);
+
+    // Prefix prefill (token-by-token) then save one snapshot per slot.
+    eng.reset();
+    const double token_prefix_ms = run_token_prompt(slot_prompts, prefix_len, 0, nullptr, 0);
+    std::vector<size_t> snap_bytes(static_cast<size_t>(B), 0);
+    for (int b = 0; b < B; ++b) {
+        auto t0 = std::chrono::steady_clock::now();
+        int32_t pos = -1;
+        size_t bytes = 0;
+        std::vector<int> evicted;
+        const bool ok = eng.wide_prefix_snapshot_save(b, b, &pos, &bytes, &evicted);
+        auto t1 = std::chrono::steady_clock::now();
+        if (!ok || pos != prefix_len) {
+            std::fprintf(stderr, "[b70_engine] ERROR: wide prefix save slot=%d failed (pos=%d want=%d)\n",
+                         b, pos, prefix_len);
+            return 1;
+        }
+        snap_bytes[static_cast<size_t>(b)] = bytes;
+        std::printf("WIDE_PREFIX_SAVE slot=%d pos=%d bytes=%zu save_ms=%.2f\n",
+                    b, pos, bytes, std::chrono::duration<double, std::milli>(t1 - t0).count());
+    }
+
+    // A snapshot captured from one slot must not restore into another slot (fail-closed).
+    int cross_slot_rejected = 0;
+    if (B >= 2) {
+        int32_t cpos = -1;
+        size_t cbytes = 0;
+        if (!eng.wide_prefix_snapshot_restore(1, 0, &cpos, &cbytes)) ++cross_slot_rejected;
+        std::printf("WIDE_PREFIX_CROSS_SLOT_%s\n", cross_slot_rejected ? "REJECTED" : "ACCEPTED");
+    }
+
+    // Reuse/overwrite both slots with a different prompt at position 0 (no graph reset).
+    std::vector<std::vector<int32_t>> alt_prompts(static_cast<size_t>(B));
+    for (int b = 0; b < B; ++b) {
+        alt_prompts[static_cast<size_t>(b)].resize(static_cast<size_t>(prefix_len));
+        for (int i = 0; i < prefix_len; ++i) {
+            alt_prompts[static_cast<size_t>(b)][static_cast<size_t>(i)] =
+                safe_tok(static_cast<int64_t>(slot_prompts[static_cast<size_t>(b)][static_cast<size_t>(i)]) +
+                         101 + 17 * b + i * 5);
+        }
+    }
+    (void)run_token_prompt(alt_prompts, prefix_len, 0, nullptr, 0);
+
+    // Restore each slot's prefix and continue the suffix + generation with the same wide path.
+    double restore_total_ms = 0.0;
+    for (int b = 0; b < B; ++b) {
+        auto t0 = std::chrono::steady_clock::now();
+        int32_t pos = -1;
+        size_t bytes = 0;
+        const bool ok = eng.wide_prefix_snapshot_restore(b, b, &pos, &bytes);
+        auto t1 = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        restore_total_ms += ms;
+        if (!ok || pos != prefix_len) {
+            std::fprintf(stderr, "[b70_engine] ERROR: wide prefix restore slot=%d failed (pos=%d want=%d)\n",
+                         b, pos, prefix_len);
+            return 1;
+        }
+        std::printf("WIDE_PREFIX_RESTORE slot=%d pos=%d bytes=%zu restore_ms=%.2f\n", b, pos, bytes, ms);
+    }
+
+    // Continue suffix in token-by-token wide order and collect next-token + gen greedy stream.
+    std::vector<std::vector<int32_t>> restored_gen;
+    for (int b = 0; b < B; ++b) restored_gen.push_back({});
+    // Feed the suffix tokens; the next token after the last suffix token is the first emitted token.
+    for (int p = 0; p < suffix_len; ++p) {
+        for (int b = 0; b < B; ++b) {
+            toks[static_cast<size_t>(b)] =
+                slot_prompts[static_cast<size_t>(b)][static_cast<size_t>(prefix_len + p)];
+            pos_arr[static_cast<size_t>(b)] = prefix_len + p;
+        }
+        eng.decode_wide(toks, slots, pos_arr, out_next);
+    }
+    std::vector<int32_t> cur = out_next;
+    for (int b = 0; b < B; ++b) restored_gen[static_cast<size_t>(b)].push_back(cur[static_cast<size_t>(b)]);
+    for (int step = 0; step < gen_n; ++step) {
+        for (int b = 0; b < B; ++b) {
+            toks[static_cast<size_t>(b)] = cur[static_cast<size_t>(b)];
+            pos_arr[static_cast<size_t>(b)] = P + step;
+        }
+        eng.decode_wide(toks, slots, pos_arr, out_next);
+        for (int b = 0; b < B; ++b) {
+            cur[static_cast<size_t>(b)] = out_next[static_cast<size_t>(b)];
+            restored_gen[static_cast<size_t>(b)].push_back(cur[static_cast<size_t>(b)]);
+        }
+    }
+
+    int exact_slots = 0;
+    int matched = 0;
+    int total = 0;
+    for (int b = 0; b < B; ++b) {
+        bool exact = cold_gen[static_cast<size_t>(b)].size() == restored_gen[static_cast<size_t>(b)].size();
+        const size_t n = std::min(cold_gen[static_cast<size_t>(b)].size(), restored_gen[static_cast<size_t>(b)].size());
+        for (size_t i = 0; i < n; ++i) {
+            ++total;
+            if (cold_gen[static_cast<size_t>(b)][i] == restored_gen[static_cast<size_t>(b)][i]) ++matched;
+            else exact = false;
+        }
+        if (exact) ++exact_slots;
+        std::printf("WIDE_PREFIX_TOKENS_COLD slot=%d ", b);
+        for (size_t i = 0; i < cold_gen[static_cast<size_t>(b)].size(); ++i)
+            std::printf("%s%d", i ? "," : "", cold_gen[static_cast<size_t>(b)][i]);
+        std::printf("\n");
+        std::printf("WIDE_PREFIX_TOKENS_RESTORED slot=%d ", b);
+        for (size_t i = 0; i < restored_gen[static_cast<size_t>(b)].size(); ++i)
+            std::printf("%s%d", i ? "," : "", restored_gen[static_cast<size_t>(b)][i]);
+        std::printf("\n");
+    }
+    std::printf("WIDE_PREFIX_PARITY  slots=0..%d tokens=%d/%d (%.2f%%) | exact_slots=%d/%d [%s]\n",
+                B - 1, matched, total, 100.0 * static_cast<double>(matched) / std::max(total, 1),
+                exact_slots, B, exact_slots == B ? "EXACT PASS" : "DIFF");
+
+    double chunked_prefix_ms = -1.0;
+    if (eng.supports_wide_prefill_chunk()) {
+        eng.reset();
+        const int max_rows = std::min(256, static_cast<int>(b70::qsa_wide::kMaxWideChunkRows));
+        std::vector<int> pos(static_cast<size_t>(B), 0);
+        std::vector<int32_t> out_by_slot;
+        auto c0 = std::chrono::steady_clock::now();
+        while (true) {
+            int remaining = 0;
+            for (int b = 0; b < B; ++b) if (pos[static_cast<size_t>(b)] < prefix_len) ++remaining;
+            if (remaining == 0) break;
+            const int share = std::max(1, max_rows / remaining);
+            std::vector<int32_t> ct, cs, cp;
+            for (int b = 0; b < B; ++b) {
+                int& pb = pos[static_cast<size_t>(b)];
+                if (pb >= prefix_len) continue;
+                const int take = std::min(share, prefix_len - pb);
+                for (int k = 0; k < take; ++k) {
+                    ct.push_back(slot_prompts[static_cast<size_t>(b)][static_cast<size_t>(pb + k)]);
+                    cs.push_back(b);
+                    cp.push_back(pb + k);
+                }
+                pb += take;
+            }
+            if (ct.empty()) break;
+            eng.prefill_wide_chunk(ct, cs, cp, out_by_slot);
+        }
+        auto c1 = std::chrono::steady_clock::now();
+        chunked_prefix_ms = std::chrono::duration<double, std::milli>(c1 - c0).count();
+    }
+    const double restore_per_slot = restore_total_ms / std::max(B, 1);
+    const double token_per_slot = token_prefix_ms / std::max(B, 1);
+    std::printf("WIDE_PREFIX_LATENCY prefix_len=%d suffix_len=%d slots=%d restore_total_ms=%.2f restore_per_slot_ms=%.2f "
+                "token_prefill_total_ms=%.2f token_prefill_per_slot_ms=%.2f chunked_prefill_total_ms=%.2f "
+                "speedup_vs_token=%.2fx speedup_vs_chunked=%.2fx cross_slot_rejected=%d/%d\n",
+                prefix_len, suffix_len, B, restore_total_ms, restore_per_slot,
+                token_prefix_ms, token_per_slot, chunked_prefix_ms,
+                token_per_slot / std::max(restore_per_slot, 1e-3),
+                chunked_prefix_ms > 0.0 ? chunked_prefix_ms / std::max(restore_total_ms, 1e-3) : 0.0,
+                cross_slot_rejected, B >= 2 ? 1 : 0);
+    return exact_slots == B ? 0 : 1;
+}
+
 static int run_wide_bench(
     b70::UniversalEngine& eng, int B, const std::vector<int32_t>& user_prompt, int gen_n
 ) {
@@ -1125,6 +1353,11 @@ static int run_wide_bench(
                     active_prefill_sum / std::max(prefill_calls, 1), prefill_calls, slot1_next);
     }
 
+    if (b70::env_flag("B70_WIDE_PREFIX_BENCH", false)) {
+        const int rc = run_wide_prefix_bench(eng, B, slot_prompts, gen_n);
+        if (rc != 0) return rc;
+    }
+
     std::printf("SLOT0_TOKENS ");
     for (size_t i = 0; i < wide_gen[0].size(); ++i) {
         std::printf("%s%d", i ? "," : "", wide_gen[0][i]);
@@ -1299,6 +1532,7 @@ int main(int argc, char** argv) {
     int spec_k = -1;
     bool force_wide = false;
     bool wide_chunk_prefill = b70::env_flag("B70_WIDE_CHUNK_PREFILL", false);
+    bool wide_prefix_snapshots = b70::env_flag("B70_WIDE_PREFIX_SNAPSHOTS", false);
     bool print_dispatch = false;
     int card = b70::env_int("B70_CARD", b70::env_int("INK_CARD", 0));
     std::string cards_csv;
@@ -1387,6 +1621,7 @@ int main(int argc, char** argv) {
         else if (a == "--spec" && i + 1 < argc) spec_k = std::atoi(argv[++i]);
         else if (a == "--wide") force_wide = true;
         else if (a == "--wide-chunk-prefill") wide_chunk_prefill = true;
+        else if (a == "--wide-prefix-snapshots") wide_prefix_snapshots = true;
         else if (a == "--print-dispatch") print_dispatch = true;
         else if (a == "--mtp-head") {
             if (i + 1 >= argc || argv[i + 1][0] == '\0') {
@@ -1686,7 +1921,7 @@ int main(int argc, char** argv) {
                 "                  [--mtp-head <donor.gguf>]  qwen4exp GGUF: load blk.<N>.* MTP head from a head-only donor\n"
                 "                    GGUF (validated fail-closed; target file unchanged; --slots 1 and MTP enabled;\n"
                 "                    exclusive with --dflash/--xedraft)\n"
-                "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64] [--wide] [--wide-chunk-prefill] [--kv f16|q8_0|q4v]\n"
+                "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64] [--wide] [--wide-chunk-prefill] [--wide-prefix-snapshots] [--kv f16|q8_0|q4v]\n"
                 "                  [--ckpt-slots 0..16]  --serve: Qwen4 running-state checkpoints kept in host RAM\n"
                 "                                        (default 4, 0 off; the KV stays positional and is not copied)\n"
                 "                  [--ckpt-budget-mb N]  --serve: host RAM cap for those checkpoints (default 1536, 0 off)\n"
@@ -1851,6 +2086,16 @@ int main(int argc, char** argv) {
         }
         if (mtp_draft > 0 || !dflash_dir.empty() || !xedraft_dir.empty()) {
             std::fprintf(stderr, "ERROR: --wide-chunk-prefill requires MTP and DFlash/XeDraft off (wide mode is dense-only)\n");
+            return 2;
+        }
+    }
+    if (wide_prefix_snapshots) {
+        if (slots <= 1) {
+            std::fprintf(stderr, "ERROR: --wide-prefix-snapshots requires --slots > 1 or --wide-bench >= 2\n");
+            return 2;
+        }
+        if (mtp_draft > 0 || !dflash_dir.empty() || !xedraft_dir.empty()) {
+            std::fprintf(stderr, "ERROR: --wide-prefix-snapshots requires MTP and DFlash/XeDraft off (wide mode is dense-only)\n");
             return 2;
         }
     }
@@ -2061,6 +2306,9 @@ int main(int argc, char** argv) {
     }
     if (wide_chunk_prefill) {
         setenv("B70_WIDE_CHUNK_PREFILL", "1", 1);
+    }
+    if (wide_prefix_snapshots) {
+        setenv("B70_WIDE_PREFIX_SNAPSHOTS", "1", 1);
     }
     // On multi-card TP>1, disable UR L0 v2 cross-engine copy offload by default on primary compute
     // queues (pure CCS -> lowest decode TPAllReduce latency); q_copy binds directly to hardware BCS

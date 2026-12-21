@@ -29,6 +29,7 @@
 #include "../../../shared/xe2_gdn_fused.hpp"
 #include "../../../shared/xe2_qsa_decode.hpp"
 #include "../../../shared/qsa_wide_plan.hpp"
+#include "../../../shared/wide_prefix_snapshot.hpp"
 #include "../../../shared/checkpoint.hpp"
 #include "../../../shared/base_snapshot.hpp"
 #include "../../../shared/base_restore_plan.hpp"
@@ -1356,6 +1357,8 @@ public:
     int wide_chunk_active_slots_ = 0;
     int wide_chunk_max_seq_len_ = 1;
     std::vector<int32_t> wide_chunk_meta_host_;
+    bool wide_prefix_on = false;
+    std::unique_ptr<wide_prefix::WidePrefixSnapshotStore> wide_prefixes;
 
     bool prof_on = false;
     ProfAccum prof_prefill;
@@ -1387,6 +1390,10 @@ public:
         wide_chunk_prefill_on = env_flag("B70_WIDE_CHUNK_PREFILL", false);
         if (wide_chunk_prefill_on && wide_slots <= 1) {
             throw std::runtime_error("B70_WIDE_CHUNK_PREFILL requires wide-slot mode (--slots > 1)");
+        }
+        wide_prefix_on = env_flag("B70_WIDE_PREFIX_SNAPSHOTS", false);
+        if (wide_prefix_on && wide_slots <= 1) {
+            throw std::runtime_error("B70_WIDE_PREFIX_SNAPSHOTS requires wide-slot mode (--slots > 1)");
         }
         wide_chunk_meta_host_.assign(static_cast<size_t>(2 * MAX_WIDE_SLOTS), 0);
         logit_batch_cap = std::max(MAX_LOGIT_BATCH, wide_slots);
@@ -1436,6 +1443,9 @@ public:
         apply_spec_request(req_mtp_draft, req_dflash_dir, req_spec_k);  // --dflash: mtp_draft = 0 (blk.40 not loaded)
         if (wide_chunk_prefill_on && (mtp_draft > 0 || spec_max > 0 || xedraft_mode || !dflash_dir.empty())) {
             throw std::runtime_error("B70_WIDE_CHUNK_PREFILL requires MTP and DFlash/XeDraft off (wide mode is dense-only)");
+        }
+        if (wide_prefix_on && (mtp_draft > 0 || spec_max > 0 || xedraft_mode || !dflash_dir.empty())) {
+            throw std::runtime_error("B70_WIDE_PREFIX_SNAPSHOTS requires MTP and DFlash/XeDraft off (wide mode is dense-only)");
         }
         mtp_adaptive = req_mtp_adaptive;
         if (mtp_draft <= 0) mtp_adaptive.enabled = false;
@@ -2526,6 +2536,10 @@ public:
         if (wide_chunk_prefill_on && wide_slots <= 1) {
             throw std::runtime_error("B70_WIDE_CHUNK_PREFILL requires wide-slot mode (--slots > 1)");
         }
+        wide_prefix_on = env_flag("B70_WIDE_PREFIX_SNAPSHOTS", false);
+        if (wide_prefix_on && wide_slots <= 1) {
+            throw std::runtime_error("B70_WIDE_PREFIX_SNAPSHOTS requires wide-slot mode (--slots > 1)");
+        }
         wide_chunk_meta_host_.assign(static_cast<size_t>(2 * MAX_WIDE_SLOTS), 0);
         logit_batch_cap = std::max(MAX_LOGIT_BATCH, wide_slots);
         slot_token_history.resize(static_cast<size_t>(wide_slots));
@@ -2547,6 +2561,9 @@ public:
         apply_spec_request(req_mtp_draft, req_dflash_dir, req_spec_k);  // --dflash: mtp_draft = 0 (blk.40 not loaded)
         if (wide_chunk_prefill_on && (mtp_draft > 0 || spec_max > 0 || xedraft_mode || !dflash_dir.empty())) {
             throw std::runtime_error("B70_WIDE_CHUNK_PREFILL requires MTP and DFlash/XeDraft off (wide mode is dense-only)");
+        }
+        if (wide_prefix_on && (mtp_draft > 0 || spec_max > 0 || xedraft_mode || !dflash_dir.empty())) {
+            throw std::runtime_error("B70_WIDE_PREFIX_SNAPSHOTS requires MTP and DFlash/XeDraft off (wide mode is dense-only)");
         }
         mtp_adaptive = req_mtp_adaptive;
         if (mtp_draft <= 0) mtp_adaptive.enabled = false;
@@ -5536,6 +5553,252 @@ public:
         if (pos) *pos = h.pos;
         if (bytes) *bytes = need;
         return true;
+    }
+
+    // ---- #129 opt-in per-slot wide prefix snapshots -----------------------------------------------
+    // Dense wide mode keeps KV/GDN/PLE state per slot. A snapshot copies one slot's prefix rows,
+    // per-slot running state and token history into ordinary host RAM; restore validates the whole
+    // header/payload/geometry/history fingerprint before touching device state.
+    bool supports_wide_prefix_snapshots() const override { return wide_prefix_on; }
+
+    int wide_prefix_ple_layers() const {
+        int n = 0;
+        for (const LayerShard& lw : ranks[0].layers) {
+            if (lw.is_ple && lw.ple_conv_state) ++n;
+        }
+        return n;
+    }
+
+    int wide_prefix_kv_layers() const {
+        int n = 0;
+        for (const LayerShard& lw : ranks[0].layers) {
+            if (lw.k_q8 || lw.k_f16) ++n;
+        }
+        return n;
+    }
+
+    wide_prefix::WidePrefixGeometry wide_prefix_live_geometry() const {
+        wide_prefix::WidePrefixGeometry g;
+        g.wide_slots = wide_slots;
+        g.slot_ctx = slot_ctx;
+        g.dense_pos_limit = std::min(slot_ctx, top_k + kpool - 1);
+        g.kpool = kpool;
+        g.kv_tag = b70_base_snapshot_kv_tag(kv_mode);
+        g.kv_layers = wide_prefix_kv_layers();
+        g.kv_heads = kv_local;
+        g.head_dim = cfg.head_dim;
+        g.tp = tp;
+        g.rec_layers = n_rec_layers;
+        g.ple_layers = wide_prefix_ple_layers();
+        g.conv_bytes = static_cast<uint64_t>(conv_snap_stride) * sizeof(float);
+        g.ssm_bytes = static_cast<uint64_t>(ssm_snap_stride) * sizeof(float);
+        g.ple_bytes = static_cast<uint64_t>(wide_prefix_ple_layers()) *
+                      static_cast<uint64_t>(hc_dim) * 9u * sizeof(float);
+        return g;
+    }
+
+    void ensure_wide_prefix_store() {
+        if (wide_prefixes) return;
+        const int mb = std::max(0, env_int("B70_WIDE_PREFIX_BUDGET_MB", 512));
+        const std::size_t budget = static_cast<std::size_t>(mb) << 20;
+        const int max_entries = std::max(4, wide_slots * 4);
+        wide_prefixes = std::make_unique<wide_prefix::WidePrefixSnapshotStore>(max_entries, budget);
+        std::fprintf(stderr,
+                     "[b70_engine] wide prefix snapshots: entries=%d budget=%.0f MiB (ordinary host RAM)\n",
+                     max_entries, static_cast<double>(budget) / 1048576.0);
+    }
+
+    bool wide_prefix_snapshot_save(int slot, int id, int* pos, size_t* bytes,
+                                   std::vector<int>* evicted) override {
+        if (!supports_wide_prefix_snapshots() || id < 0 || slot < 0 || slot >= wide_slots) return false;
+        const auto& hist = slot_token_history[static_cast<std::size_t>(slot)];
+        const int P = static_cast<int>(hist.size());
+        const wide_prefix::WidePrefixGeometry live = wide_prefix_live_geometry();
+        wide_prefix::WidePrefixHeader h;
+        std::string why;
+        if (wide_prefix::wide_prefix_fill_header(live, slot, P, hist, &h, &why) !=
+            wide_prefix::Guard::ok) {
+            return false;
+        }
+        for (const LayerShard& lw : ranks[0].layers) {
+            if ((lw.k_q8 || lw.k_f16) && lw.kv_heads != h.kv_heads) return false;
+        }
+        wide_prefix::WidePrefixKvLayerLayout lay;
+        if (!wide_prefix::wide_prefix_kv_layer_layout(h.kv_tag, h.kv_heads, h.head_dim, P, &lay, &why)) {
+            return false;
+        }
+        const wide_prefix::WidePrefixOffsets off = wide_prefix::offsets_for_header(h);
+        const std::size_t need = wide_prefix::kHeaderBytes + static_cast<std::size_t>(h.payload_bytes);
+        ensure_wide_prefix_store();
+        wide_prefix::WidePrefixSnapshot* snap = nullptr;
+        try {
+            snap = wide_prefixes->put(id, need, evicted);
+        } catch (const std::exception&) {
+            return false;
+        }
+        if (!snap) return false;
+        try {
+            snap->history = hist;
+            snap->running.resize(off.running_bytes);
+            snap->kv.resize(off.kv_total_bytes);
+            const std::size_t ple_layer_bytes = static_cast<std::size_t>(hc_dim) * 9u * sizeof(float);
+            for (int r = 0; r < tp; ++r) {
+                sycl::queue& q = devs[r].q;
+                RankState& rk = ranks[r];
+                if (off.conv_bytes) {
+                    q.memcpy(snap->running.data() + off.conv_off(r),
+                             rk.d_conv_state_slab + static_cast<std::size_t>(slot) * conv_snap_stride,
+                             off.conv_bytes);
+                }
+                if (off.ssm_bytes) {
+                    q.memcpy(snap->running.data() + off.ssm_off(r),
+                             rk.d_ssm_state_slab + static_cast<std::size_t>(slot) * ssm_snap_stride,
+                             off.ssm_bytes);
+                }
+                std::size_t ple_cursor = off.ple_off(r);
+                for (const LayerShard& lw : rk.layers) {
+                    if (!lw.is_ple || !lw.ple_conv_state) continue;
+                    q.memcpy(snap->running.data() + ple_cursor,
+                             lw.ple_conv_state + static_cast<std::size_t>(slot) * hc_dim * 9,
+                             ple_layer_bytes);
+                    ple_cursor += ple_layer_bytes;
+                }
+                if (ple_cursor != off.ple_off(r) + off.ple_bytes)
+                    throw std::runtime_error("Qwen4 wide prefix PLE state size mismatch");
+                ensure_vmm_kv_rank(r, slot * slot_ctx + P);
+                const bool paged = static_cast<bool>(rk.vmm_kv);
+                uint8_t* scratch = paged ? ensure_base_scratch(r) : nullptr;
+                const std::size_t scratch_bytes = paged ? rk.base_scratch_bytes : 0;
+                uint8_t* kv_dst = snap->kv.data() + off.kv_rank_off(r);
+                auto d2h = [&](const void* dev, std::size_t n, bool vmm) {
+                    if (n == 0) return;
+                    if (vmm)
+                        vmm_copy_host_dev(q, false, const_cast<void*>(dev), kv_dst, n, scratch, scratch_bytes);
+                    else
+                        q.memcpy(kv_dst, dev, n);
+                    kv_dst += n;
+                };
+                const std::size_t row0 = static_cast<std::size_t>(slot) * static_cast<std::size_t>(slot_ctx);
+                for (const LayerShard& lw : rk.layers) {
+                    if (!lw.k_q8 && !lw.k_f16) continue;
+                    const int kv_dim = lw.kv_heads * cfg.head_dim;
+                    const int kv_blks = kv_dim / 32;
+                    if (kv_mode == 0) {
+                        d2h(lw.k_f16 + row0 * static_cast<std::size_t>(kv_dim), lay.k_data, paged);
+                        d2h(lw.v_f16 + row0 * static_cast<std::size_t>(kv_dim), lay.v_data, paged);
+                    } else {
+                        const int v_row_elems = (kv_mode == 2) ? (kv_dim / 2) : kv_dim;
+                        d2h(lw.k_q8 + row0 * static_cast<std::size_t>(kv_dim), lay.k_data, paged);
+                        d2h(lw.v_q8 + row0 * static_cast<std::size_t>(v_row_elems), lay.v_data, paged);
+                        d2h(lw.k_sc + row0 * static_cast<std::size_t>(kv_blks), lay.k_sc, false);
+                        d2h(lw.v_sc + row0 * static_cast<std::size_t>(kv_blks), lay.v_sc, false);
+                        if (kv_mode == 2) {
+                            const std::size_t sink_off =
+                                b70_kv_sink_index(slot, 0, 0, lw.kv_heads, 0);
+                            d2h(lw.k_sink + sink_off, lay.k_sink, false);
+                            d2h(lw.v_sink + sink_off, lay.v_sink, false);
+                        }
+                    }
+                }
+                q.wait_and_throw();
+            }
+            h.payload_crc32c = wide_prefix::wide_prefix_payload_crc(*snap);
+            const auto enc = wide_prefix::encode_wide_prefix_header(h);
+            snap->header.assign(enc.begin(), enc.end());
+        } catch (const std::exception&) {
+            wide_prefixes->drop(id);
+            return false;
+        }
+        if (pos) *pos = P;
+        if (bytes) *bytes = need;
+        return true;
+    }
+
+    bool wide_prefix_snapshot_restore(int slot, int id, int* pos, size_t* bytes) override {
+        if (!supports_wide_prefix_snapshots() || id < 0 || slot < 0 || slot >= wide_slots) return false;
+        wide_prefix::WidePrefixSnapshot* snap = wide_prefixes ? wide_prefixes->find(id) : nullptr;
+        if (!snap) return false;
+        const wide_prefix::WidePrefixGeometry live = wide_prefix_live_geometry();
+        wide_prefix::WidePrefixHeader h;
+        std::string why;
+        const wide_prefix::Guard guard =
+            wide_prefix::wide_prefix_validate(*snap, live, slot, &h, &why);
+        if (guard != wide_prefix::Guard::ok) return false;
+        for (const LayerShard& lw : ranks[0].layers) {
+            if ((lw.k_q8 || lw.k_f16) && lw.kv_heads != h.kv_heads) return false;
+        }
+        wide_prefix::WidePrefixKvLayerLayout lay;
+        if (!wide_prefix::wide_prefix_kv_layer_layout(h.kv_tag, h.kv_heads, h.head_dim, h.pos, &lay, &why)) {
+            return false;
+        }
+        const wide_prefix::WidePrefixOffsets off = wide_prefix::offsets_for_header(h);
+        const int P = h.pos;
+        const std::size_t ple_layer_bytes = static_cast<std::size_t>(hc_dim) * 9u * sizeof(float);
+        for (int r = 0; r < tp; ++r) {
+            sycl::queue& q = devs[r].q;
+            RankState& rk = ranks[r];
+            if (off.conv_bytes) {
+                q.memcpy(rk.d_conv_state_slab + static_cast<std::size_t>(slot) * conv_snap_stride,
+                         snap->running.data() + off.conv_off(r), off.conv_bytes);
+            }
+            if (off.ssm_bytes) {
+                q.memcpy(rk.d_ssm_state_slab + static_cast<std::size_t>(slot) * ssm_snap_stride,
+                         snap->running.data() + off.ssm_off(r), off.ssm_bytes);
+            }
+            std::size_t ple_cursor = off.ple_off(r);
+            for (const LayerShard& lw : rk.layers) {
+                if (!lw.is_ple || !lw.ple_conv_state) continue;
+                q.memcpy(lw.ple_conv_state + static_cast<std::size_t>(slot) * hc_dim * 9,
+                         snap->running.data() + ple_cursor, ple_layer_bytes);
+                ple_cursor += ple_layer_bytes;
+            }
+            if (ple_cursor != off.ple_off(r) + off.ple_bytes)
+                throw std::runtime_error("Qwen4 wide prefix PLE state size mismatch");
+            ensure_vmm_kv_rank(r, slot * slot_ctx + P);
+            const bool paged = static_cast<bool>(rk.vmm_kv);
+            uint8_t* scratch = paged ? ensure_base_scratch(r) : nullptr;
+            const std::size_t scratch_bytes = paged ? rk.base_scratch_bytes : 0;
+            const uint8_t* kv_src = snap->kv.data() + off.kv_rank_off(r);
+            auto h2d = [&](void* dev, std::size_t n, bool vmm) {
+                if (n == 0) return;
+                if (vmm)
+                    vmm_copy_host_dev(q, true, dev, const_cast<uint8_t*>(kv_src), n, scratch, scratch_bytes);
+                else
+                    q.memcpy(dev, kv_src, n);
+                kv_src += n;
+            };
+            const std::size_t row0 = static_cast<std::size_t>(slot) * static_cast<std::size_t>(slot_ctx);
+            for (const LayerShard& lw : rk.layers) {
+                if (!lw.k_q8 && !lw.k_f16) continue;
+                const int kv_dim = lw.kv_heads * cfg.head_dim;
+                const int kv_blks = kv_dim / 32;
+                if (kv_mode == 0) {
+                    h2d(lw.k_f16 + row0 * static_cast<std::size_t>(kv_dim), lay.k_data, paged);
+                    h2d(lw.v_f16 + row0 * static_cast<std::size_t>(kv_dim), lay.v_data, paged);
+                } else {
+                    const int v_row_elems = (kv_mode == 2) ? (kv_dim / 2) : kv_dim;
+                    h2d(lw.k_q8 + row0 * static_cast<std::size_t>(kv_dim), lay.k_data, paged);
+                    h2d(lw.v_q8 + row0 * static_cast<std::size_t>(v_row_elems), lay.v_data, paged);
+                    h2d(lw.k_sc + row0 * static_cast<std::size_t>(kv_blks), lay.k_sc, false);
+                    h2d(lw.v_sc + row0 * static_cast<std::size_t>(kv_blks), lay.v_sc, false);
+                    if (kv_mode == 2) {
+                        const std::size_t sink_off = b70_kv_sink_index(slot, 0, 0, lw.kv_heads, 0);
+                        h2d(lw.k_sink + sink_off, lay.k_sink, false);
+                        h2d(lw.v_sink + sink_off, lay.v_sink, false);
+                    }
+                }
+            }
+            q.wait_and_throw();
+        }
+        slot_token_history[static_cast<std::size_t>(slot)] = snap->history;
+        wide_state_dirty = true;
+        if (pos) *pos = P;
+        if (bytes) *bytes = snap->ram_bytes();
+        return true;
+    }
+
+    bool wide_prefix_snapshot_drop(int id) override {
+        return wide_prefixes && wide_prefixes->drop(id);
     }
 
     // DFlash-2 drives the same speculative decode entry point (decode_step_mtp dispatches to decode_step_dflash).

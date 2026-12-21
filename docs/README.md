@@ -62,6 +62,8 @@ Reference material for `arc-engine`. Start with
   audit.
 - [wide-chunk-prefill.md](wide-chunk-prefill.md) — opt-in slot-aware dense
   wide chunked prefill (#127): contract, parity gate and follow-up.
+- [wide-prefix-snapshot.md](wide-prefix-snapshot.md) — opt-in per-slot dense
+  wide prefix snapshot/restore (#129): contract, parity gate and measurements.
 - [launch-overhead.md](launch-overhead.md) — launch-overhead measurements.
 - [device-isa-audit.md](device-isa-audit.md) — device ISA audit.
 
