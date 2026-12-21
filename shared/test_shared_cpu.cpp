@@ -17,6 +17,7 @@
 #include "xe2_ops.hpp"
 #include "xe2_gdn_fused.hpp"
 #include "xe2_qsa_decode.hpp"
+#include "qsa_virtual_pages.hpp"
 #include "qsa_wide_plan.hpp"
 #include "dispatch_m.hpp"
 #include "hc_plan.hpp"
@@ -1923,6 +1924,111 @@ static void test_qsa_crht2b_host_codec_and_tags() {
     assert(st != nullptr && st->idx_pool_tag == 2);
 
     std::printf("[PASS] C-RHT-2b host reference: parse, FWHT, query/key codec, score, snapshot/ckpt tags\n");
+}
+
+static void test_qsa_virtual_pages_host_ref() {
+    namespace vp = b70::qsa_virtual_pages;
+    std::mt19937 rng(0x125u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    const int nb = 96;
+    std::vector<float> keys(static_cast<size_t>(nb) * vp::kDim);
+    for (int b = 0; b < nb; ++b) {
+        // Coherent local trajectory plus a per-block perturbation.
+        const float phase = 0.08f * static_cast<float>(b / 8);
+        for (int d = 0; d < vp::kDim; ++d) {
+            const float base = (d < 64 ? std::cos(phase + 0.03f * d) : 0.4f);
+            keys[static_cast<size_t>(b) * vp::kDim + d] = base + 0.15f * nd(rng);
+        }
+        float ss = 0.0f;
+        for (int d = 0; d < vp::kDim; ++d) ss += keys[static_cast<size_t>(b) * vp::kDim + d] *
+                                                 keys[static_cast<size_t>(b) * vp::kDim + d];
+        const float inv = std::sqrt(static_cast<float>(vp::kDim) / ss);
+        for (int d = 0; d < vp::kDim; ++d) keys[static_cast<size_t>(b) * vp::kDim + d] *= inv;
+    }
+    // Fixed contiguous pages: deterministic partition, page-size cap, exact coverage.
+    vp::Config fixed;
+    fixed.page_size = 8;
+    fixed.oversample = 1.25f;
+    const vp::PageSet p1 = vp::build_pages(keys.data(), nb, fixed);
+    const vp::PageSet p2 = vp::build_pages(keys.data(), nb, fixed);
+    assert(p1.pages.size() == 12 && p1.pages.size() == p2.pages.size());
+    int prev_end = 0;
+    for (size_t i = 0; i < p1.pages.size(); ++i) {
+        const vp::Page& a = p1.pages[i];
+        const vp::Page& b = p2.pages[i];
+        assert(a.count == b.count && a.first_block == b.first_block && a.blocks == b.blocks);
+        assert(a.count > 0 && a.count <= fixed.page_size && a.first_block == prev_end);
+        assert(a.blocks.front() == a.first_block && a.blocks.back() == a.first_block + a.count - 1);
+        for (int d = 0; d < vp::kDim; ++d) assert(a.rep[static_cast<size_t>(d)] == b.rep[static_cast<size_t>(d)]);
+        prev_end = a.blocks.back() + 1;
+    }
+    assert(prev_end == nb);
+
+    // Single-block pages must reproduce the exact selector top-k and top1.
+    vp::Config single = fixed;
+    single.page_size = 1;
+    const vp::PageSet psingle = vp::build_pages(keys.data(), nb, single);
+    assert(static_cast<int>(psingle.pages.size()) == nb);
+    std::vector<float> q(static_cast<size_t>(vp::kHeads) * vp::kDim);
+    for (float& v : q) v = nd(rng);
+    std::vector<int32_t> exact, got;
+    int32_t exact_top1 = -1, got_top1 = -1;
+    const int k = 16;
+    vp::exact_select_topk(q.data(), keys.data(), nb, k, &exact, nullptr, &exact_top1);
+    vp::SelectionStats st;
+    std::vector<uint8_t> mask;
+    vp::virtual_page_select_topk(q.data(), keys.data(), psingle, nb, k, 1.0f, &got, &st,
+                                 &got_top1, &mask);
+    assert(got == exact && got_top1 == exact_top1);
+    assert(st.pages_scored == nb && st.refined_blocks == k && st.pages_selected == k);
+
+    // Oversample large enough to select every page reproduces exact top-k / top1 for any grouping.
+    std::vector<int32_t> got_all;
+    int32_t got_all_top1 = -1;
+    vp::SelectionStats st_all;
+    vp::virtual_page_select_topk(q.data(), keys.data(), p1, nb, k, 64.0f, &got_all, &st_all,
+                                 &got_all_top1, nullptr);
+    assert(got_all == exact && got_all_top1 == exact_top1);
+    assert(st_all.pages_selected == static_cast<int>(p1.pages.size()));
+
+    // Identical coherent keys: all scores tie, lowest block indices win, page selection stays exact.
+    std::vector<float> same(static_cast<size_t>(32) * vp::kDim, 1.0f);
+    const vp::PageSet psame = vp::build_pages(same.data(), 32, fixed);
+    std::vector<int32_t> te, tg;
+    int32_t te1 = -1, tg1 = -1;
+    vp::exact_select_topk(q.data(), same.data(), 32, 8, &te, nullptr, &te1);
+    vp::virtual_page_select_topk(q.data(), same.data(), psame, 32, 8, 1.0f, &tg, nullptr, &tg1);
+    assert(te.size() == 8 && tg == te && tg1 == te1 && te1 == 0);
+    for (int i = 0; i < 8; ++i) assert(te[static_cast<size_t>(i)] == i);
+
+    // Similarity clustering: deterministic partition, page-size and span caps, all blocks covered.
+    vp::Config cl = fixed;
+    cl.group_mode = vp::GroupMode::SimilarityCluster;
+    cl.sim_threshold = 0.55f;
+    cl.cluster_span = 24;
+    cl.cluster_candidates = 8;
+    const vp::PageSet cp1 = vp::build_pages(keys.data(), nb, cl);
+    const vp::PageSet cp2 = vp::build_pages(keys.data(), nb, cl);
+    assert(cp1.pages.size() == cp2.pages.size());
+    std::vector<int> seen(static_cast<size_t>(nb), 0);
+    for (size_t i = 0; i < cp1.pages.size(); ++i) {
+        const vp::Page& a = cp1.pages[i];
+        assert(a.blocks == cp2.pages[i].blocks && a.count == a.blocks.size());
+        assert(a.count > 0 && a.count <= cl.page_size);
+        assert(a.blocks.back() - a.first_block <= cl.cluster_span);
+        for (size_t j = 0; j < a.blocks.size(); ++j) {
+            assert(a.blocks[j] >= 0 && a.blocks[j] < nb);
+            assert((j == 0 || a.blocks[j] > a.blocks[j - 1]));
+            seen[static_cast<size_t>(a.blocks[j])]++;
+        }
+    }
+    for (int b = 0; b < nb; ++b) assert(seen[static_cast<size_t>(b)] == 1);
+
+    // Page-key build cost is bounded by candidate comparisons, independent of query count.
+    assert(cp1.append_tests > 0 && cp1.append_tests <= nb * cl.cluster_candidates);
+    assert(p1.append_tests == 0);
+
+    std::printf("[PASS] QSA virtual pages host reference: deterministic pages, cluster bounds, exact top-k invariants\n");
 }
 
 static void test_qwen4_split_gguf_autodiscovery() {
@@ -10553,6 +10659,7 @@ int main() {
     test_wave16l_mtp_deadwork_conditions();
     test_e28_e4m3_pool_codec();
     test_qsa_crht2b_host_codec_and_tags();
+    test_qsa_virtual_pages_host_ref();
     test_qwen4_split_gguf_autodiscovery();
     test_qwen4_mtp_head_donor_validation_and_merge();
     test_qwen4_p0_bounds_and_metadata_validation();
