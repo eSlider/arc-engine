@@ -18,7 +18,7 @@
 //   icpx -fsycl -fsycl-targets=spir64 -O2 -std=c++20 -I shared -fp-model=precise -ffp-contract=off \
 //        -foffload-fp32-prec-div -foffload-fp32-prec-sqrt -Wno-overriding-option \
 //        b70-engine/tests/qsa_decode_gpu_test.cpp -o /tmp/qsa_decode_test
-// Run on ONE card:  ZE_AFFINITY_MASK=<card> /tmp/qsa_decode_test [gate | bench [iters] | topk | topkbench [iters]]
+// Run on ONE card:  ZE_AFFINITY_MASK=<card> /tmp/qsa_decode_test [gate | bench [iters] | topk | topkbench [iters] | agg | aggbench [iters]]
 // gate forces B70_QSA_FAST=1 and disables the XMX sparse-attn flags so the legacy reference is the exact FP32 path.
 // gate exits 0 only when every case has 0 mismatches (prints "GATE ... => PASS").
 #include "xe2_qsa_decode.hpp"
@@ -768,6 +768,461 @@ bool topk_gate(sycl::queue& q) {
     return ok && g_k.failed == 0 && g_k.bad == 0;
 }
 
+// ------------------------------------------------------------------------------------------------ agg top-k
+// Subgroup-aggregated histogram atomics (B70_QSA_TOPK_AGG=1) parity gate: byte-identical outputs vs
+// the default-off legacy kernels and the host references over uniform, tie-heavy, all-zero, NaN/inf
+// and engine-like QSA score rows for M=1..64, single-shot/chunk/merge/DDTree, and both bit widths.
+struct AggTally { int cases = 0, failed = 0; long long rows = 0, mismatches = 0; };
+AggTally g_a;
+
+// Deterministic engine-like score row: four 128-dim Gaussian query/key heads, per-head ReLU, sum,
+// 1/sqrt(128) scale (same fixture as b70-engine/tests/qsa_topk_census.cpp).
+void fill_engine_like_row(std::vector<float>& row, int n, uint32_t seed) {
+    constexpr int D = 128, kHeads = 4;
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    float q[kHeads][D];
+    for (int h = 0; h < kHeads; ++h)
+        for (int d = 0; d < D; ++d) q[h][d] = nd(rng);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    row.resize(static_cast<size_t>(n));
+    float k[D];
+    for (int b = 0; b < n; ++b) {
+        float ss = 0.0f;
+        for (int d = 0; d < D; ++d) {
+            k[d] = nd(rng);
+            ss += k[d] * k[d];
+        }
+        const float inv = 1.0f / std::sqrt(ss + 1e-6f);
+        float total = 0.0f;
+        for (int h = 0; h < kHeads; ++h) {
+            float dot = 0.0f;
+            for (int d = 0; d < D; ++d) dot += q[h][d] * k[d] * inv;
+            if (dot > 0.0f) total += dot;
+        }
+        row[static_cast<size_t>(b)] = total * scale;
+    }
+}
+
+// kind: 0 uniform (-1..1), 1 tie-heavy, 2 all-zero, 3 NaN/inf, 4 engine-like, 5 uniform positive.
+void fill_agg_matrix(std::vector<float>& h, int rows, int n, int kind, uint32_t seed) {
+    h.resize(static_cast<size_t>(rows) * n);
+    if (kind == 4) {
+        std::vector<float> scan;
+        for (int r = 0; r < rows; ++r) {
+            if (rows > 8) {
+                if (r == 0) fill_engine_like_row(scan, n, seed);
+                std::copy(scan.begin(), scan.end(), h.begin() + static_cast<size_t>(r) * n);
+            } else {
+                fill_engine_like_row(scan, n, seed + static_cast<uint32_t>(r) * 977u);
+                std::copy(scan.begin(), scan.end(), h.begin() + static_cast<size_t>(r) * n);
+            }
+        }
+        return;
+    }
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> U(0.0f, 1.0f);
+    for (size_t i = 0; i < h.size(); ++i) {
+        switch (kind) {
+            case 0: h[i] = 4.0f * U(rng) - 1.0f; break;
+            case 1: h[i] = static_cast<float>(rng() % 7u) * 0.25f; break;
+            case 2: h[i] = 0.0f; break;
+            case 3: {
+                const uint32_t r = rng() % 64u;
+                h[i] = r == 0 ? std::numeric_limits<float>::quiet_NaN() : r == 1 ? std::numeric_limits<float>::infinity()
+                     : r == 2 ? -std::numeric_limits<float>::infinity() : 0.25f + 0.5f * U(rng);
+                break;
+            }
+            default: h[i] = U(rng); break;
+        }
+    }
+}
+
+bool agg_compare(const char* what, const std::vector<int32_t>& legacy, const std::vector<int32_t>& agg,
+                 int rows, const std::vector<int32_t>* host = nullptr) {
+    long long bad = 0, hbad = 0;
+    for (size_t i = 0; i < legacy.size(); ++i) bad += legacy[i] != agg[i];
+    if (host) for (size_t i = 0; i < legacy.size() && i < host->size(); ++i) hbad += (*host)[i] != legacy[i];
+    g_a.cases++;
+    g_a.rows += rows;
+    g_a.mismatches += bad + hbad;
+    if (bad || hbad) {
+        g_a.failed++;
+        std::printf("FAIL agg %s: legacy-vs-agg=%lld host-vs-legacy=%lld\n", what, bad, hbad);
+        return false;
+    }
+    return true;
+}
+
+bool agg_set(bool on) {
+    setenv("B70_QSA_TOPK_AGG", on ? "1" : "0", 1);
+    return true;
+}
+
+bool agg_gate(sycl::queue& q) {
+    setenv("B70_QSA_TOPK_FAST", "1", 1);
+    setenv("B70_QSA_IDX_DECODE_SCALAR", "0", 1);
+    setenv("B70_QSA_FAST", "1", 1);
+    (void)agg_set(false);
+    const int kMaxM = 64;
+    Dev<float> sc(q, static_cast<size_t>(kMaxM) * 65536);
+    Dev<int32_t> out0(q, static_cast<size_t>(kMaxM) * kTopPool);
+    Dev<int32_t> out1(q, static_cast<size_t>(kMaxM) * kTopPool);
+    Dev<int32_t> cb0(q, static_cast<size_t>(kMaxM) * 4096);
+    Dev<int32_t> cb1(q, static_cast<size_t>(kMaxM) * 4096);
+    Dev<float> cs0(q, static_cast<size_t>(kMaxM) * 4096);
+    Dev<float> cs1(q, static_cast<size_t>(kMaxM) * 4096);
+    bool ok = true;
+    char tag[160];
+
+    // 1. Direct per-SG decode/verify single-shot (B70_QSA_IDX_DECODE_SCALAR path).
+    for (int M : {1, 4}) {
+        for (int pos0 : {2044, 16383, 131000, 261999}) {
+            for (int kind = 0; kind < 6; ++kind) {
+                const int nv_max = (pos0 + M) / kPool;
+                const int stride = std::max(1, nv_max) + 4;
+                std::vector<float> h;
+                fill_agg_matrix(h, M, stride, kind, 1000u + kind * 17u + pos0);
+                sc.up(h);
+                out0.fill_bytes(0x5a);
+                out1.fill_bytes(0x5a);
+                (void)agg_set(false);
+                launch_qsa_topk_blocks_decode_persg(q, sc.p, out0.p, M, pos0, kPool, kTopPool, stride);
+                (void)agg_set(true);
+                launch_qsa_topk_blocks_decode_persg(q, sc.p, out1.p, M, pos0, kPool, kTopPool, stride);
+                q.wait_and_throw();
+                const auto a = out0.down(static_cast<size_t>(M) * kTopPool);
+                const auto b = out1.down(static_cast<size_t>(M) * kTopPool);
+                std::vector<int32_t> host(a.size(), static_cast<int32_t>(0x5a5a5a5a));
+                for (int m = 0; m < M; ++m) {
+                    const int nv = (pos0 + m + 1) / kPool;
+                    b70::qsa_topk_global_ref(h.data() + static_cast<size_t>(m) * stride, nv, kTopPool,
+                                             host.data() + static_cast<size_t>(m) * kTopPool);
+                }
+                std::snprintf(tag, sizeof tag, "blocks_persg M=%d pos0=%d kind=%d", M, pos0, kind);
+                ok = agg_compare(tag, a, b, M, &host) && ok;
+            }
+        }
+    }
+
+    // 2. Direct chunk-persg + merge pipeline (chunk order, candidate layout, merge radix).
+    struct ChunkShape { int M, pos0, cap; };
+    const ChunkShape shapes[] = {{1, 16383, 2048}, {1, 412484, 65536}, {5, 261999, 32768}, {64, 412000, 65536}};
+    for (const ChunkShape& s : shapes) {
+        const int nv_max = (s.pos0 + s.M) / kPool;
+        const int n_chunks = (nv_max + s.cap - 1) / s.cap;
+        int cand_w = 0;
+        for (int c = 0; c < n_chunks; ++c) cand_w += b70::qsa_chunk_cand_count(nv_max, s.cap, c, kTopPool);
+        if (cand_w <= 0 || static_cast<size_t>(s.M) * cand_w > cb0.n) {
+            std::printf("FAIL agg chunk shape cand_w=%d M=%d exceeds buffers\n", cand_w, s.M);
+            return false;
+        }
+        for (int kind = 0; kind < 6; ++kind) {
+            std::vector<float> full;
+            fill_agg_matrix(full, s.M, nv_max, kind, 2000u + kind * 31u + s.pos0);
+            std::vector<int32_t> ref(static_cast<size_t>(s.M) * kTopPool, static_cast<int32_t>(0x5a5a5a5a));
+            for (int m = 0; m < s.M; ++m) {
+                const int nv = (s.pos0 + m + 1) / kPool;
+                b70::qsa_topk_chunked_ref(full.data() + static_cast<size_t>(m) * nv_max, nv, kTopPool,
+                                          s.cap, n_chunks, ref.data() + static_cast<size_t>(m) * kTopPool);
+            }
+            std::vector<int32_t> outs[2];
+            for (int arm = 0; arm < 2; ++arm) {
+                (void)agg_set(arm != 0);
+                cs0.fill_bytes(0x7f);
+                cb0.fill_bytes(0x5a);
+                for (int c = 0; c < n_chunks; ++c) {
+                    std::vector<float> chunk(static_cast<size_t>(s.M) * s.cap, 0.0f);
+                    const int lo = c * s.cap;
+                    const int hi = std::min(nv_max, lo + s.cap);
+                    for (int m = 0; m < s.M; ++m) {
+                        const int nvi = (s.pos0 + m + 1) / kPool;
+                        const int hi_m = std::min(nvi, lo + s.cap);
+                        for (int b = lo; b < hi_m; ++b)
+                            chunk[static_cast<size_t>(m) * s.cap + (b - lo)] =
+                                full[static_cast<size_t>(m) * nv_max + b];
+                    }
+                    (void)hi;
+                    sc.up(chunk);
+                    launch_qsa_topk_chunk_decode_persg(q, sc.p, cs0.p, cb0.p, s.M, s.pos0, kPool, kTopPool,
+                                                       s.cap, cand_w, lo);
+                }
+                out0.fill_bytes(0x5a);
+                launch_qsa_merge(q, cs0.p, cb0.p, out0.p, s.M, s.pos0, kPool, kTopPool, s.cap, cand_w, n_chunks);
+                q.wait_and_throw();
+                outs[arm] = out0.down(static_cast<size_t>(s.M) * kTopPool);
+            }
+            std::snprintf(tag, sizeof tag, "chunk_persg M=%d pos0=%d cap=%d kind=%d", s.M, s.pos0, s.cap, kind);
+            ok = agg_compare(tag, outs[0], outs[1], s.M, &ref) && ok;
+        }
+    }
+
+    // 3. Legacy single-shot qsa_radix_select_wg<8> (WG=256 shared histogram, BITS=8).
+    for (int M : {1, 8, 64}) {
+        for (int pos0 : {16383, 131000}) {
+            for (int kind = 0; kind < 6; ++kind) {
+                const int nv_max = (pos0 + M) / kPool;
+                const int stride = nv_max + 4;
+                if (static_cast<size_t>(M) * stride > sc.n) continue;
+                std::vector<float> h;
+                fill_agg_matrix(h, M, stride, kind, 3000u + kind * 13u + pos0);
+                sc.up(h);
+                out0.fill_bytes(0x5a);
+                out1.fill_bytes(0x5a);
+                (void)agg_set(false);
+                launch_qsa_topk_blocks(q, sc.p, out0.p, M, pos0, kPool, kTopPool, stride);
+                (void)agg_set(true);
+                launch_qsa_topk_blocks(q, sc.p, out1.p, M, pos0, kPool, kTopPool, stride);
+                q.wait_and_throw();
+                const auto a = out0.down(static_cast<size_t>(M) * kTopPool);
+                const auto b = out1.down(static_cast<size_t>(M) * kTopPool);
+                std::vector<int32_t> host(a.size(), static_cast<int32_t>(0x5a5a5a5a));
+                for (int m = 0; m < M; ++m) {
+                    const int nv = (pos0 + m + 1) / kPool;
+                    b70::qsa_topk_global_ref(h.data() + static_cast<size_t>(m) * stride, nv, kTopPool,
+                                             host.data() + static_cast<size_t>(m) * kTopPool);
+                }
+                std::snprintf(tag, sizeof tag, "blocks_legacy M=%d pos0=%d kind=%d", M, pos0, kind);
+                ok = agg_compare(tag, a, b, M, &host) && ok;
+            }
+        }
+    }
+
+    // 4. Legacy chunk qsa_radix_select_wg<4> + merge for M <= 8 (B70_QSA_TOPK_FAST=1 routes only
+    // M > 8 to the per-SG chunk kernel).
+    for (int M : {1, 8}) {
+        for (int pos0 : {16383, 131000}) {
+            const int cap = 2048;
+            const int nv_max = (pos0 + M) / kPool;
+            const int n_chunks = (nv_max + cap - 1) / cap;
+            int cand_w = 0;
+            for (int c = 0; c < n_chunks; ++c) cand_w += b70::qsa_chunk_cand_count(nv_max, cap, c, kTopPool);
+            if (static_cast<size_t>(M) * cand_w > cb0.n) continue;
+            for (int kind : {0, 1, 3, 4}) {
+                std::vector<float> full;
+                fill_agg_matrix(full, M, nv_max, kind, 4000u + kind * 19u + pos0);
+                std::vector<int32_t> ref(static_cast<size_t>(M) * kTopPool, static_cast<int32_t>(0x5a5a5a5a));
+                for (int m = 0; m < M; ++m) {
+                    const int nv = (pos0 + m + 1) / kPool;
+                    b70::qsa_topk_chunked_ref(full.data() + static_cast<size_t>(m) * nv_max, nv, kTopPool,
+                                              cap, n_chunks, ref.data() + static_cast<size_t>(m) * kTopPool);
+                }
+                std::vector<int32_t> outs[2];
+                for (int arm = 0; arm < 2; ++arm) {
+                    (void)agg_set(arm != 0);
+                    cs0.fill_bytes(0x7f);
+                    cb0.fill_bytes(0x5a);
+                    for (int c = 0; c < n_chunks; ++c) {
+                        std::vector<float> chunk(static_cast<size_t>(M) * cap, 0.0f);
+                        const int lo = c * cap;
+                        for (int m = 0; m < M; ++m) {
+                            const int nvi = (pos0 + m + 1) / kPool;
+                            const int hi_m = std::min(nvi, lo + cap);
+                            for (int b = lo; b < hi_m; ++b)
+                                chunk[static_cast<size_t>(m) * cap + (b - lo)] =
+                                    full[static_cast<size_t>(m) * nv_max + b];
+                        }
+                        sc.up(chunk);
+                        launch_qsa_topk_chunk(q, sc.p, cs0.p, cb0.p, M, pos0, kPool, kTopPool, cap, cand_w, lo);
+                    }
+                    out0.fill_bytes(0x5a);
+                    launch_qsa_merge(q, cs0.p, cb0.p, out0.p, M, pos0, kPool, kTopPool, cap, cand_w, n_chunks);
+                    q.wait_and_throw();
+                    outs[arm] = out0.down(static_cast<size_t>(M) * kTopPool);
+                }
+                std::snprintf(tag, sizeof tag, "chunk_legacy M=%d pos0=%d kind=%d", M, pos0, kind);
+                ok = agg_compare(tag, outs[0], outs[1], M, &ref) && ok;
+            }
+        }
+    }
+
+    // 5. DDTree single-shot + chunk tree path (M = tree.n).
+    {
+        const TreeShape& ts = kTrees[0];
+        const DdTreePlan tp = make_tree(ts);
+        for (int pos0 : {16383, 131000}) {
+            int depth_max = 0;
+            for (int m = 0; m < ts.n; ++m) depth_max = std::max(depth_max, static_cast<int>(ddt_depth(tp, m)));
+            const int nv_max = (pos0 + depth_max + 1) / kPool;
+            const int stride = nv_max + 4;
+            for (int kind : {0, 1, 4}) {
+                std::vector<float> h;
+                fill_agg_matrix(h, ts.n, stride, kind, 5000u + kind * 23u + pos0);
+                sc.up(h);
+                out0.fill_bytes(0x5a);
+                out1.fill_bytes(0x5a);
+                (void)agg_set(false);
+                launch_qsa_topk_blocks_tree(q, sc.p, out0.p, pos0, kPool, kTopPool, stride, tp);
+                (void)agg_set(true);
+                launch_qsa_topk_blocks_tree(q, sc.p, out1.p, pos0, kPool, kTopPool, stride, tp);
+                q.wait_and_throw();
+                const auto a = out0.down(static_cast<size_t>(ts.n) * kTopPool);
+                const auto b = out1.down(static_cast<size_t>(ts.n) * kTopPool);
+                std::vector<int32_t> host(a.size(), static_cast<int32_t>(0x5a5a5a5a));
+                for (int m = 0; m < ts.n; ++m) {
+                    const int nv = (pos0 + ddt_depth(tp, m) + 1) / kPool;
+                    b70::qsa_topk_global_ref(h.data() + static_cast<size_t>(m) * stride, nv, kTopPool,
+                                             host.data() + static_cast<size_t>(m) * kTopPool);
+                }
+                std::snprintf(tag, sizeof tag, "blocks_tree pos0=%d kind=%d", pos0, kind);
+                ok = agg_compare(tag, a, b, ts.n, &host) && ok;
+
+                // Tree chunk (legacy WG=256 BITS=4 for M=tree.n <= 8) + merge tree.
+                const int cap = 2048;
+                const int n_chunks = (nv_max + cap - 1) / cap;
+                int cand_w = 0;
+                for (int c = 0; c < n_chunks; ++c) cand_w += b70::qsa_chunk_cand_count(nv_max, cap, c, kTopPool);
+                if (static_cast<size_t>(ts.n) * cand_w > cb0.n) continue;
+                std::vector<int32_t> ref(static_cast<size_t>(ts.n) * kTopPool, static_cast<int32_t>(0x5a5a5a5a));
+                for (int m = 0; m < ts.n; ++m) {
+                    const int nv = (pos0 + ddt_depth(tp, m) + 1) / kPool;
+                    b70::qsa_topk_chunked_ref(h.data() + static_cast<size_t>(m) * stride, nv, kTopPool, cap,
+                                              n_chunks, ref.data() + static_cast<size_t>(m) * kTopPool);
+                }
+                std::vector<int32_t> outs[2];
+                for (int arm = 0; arm < 2; ++arm) {
+                    (void)agg_set(arm != 0);
+                    cs0.fill_bytes(0x7f);
+                    cb0.fill_bytes(0x5a);
+                    for (int c = 0; c < n_chunks; ++c) {
+                        std::vector<float> chunk(static_cast<size_t>(ts.n) * cap, 0.0f);
+                        const int lo = c * cap;
+                        for (int m = 0; m < ts.n; ++m) {
+                            const int nvi = (pos0 + ddt_depth(tp, m) + 1) / kPool;
+                            const int hi_m = std::min(nvi, lo + cap);
+                            for (int b = lo; b < hi_m; ++b)
+                                chunk[static_cast<size_t>(m) * cap + (b - lo)] =
+                                    h[static_cast<size_t>(m) * stride + b];
+                        }
+                        sc.up(chunk);
+                        launch_qsa_topk_chunk_tree(q, sc.p, cs0.p, cb0.p, pos0, kPool, kTopPool, cap, cand_w, lo, tp);
+                    }
+                    out0.fill_bytes(0x5a);
+                    launch_qsa_merge_tree(q, cs0.p, cb0.p, out0.p, pos0, kPool, kTopPool, cap, cand_w, n_chunks, tp);
+                    q.wait_and_throw();
+                    outs[arm] = out0.down(static_cast<size_t>(ts.n) * kTopPool);
+                }
+                std::snprintf(tag, sizeof tag, "chunk_tree pos0=%d kind=%d", pos0, kind);
+                ok = agg_compare(tag, outs[0], outs[1], ts.n, &ref) && ok;
+            }
+        }
+    }
+    (void)agg_set(false);
+    const bool pass = ok && g_a.failed == 0 && g_a.mismatches == 0;
+    std::printf("TOPKAGG cases=%d failed=%d rows=%lld mismatching_entries=%lld => %s\n", g_a.cases, g_a.failed,
+                g_a.rows, g_a.mismatches, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// Microbench exact chunk-persg and qsa_radix_select_wg<8> (legacy single-shot) at M=1 and M=256.
+void agg_bench(sycl::queue& q0, int iters) {
+    if (iters < 1) {
+        std::fprintf(stderr, "aggbench: iters must be >= 1\n");
+        return;
+    }
+    setenv("B70_QSA_TOPK_FAST", "1", 1);
+    setenv("B70_QSA_IDX_DECODE_SCALAR", "0", 1);
+    setenv("B70_QSA_FAST", "1", 1);
+    sycl::queue q(q0.get_context(), q0.get_device(),
+                  sycl::property_list{sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}});
+    constexpr int kMaxM = 256;
+    Dev<float> score(q, static_cast<size_t>(kMaxM) * 65536);
+    Dev<int32_t> top(q, static_cast<size_t>(kMaxM) * kTopPool);
+    Dev<float> cs(q, static_cast<size_t>(kMaxM) * 1024);
+    Dev<int32_t> cb(q, static_cast<size_t>(kMaxM) * 1024);
+    auto gpu_us = [&](auto&& fn, long& n_ev) {
+        for (int i = 0; i < 3; ++i) fn();
+        q.wait_and_throw();
+        double tot = 0.0;
+        n_ev = 0;
+        for (int i = 0; i < iters; ++i) {
+            ProfAccum acc("bench", true);
+            {
+                ScopedProfSink sink(&acc, "topkagg", 0.0);
+                fn();
+            }
+            q.wait_and_throw();
+            n_ev += static_cast<long>(acc.pending.size());
+            for (auto& rec : acc.pending) {
+                const auto st = rec.ev.get_profiling_info<sycl::info::event_profiling::command_start>();
+                const auto en = rec.ev.get_profiling_info<sycl::info::event_profiling::command_end>();
+                tot += static_cast<double>(en - st) * 1e-3;
+            }
+        }
+        return tot / iters;
+    };
+    std::printf("%-14s %4s %12s %10s %10s %7s\n", "kernel", "M", "shape", "legacy_us", "agg_us", "x");
+    const char* kind_names[] = {"uniform", "tie-heavy", "engine-like"};
+    const int kinds[] = {0, 1, 4};
+    // chunk-persg at 262K decode (chunk 0, n_loc=65500..65536), cap=65536.
+    for (int M : {1, 256}) {
+        for (int ki = 0; ki < 3; ++ki) {
+            const int kind = kinds[ki];
+            const int pos0 = 261999;
+            const int cap = 65536;
+            const int cand_w = 1024;
+            std::vector<float> row, h;
+            fill_agg_matrix(row, 1, cap, kind, 6000u + kind);
+            h.resize(static_cast<size_t>(M) * cap);
+            for (int m = 0; m < M; ++m)
+                std::copy(row.begin(), row.end(), h.begin() + static_cast<size_t>(m) * cap);
+            score.up(h);
+            long ev0 = 0, ev1 = 0;
+            (void)agg_set(false);
+            const double lo = gpu_us([&] {
+                launch_qsa_topk_chunk_decode_persg(q, score.p, cs.p, cb.p, M, pos0, kPool, kTopPool, cap,
+                                                   cand_w, 0);
+            }, ev0);
+            (void)agg_set(true);
+            const double la = gpu_us([&] {
+                launch_qsa_topk_chunk_decode_persg(q, score.p, cs.p, cb.p, M, pos0, kPool, kTopPool, cap,
+                                                   cand_w, 0);
+            }, ev1);
+            char shape[64];
+            std::snprintf(shape, sizeof shape, "n=65500 %s", kind_names[ki]);
+            if (ev0 < 1 || ev1 < 1) {
+                std::printf("%-14s %4d %12s SKIPPED events %ld/%ld\n", "chunk_persg", M, shape, ev0, ev1);
+            } else {
+                std::printf("%-14s %4d %12s %10.2f %10.2f %6.2fx\n", "chunk_persg", M, shape, lo, la, lo / la);
+            }
+            std::fflush(stdout);
+        }
+    }
+    // qsa_radix_select_wg<8> via legacy single-shot blocks at ~131K tokens (32750 blocks).
+    for (int M : {1, 256}) {
+        for (int ki = 0; ki < 3; ++ki) {
+            const int kind = kinds[ki];
+            const int pos0 = 131000;
+            const int nv_max = (pos0 + M) / kPool;
+            const int stride = nv_max + 4;
+            std::vector<float> row, h;
+            fill_agg_matrix(row, 1, stride, kind, 7000u + kind);
+            h.resize(static_cast<size_t>(M) * stride);
+            for (int m = 0; m < M; ++m)
+                std::copy(row.begin(), row.end(), h.begin() + static_cast<size_t>(m) * stride);
+            score.up(h);
+            long ev0 = 0, ev1 = 0;
+            (void)agg_set(false);
+            const double lo = gpu_us([&] {
+                launch_qsa_topk_blocks(q, score.p, top.p, M, pos0, kPool, kTopPool, stride);
+            }, ev0);
+            (void)agg_set(true);
+            const double la = gpu_us([&] {
+                launch_qsa_topk_blocks(q, score.p, top.p, M, pos0, kPool, kTopPool, stride);
+            }, ev1);
+            char shape[64];
+            std::snprintf(shape, sizeof shape, "n=%d %s", nv_max, kind_names[ki]);
+            if (ev0 < 1 || ev1 < 1) {
+                std::printf("%-14s %4d %12s SKIPPED events %ld/%ld\n", "radix8_wg256", M, shape, ev0, ev1);
+            } else {
+                std::printf("%-14s %4d %12s %10.2f %10.2f %6.2fx\n", "radix8_wg256", M, shape, lo, la, lo / la);
+            }
+            std::fflush(stdout);
+        }
+    }
+    (void)agg_set(false);
+}
+
 // q4v rev1 sparse fast path: K q8_0 + V 4-bit + exact BF16 sinks, parity vs the legacy generic sparse
 // kernel (which fuses unrotation) after the graph's external unrotation pass.
 std::vector<int32_t> selection_with_zero(std::mt19937& rng, int nv, bool include0) {
@@ -1041,10 +1496,16 @@ int main(int argc, char** argv) {
         return bench(w, argc > 2 ? std::atoi(argv[2]) : 100) ? 0 : 2;
     }
     if (what == "topk") return topk_gate(q) ? 0 : 1;
+    if (what == "agg") return agg_gate(q) ? 0 : 1;
     if (what == "topkbench") {
         topk_bench(q, argc > 2 ? std::atoi(argv[2]) : 100);
         return 0;
     }
-    std::fprintf(stderr, "usage: %s [gate | bench [iters] | topk | topkbench [iters]]\n", argv[0]);
+    if (what == "aggbench") {
+        agg_bench(q, argc > 2 ? std::atoi(argv[2]) : 50);
+        return 0;
+    }
+    std::fprintf(stderr, "usage: %s [gate | bench [iters] | topk | topkbench [iters] | agg | aggbench [iters]]\n",
+                 argv[0]);
     return 2;
 }

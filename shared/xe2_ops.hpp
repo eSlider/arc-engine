@@ -94,6 +94,7 @@ inline float b70_kv_sink_read(const uint16_t* sink, int slot, int pos, int kvh, 
   #include <sycl/ext/intel/esimd.hpp>
   #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
   #include <sycl/ext/oneapi/matrix/matrix.hpp>
+  #include <sycl/ext/oneapi/sub_group_mask.hpp>
   #include "xe2_qsa_v2_kernels.hpp"
 #endif
 
@@ -9872,6 +9873,49 @@ struct QsaRadixSelWg {
     uint32_t tie_budget = 0u;
 };
 
+// Opt-in subgroup-aggregated histogram atomic (B70_QSA_TOPK_AGG=1, default off). Score rows
+// concentrate in the top two radix buckets: each subgroup step (16 or 32 lanes) finds the two
+// highest distinct bins with subgroup max reductions and contributes each bucket's lane count
+// with one leader atomic; remaining lanes fall back to one atomic each. The integer histogram,
+// threshold bits, tie budget and selected block set are unchanged. Requires a matching subgroup
+// size attribute on the kernel.
+template <typename HistPtr>
+inline void qsa_hist_add_sg(sycl::sub_group sg, HistPtr hist, uint32_t hist_base, uint32_t bin,
+                            bool valid) {
+    const uint32_t lane = static_cast<uint32_t>(sg.get_local_linear_id());
+    const uint32_t key = valid ? (bin + 1u) : 0u;
+    const uint32_t k1 = sycl::reduce_over_group(sg, key, sycl::maximum<uint32_t>());
+    if (k1 == 0u) return;   // subgroup-uniform: no active lane in this step
+    const uint32_t k2 =
+        sycl::reduce_over_group(sg, (key < k1) ? key : 0u, sycl::maximum<uint32_t>());
+    uint64_t m1 = 0;
+    sycl::ext::oneapi::group_ballot(sg, key == k1).extract_bits(m1);
+    uint64_t m2 = 0;
+    if (k2 != 0u) sycl::ext::oneapi::group_ballot(sg, key == k2).extract_bits(m2);
+    if (lane == 0) {
+        sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+            sycl::memory_scope::work_group, sycl::access::address_space::local_space>
+            aref1(hist[hist_base + k1 - 1u]);
+        aref1.fetch_add(static_cast<uint32_t>(__builtin_popcountll(m1)));
+        if (k2 != 0u) {
+            sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                sycl::memory_scope::work_group, sycl::access::address_space::local_space>
+                aref2(hist[hist_base + k2 - 1u]);
+            aref2.fetch_add(static_cast<uint32_t>(__builtin_popcountll(m2)));
+        }
+    }
+    if (valid && key != k1 && key != k2) {
+        sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+            sycl::memory_scope::work_group, sycl::access::address_space::local_space>
+            aref(hist[hist_base + bin]);
+        aref.fetch_add(1u);
+    }
+}
+
+inline bool qsa_topk_agg_enabled() {
+    return env_flag("B70_QSA_TOPK_AGG", false);
+}
+
 // Deterministic MSB radix select of the k-th largest score among `n` contiguous floats.
 // Non-positive scores rank as 0u and exact ties are settled by the lowest position, matching the
 // pre-E28 inline kernel exactly. BITS=4 gives the original 8-pass 4-bit selection used by the
@@ -9879,7 +9923,7 @@ struct QsaRadixSelWg {
 // `hist_acc` needs 1<<BITS u32 and `state_acc` 2 u32 of work-group local memory; both are passed as
 // accessors because local_accessor::get_multi_ptr() is device-only and must be reached from inside
 // the kernel lambda, never from the host scope. Every work-item must call it.
-template <int BITS = 4, typename HistAcc, typename StateAcc>
+template <int BITS = 4, bool AGG = false, typename HistAcc, typename StateAcc>
 inline QsaRadixSelWg qsa_radix_select_wg(sycl::nd_item<1> it, const HistAcc& hist_acc,
                                          const StateAcc& state_acc, const float* s, int n, int k) {
     constexpr int NBINS = 1 << BITS;
@@ -9898,14 +9942,33 @@ inline QsaRadixSelWg qsa_radix_select_wg(sycl::nd_item<1> it, const HistAcc& his
         if (tid < NBINS) hist[tid] = 0u;
         it.barrier(sycl::access::fence_space::local_space);
         const uint32_t cur_prefix = state[0];
-        for (int b = tid; b < n; b += wg) {
-            const float v = s[b];
-            const uint32_t u = (v > 0.0f) ? sycl::bit_cast<uint32_t>(v) : 0u;
-            if ((u & prefix_mask) == cur_prefix) {
-                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
-                    sycl::memory_scope::work_group, sycl::access::address_space::local_space>
-                    aref(hist[(u >> shift) & DIGIT_MASK]);
-                aref.fetch_add(1u);
+        bool use_agg = false;
+        if constexpr (AGG) use_agg = (BITS != 8) || (shift == 24);
+        if (use_agg) {
+            const auto sg = it.get_sub_group();
+            const int loop_end = ((n + wg - 1) / wg) * wg;
+            for (int base = 0; base < loop_end; base += wg) {
+                const int b = base + tid;
+                uint32_t bin = 0u;
+                bool valid = b < n;
+                if (valid) {
+                    const float v = s[b];
+                    const uint32_t u = (v > 0.0f) ? sycl::bit_cast<uint32_t>(v) : 0u;
+                    valid = (u & prefix_mask) == cur_prefix;
+                    if (valid) bin = (u >> shift) & DIGIT_MASK;
+                }
+                qsa_hist_add_sg(sg, hist, 0u, bin, valid);
+            }
+        } else {
+            for (int b = tid; b < n; b += wg) {
+                const float v = s[b];
+                const uint32_t u = (v > 0.0f) ? sycl::bit_cast<uint32_t>(v) : 0u;
+                if ((u & prefix_mask) == cur_prefix) {
+                    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                        sycl::memory_scope::work_group, sycl::access::address_space::local_space>
+                        aref(hist[(u >> shift) & DIGIT_MASK]);
+                    aref.fetch_add(1u);
+                }
             }
         }
         it.barrier(sycl::access::fence_space::local_space);
@@ -9934,6 +9997,114 @@ inline QsaRadixSelWg qsa_radix_select_wg(sycl::nd_item<1> it, const HistAcc& his
 // Decode/verify (M <= 8) single-shot top-k: same deterministic 4x8-bit radix threshold and
 // tie_budget as launch_qsa_topk_blocks, but 512 threads per row and one 256-bin histogram per
 // SG (32 x 1 KiB SLM) to remove the 256-lane atomic histogram contention.
+template <bool AGG, int HWSG>
+inline void qsa_topk_blocks_decode_persg_body(
+    sycl::nd_item<1> it,
+    const sycl::local_accessor<uint32_t, 1>& hist,
+    const sycl::local_accessor<uint32_t, 1>& comb,
+    const sycl::local_accessor<uint32_t, 1>& state,
+    const float* scores, int32_t* top_blocks, int pos0, int kpool, int n_top_pool, int n_pool_stride
+) {
+    constexpr int WG = 512;
+    constexpr int NSG = WG / HWSG;
+    const int m = static_cast<int>(it.get_group(0));
+    const int tid = static_cast<int>(it.get_local_id(0));
+    const int sg_id = tid / HWSG;
+    const int nv = (pos0 + m + 1) / kpool;
+    if (nv <= n_top_pool) return;
+
+    const float* srow = scores + static_cast<size_t>(m) * n_pool_stride;
+    int32_t* out_row = top_blocks + static_cast<size_t>(m) * n_top_pool;
+    auto hraw = hist.get_multi_ptr<sycl::access::decorated::no>();
+    auto craw = comb.get_multi_ptr<sycl::access::decorated::no>();
+    auto st = state.get_multi_ptr<sycl::access::decorated::no>();
+    if (tid == 0) {
+        st[0] = 0u;
+        st[1] = static_cast<uint32_t>(n_top_pool);
+    }
+    it.barrier(sycl::access::fence_space::local_space);
+    uint32_t prefix_mask = 0u;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = tid; i < NSG * 256; i += WG) hraw[i] = 0u;
+        it.barrier(sycl::access::fence_space::local_space);
+        const uint32_t cur_prefix = st[0];
+        bool use_agg = false;
+        if constexpr (AGG) use_agg = (shift == 24);
+        if (use_agg) {
+            const auto sg = it.get_sub_group();
+            const int loop_end = ((nv + WG - 1) / WG) * WG;
+            for (int base = 0; base < loop_end; base += WG) {
+                const int b = base + tid;
+                uint32_t bin = 0u;
+                bool valid = b < nv;
+                if (valid) {
+                    const float v = srow[b];
+                    const uint32_t u = (v > 0.0f) ? sycl::bit_cast<uint32_t>(v) : 0u;
+                    valid = (u & prefix_mask) == cur_prefix;
+                    if (valid) bin = (u >> shift) & 0xFFu;
+                }
+                qsa_hist_add_sg(sg, hraw, static_cast<uint32_t>(sg_id * 256), bin, valid);
+            }
+        } else {
+            for (int b = tid; b < nv; b += WG) {
+                const float v = srow[b];
+                const uint32_t u = (v > 0.0f) ? sycl::bit_cast<uint32_t>(v) : 0u;
+                if ((u & prefix_mask) == cur_prefix) {
+                    const int bin = (u >> shift) & 0xFF;
+                    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                        sycl::memory_scope::work_group, sycl::access::address_space::local_space>
+                        aref(hraw[sg_id * 256 + bin]);
+                    aref.fetch_add(1u);
+                }
+            }
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        if (tid < 256) {
+            uint32_t sum = 0;
+            #pragma unroll
+            for (int s = 0; s < NSG; ++s) sum += hraw[s * 256 + tid];
+            craw[tid] = sum;
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        if (tid == 0) {
+            uint32_t rem = st[1];
+            for (int bin = 255; bin >= 0; --bin) {
+                const uint32_t cnt = craw[bin];
+                if (cnt < rem) {
+                    rem -= cnt;
+                } else {
+                    st[0] = cur_prefix | (static_cast<uint32_t>(bin) << shift);
+                    st[1] = rem;
+                    break;
+                }
+            }
+        }
+        prefix_mask |= (0xFFu << shift);
+        it.barrier(sycl::access::fence_space::local_space);
+    }
+    const uint32_t thresh = st[0];
+    const uint32_t tie_budget = st[1];
+    const int whole = nv / WG, extra = nv % WG;
+    const int begin = tid * whole + sycl::min(tid, extra);
+    const int end = begin + whole + static_cast<int>(tid < extra);
+    uint32_t greater = 0, equal = 0;
+    for (int b = begin; b < end; ++b) {
+        const float v = srow[b];
+        const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
+        greater += u > thresh;
+        equal += u == thresh;
+    }
+    uint32_t slot = sycl::exclusive_scan_over_group(it.get_group(), greater, sycl::plus<uint32_t>());
+    uint32_t ties = sycl::exclusive_scan_over_group(it.get_group(), equal, sycl::plus<uint32_t>());
+    slot += sycl::min(ties, tie_budget);
+    for (int b = begin; b < end; ++b) {
+        const float v = srow[b];
+        const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
+        if (u > thresh || (u == thresh && ties < tie_budget)) out_row[slot++] = b;
+        ties += u == thresh;
+    }
+}
+
 inline void launch_qsa_topk_blocks_decode_persg(
     sycl::queue& q,
     const float* scores,   // [M, n_pool_stride]
@@ -9943,88 +10114,42 @@ inline void launch_qsa_topk_blocks_decode_persg(
     constexpr int WG = 512;
     constexpr int SG = 16;
     constexpr int NSG = WG / SG;
+    const bool agg = qsa_topk_agg_enabled();
+    if (agg) {
+        // Decode/verify (M <= 8) uses 16-lane aggregation (lower latency, one WG per row);
+        // larger row batches use 32-lane aggregation with half the SLM. Both are exact.
+        if (M <= 8) {
+            prof_emit(q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<uint32_t, 1> hist(NSG * 256, h);
+                sycl::local_accessor<uint32_t, 1> comb(256, h);
+                sycl::local_accessor<uint32_t, 1> state(2, h);
+                h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * WG, WG),
+                               [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                    qsa_topk_blocks_decode_persg_body<true, SG>(it, hist, comb, state, scores, top_blocks,
+                                                                pos0, kpool, n_top_pool, n_pool_stride);
+                });
+            }));
+        } else {
+            prof_emit(q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<uint32_t, 1> hist((WG / 32) * 256, h);
+                sycl::local_accessor<uint32_t, 1> comb(256, h);
+                sycl::local_accessor<uint32_t, 1> state(2, h);
+                h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * WG, WG),
+                               [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                    qsa_topk_blocks_decode_persg_body<true, 32>(it, hist, comb, state, scores, top_blocks,
+                                                                pos0, kpool, n_top_pool, n_pool_stride);
+                });
+            }));
+        }
+        return;
+    }
     prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint32_t, 1> hist(NSG * 256, h);
         sycl::local_accessor<uint32_t, 1> comb(256, h);
         sycl::local_accessor<uint32_t, 1> state(2, h);
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * WG, WG), [=](sycl::nd_item<1> it) {
-            const int m = static_cast<int>(it.get_group(0));
-            const int tid = static_cast<int>(it.get_local_id(0));
-            const int sg_id = tid / SG;
-            const int nv = (pos0 + m + 1) / kpool;
-            if (nv <= n_top_pool) return;
-
-            const float* srow = scores + static_cast<size_t>(m) * n_pool_stride;
-            int32_t* out_row = top_blocks + static_cast<size_t>(m) * n_top_pool;
-            auto hraw = hist.get_multi_ptr<sycl::access::decorated::no>();
-            auto craw = comb.get_multi_ptr<sycl::access::decorated::no>();
-            auto st = state.get_multi_ptr<sycl::access::decorated::no>();
-            if (tid == 0) {
-                st[0] = 0u;
-                st[1] = static_cast<uint32_t>(n_top_pool);
-            }
-            it.barrier(sycl::access::fence_space::local_space);
-            uint32_t prefix_mask = 0u;
-            for (int shift = 24; shift >= 0; shift -= 8) {
-                for (int i = tid; i < NSG * 256; i += WG) hraw[i] = 0u;
-                it.barrier(sycl::access::fence_space::local_space);
-                const uint32_t cur_prefix = st[0];
-                for (int b = tid; b < nv; b += WG) {
-                    const float v = srow[b];
-                    const uint32_t u = (v > 0.0f) ? sycl::bit_cast<uint32_t>(v) : 0u;
-                    if ((u & prefix_mask) == cur_prefix) {
-                        const int bin = (u >> shift) & 0xFF;
-                        sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
-                            sycl::memory_scope::work_group, sycl::access::address_space::local_space>
-                            aref(hraw[sg_id * 256 + bin]);
-                        aref.fetch_add(1u);
-                    }
-                }
-                it.barrier(sycl::access::fence_space::local_space);
-                if (tid < 256) {
-                    uint32_t sum = 0;
-                    #pragma unroll
-                    for (int s = 0; s < NSG; ++s) sum += hraw[s * 256 + tid];
-                    craw[tid] = sum;
-                }
-                it.barrier(sycl::access::fence_space::local_space);
-                if (tid == 0) {
-                    uint32_t rem = st[1];
-                    for (int bin = 255; bin >= 0; --bin) {
-                        const uint32_t cnt = craw[bin];
-                        if (cnt < rem) {
-                            rem -= cnt;
-                        } else {
-                            st[0] = cur_prefix | (static_cast<uint32_t>(bin) << shift);
-                            st[1] = rem;
-                            break;
-                        }
-                    }
-                }
-                prefix_mask |= (0xFFu << shift);
-                it.barrier(sycl::access::fence_space::local_space);
-            }
-            const uint32_t thresh = st[0];
-            const uint32_t tie_budget = st[1];
-            const int whole = nv / WG, extra = nv % WG;
-            const int begin = tid * whole + sycl::min(tid, extra);
-            const int end = begin + whole + static_cast<int>(tid < extra);
-            uint32_t greater = 0, equal = 0;
-            for (int b = begin; b < end; ++b) {
-                const float v = srow[b];
-                const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
-                greater += u > thresh;
-                equal += u == thresh;
-            }
-            uint32_t slot = sycl::exclusive_scan_over_group(it.get_group(), greater, sycl::plus<uint32_t>());
-            uint32_t ties = sycl::exclusive_scan_over_group(it.get_group(), equal, sycl::plus<uint32_t>());
-            slot += sycl::min(ties, tie_budget);
-            for (int b = begin; b < end; ++b) {
-                const float v = srow[b];
-                const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
-                if (u > thresh || (u == thresh && ties < tie_budget)) out_row[slot++] = b;
-                ties += u == thresh;
-            }
+            qsa_topk_blocks_decode_persg_body<false, SG>(it, hist, comb, state, scores, top_blocks, pos0,
+                                                         kpool, n_top_pool, n_pool_stride);
         });
     }));
 }
@@ -10032,6 +10157,131 @@ inline void launch_qsa_topk_blocks_decode_persg(
 // Decode/verify (M <= 8) chunk top-k: same exact 4x8-bit MSB radix threshold and tie budget as
 // launch_qsa_topk_chunk_impl, with 512 threads per row and one 256-bin histogram per SG (32 x 1 KiB
 // SLM). Candidates are emitted ascending by block index into the chunk's slot of the candidate row.
+template <bool AGG, int HWSG>
+inline void qsa_topk_chunk_decode_persg_body(
+    sycl::nd_item<1> it,
+    const sycl::local_accessor<uint32_t, 1>& hist,
+    const sycl::local_accessor<uint32_t, 1>& comb,
+    const sycl::local_accessor<uint32_t, 1>& state,
+    const float* scores, float* cand_s, int32_t* cand_b, int pos0, int kpool, int n_top_pool, int cap,
+    int cand_w, int b_lo, int chunk
+) {
+    constexpr int WG = 512;
+    constexpr int NSG = WG / HWSG;
+    const int m = static_cast<int>(it.get_group(0));
+    const int tid = static_cast<int>(it.get_local_id(0));
+    const int sg_id = tid / HWSG;
+    const int nv = (pos0 + m + 1) / kpool;
+    if (nv <= n_top_pool) return;
+    const int hi = (b_lo + cap) < nv ? (b_lo + cap) : nv;
+    const int n_loc = hi - b_lo;
+    if (n_loc <= 0) return;
+
+    const float* srow = scores + static_cast<size_t>(m) * cap;
+    const int count = qsa_chunk_cand_count(nv, cap, chunk, n_top_pool);
+    const int off = m * cand_w + qsa_chunk_cand_offset(nv, cap, chunk, n_top_pool);
+    if (n_loc <= count) {   // the whole chunk survives; keep it ascending
+        for (int j = tid; j < n_loc; j += WG) {
+            cand_s[off + j] = srow[j];
+            cand_b[off + j] = b_lo + j;
+        }
+        return;
+    }
+
+    auto hraw = hist.get_multi_ptr<sycl::access::decorated::no>();
+    auto craw = comb.get_multi_ptr<sycl::access::decorated::no>();
+    auto st = state.get_multi_ptr<sycl::access::decorated::no>();
+    if (tid == 0) {
+        st[0] = 0u;
+        st[1] = static_cast<uint32_t>(count);
+    }
+    it.barrier(sycl::access::fence_space::local_space);
+    uint32_t prefix_mask = 0u;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = tid; i < NSG * 256; i += WG) hraw[i] = 0u;
+        it.barrier(sycl::access::fence_space::local_space);
+        const uint32_t cur_prefix = st[0];
+        bool use_agg = false;
+        if constexpr (AGG) use_agg = (shift == 24);
+        if (use_agg) {
+            const auto sg = it.get_sub_group();
+            const int loop_end = ((n_loc + WG - 1) / WG) * WG;
+            for (int base = 0; base < loop_end; base += WG) {
+                const int b = base + tid;
+                uint32_t bin = 0u;
+                bool valid = b < n_loc;
+                if (valid) {
+                    const float v = srow[b];
+                    const uint32_t u = (v > 0.0f) ? sycl::bit_cast<uint32_t>(v) : 0u;
+                    valid = (u & prefix_mask) == cur_prefix;
+                    if (valid) bin = (u >> shift) & 0xFFu;
+                }
+                qsa_hist_add_sg(sg, hraw, static_cast<uint32_t>(sg_id * 256), bin, valid);
+            }
+        } else {
+            for (int b = tid; b < n_loc; b += WG) {
+                const float v = srow[b];
+                const uint32_t u = (v > 0.0f) ? sycl::bit_cast<uint32_t>(v) : 0u;
+                if ((u & prefix_mask) == cur_prefix) {
+                    const int bin = (u >> shift) & 0xFF;
+                    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                        sycl::memory_scope::work_group, sycl::access::address_space::local_space>
+                        aref(hraw[sg_id * 256 + bin]);
+                    aref.fetch_add(1u);
+                }
+            }
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        if (tid < 256) {
+            uint32_t sum = 0;
+            #pragma unroll
+            for (int s = 0; s < NSG; ++s) sum += hraw[s * 256 + tid];
+            craw[tid] = sum;
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        if (tid == 0) {
+            uint32_t rem = st[1];
+            for (int bin = 255; bin >= 0; --bin) {
+                const uint32_t cnt = craw[bin];
+                if (cnt < rem) {
+                    rem -= cnt;
+                } else {
+                    st[0] = cur_prefix | (static_cast<uint32_t>(bin) << shift);
+                    st[1] = rem;
+                    break;
+                }
+            }
+        }
+        prefix_mask |= (0xFFu << shift);
+        it.barrier(sycl::access::fence_space::local_space);
+    }
+    const uint32_t thresh = st[0];
+    const uint32_t tie_budget = st[1];
+    const int whole = n_loc / WG, extra = n_loc % WG;
+    const int begin = tid * whole + sycl::min(tid, extra);
+    const int end = begin + whole + static_cast<int>(tid < extra);
+    uint32_t greater = 0, equal = 0;
+    for (int b = begin; b < end; ++b) {
+        const float v = srow[b];
+        const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
+        greater += u > thresh;
+        equal += u == thresh;
+    }
+    uint32_t slot = sycl::exclusive_scan_over_group(it.get_group(), greater, sycl::plus<uint32_t>());
+    uint32_t ties = sycl::exclusive_scan_over_group(it.get_group(), equal, sycl::plus<uint32_t>());
+    slot += sycl::min(ties, tie_budget);
+    for (int b = begin; b < end; ++b) {
+        const float v = srow[b];
+        const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
+        if (u > thresh || (u == thresh && ties < tie_budget)) {
+            cand_s[off + slot] = v;
+            cand_b[off + slot] = b_lo + b;
+            ++slot;
+        }
+        ties += u == thresh;
+    }
+}
+
 inline void launch_qsa_topk_chunk_decode_persg(
     sycl::queue& q,
     const float* scores,   // [M, cap]
@@ -10043,104 +10293,40 @@ inline void launch_qsa_topk_chunk_decode_persg(
     constexpr int SG = 16;
     constexpr int NSG = WG / SG;
     const int chunk = b_lo / cap;
+    const bool agg = qsa_topk_agg_enabled();
+    if (agg) {
+        if (M <= 8) {
+            prof_emit(q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<uint32_t, 1> hist(NSG * 256, h);
+                sycl::local_accessor<uint32_t, 1> comb(256, h);
+                sycl::local_accessor<uint32_t, 1> state(2, h);
+                h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * WG, WG),
+                               [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                    qsa_topk_chunk_decode_persg_body<true, SG>(it, hist, comb, state, scores, cand_s, cand_b,
+                                                               pos0, kpool, n_top_pool, cap, cand_w, b_lo, chunk);
+                });
+            }));
+        } else {
+            prof_emit(q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<uint32_t, 1> hist((WG / 32) * 256, h);
+                sycl::local_accessor<uint32_t, 1> comb(256, h);
+                sycl::local_accessor<uint32_t, 1> state(2, h);
+                h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * WG, WG),
+                               [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                    qsa_topk_chunk_decode_persg_body<true, 32>(it, hist, comb, state, scores, cand_s, cand_b,
+                                                               pos0, kpool, n_top_pool, cap, cand_w, b_lo, chunk);
+                });
+            }));
+        }
+        return;
+    }
     prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint32_t, 1> hist(NSG * 256, h);
         sycl::local_accessor<uint32_t, 1> comb(256, h);
         sycl::local_accessor<uint32_t, 1> state(2, h);
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * WG, WG), [=](sycl::nd_item<1> it) {
-            const int m = static_cast<int>(it.get_group(0));
-            const int tid = static_cast<int>(it.get_local_id(0));
-            const int sg_id = tid / SG;
-            const int nv = (pos0 + m + 1) / kpool;
-            if (nv <= n_top_pool) return;
-            const int hi = (b_lo + cap) < nv ? (b_lo + cap) : nv;
-            const int n_loc = hi - b_lo;
-            if (n_loc <= 0) return;
-
-            const float* srow = scores + static_cast<size_t>(m) * cap;
-            const int count = qsa_chunk_cand_count(nv, cap, chunk, n_top_pool);
-            const int off = m * cand_w + qsa_chunk_cand_offset(nv, cap, chunk, n_top_pool);
-            if (n_loc <= count) {   // the whole chunk survives; keep it ascending
-                for (int j = tid; j < n_loc; j += WG) {
-                    cand_s[off + j] = srow[j];
-                    cand_b[off + j] = b_lo + j;
-                }
-                return;
-            }
-
-            auto hraw = hist.get_multi_ptr<sycl::access::decorated::no>();
-            auto craw = comb.get_multi_ptr<sycl::access::decorated::no>();
-            auto st = state.get_multi_ptr<sycl::access::decorated::no>();
-            if (tid == 0) {
-                st[0] = 0u;
-                st[1] = static_cast<uint32_t>(count);
-            }
-            it.barrier(sycl::access::fence_space::local_space);
-            uint32_t prefix_mask = 0u;
-            for (int shift = 24; shift >= 0; shift -= 8) {
-                for (int i = tid; i < NSG * 256; i += WG) hraw[i] = 0u;
-                it.barrier(sycl::access::fence_space::local_space);
-                const uint32_t cur_prefix = st[0];
-                for (int b = tid; b < n_loc; b += WG) {
-                    const float v = srow[b];
-                    const uint32_t u = (v > 0.0f) ? sycl::bit_cast<uint32_t>(v) : 0u;
-                    if ((u & prefix_mask) == cur_prefix) {
-                        const int bin = (u >> shift) & 0xFF;
-                        sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
-                            sycl::memory_scope::work_group, sycl::access::address_space::local_space>
-                            aref(hraw[sg_id * 256 + bin]);
-                        aref.fetch_add(1u);
-                    }
-                }
-                it.barrier(sycl::access::fence_space::local_space);
-                if (tid < 256) {
-                    uint32_t sum = 0;
-                    #pragma unroll
-                    for (int s = 0; s < NSG; ++s) sum += hraw[s * 256 + tid];
-                    craw[tid] = sum;
-                }
-                it.barrier(sycl::access::fence_space::local_space);
-                if (tid == 0) {
-                    uint32_t rem = st[1];
-                    for (int bin = 255; bin >= 0; --bin) {
-                        const uint32_t cnt = craw[bin];
-                        if (cnt < rem) {
-                            rem -= cnt;
-                        } else {
-                            st[0] = cur_prefix | (static_cast<uint32_t>(bin) << shift);
-                            st[1] = rem;
-                            break;
-                        }
-                    }
-                }
-                prefix_mask |= (0xFFu << shift);
-                it.barrier(sycl::access::fence_space::local_space);
-            }
-            const uint32_t thresh = st[0];
-            const uint32_t tie_budget = st[1];
-            const int whole = n_loc / WG, extra = n_loc % WG;
-            const int begin = tid * whole + sycl::min(tid, extra);
-            const int end = begin + whole + static_cast<int>(tid < extra);
-            uint32_t greater = 0, equal = 0;
-            for (int b = begin; b < end; ++b) {
-                const float v = srow[b];
-                const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
-                greater += u > thresh;
-                equal += u == thresh;
-            }
-            uint32_t slot = sycl::exclusive_scan_over_group(it.get_group(), greater, sycl::plus<uint32_t>());
-            uint32_t ties = sycl::exclusive_scan_over_group(it.get_group(), equal, sycl::plus<uint32_t>());
-            slot += sycl::min(ties, tie_budget);
-            for (int b = begin; b < end; ++b) {
-                const float v = srow[b];
-                const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
-                if (u > thresh || (u == thresh && ties < tie_budget)) {
-                    cand_s[off + slot] = v;
-                    cand_b[off + slot] = b_lo + b;
-                    ++slot;
-                }
-                ties += u == thresh;
-            }
+            qsa_topk_chunk_decode_persg_body<false, SG>(it, hist, comb, state, scores, cand_s, cand_b, pos0,
+                                                        kpool, n_top_pool, cap, cand_w, b_lo, chunk);
         });
     }));
 }
@@ -10149,6 +10335,39 @@ inline void launch_qsa_topk_chunk_decode_persg(
 // E28 chunk/merge kernels below keep 8 passes of 4 bits; the decode chunk path uses per-SG 8-bit
 // histograms above). Break ties by lowest block index and emit selected indices ascending.
 // Wave-8I TREE: row m's visible block count follows its logical position pos0 + depth(m).
+template <int BITS, bool AGG>
+inline void qsa_topk_blocks_row(
+    sycl::nd_item<1> it,
+    const sycl::local_accessor<uint32_t, 1>& hist,
+    const sycl::local_accessor<uint32_t, 1>& state,
+    const float* srow, int32_t* out_row, int nv, int n_top_pool
+) {
+    constexpr int WG = 256;
+    const int tid = static_cast<int>(it.get_local_id(0));
+    const QsaRadixSelWg sel = qsa_radix_select_wg<BITS, AGG>(it, hist, state, srow, nv, n_top_pool);
+    const uint32_t thresh = sel.thresh;
+    const uint32_t tie_budget = sel.tie_budget;
+    const int whole = nv / WG, extra = nv % WG;
+    const int begin = tid * whole + sycl::min(tid, extra);
+    const int end = begin + whole + static_cast<int>(tid < extra);
+    uint32_t greater = 0, equal = 0;
+    for (int b = begin; b < end; ++b) {
+        const float v = srow[b];
+        const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
+        greater += u > thresh;
+        equal += u == thresh;
+    }
+    uint32_t slot = sycl::exclusive_scan_over_group(it.get_group(), greater, sycl::plus<uint32_t>());
+    uint32_t ties = sycl::exclusive_scan_over_group(it.get_group(), equal, sycl::plus<uint32_t>());
+    slot += sycl::min(ties, tie_budget);
+    for (int b = begin; b < end; ++b) {
+        const float v = srow[b];
+        const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
+        if (u > thresh || (u == thresh && ties < tie_budget)) out_row[slot++] = b;
+        ties += u == thresh;
+    }
+}
+
 template <bool TREE>
 inline void launch_qsa_topk_blocks_impl(
     sycl::queue& q,
@@ -10157,6 +10376,7 @@ inline void launch_qsa_topk_blocks_impl(
     int M, int pos0, int kpool, int n_top_pool, int n_pool_stride, [[maybe_unused]] DdTreePlan tree
 ) {
     constexpr int WG = 256;
+    constexpr int SG = 32;
     if constexpr (!TREE) {
         static const bool use_decode_topk = env_flag("B70_QSA_IDX_DECODE_SCALAR", false);
         if (use_decode_topk && M >= 1 && M <= 8) {
@@ -10164,6 +10384,24 @@ inline void launch_qsa_topk_blocks_impl(
                                                 n_top_pool, n_pool_stride);
             return;
         }
+    }
+    if (qsa_topk_agg_enabled()) {
+        prof_emit(q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<uint32_t, 1> hist(256, h);
+            sycl::local_accessor<uint32_t, 1> state(2, h);
+            h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * WG, WG),
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                int m = static_cast<int>(it.get_group(0));
+                int row_off = m;
+                if constexpr (TREE) row_off = ddt_depth(tree, m);
+                int nv = (pos0 + row_off + 1) / kpool;
+                if (nv <= n_top_pool) return;
+                const float* srow = scores + static_cast<size_t>(m) * n_pool_stride;
+                int32_t* out_row = top_blocks + static_cast<size_t>(m) * n_top_pool;
+                qsa_topk_blocks_row<8, true>(it, hist, state, srow, out_row, nv, n_top_pool);
+            });
+        }));
+        return;
     }
     prof_emit(q.submit([&](sycl::handler& h) {
         // Single-shot top-k (and the E28 single-chunk fallback): 4 passes of 8 bits scan the score row
@@ -10173,7 +10411,6 @@ inline void launch_qsa_topk_blocks_impl(
         sycl::local_accessor<uint32_t, 1> state(2, h); // [0]=prefix, [1]=remaining rank within prefix
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * WG, WG), [=](sycl::nd_item<1> it) {
             int m   = static_cast<int>(it.get_group(0));
-            int tid = static_cast<int>(it.get_local_id(0));
             int row_off = m;
             if constexpr (TREE) row_off = ddt_depth(tree, m);
             int nv  = (pos0 + row_off + 1) / kpool;
@@ -10181,31 +10418,7 @@ inline void launch_qsa_topk_blocks_impl(
 
             const float* srow = scores + static_cast<size_t>(m) * n_pool_stride;
             int32_t* out_row  = top_blocks + static_cast<size_t>(m) * n_top_pool;
-
-            const QsaRadixSelWg sel = qsa_radix_select_wg<8>(it, hist, state, srow, nv, n_top_pool);
-            const uint32_t thresh = sel.thresh;
-            const uint32_t tie_budget = sel.tie_budget;
-            // Each lane owns a contiguous interval. The two prefixes give its
-            // first output slot, including only the earliest tie_budget ties.
-            const int whole = nv / WG, extra = nv % WG;
-            const int begin = tid * whole + sycl::min(tid, extra);
-            const int end = begin + whole + static_cast<int>(tid < extra);
-            uint32_t greater = 0, equal = 0;
-            for (int b = begin; b < end; ++b) {
-                const float v = srow[b];
-                const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
-                greater += u > thresh;
-                equal += u == thresh;
-            }
-            uint32_t slot = sycl::exclusive_scan_over_group(it.get_group(), greater, sycl::plus<uint32_t>());
-            uint32_t ties = sycl::exclusive_scan_over_group(it.get_group(), equal, sycl::plus<uint32_t>());
-            slot += sycl::min(ties, tie_budget);
-            for (int b = begin; b < end; ++b) {
-                const float v = srow[b];
-                const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
-                if (u > thresh || (u == thresh && ties < tie_budget)) out_row[slot++] = b;
-                ties += u == thresh;
-            }
+            qsa_topk_blocks_row<8, false>(it, hist, state, srow, out_row, nv, n_top_pool);
         });
     }));
 }
@@ -10231,6 +10444,59 @@ inline void launch_qsa_topk_blocks_tree(
 // A chunk wider than k contributes its own top-k (at slot qsa_chunk_cand_offset of the compact row);
 // a chunk no wider than k contributes every block. Either way the row stays ascending by block index,
 // so the merge can walk it in order. TREE: per-row visibility from pos0 + depth(m), as above.
+template <bool AGG>
+inline void qsa_topk_chunk_row(
+    sycl::nd_item<1> it,
+    const sycl::local_accessor<uint32_t, 1>& hist,
+    const sycl::local_accessor<uint32_t, 1>& state,
+    const float* scores, float* cand_s, int32_t* cand_b, int m, int nv, int kpool, int n_top_pool,
+    int cap, int cand_w, int b_lo, int chunk
+) {
+    constexpr int WG = 256;
+    const int tid = static_cast<int>(it.get_local_id(0));
+    const int hi = sycl::min(nv, b_lo + cap);
+    const int n_loc = hi - b_lo;
+    if (n_loc <= 0) return;
+
+    const float* srow = scores + static_cast<size_t>(m) * cap;
+    const int count = qsa_chunk_cand_count(nv, cap, chunk, n_top_pool);
+    const int off   = m * cand_w + qsa_chunk_cand_offset(nv, cap, chunk, n_top_pool);
+    if (n_loc <= count) {   // the whole chunk survives; keep it ascending
+        for (int j = tid; j < n_loc; j += WG) {
+            cand_s[off + j] = srow[j];
+            cand_b[off + j] = b_lo + j;
+        }
+        return;
+    }
+
+    const QsaRadixSelWg sel = qsa_radix_select_wg<4, AGG>(it, hist, state, srow, n_loc, count);
+    const uint32_t thresh = sel.thresh;
+    const uint32_t tie_budget = sel.tie_budget;
+    const int whole = n_loc / WG, extra = n_loc % WG;
+    const int begin = tid * whole + sycl::min(tid, extra);
+    const int end = begin + whole + static_cast<int>(tid < extra);
+    uint32_t greater = 0, equal = 0;
+    for (int b = begin; b < end; ++b) {
+        const float v = srow[b];
+        const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
+        greater += u > thresh;
+        equal += u == thresh;
+    }
+    uint32_t slot = sycl::exclusive_scan_over_group(it.get_group(), greater, sycl::plus<uint32_t>());
+    uint32_t ties = sycl::exclusive_scan_over_group(it.get_group(), equal, sycl::plus<uint32_t>());
+    slot += sycl::min(ties, tie_budget);
+    for (int b = begin; b < end; ++b) {
+        const float v = srow[b];
+        const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
+        if (u > thresh || (u == thresh && ties < tie_budget)) {
+            cand_s[off + slot] = v;
+            cand_b[off + slot] = b_lo + b;
+            ++slot;
+        }
+        ties += u == thresh;
+    }
+}
+
 template <bool TREE>
 inline void launch_qsa_topk_chunk_impl(
     sycl::queue& q,
@@ -10240,6 +10506,7 @@ inline void launch_qsa_topk_chunk_impl(
     int M, int pos0, int kpool, int n_top_pool, int cap, int cand_w, int b_lo, [[maybe_unused]] DdTreePlan tree
 ) {
     constexpr int WG = 256;
+    constexpr int SG = 32;
     if constexpr (!TREE) {
         static const bool use_decode_topk = env_flag("B70_QSA_IDX_DECODE_SCALAR", false);
         static const bool use_fast_topk = env_flag("B70_QSA_TOPK_FAST", true);
@@ -10250,63 +10517,83 @@ inline void launch_qsa_topk_chunk_impl(
         }
     }
     const int chunk = b_lo / cap;
+    if (qsa_topk_agg_enabled()) {
+        prof_emit(q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<uint32_t, 1> hist(16, h);
+            sycl::local_accessor<uint32_t, 1> state(2, h);
+            h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * WG, WG),
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                int m = static_cast<int>(it.get_group(0));
+                int row_off = m;
+                if constexpr (TREE) row_off = ddt_depth(tree, m);
+                const int nv = (pos0 + row_off + 1) / kpool;
+                if (nv <= n_top_pool) return;
+                qsa_topk_chunk_row<true>(it, hist, state, scores, cand_s, cand_b, m, nv, kpool, n_top_pool,
+                                         cap, cand_w, b_lo, chunk);
+            });
+        }));
+        return;
+    }
     prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint32_t, 1> hist(16, h);
         sycl::local_accessor<uint32_t, 1> state(2, h);
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * WG, WG), [=](sycl::nd_item<1> it) {
             int m   = static_cast<int>(it.get_group(0));
-            int tid = static_cast<int>(it.get_local_id(0));
             int row_off = m;
             if constexpr (TREE) row_off = ddt_depth(tree, m);
             const int nv = (pos0 + row_off + 1) / kpool;
             if (nv <= n_top_pool) return;
-            const int hi = sycl::min(nv, b_lo + cap);
-            const int n_loc = hi - b_lo;
-            if (n_loc <= 0) return;
-
-            const float* srow = scores + static_cast<size_t>(m) * cap;
-            const int count = qsa_chunk_cand_count(nv, cap, chunk, n_top_pool);
-            const int off   = m * cand_w + qsa_chunk_cand_offset(nv, cap, chunk, n_top_pool);
-            if (n_loc <= count) {   // the whole chunk survives; keep it ascending
-                for (int j = tid; j < n_loc; j += WG) {
-                    cand_s[off + j] = srow[j];
-                    cand_b[off + j] = b_lo + j;
-                }
-                return;
-            }
-
-            const QsaRadixSelWg sel = qsa_radix_select_wg(it, hist, state, srow, n_loc, count);
-            const uint32_t thresh = sel.thresh;
-            const uint32_t tie_budget = sel.tie_budget;
-            const int whole = n_loc / WG, extra = n_loc % WG;
-            const int begin = tid * whole + sycl::min(tid, extra);
-            const int end = begin + whole + static_cast<int>(tid < extra);
-            uint32_t greater = 0, equal = 0;
-            for (int b = begin; b < end; ++b) {
-                const float v = srow[b];
-                const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
-                greater += u > thresh;
-                equal += u == thresh;
-            }
-            uint32_t slot = sycl::exclusive_scan_over_group(it.get_group(), greater, sycl::plus<uint32_t>());
-            uint32_t ties = sycl::exclusive_scan_over_group(it.get_group(), equal, sycl::plus<uint32_t>());
-            slot += sycl::min(ties, tie_budget);
-            for (int b = begin; b < end; ++b) {
-                const float v = srow[b];
-                const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
-                if (u > thresh || (u == thresh && ties < tie_budget)) {
-                    cand_s[off + slot] = v;
-                    cand_b[off + slot] = b_lo + b;
-                    ++slot;
-                }
-                ties += u == thresh;
-            }
+            qsa_topk_chunk_row<false>(it, hist, state, scores, cand_s, cand_b, m, nv, kpool, n_top_pool,
+                                      cap, cand_w, b_lo, chunk);
         });
     }));
 }
 
 // E28 chunked top-k, stage 2: select the global top-k out of the per-chunk candidates, ascending by block
 // index (identical to launch_qsa_topk_blocks over the full score row; see qsa_topk_chunked_ref).
+template <int BITS, bool AGG>
+inline void qsa_topk_merge_row(
+    sycl::nd_item<1> it,
+    const sycl::local_accessor<uint32_t, 1>& hist,
+    const sycl::local_accessor<uint32_t, 1>& state,
+    const float* cand_s, const int32_t* cand_b, int32_t* top_blocks, int m, int nv, int kpool,
+    int n_top_pool, int cap, int cand_w, int n_chunks
+) {
+    constexpr int WG = 256;
+    const int tid = static_cast<int>(it.get_local_id(0));
+    const float* srow = cand_s + static_cast<size_t>(m) * cand_w;
+    const int32_t* brow = cand_b + static_cast<size_t>(m) * cand_w;
+    int32_t* out_row = top_blocks + static_cast<size_t>(m) * n_top_pool;
+    const int total = qsa_chunk_cand_total(nv, cap, n_chunks, n_top_pool);
+    if (total <= n_top_pool) {   // one candidate chunk: already the answer, ascending
+        for (int j = tid; j < total; j += WG) out_row[j] = brow[j];
+        return;
+    }
+
+    const QsaRadixSelWg sel = qsa_radix_select_wg<BITS, AGG>(it, hist, state, srow, total, n_top_pool);
+    const uint32_t thresh = sel.thresh;
+    const uint32_t tie_budget = sel.tie_budget;
+    const int whole = total / WG, extra = total % WG;
+    const int begin = tid * whole + sycl::min(tid, extra);
+    const int end = begin + whole + static_cast<int>(tid < extra);
+    uint32_t greater = 0, equal = 0;
+    for (int j = begin; j < end; ++j) {
+        const float v = srow[j];
+        const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
+        greater += u > thresh;
+        equal += u == thresh;
+    }
+    uint32_t slot = sycl::exclusive_scan_over_group(it.get_group(), greater, sycl::plus<uint32_t>());
+    uint32_t ties = sycl::exclusive_scan_over_group(it.get_group(), equal, sycl::plus<uint32_t>());
+    slot += sycl::min(ties, tie_budget);
+    for (int j = begin; j < end; ++j) {
+        const float v = srow[j];
+        const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
+        if (u > thresh || (u == thresh && ties < tie_budget)) out_row[slot++] = brow[j];
+        ties += u == thresh;
+    }
+}
+
 template <bool TREE>
 inline void launch_qsa_merge_impl(
     sycl::queue& q,
@@ -10316,50 +10603,45 @@ inline void launch_qsa_merge_impl(
     int M, int pos0, int kpool, int n_top_pool, int cap, int cand_w, int n_chunks, [[maybe_unused]] DdTreePlan tree
 ) {
     constexpr int WG = 256;
+    constexpr int SG = 32;
     const bool fast_merge = (M > 8) && env_flag("B70_QSA_TOPK_FAST", true);
+    if (qsa_topk_agg_enabled()) {
+        prof_emit(q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<uint32_t, 1> hist(256, h);
+            sycl::local_accessor<uint32_t, 1> state(2, h);
+            h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * WG, WG),
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                int m = static_cast<int>(it.get_group(0));
+                int row_off = m;
+                if constexpr (TREE) row_off = ddt_depth(tree, m);
+                const int nv = (pos0 + row_off + 1) / kpool;
+                if (nv <= n_top_pool) return;
+                if (fast_merge) {
+                    qsa_topk_merge_row<8, true>(it, hist, state, cand_s, cand_b, top_blocks, m, nv, kpool,
+                                                n_top_pool, cap, cand_w, n_chunks);
+                } else {
+                    qsa_topk_merge_row<4, true>(it, hist, state, cand_s, cand_b, top_blocks, m, nv, kpool,
+                                                n_top_pool, cap, cand_w, n_chunks);
+                }
+            });
+        }));
+        return;
+    }
     prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint32_t, 1> hist(256, h);
         sycl::local_accessor<uint32_t, 1> state(2, h);
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * WG, WG), [=](sycl::nd_item<1> it) {
             int m   = static_cast<int>(it.get_group(0));
-            int tid = static_cast<int>(it.get_local_id(0));
             int row_off = m;
             if constexpr (TREE) row_off = ddt_depth(tree, m);
             const int nv = (pos0 + row_off + 1) / kpool;
             if (nv <= n_top_pool) return;
-
-            const float* srow = cand_s + static_cast<size_t>(m) * cand_w;
-            const int32_t* brow = cand_b + static_cast<size_t>(m) * cand_w;
-            int32_t* out_row = top_blocks + static_cast<size_t>(m) * n_top_pool;
-            const int total = qsa_chunk_cand_total(nv, cap, n_chunks, n_top_pool);
-            if (total <= n_top_pool) {   // one candidate chunk: already the answer, ascending
-                for (int j = tid; j < total; j += WG) out_row[j] = brow[j];
-                return;
-            }
-
-            const QsaRadixSelWg sel = fast_merge
-                ? qsa_radix_select_wg<8>(it, hist, state, srow, total, n_top_pool)
-                : qsa_radix_select_wg<4>(it, hist, state, srow, total, n_top_pool);
-            const uint32_t thresh = sel.thresh;
-            const uint32_t tie_budget = sel.tie_budget;
-            const int whole = total / WG, extra = total % WG;
-            const int begin = tid * whole + sycl::min(tid, extra);
-            const int end = begin + whole + static_cast<int>(tid < extra);
-            uint32_t greater = 0, equal = 0;
-            for (int j = begin; j < end; ++j) {
-                const float v = srow[j];
-                const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
-                greater += u > thresh;
-                equal += u == thresh;
-            }
-            uint32_t slot = sycl::exclusive_scan_over_group(it.get_group(), greater, sycl::plus<uint32_t>());
-            uint32_t ties = sycl::exclusive_scan_over_group(it.get_group(), equal, sycl::plus<uint32_t>());
-            slot += sycl::min(ties, tie_budget);
-            for (int j = begin; j < end; ++j) {
-                const float v = srow[j];
-                const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
-                if (u > thresh || (u == thresh && ties < tie_budget)) out_row[slot++] = brow[j];
-                ties += u == thresh;
+            if (fast_merge) {
+                qsa_topk_merge_row<8, false>(it, hist, state, cand_s, cand_b, top_blocks, m, nv, kpool,
+                                             n_top_pool, cap, cand_w, n_chunks);
+            } else {
+                qsa_topk_merge_row<4, false>(it, hist, state, cand_s, cand_b, top_blocks, m, nv, kpool,
+                                             n_top_pool, cap, cand_w, n_chunks);
             }
         });
     }));

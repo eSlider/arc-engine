@@ -215,3 +215,30 @@ shapes. Top-512 selector (legacy single-shot vs fast, us): pos 2100 M=1:
 the M<=8 legacy route used the per-SG 8-bit decode selector instead, which
 is faster than the plain single-shot reference above. End-to-end engine A/B
 is reported in `docs/benches.md`.
+
+### Opt-in subgroup-aggregated radix top-k histograms (`B70_QSA_TOPK_AGG`, #131)
+
+Opt-in `B70_QSA_TOPK_AGG=1` (default **off**) replaces per-element SLM
+histogram atomics in the pass-0 8-bit radix histogram of the chunk/decode-persg
+and legacy shared-histogram top-k paths (`qsa_radix_select_wg<8>`, and all
+passes of `qsa_radix_select_wg<4>`) with subgroup-aggregated atomics. Each subgroup step (32 lanes for the
+shared-histogram kernels and per-SG M > 8, 16 lanes for per-SG M <= 8
+decode/verify) finds the two highest distinct bins with subgroup max
+reductions and adds each bucket's lane count with one leader atomic;
+remaining lanes fall back to one atomic each. The
+integer histogram, threshold bits, tie budget, descending score selection,
+ascending block output, NaN/inf ranking and TP chunk/merge order are
+byte-identical to the unchanged default-off legacy path. The
+`B70_QSA_FAST` register-resident single-shot top-k (`QsaTopkKernel`) and all
+production defaults/configs are untouched.
+
+The census (`b70-engine/tests/qsa_topk_census.cpp`) shows why the 8-bit pass-0
+histogram is the target: deterministic engine-like rows put 45-52 % of scores
+in one pass-0 bin (and the top two bins cover 84 %), while 4-bit first-pass
+concentration is 93-95 %. The opt-in path is exact on uniform, tie-heavy,
+all-zero, NaN/inf and engine-like rows (GPU parity gate and host references)
+and improves the exact chunk-persg and legacy `qsa_radix_select_wg<8>`
+microbenchmarks at M=1 and M=256 (per-SG 8-bit chunk kernel +22-39 % at
+M=256 and +2-7 % at M=1; legacy `<8>` +21-66 % at M=256 and +5-33 % at M=1).
+End-to-end parity, bucket and A/B evidence are in
+[benches.md](benches.md#qsa-radix-top-k-subgroup-aggregated-histograms-131-2026-12-21).
