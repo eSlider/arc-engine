@@ -5919,6 +5919,452 @@ static void test_base_snapshot_pinned_map_and_preload() {
     std::printf("[PASS] #90 pinned system-base map (hash/geometry/memcmp collision), pin/LRU budget and background AEB1 preload/promotion\n");
 }
 
+// #147: opt-in/default-off second-chance retention for restored base snapshots.
+static void test_base_snapshot_second_chance_helper() {
+    auto make_snap = [](int pos, uint8_t seed, int32_t hist_off) {
+        b70::BaseSnapshot s;
+        s.history.resize(static_cast<std::size_t>(pos));
+        for (int i = 0; i < pos; ++i) s.history[static_cast<std::size_t>(i)] = hist_off + i;
+        s.running.assign(64, 1);
+        s.kv.assign(128, seed);
+        s.pooled.assign(32, static_cast<uint8_t>(seed + 1));
+        b70::BaseSnapshotHeader h;
+        h.pos = pos;
+        h.max_ctx = 4096;
+        h.tp = 2;
+        h.kv_q8 = 1;
+        h.kv_layers = 11;
+        h.idx_layers = 11;
+        h.idx_pool_fp8 = 0;
+        h.kpool = 4;
+        h.running_bytes = s.running.size();
+        h.kv_bytes = s.kv.size();
+        h.pooled_bytes = s.pooled.size();
+        h.payload_crc32c = b70::base_snapshot_payload_crc(s);
+        const auto enc = b70::encode_base_snapshot_header(h);
+        s.header.assign(enc.begin(), enc.end());
+        return s;
+    };
+    auto add_valid = [&](b70::BaseSnapshotStore& st, int id, int pos, uint8_t seed,
+                         int32_t hist_off, bool pin, std::vector<int>& ev) {
+        auto s = make_snap(pos, seed, hist_off);
+        auto* slot = st.put(id, s.ram_bytes(), &ev);
+        assert(slot != nullptr);
+        *slot = std::move(s);
+        assert(st.bind_key(id, pin));
+    };
+
+    // Default off: policy is inert, marking fails closed and eviction is byte-for-byte LRU.
+    {
+        const b70::BaseSnapshotRetentionPolicy off;
+        assert(!off.second_chance);
+        b70::BaseSnapshotStore st(3, 0, 0, off);
+        assert(!st.second_chance_enabled() && !st.retention_policy().second_chance);
+        std::vector<int> ev;
+        auto* r0 = st.put(0, 100, &ev);
+        auto* r1 = st.put(1, 100, &ev);
+        auto* r2 = st.put(2, 100, &ev);
+        assert(r0 && r1 && r2 && ev.empty());
+        assert(!st.mark_restored(0) && !st.is_restored(0) && st.second_chance_count() == 0);
+        assert(st.put(3, 100, &ev) != nullptr && ev == std::vector<int>({0}));
+        // Same sequence on the 3-arg legacy constructor.
+        b70::BaseSnapshotStore legacy(3, 0, 0);
+        ev.clear();
+        assert(legacy.put(0, 100, &ev) && legacy.put(1, 100, &ev) && legacy.put(2, 100, &ev));
+        assert(legacy.put(3, 100, &ev) != nullptr && ev == std::vector<int>({0}));
+        assert(legacy.size() == st.size() && legacy.bytes() == st.bytes());
+    }
+
+    // Restored-entry tracking and one-bit refresh at the eviction front, deterministic tie-break.
+    {
+        b70::BaseSnapshotRetentionPolicy on;
+        on.second_chance = true;
+        b70::BaseSnapshotStore st(4, 0, 0, on);
+        assert(st.second_chance_enabled());
+        std::vector<int> ev;
+        for (int id = 0; id < 4; ++id) assert(st.put(id, 100, &ev) != nullptr && ev.empty());
+        assert(!st.mark_restored(99));   // unknown id fails closed
+        assert(st.mark_restored(0) && st.is_restored(0) && st.second_chance_count() == 1);
+        // id 0 is the oldest restored entry. It spends its bit (moves newest) and the oldest
+        // unprotected entry (id 1) is evicted instead.
+        assert(st.put(4, 100, &ev) != nullptr && ev == std::vector<int>({1}));
+        assert(st.peek(0) != nullptr && st.peek(4) != nullptr && !st.is_restored(0));
+        assert(st.second_chance_count() == 0 && st.size() == 4);
+        // Mark id 2 (oldest next), then refresh: id 2 moves newest and the oldest unprotected
+        // entry (id 3) is evicted; id 4 keeps its bit and id 2's bit is one-shot.
+        assert(st.mark_restored(2) && st.mark_restored(4));
+        ev.clear();
+        assert(st.put(5, 100, &ev) != nullptr && ev == std::vector<int>({3}));
+        assert(st.peek(2) != nullptr && !st.is_restored(2) && st.is_restored(4));
+        ev.clear();
+        assert(st.put(6, 100, &ev) != nullptr && ev == std::vector<int>({0}));
+        assert(st.peek(2) != nullptr && st.peek(4) != nullptr && st.peek(5) != nullptr);
+        // Refreshing protected id 4 then evicts unprotected id 2 (no second chance left).
+        ev.clear();
+        assert(st.put(7, 100, &ev) != nullptr && ev == std::vector<int>({2}));
+        assert(st.peek(4) != nullptr && st.peek(5) != nullptr && st.peek(6) != nullptr);
+        // Replacement resets the bit; drop and clear remove it cleanly.
+        assert(st.mark_restored(5));
+        assert(st.put(5, 100, &ev) != nullptr && !st.is_restored(5));
+        assert(st.mark_restored(6) && st.drop(6) && st.second_chance_count() == 0);
+        st.clear();
+        assert(st.size() == 0 && st.second_chance_count() == 0);
+    }
+
+    // When every eligible unpinned entry is protected, ordinary LRU wins and pinned entries stay
+    // protected. Byte budget accounting is unchanged by second chance.
+    {
+        b70::BaseSnapshotRetentionPolicy on;
+        on.second_chance = true;
+        b70::BaseSnapshotStore st(3, 0, 0, on);
+        std::vector<int> ev;
+        for (int id = 0; id < 3; ++id) assert(st.put(id, 100, &ev) != nullptr);
+        for (int id = 0; id < 3; ++id) assert(st.mark_restored(id));
+        assert(st.put(3, 100, &ev) != nullptr && ev == std::vector<int>({0}));
+        assert(st.mark_restored(3));   // still all protected: ordinary LRU picks oldest id 1
+        ev.clear();
+        assert(st.put(4, 100, &ev) != nullptr && ev == std::vector<int>({1}));
+
+        b70::BaseSnapshotStore budget(4, 300, 0, on);
+        ev.clear();
+        for (int id = 0; id < 3; ++id) assert(budget.put(id, 100, &ev) != nullptr);
+        assert(budget.mark_restored(0));
+        assert(budget.put(3, 100, &ev) != nullptr && ev == std::vector<int>({1}));
+        assert(budget.bytes() == 300 && budget.peek(0) != nullptr && budget.peek(3) != nullptr);
+        ev.clear();
+        assert(budget.put(4, 301, &ev) == nullptr && ev.empty() && budget.bytes() == 300);
+    }
+    {
+        b70::BaseSnapshotRetentionPolicy on;
+        on.second_chance = true;
+        b70::BaseSnapshotStore st(3, 0, 1, on);
+        std::vector<int> ev;
+        add_valid(st, 10, 64, 0x11, 1000, true, ev);    // pinned
+        add_valid(st, 11, 64, 0x12, 2000, false, ev);   // unpinned, will be restored
+        add_valid(st, 12, 64, 0x13, 3000, false, ev);   // unpinned
+        assert(st.pinned_count() == 1);
+        assert(st.mark_restored(11));
+        ev.clear();
+        add_valid(st, 13, 64, 0x14, 4000, false, ev);
+        assert(ev == std::vector<int>({12}));   // restored 11 refreshed, unprotected 12 evicted
+        assert(st.peek(10) != nullptr && st.peek(11) != nullptr && st.peek(13) != nullptr);
+        assert(st.mark_restored(13));
+        assert(st.mark_restored(11));
+        ev.clear();
+        add_valid(st, 14, 64, 0x15, 5000, false, ev);
+        // All unpinned are protected: ordinary LRU among unpinned (11 is oldest) wins; pin 10 stays.
+        assert(ev == std::vector<int>({11}) && st.peek(10) != nullptr);
+        // All entries pinned: existing oldest-pin fallback is unchanged even with policy on.
+        b70::BaseSnapshotStore all(2, 0, 2, on);
+        add_valid(all, 20, 32, 0x21, 6000, true, ev);
+        add_valid(all, 21, 32, 0x22, 7000, true, ev);
+        ev.clear();
+        add_valid(all, 22, 32, 0x23, 8000, true, ev);
+        assert(ev == std::vector<int>({20}) && all.pinned_count() == 2);
+    }
+
+    // Preload/adopt identity checks and fail-closed changed-file drop are unchanged with the
+    // policy enabled; promotion is a load (not a restore) and starts with the bit clear.
+    {
+        b70::BaseSnapshotRetentionPolicy on;
+        on.second_chance = true;
+        const std::string dir = "/tmp/b70_base_second_chance_test_" +
+                                std::to_string(static_cast<long long>(::getpid()));
+        ::rmdir(dir.c_str());
+        assert(::mkdir(dir.c_str(), 0700) == 0);
+        const std::string p1 = dir + "/base1.aeb1";
+        const std::string p2 = dir + "/base2.aeb1";
+        const std::string why0 = "snapshot helpers";
+        (void)why0;
+        auto snap1 = make_snap(128, 0x31, 1000);
+        auto snap2 = make_snap(128, 0x32, 2000);
+        std::array<uint8_t, 32> key{}, fp{};
+        for (int i = 0; i < 32; ++i) {
+            key[i] = static_cast<uint8_t>(i + 1);
+            fp[i] = static_cast<uint8_t>(0x40 + i);
+        }
+        std::string why;
+        assert(b70::write_base_snapshot_aeb1(p1, snap1, key, fp, &why));
+        assert(b70::write_base_snapshot_aeb1(p2, snap2, key, fp, &why));
+        b70::BaseSnapshot s1, s2;
+        b70::Aeb1Header h1, h2;
+        b70::base_detail::BaseSnapshotFileIdentity i1, i2;
+        assert(b70::read_base_snapshot_aeb1(p1, &s1, &h1, &why));
+        assert(b70::read_base_snapshot_aeb1(p2, &s2, &h2, &why));
+        assert(b70::base_detail::stat_regular_file(p1, &i1, &why));
+        assert(b70::base_detail::stat_regular_file(p2, &i2, &why));
+        b70::BaseSnapshotStore st(3, 0, 0, on);
+        std::vector<int> ev;
+        assert(st.add_preloaded(p1, i1, h1, std::move(s1), &ev));
+        assert(st.add_preloaded(p2, i2, h2, std::move(s2), &ev));
+        assert(st.preloaded_count() == 2 && st.second_chance_count() == 0);
+        const std::size_t before = st.bytes();
+        b70::BaseSnapshot* promoted = nullptr;
+        assert(st.promote_preloaded(7, p1, &ev, &promoted, &why) && promoted);
+        assert(st.bytes() == before && !st.is_restored(7) && st.second_chance_count() == 0);
+        assert(st.mark_restored(7) && st.is_restored(7));
+        b70::BaseSnapshotHeader hp;
+        assert(b70::validate_base_snapshot(*st.peek(7), &hp, &why) && hp.pos == 128);
+        // Changed file on the second preload is still dropped fail-closed and never promoted.
+        auto changed = make_snap(128, 0x33, 9000);
+        assert(b70::write_base_snapshot_aeb1(p2, changed, key, fp, &why));
+        promoted = nullptr;
+        assert(!st.promote_preloaded(8, p2, &ev, &promoted, &why));
+        assert(!st.has_preloaded_path(p2) && st.preloaded_count() == 0);
+        ::unlink(p1.c_str());
+        ::unlink(p2.c_str());
+        ::rmdir(dir.c_str());
+    }
+    std::printf("[PASS] #147 base snapshot second-chance helper (default off, tracking, one-shot refresh, "
+                "deterministic tie-break, pins/budget, preload identity)\n");
+}
+
+// Deterministic host trace of base-snapshot access/save/restore/eviction at the public 4-slot /
+// 1536 MiB budget with representative system-prefix and one-off sizes (#147). Logical snapshot
+// sizes use the Qwen4 TP=2 shape (63.5 MiB running + 6528 B/KV token + pooled/history) while the
+// stored payloads are compact stubs; key hashing, header/CRC validation, pinning and eviction are
+// the real BaseSnapshotStore paths.
+static void test_base_snapshot_second_chance_trace() {
+    constexpr int kSlots = 4;
+    constexpr std::size_t kMiB = 1024u * 1024u;
+    constexpr std::size_t kBudget = 1536u * kMiB;
+    constexpr std::size_t kRunning = 66'552'832u;
+    auto logical_bytes = [](int pos) -> std::size_t {
+        return b70::BaseSnapshotHeader::kEncodedBytes + static_cast<std::size_t>(pos) * sizeof(int32_t) +
+               kRunning + static_cast<std::size_t>(pos) * 6528u +
+               static_cast<std::size_t>(pos / 4) * 256u;
+    };
+    const int kSysPos = 6144;     // system/tools prefix (~102 MiB)
+    const int kLargePos = 60000;  // one-off long turn (~441 MiB)
+    const int kMedPos = 20000;    // one-off medium turn (~189 MiB)
+
+    auto make_hist = [](int pos, int tag) {
+        std::vector<int32_t> h(static_cast<std::size_t>(pos));
+        for (int i = 0; i < pos; ++i) {
+            h[static_cast<std::size_t>(i)] = static_cast<int32_t>(tag * 131071 + i);
+        }
+        return h;
+    };
+    auto make_stub = [&](const std::vector<int32_t>& hist) {
+        b70::BaseSnapshot s;
+        s.history = hist;
+        s.running.assign(8, 0x31);
+        s.kv.assign(16, 0x32);
+        s.pooled.assign(4, 0x33);
+        b70::BaseSnapshotHeader h;
+        h.pos = static_cast<int>(hist.size());
+        h.max_ctx = 262144;
+        h.tp = 2;
+        h.kv_q8 = 1;
+        h.kv_layers = 11;
+        h.idx_layers = 11;
+        h.idx_pool_fp8 = 0;
+        h.kpool = 4;
+        h.running_bytes = s.running.size();
+        h.kv_bytes = s.kv.size();
+        h.pooled_bytes = s.pooled.size();
+        h.payload_crc32c = b70::base_snapshot_payload_crc(s);
+        const auto enc = b70::encode_base_snapshot_header(h);
+        s.header.assign(enc.begin(), enc.end());
+        return s;
+    };
+    auto query_header = [&](int pos) {
+        b70::BaseSnapshotHeader h;
+        h.pos = pos;
+        h.max_ctx = 262144;
+        h.tp = 2;
+        h.kv_q8 = 1;
+        h.kv_layers = 11;
+        h.idx_layers = 11;
+        h.idx_pool_fp8 = 0;
+        h.kpool = 4;
+        return h;
+    };
+    struct Req {
+        int pos;
+        int tag;
+        bool system;
+    };
+    struct Policy {
+        const char* label;
+        int pin_slots;
+        bool second_chance;
+    };
+    const Policy policies[] = {
+        {"LRU", 0, false},
+        {"pin1", 1, false},
+        {"pin2", 2, false},
+        {"second-chance", 0, true},
+        {"second-chance+pin1", 1, true},
+    };
+    struct Result {
+        int requests = 0, hits = 0, misses = 0, sys_hits = 0, sys_misses = 0;
+        int evictions = 0, max_entries = 0;
+        long long restored_bytes = 0, saved_bytes = 0, evicted_bytes = 0;
+        long long sys_restored_bytes = 0, cold_sys_tokens = 0;
+        long long lookup_ns = 0, store_ns = 0, restore_ns = 0;
+        long long lookup_max_ns = 0, store_max_ns = 0, restore_max_ns = 0;
+        std::string evicted_seq;
+    };
+    auto run = [&](const std::vector<Req>& reqs, const Policy& pol, bool print) {
+        b70::BaseSnapshotRetentionPolicy ret;
+        ret.second_chance = pol.second_chance;
+        b70::BaseSnapshotStore st(kSlots, kBudget, pol.pin_slots, ret);
+        std::map<int, std::string> id_key;
+        std::map<std::string, int> key_id;
+        std::map<int, long long> id_need;
+        std::vector<int> ev;
+        int next_id = 1;
+        Result r;
+        for (const Req& req : reqs) {
+            ++r.requests;
+            const auto hist = make_hist(req.pos, req.tag);
+            const auto qh = query_header(req.pos);
+            const std::string key = b70::base_snapshot_key_hex(qh, hist);
+            const auto t0 = std::chrono::steady_clock::now();
+            const int found = st.lookup_by_history(qh, hist);
+            const auto t1 = std::chrono::steady_clock::now();
+            const long long lookup_ns =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+            r.lookup_ns += lookup_ns;
+            r.lookup_max_ns = std::max(r.lookup_max_ns, lookup_ns);
+            if (found >= 0) {
+                ++r.hits;
+                if (req.system) ++r.sys_hits;
+                const auto s0 = std::chrono::steady_clock::now();
+                b70::BaseSnapshot* snap = st.find(found);
+                assert(snap != nullptr);
+                b70::BaseSnapshotHeader hdr;
+                std::string why;
+                assert(b70::validate_base_snapshot(*snap, &hdr, &why));
+                assert(hdr.pos == req.pos && snap->history == hist);
+                if (ret.second_chance) assert(st.mark_restored(found));
+                const auto s1 = std::chrono::steady_clock::now();
+                const long long restore_ns =
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(s1 - s0).count();
+                r.restore_ns += restore_ns;
+                r.restore_max_ns = std::max(r.restore_max_ns, restore_ns);
+                r.store_ns += restore_ns;
+                r.store_max_ns = std::max(r.store_max_ns, restore_ns);
+                const long long need = id_need[found];
+                r.restored_bytes += need;
+                if (req.system) r.sys_restored_bytes += need;
+            } else {
+                ++r.misses;
+                if (req.system) {
+                    ++r.sys_misses;
+                    r.cold_sys_tokens += req.pos;
+                }
+                const std::size_t need = logical_bytes(req.pos);
+                ev.clear();
+                const auto s0 = std::chrono::steady_clock::now();
+                b70::BaseSnapshot* slot = st.put(next_id, need, &ev);
+                const auto s1 = std::chrono::steady_clock::now();
+                const long long store_ns =
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(s1 - s0).count();
+                r.store_ns += store_ns;
+                r.store_max_ns = std::max(r.store_max_ns, store_ns);
+                assert(slot != nullptr);
+                *slot = make_stub(hist);
+                assert(st.bind_key(next_id, true));
+                for (int e : ev) {
+                    ++r.evictions;
+                    r.evicted_bytes += id_need[e];
+                    if (!r.evicted_seq.empty()) r.evicted_seq += ",";
+                    r.evicted_seq += std::to_string(e);
+                    auto it = id_key.find(e);
+                    if (it != id_key.end()) {
+                        key_id.erase(it->second);
+                        id_key.erase(it);
+                    }
+                    id_need.erase(e);
+                }
+                id_key[next_id] = key;
+                key_id[key] = next_id;
+                id_need[next_id] = static_cast<long long>(need);
+                r.saved_bytes += static_cast<long long>(need);
+                ++next_id;
+            }
+            r.max_entries = std::max(r.max_entries, st.size());
+            assert(st.size() <= kSlots);
+            assert(st.bytes() <= kBudget);
+            assert(st.pinned_count() <= std::min(pol.pin_slots, kSlots));
+            assert(key_id.size() == static_cast<std::size_t>(st.size()));
+        }
+        if (print) {
+            std::printf("[TRACE #147] %-17s req=%d hit=%d miss=%d sys_hit=%d sys_miss=%d "
+                        "evict=%d restored=%.1fMiB saved=%.1fMiB evicted=%.1fMiB "
+                        "sys_cold_tok=%lld restore=%.3fms/%.3fms select=%.3fms/%.3fms "
+                        "lookup=%.3fms/%.3fms\n",
+                        pol.label, r.requests, r.hits, r.misses, r.sys_hits, r.sys_misses,
+                        r.evictions, static_cast<double>(r.restored_bytes) / kMiB,
+                        static_cast<double>(r.saved_bytes) / kMiB,
+                        static_cast<double>(r.evicted_bytes) / kMiB, r.cold_sys_tokens,
+                        static_cast<double>(r.restore_ns) / 1e6,
+                        static_cast<double>(r.restore_max_ns) / 1e6,
+                        static_cast<double>(r.store_ns) / 1e6,
+                        static_cast<double>(r.store_max_ns) / 1e6,
+                        static_cast<double>(r.lookup_ns) / 1e6,
+                        static_cast<double>(r.lookup_max_ns) / 1e6);
+        }
+        return r;
+    };
+    auto same_policy_result = [](const Result& a, const Result& b) {
+        return a.requests == b.requests && a.hits == b.hits && a.misses == b.misses &&
+               a.sys_hits == b.sys_hits && a.sys_misses == b.sys_misses &&
+               a.evictions == b.evictions && a.restored_bytes == b.restored_bytes &&
+               a.saved_bytes == b.saved_bytes && a.evicted_bytes == b.evicted_bytes &&
+               a.sys_restored_bytes == b.sys_restored_bytes &&
+               a.cold_sys_tokens == b.cold_sys_tokens && a.evicted_seq == b.evicted_seq;
+    };
+
+    // Periodic system reuse: warm up the system base with two consecutive requests, then reuse
+    // it every cycle after four interleaved one-off bases (slot/byte pressure at 4 slots/1536 MiB).
+    for (int large : {kLargePos, kMedPos}) {
+        std::vector<Req> reqs;
+        reqs.push_back({kSysPos, 1, true});
+        reqs.push_back({kSysPos, 1, true});
+        int tag = 100;
+        for (int cycle = 0; cycle < 5; ++cycle) {
+            for (int i = 0; i < 4; ++i) reqs.push_back({large, tag++, false});
+            reqs.push_back({kSysPos, 1, true});
+        }
+        const char* name = (large == kLargePos) ? "periodic-sys+4x60K" : "periodic-sys+4x20K";
+        std::printf("[TRACE #147] scenario %s (sys=%.1fMiB oneoff=%.1fMiB slots=%d budget=%zuMiB)\n",
+                    name, static_cast<double>(logical_bytes(kSysPos)) / kMiB,
+                    static_cast<double>(logical_bytes(large)) / kMiB, kSlots, kBudget / kMiB);
+        std::vector<Result> rows;
+        for (const Policy& pol : policies) rows.push_back(run(reqs, pol, true));
+        const Result& lru = rows[0];
+        const Result& pin1 = rows[1];
+        const Result& pin2 = rows[2];
+        const Result& second = rows[3];
+        const Result& second_pin1 = rows[4];
+        assert(second.sys_hits > lru.sys_hits);
+        assert(second.cold_sys_tokens < lru.cold_sys_tokens);
+        assert(second.evictions <= lru.evictions);
+        assert(pin1.requests == lru.requests && pin2.requests == lru.requests);
+        assert(second_pin1.sys_hits >= second.sys_hits || second_pin1.cold_sys_tokens <= second.cold_sys_tokens);
+        const Result again = run(reqs, policies[3], false);
+        assert(same_policy_result(again, second));
+    }
+
+    // Pure one-off stream: no restored entries, so second chance must match LRU exactly.
+    {
+        std::vector<Req> reqs;
+        int tag = 500;
+        for (int i = 0; i < 16; ++i) {
+            reqs.push_back({i % 3 == 0 ? kMedPos : kLargePos, tag++, false});
+        }
+        std::printf("[TRACE #147] scenario one-off-stream (16 unique bases)\n");
+        const Result lru = run(reqs, policies[0], true);
+        const Result second = run(reqs, policies[3], true);
+        assert(lru.hits == 0 && second.hits == 0);
+        assert(same_policy_result(lru, second));
+    }
+    std::printf("[PASS] #147 base snapshot retention trace (4 slots/1536 MiB, system reuse, pins, one-off parity, deterministic)\n");
+}
+
 // #141: opt-in incremental AES1 session snapshot cache (host-only, AEB1 untouched).
 static void test_session_snapshot_file_and_validation() {
     using namespace b70;
@@ -13159,6 +13605,8 @@ int main() {
     test_lcp_checkpoint_trace();
     test_prompt_boundary_checkpoint_trace();
     test_base_snapshot_store_and_integrity();
+    test_base_snapshot_second_chance_helper();
+    test_base_snapshot_second_chance_trace();
     test_base_snapshot_aeb1_file();
     test_base_snapshot_pinned_map_and_preload();
     test_host_buffer_thp();

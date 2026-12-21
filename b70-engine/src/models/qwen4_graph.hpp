@@ -5471,6 +5471,7 @@ public:
         wide_state_dirty = false;
         if (pos) *pos = P;
         if (bytes) *bytes = snap->ram_bytes();
+        if (bases) bases->mark_restored(id);   // opt-in #147 second chance; no-op when policy is off
         if (prof) {
             const auto prof_t1 = std::chrono::steady_clock::now();
             std::fprintf(stderr,
