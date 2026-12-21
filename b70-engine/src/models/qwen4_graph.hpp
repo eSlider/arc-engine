@@ -30,22 +30,27 @@
 #include "../../../shared/xe2_qsa_decode.hpp"
 #include "../../../shared/checkpoint.hpp"
 #include "../../../shared/base_snapshot.hpp"
+#include "../../../shared/base_restore_plan.hpp"
 #include "../../../shared/deadwork.hpp"
 #include "../../../shared/vision_card.hpp"
 #include "../../../shared/vmm_kv.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #if defined(__linux__)
@@ -110,6 +115,46 @@ inline void apply_mrope_table(sycl::queue& q, float* x, const sycl::float2* tabl
 }
 
 } // namespace q35_vision
+
+// #121: minimal GPU scatter for coalesced base restore. One bounded staging upload is scattered
+// into the exact per-layer/per-state destinations by a single launch; word granularity is used
+// only when every placement in the batch is 4-byte aligned, otherwise the byte path keeps exact
+// byte placement for odd tail sizes.
+struct BaseScatterSegDev {
+    const uint8_t* src;
+    uint8_t* dst;
+    uint64_t bytes;
+};
+struct BaseScatterKernel {
+    const uint8_t* plan;
+    uint32_t nseg;
+    uint64_t total_units;
+    uint32_t unit;
+    void operator()(sycl::nd_item<1> it) const {
+        const auto* segs = reinterpret_cast<const BaseScatterSegDev*>(plan);
+        const auto* prefix = reinterpret_cast<const uint64_t*>(
+            plan + static_cast<std::size_t>(nseg) * sizeof(BaseScatterSegDev));
+        const uint64_t stride = it.get_global_range(0);
+        for (uint64_t u = it.get_global_linear_id(); u < total_units; u += stride) {
+            uint32_t lo = 0, hi = nseg > 0 ? nseg - 1 : 0;
+            while (lo < hi) {
+                const uint32_t mid = lo + ((hi - lo) >> 1);
+                if (prefix[mid] > u) hi = mid;
+                else lo = mid + 1;
+            }
+            const uint64_t base = lo ? prefix[lo - 1] : 0;
+            const uint64_t off = (u - base) * unit;
+            const uint8_t* s = segs[lo].src + off;
+            uint8_t* d = segs[lo].dst + off;
+            if (unit == 4) {
+                const uint32_t v = *reinterpret_cast<const uint32_t*>(s);
+                *reinterpret_cast<uint32_t*>(d) = v;
+            } else {
+                *d = *s;
+            }
+        }
+    }
+};
 
 class Qwen4Graph final : public ModelGraph {
 public:
@@ -380,6 +425,10 @@ public:
         float* d_last_h = nullptr;        // [hc_dim]
         uint8_t* d_base_scratch = nullptr; // #760: VMM host<->device bounce for base snapshots
         size_t base_scratch_bytes = 0;
+        uint8_t* d_base_stage = nullptr;   // #121: bounded coalesced H2D staging buffer
+        size_t base_stage_bytes = 0;
+        uint8_t* d_base_plan = nullptr;    // #121: scatter descriptors + prefix sums
+        size_t base_plan_segments = 0;
         float* d_mtp_h_in = nullptr;      // [MAX_PREFILL_CHUNK, hc_dim]
         float* d_mtp_eh_cat = nullptr;    // [MAX_PREFILL_CHUNK * hc, 2 * E]
         float* d_mtp_res_hc = nullptr;    // [MAX_PREFILL_CHUNK, hc_dim]
@@ -3637,6 +3686,23 @@ private:
         return rk.d_base_scratch;
     }
 
+    void ensure_base_stage(int r) {
+        RankState& rk = ranks[r];
+        if (rk.d_base_stage) return;
+        size_t mb = 16;
+        if (const char* e = std::getenv("B70_BASE_STAGE_MB")) {
+            char* end = nullptr;
+            const unsigned long v = std::strtoul(e, &end, 10);
+            if (end != e && *end == '\0' && v >= 1 && v <= 128) mb = static_cast<size_t>(v);
+        }
+        rk.base_stage_bytes = mb << 20;
+        rk.d_base_stage = devs[r].alloc_dev<uint8_t>(rk.base_stage_bytes);
+        constexpr size_t kPlanSegments = 8192;
+        rk.base_plan_segments = kPlanSegments;
+        rk.d_base_plan = devs[r].alloc_dev<uint8_t>(
+            kPlanSegments * (sizeof(BaseScatterSegDev) + sizeof(uint64_t)));
+    }
+
     // Wave-8I: the drafter scores the compact MTP shortlist head and may widen off it (membership table present).
     bool df2_mtp_widenable() const noexcept { return !mtp_shortlist_in_vocab.empty(); }
 
@@ -5030,26 +5096,96 @@ public:
     }
 
     bool base_snapshot_restore(int id, int* pos, size_t* bytes) override {
+        const bool prof = std::getenv("B70_BASE_PROFILE") != nullptr;
+        const bool coalesce = env_flag("B70_BASE_COALESCE", false);
+        const bool verify = env_flag("B70_BASE_VERIFY", false);
+        const auto prof_t0 = std::chrono::steady_clock::now();
+        auto prof_ms = [](std::chrono::steady_clock::time_point a,
+                          std::chrono::steady_clock::time_point b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
         BaseSnapshot* snap = bases ? bases->find(id) : nullptr;
         if (!snap) return false;
         BaseSnapshotHeader h;
         std::string why;
-        if (!validate_base_snapshot(*snap, &h, &why)) return false;
+        if (!coalesce) {
+            if (!validate_base_snapshot(*snap, &h, &why)) return false;
+        } else {
+            if (!validate_base_snapshot_structure(*snap, &h, &why)) return false;
+        }
+        const auto prof_t_validate = std::chrono::steady_clock::now();
         init_state_layout();
         if (!base_snapshot_geometry_ok(h)) return false;
+        struct CrcThreadGuard {
+            std::thread t;
+            ~CrcThreadGuard() { if (t.joinable()) t.join(); }
+            void join() { if (t.joinable()) t.join(); }
+        } crc_guard;
+        bool crc_ok = true;
+        double crc_ms = 0.0;
+        if (coalesce) {
+            const uint32_t want_crc = h.payload_crc32c;
+            crc_guard.t = std::thread([&, want_crc]() {
+                const auto c0 = std::chrono::steady_clock::now();
+                const uint32_t got = base_snapshot_payload_crc(*snap);
+                crc_ms = prof_ms(c0, std::chrono::steady_clock::now());
+                crc_ok = (got == want_crc);
+            });
+        }
         const int P = h.pos;
         const RunningStateLayout& L = state_layout_;
         const int tail_rows = (kpool > 1) ? (kpool - 1) : 1;
         const size_t ple_layer_bytes = static_cast<size_t>(hc_dim) * 9u * sizeof(float);
-        for (int r = 0; r < tp; ++r) {
+        auto restore_rank = [&](int r) {
             sycl::queue& q = devs[r].q;
             RankState& rk = ranks[r];
+            const auto prof_r0 = std::chrono::steady_clock::now();
             ensure_vmm_kv_rank(r, P);
+            const auto prof_r_prep = std::chrono::steady_clock::now();
+            long prof_segments = 0, prof_copies = 0, prof_launches = 0, prof_batches = 0;
+            size_t prof_bytes = 0;
             const bool paged = static_cast<bool>(rk.vmm_kv);
-            uint8_t* scratch = ensure_base_scratch(r);
-            const size_t scratch_bytes = rk.base_scratch_bytes;
+            uint8_t* scratch = coalesce ? nullptr : ensure_base_scratch(r);
+            const size_t scratch_bytes = coalesce ? 0 : rk.base_scratch_bytes;
+            if (coalesce) ensure_base_stage(r);
+            std::vector<BaseRestoreSegment> segs;
+            std::vector<uint8_t> seg_vmm;
+            if (coalesce || verify) {
+                segs.reserve(256);
+                seg_vmm.reserve(256);
+            }
             const uint8_t* kv_src = snap->kv.data() + base_kv_rank_off(r, P);
             const uint8_t* pool_src = snap->pooled.data() + base_pooled_rank_off(r, P);
+            auto add_copy = [&](void* dev, const uint8_t* src, size_t n, bool vmm) {
+                if (n == 0) return;
+                if (prof) {
+                    ++prof_segments;
+                    prof_bytes += n;
+                }
+                if (coalesce || verify) {
+                    segs.push_back(BaseRestoreSegment{src, dev, n});
+                    seg_vmm.push_back(vmm ? 1u : 0u);
+                }
+                if (coalesce) return;
+                if (prof) {
+                    if (vmm) {
+                        const size_t chunks = (n + scratch_bytes - 1) / scratch_bytes;
+                        prof_copies += static_cast<long>(chunks);
+                        prof_launches += static_cast<long>(chunks);
+                    } else {
+                        ++prof_copies;
+                    }
+                }
+                if (vmm) vmm_copy_host_dev(q, true, dev, const_cast<uint8_t*>(src), n, scratch, scratch_bytes);
+                else q.memcpy(dev, src, n);
+            };
+            auto h2d = [&](void* dev, size_t n) {
+                add_copy(dev, kv_src, n, paged);
+                kv_src += n;
+            };
+            auto direct_h2d = [&](void* dev, const void* src, size_t n) {
+                add_copy(dev, static_cast<const uint8_t*>(src), n, false);
+            };
             for (const LayerShard& lw : rk.layers) {
                 const bool is_q8 = lw.k_q8 != nullptr;
                 if (!is_q8 && !lw.k_f16) continue;
@@ -5062,12 +5198,6 @@ public:
                 const size_t scale_bytes = kv_mode != 0
                     ? static_cast<size_t>(P) * static_cast<size_t>(kv_dim / 32) * sizeof(sycl::half)
                     : 0;
-                auto h2d = [&](void* dev, size_t n) {
-                    if (n == 0) return;
-                    if (paged) vmm_copy_host_dev(q, true, dev, const_cast<uint8_t*>(kv_src), n, scratch, scratch_bytes);
-                    else q.memcpy(dev, kv_src, n);
-                    kv_src += n;
-                };
                 if (kv_mode != 0) {
                     h2d(lw.k_q8, k_data_bytes);
                     h2d(lw.v_q8, v_data_bytes);
@@ -5076,9 +5206,9 @@ public:
                     if (kv_mode == 2) {
                         const size_t sink_bytes = static_cast<size_t>(B70_KV_SINK_POS) * static_cast<size_t>(kv_dim) *
                                                   sizeof(uint16_t);
-                        q.memcpy(lw.k_sink, kv_src, sink_bytes);
+                        direct_h2d(lw.k_sink, kv_src, sink_bytes);
                         kv_src += sink_bytes;
-                        q.memcpy(lw.v_sink, kv_src, sink_bytes);
+                        direct_h2d(lw.v_sink, kv_src, sink_bytes);
                         kv_src += sink_bytes;
                     }
                 } else {
@@ -5092,32 +5222,32 @@ public:
                     if (idx_pool_codec == qsa_crht2b::PoolCodec::Crht2b) {
                         const size_t cb = static_cast<size_t>(nb) * qsa_crht2b::kCodeBytes;
                         const size_t rb = static_cast<size_t>(nb) * sizeof(sycl::half);
-                        q.memcpy(lw.idx_k_pooled_codes, pool_src, cb);
+                        direct_h2d(lw.idx_k_pooled_codes, pool_src, cb);
                         pool_src += cb;
-                        q.memcpy(lw.idx_k_pooled_rms, pool_src, rb);
+                        direct_h2d(lw.idx_k_pooled_rms, pool_src, rb);
                         pool_src += rb;
                     } else if (idx_pool_fp8) {
                         const size_t qb = static_cast<size_t>(nb) * static_cast<size_t>(idx_dim);
                         const size_t sb = static_cast<size_t>(nb) * sizeof(sycl::half);
-                        q.memcpy(lw.idx_k_pooled_q, pool_src, qb);
+                        direct_h2d(lw.idx_k_pooled_q, pool_src, qb);
                         pool_src += qb;
-                        q.memcpy(lw.idx_k_pooled_sc, pool_src, sb);
+                        direct_h2d(lw.idx_k_pooled_sc, pool_src, sb);
                         pool_src += sb;
                     } else {
                         const size_t pb = static_cast<size_t>(nb) * static_cast<size_t>(idx_dim) *
                                           sizeof(sycl::half);
-                        q.memcpy(lw.idx_k_pooled, pool_src, pb);
+                        direct_h2d(lw.idx_k_pooled, pool_src, pb);
                         pool_src += pb;
                     }
                 }
             }
             // Running state (same layout/refresh as checkpoint_restore).
-            q.memcpy(rk.d_conv_state_slab, snap->running.data() + L.conv_off(r), L.conv_bytes);
-            q.memcpy(rk.d_ssm_state_slab, snap->running.data() + L.ssm_off(r), L.ssm_bytes);
+            direct_h2d(rk.d_conv_state_slab, snap->running.data() + L.conv_off(r), L.conv_bytes);
+            direct_h2d(rk.d_ssm_state_slab, snap->running.data() + L.ssm_off(r), L.ssm_bytes);
             for (size_t j = 0; j < ckpt_ple_layers.size(); ++j) {
                 const LayerShard& lw = rk.layers[static_cast<size_t>(ckpt_ple_layers[j])];
-                q.memcpy(lw.ple_conv_state, snap->running.data() + L.ple_off(r) + j * ple_layer_bytes,
-                         ple_layer_bytes);
+                direct_h2d(lw.ple_conv_state, snap->running.data() + L.ple_off(r) + j * ple_layer_bytes,
+                           ple_layer_bytes);
             }
             for (size_t j = 0; j < ckpt_idx_layers.size(); ++j) {
                 const LayerShard& lw = rk.layers[static_cast<size_t>(ckpt_idx_layers[j])];
@@ -5126,21 +5256,147 @@ public:
                     const int p = P - tail_rows + t;
                     if (p < 0) continue;
                     const int slot = ((p % raw_ring_cap) + raw_ring_cap) % raw_ring_cap;
-                    q.memcpy(lw.idx_k_raw_ring + static_cast<size_t>(slot) * static_cast<size_t>(idx_dim),
-                             src + static_cast<size_t>(t) * static_cast<size_t>(idx_dim) * sizeof(float),
-                             static_cast<size_t>(idx_dim) * sizeof(float));
+                    direct_h2d(lw.idx_k_raw_ring + static_cast<size_t>(slot) * static_cast<size_t>(idx_dim),
+                               src + static_cast<size_t>(t) * static_cast<size_t>(idx_dim) * sizeof(float),
+                               static_cast<size_t>(idx_dim) * sizeof(float));
                 }
             }
             if (L.last_h_bytes > 0 && rk.d_last_h) {
-                q.memcpy(rk.d_last_h, snap->running.data() + L.last_h_off(r), L.last_h_bytes);
+                direct_h2d(rk.d_last_h, snap->running.data() + L.last_h_off(r), L.last_h_bytes);
             }
+            if (coalesce) {
+                const auto batches = plan_base_restore_batches(segs, rk.base_stage_bytes);
+                size_t total_places = 0;
+                for (const auto& b : batches) total_places += b.placements.size();
+                if (total_places > rk.base_plan_segments)
+                    throw std::runtime_error("base restore scatter plan overflow");
+                std::vector<uint8_t> pack;
+                if (total_places > 0)
+                    pack.resize(total_places * (sizeof(BaseScatterSegDev) + sizeof(uint64_t)));
+                struct BatchMeta {
+                    size_t plan_off = 0;
+                    uint32_t nseg = 0;
+                    uint64_t units = 0;
+                    uint32_t unit = 1;
+                };
+                std::vector<BatchMeta> metas(batches.size());
+                size_t cursor = 0;
+                for (size_t bi = 0; bi < batches.size(); ++bi) {
+                    const auto& b = batches[bi];
+                    const size_t nseg = b.placements.size();
+                    bool word_ok = true;
+                    for (const auto& pl : b.placements) {
+                        const auto so = reinterpret_cast<uintptr_t>(rk.d_base_stage) + pl.src_off;
+                        const auto dp = reinterpret_cast<uintptr_t>(pl.dst);
+                        if ((so & 3u) || (dp & 3u) || (pl.bytes & 3u)) {
+                            word_ok = false;
+                            break;
+                        }
+                    }
+                    const uint32_t unit = word_ok ? 4u : 1u;
+                    uint64_t acc = 0;
+                    auto* dsegs = reinterpret_cast<BaseScatterSegDev*>(pack.data() + cursor);
+                    auto* prefix = reinterpret_cast<uint64_t*>(
+                        pack.data() + cursor + nseg * sizeof(BaseScatterSegDev));
+                    for (size_t i = 0; i < nseg; ++i) {
+                        const auto& pl = b.placements[i];
+                        dsegs[i].src = rk.d_base_stage + pl.src_off;
+                        dsegs[i].dst = static_cast<uint8_t*>(pl.dst);
+                        dsegs[i].bytes = pl.bytes;
+                        acc += pl.bytes / unit;
+                        prefix[i] = acc;
+                    }
+                    metas[bi] = BatchMeta{cursor, static_cast<uint32_t>(nseg), acc, unit};
+                    cursor += nseg * (sizeof(BaseScatterSegDev) + sizeof(uint64_t));
+                }
+                if (cursor > 0) {
+                    q.memcpy(rk.d_base_plan, pack.data(), cursor);
+                    if (prof) ++prof_copies;
+                }
+                for (size_t bi = 0; bi < batches.size(); ++bi) {
+                    const auto& b = batches[bi];
+                    const auto& m = metas[bi];
+                    if (b.bytes == 0 || m.nseg == 0) continue;
+                    q.memcpy(rk.d_base_stage, b.host, b.bytes);
+                    if (prof) ++prof_copies;
+                    const size_t glob = std::min<size_t>(
+                        262144, std::max<size_t>(256, ((m.units + 255) / 256) * 256));
+                    q.parallel_for(sycl::nd_range<1>{glob, 256},
+                                   BaseScatterKernel{rk.d_base_plan + m.plan_off, m.nseg, m.units, m.unit});
+                    if (prof) {
+                        ++prof_launches;
+                        ++prof_batches;
+                    }
+                }
+            }
+            const auto prof_r_submit = std::chrono::steady_clock::now();
             q.wait_and_throw();
+            const auto prof_r_wait = std::chrono::steady_clock::now();
+            if (verify) {
+                uint8_t* vscratch = rk.d_base_scratch ? rk.d_base_scratch : rk.d_base_stage;
+                const size_t vscratch_bytes = rk.d_base_scratch ? rk.base_scratch_bytes : rk.base_stage_bytes;
+                size_t mismatches = 0, verified_bytes = 0;
+                std::vector<uint8_t> readback;
+                for (size_t si = 0; si < segs.size(); ++si) {
+                    readback.resize(segs[si].bytes);
+                    if (seg_vmm[si]) {
+                        vmm_copy_host_dev(q, false, segs[si].dst, readback.data(), segs[si].bytes,
+                                          vscratch, vscratch_bytes);
+                    } else {
+                        q.memcpy(readback.data(), segs[si].dst, segs[si].bytes);
+                    }
+                    q.wait_and_throw();
+                    if (std::memcmp(readback.data(), segs[si].src, segs[si].bytes) != 0) ++mismatches;
+                    verified_bytes += segs[si].bytes;
+                }
+                std::fprintf(stderr,
+                             "[base-restore] verify r=%d segments=%zu bytes=%zu mismatches=%zu\n",
+                             r, segs.size(), verified_bytes, mismatches);
+            }
+            if (prof) {
+                const double submit_ms = prof_ms(prof_r_prep, prof_r_submit);
+                const double wait_ms = prof_ms(prof_r_submit, prof_r_wait);
+                const double prep_ms = prof_ms(prof_r0, prof_r_prep);
+                const double rank_ms = prof_ms(prof_r0, prof_r_wait);
+                const double gbs = rank_ms > 0.0 ? static_cast<double>(prof_bytes) / (rank_ms * 1e6) : 0.0;
+                std::fprintf(stderr,
+                             "[base-restore] r=%d paged=%d coalesce=%d prep_ms=%.2f submit_ms=%.2f wait_ms=%.2f "
+                             "segments=%ld batches=%ld copies=%ld launches=%ld bytes=%zu GB/s=%.2f\n",
+                             r, paged ? 1 : 0, coalesce ? 1 : 0, prep_ms, submit_ms, wait_ms,
+                             prof_segments, prof_batches, prof_copies, prof_launches, prof_bytes, gbs);
+            }
             rk.active_conv_slab = 0;
             rk.active_ssm_slab = 0;
             rk.active_ple_slab = 0;
             rk.dc_used = false;
             rk.qsa_sel_reuse_nv = -1;
             rk.tree_active = false;
+        };
+        const bool rank_overlap = coalesce && env_flag("B70_BASE_RANK_OVERLAP", true);
+        if (rank_overlap && tp > 1) {
+            std::vector<std::thread> workers;
+            workers.reserve(static_cast<size_t>(tp));
+            std::exception_ptr eptr;
+            std::mutex emu;
+            for (int r = 0; r < tp; ++r) {
+                workers.emplace_back([&, r]() {
+                    try {
+                        restore_rank(r);
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk(emu);
+                        if (!eptr) eptr = std::current_exception();
+                    }
+                });
+            }
+            for (auto& w : workers) w.join();
+            if (eptr) std::rethrow_exception(eptr);
+        } else {
+            for (int r = 0; r < tp; ++r) restore_rank(r);
+        }
+        crc_guard.join();
+        if (coalesce && !crc_ok) {
+            if (prof) std::fprintf(stderr, "[base-restore] payload CRC mismatch (rejected)\n");
+            return false;
         }
         reset_picture_sequence();
         cur_pos = P;
@@ -5160,6 +5416,13 @@ public:
         wide_state_dirty = false;
         if (pos) *pos = P;
         if (bytes) *bytes = snap->ram_bytes();
+        if (prof) {
+            const auto prof_t1 = std::chrono::steady_clock::now();
+            std::fprintf(stderr,
+                         "[base-restore] total_ms=%.2f validate_ms=%.2f crc_ms=%.2f copies_ms=%.2f payload=%zu\n",
+                         prof_ms(prof_t0, prof_t1), prof_ms(prof_t0, prof_t_validate), crc_ms,
+                         prof_ms(prof_t_validate, prof_t1), snap->ram_bytes());
+        }
         return true;
     }
 

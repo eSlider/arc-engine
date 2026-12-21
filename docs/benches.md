@@ -1386,3 +1386,113 @@ an ordinary posted store rather than an `atomic_ref` release store; the
 timeout error is rank-local and not host-visible (process restart required);
 the shared-host measurements have order/thermal variance, especially at 190K
 and 393K.
+
+## Base snapshot restore coalescing (#121, 2026-12-21)
+
+Part of epic #101. Public `main` `ec7e515` base restore (`BL`) copies the
+canonical per-rank snapshot payload into many per-layer/per-state device
+destinations. This slice measures that path, then adds an opt-in bounded
+coalesced restore (`B70_BASE_COALESCE=1`, default **off**) that preserves the
+snapshot format, AEB1 container, header/tag/geometry checks and full payload
+CRC32C validation.
+
+### Baseline audit (public main, 2x Arc B580, TP=2, AOT G21)
+
+Profiled with `B70_BASE_PROFILE=1` on regenerated snapshots (q8_0 at 4K/60K,
+q4v at 190K; synthetic token-id prefix + 64-token suffix, 32 greedy tokens,
+1024-token distractor overwriting the KV prefix between repeated restores).
+Steady `BL` rows had the VMM pages already committed; the first `BR`-loaded
+restore pays page-commit preparation separately (`prep_ms`).
+
+| profile | payload bytes | steady BL ms | validate CRC ms | copy phase ms | segments/rank | copies/rank | launches/rank | rank bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4K q8_0 | 125,813,840 | 25.2-27.6 | 9.5-9.7 | 15.7-18.0 | 92 | 92 | 44 | 62,898,688 |
+| 60K q8_0 | 934,632,912 | 186.0-216.3 | 69.8-71.3 | 115.5-145.0 | 92 | 166 | 118 | 467,196,416 |
+| 190K q4v | 1,891,326,224 | 370.1-433.7 | 140.5-146.5 | 229.6-289.6 | 103 | 263 | 200 | 945,283,072 |
+
+Per-rank copy phase bandwidth was asymmetric (rank 0 ≈8-12 GB/s, rank 1
+≈5-7 GB/s end-to-end submit+wait), and the payload CRC32C alone was about
+37-39 % of steady restore time. Fresh `BR`-loaded restores also paid VMM page
+commit preparation (≈18-38 ms at 60K/190K); whole-restore effective bandwidth
+including CRC was ≈4.4-5.0 GB/s. Plain coalescing alone only changed the
+copy phase by a few percent because pageable H2D throughput dominates; the
+gain comes from bounded coalesced staging/scatter plus overlapping both ranks
+and hiding the still-required payload CRC check behind the copies.
+
+### Opt-in coalesced restore
+
+- `shared/base_restore_plan.hpp`: pure host planner. Splits any segment larger
+  than the staging bound, sorts by source address, merges only exact
+  byte-adjacent ranges into batches ≤ `B70_BASE_STAGE_MB` (default 16 MiB per
+  rank, allowed 1-128), and never bridges a gap between allocations. Host CPU
+  tests cover bounded splitting, exact destination placement, non-adjacent
+  sources and determinism.
+- Per rank, one bounded staging upload per batch is followed by a single
+  `BaseScatterKernel` launch with a descriptor/prefix table; word granularity is
+  used only when every placement in the batch is 4-byte aligned, otherwise the
+  byte path preserves exact placement for odd tails. Snapshot payload vectors
+  stay ordinary pageable host RAM: no bulk pinned/USM-host memory and no format
+  or AEB1/header/CRC/tag changes.
+- `B70_BASE_COALESCE=1` (opt-in; default off) enables the coalesced plan, rank
+  copy overlap (TP>1; `B70_BASE_RANK_OVERLAP=0` disables it for diagnostics) and
+  concurrent payload CRC32C validation. The payload CRC is still computed on
+  every restore; a mismatch fails the restore before host sequence state is
+  updated, so the caller's fail-closed fallback still resets and cold-prefills.
+- Device budget is bounded: 16 MiB staging + 256 KiB descriptor buffer per
+  rank (≈32.5 MiB total VRAM at TP=2). Host RSS is unchanged (4K/60K/190K after
+  restore: ≈1,031 / 1,772 / 2,685 MiB in both arms).
+
+### Steady A/B (medians/ranges over 3-5 restores per arm)
+
+| profile | baseline BL ms | coalesced BL ms | delta | baseline → coalesced per-rank copies / launches | greedy md5 |
+|---|---:|---:|---:|---|---|
+| 4K q8_0 | 26.9 (25.2-27.6) | 13.5 (11.6-16.8) | **-50 %** | 92/44 → 7/6 (6 batches) | `94ff971e…` both |
+| 60K q8_0 | 203.9 (186.0-216.3) | 95.0 (89.3-99.3) | **-53 %** | 166/118 → 33/32 (32 batches) | `2c001b55…` both |
+| 190K q4v | 387.3 (370.1-433.7) | 179.2 (177.2-183.3) | **-54 %** | 263/200 → 64/63 (63 batches) | `510b74e2…` both |
+
+Fresh `BR`-loaded first restores (including VMM page commit preparation):
+60K baseline 233.5-344.2 ms vs coalesced 104.3-115.0 ms; 190K baseline
+433.0-656.1 ms vs coalesced 202.0-202.2 ms. Suffix prefill stayed in the same
+range (4K ≈92-111 ms, 60K ≈105-124 ms, 190K ≈122-153 ms). Warm TTFT
+(restore + suffix, same-process pairs): 4K 127.0 → 114.4 ms (-10 %); 60K
+291.5 → 214.7 ms (-26 %); 190K 560.5 → 305.7 ms (-45 %), with the 190K
+baseline BL itself showing ±8 % run-to-run spread. The greedy md5 was
+identical to the reference continuation from the saved state and to the other
+arm for every profile, including after the 1024-token distractor overwrote the
+KV prefix.
+
+### Gates
+
+- Host CPU suite (`g++ -std=c++20 -O2 -DB70_SHARED_HOST_ONLY
+  shared/test_shared_cpu.cpp`): PASS, including `test_base_restore_plan` and
+  structure-vs-CRC validation coverage; Go `tools` `go test -race ./...` +
+  `go vet ./...`: PASS.
+- Exact byte readback (`B70_BASE_VERIFY=1`, restored device bytes copied back
+  and compared to the snapshot): 4K 125,797,376 bytes, 60K 934,392,832 bytes,
+  190K q4v 1,890,566,144 bytes verified with **0 mismatches** per rank,
+  covering KV data, scales, q4v sinks, pooled indexer blocks and all running
+  state (conv/SSM/PLE/indexer tail/last_h). The q4v run covers BF16 sinks and
+  V FWHT-256 packed KV.
+- Warm-state determinism (`tools/serve-determinism`, lossless f16 ctx 4096/8192,
+  MTP4 adaptive, checkpoints + base slots, pinned base): 9/9 cases with
+  `--slots 1` and 16/16 with `--slots 2` (including `base prefix restore` and
+  wide slot reuse) for both `B70_BASE_COALESCE=1` and default off.
+- AOT G21 build (`scripts/build.sh`) + `scripts/verify-aot.sh`: PASS
+  (`intel_gpu_bmg_g21`). Spill gate: 18 images, 2,004 kernels, 3 spilling,
+  total spill 63,488 B; the only new kernel (`BaseScatterKernel`) has 0 B
+  spill, and the three spilling images are the pre-existing GqaFlashAttn256Fa2
+  f16/q8 and QsaSparseAttn256XmxQ8 kernels → **0 new spills**.
+- Off-peak GPU windows only; production service restored healthy after every
+  window. No production config, unit, dist or container changes.
+
+### Verdict / limitations
+
+Keep `B70_BASE_COALESCE=1` opt-in and default **off** (defaults unchanged);
+the coalesced path cuts steady `BL` restore by about half (-50/-53/-54 % at
+4K/60K/190K) and warm TTFT by -10/-26/-45 %, with exact byte placement, full
+CRC validation still enforced and bounded device memory. Limitations: the
+greedy parity prompts are synthetic token-id prefixes with a suffix (no
+separate NIAH needle prompt was run); rank bandwidth asymmetry makes 190K
+baseline runs noisy; the coalesced path adds one scatter kernel symbol (CPU
+compile/launch cost is negligible at these sizes); VMM first-restore page
+commit preparation is still paid on a fresh preload load.

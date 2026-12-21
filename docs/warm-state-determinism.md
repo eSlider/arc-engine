@@ -67,6 +67,11 @@ prefilled continuously.
    the same derived request state as checkpoint restore and leaves the history
    equal to the saved prefix. A corrupt, truncated or off-by-one boundary is
    rejected whole and the caller falls back to cold prefill.
+   **Opt-in coalesced restore (#121).** `B70_BASE_COALESCE=1` (default off)
+   only changes the device copy schedule (bounded staging + scatter, overlapped
+   ranks and concurrent payload CRC32C); snapshot bytes, header/payload CRC,
+   geometry/tag checks and fail-closed rejection are unchanged, and exact
+   restore bytes plus these determinism cases are covered by the #121 gates.
    **Pinned map / startup preload (#90).** `--base-pin N` pins up to N bases
    against LRU eviction without changing the restored bytes (pinned entries
    still count toward `--base-slots` / `--base-budget-mb`; a new pinned base
