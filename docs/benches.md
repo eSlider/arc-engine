@@ -2369,3 +2369,32 @@ snapshot layout or configuration was changed. Full method and tables are in
   conversion (RNE/known encodings/subnormal round trip) and FP16 launch-arg
   checks; full suite PASS; AOT spill gate unchanged (3 pre-existing spills,
   63,488 B, new 0 B).
+
+## QSA sparse-decode occupancy/SLM headroom probe (#151, clean negative, 2026-12-21)
+
+Part of epic #101 (H5). Isolated one-B580 probe of the production sparse q8_0
+decode/verify XMX kernel (`QsaSparseAttn256XmxQ8Kernel<256,true>`, opt-in PIPE
+variant, and a bounded lower-SLM V1 variant reusing `k_slm` for Q staging;
+`b70-engine/tests/qsa_sparse_occupancy_gpu_test.cpp`, no production dispatch or
+default change). Full occupancy table and method are in
+[qsa-decode-pipeline.md](qsa-decode-pipeline.md#sparse-decode-occupancyslm-headroom-probe-151-clean-negative-2026-12-21).
+
+- **Occupancy (B580, TP=2 rank-local H=8/KV=1, 32 splits, M=1/5 @ 60K/262K):**
+  AOT `.ze_info` 256 GRF, SIMD16, `eu_thread_count: 4` => 32 hardware thread
+  slots per Xe core / 16 SG per WG = **2 WGs per Xe core register limit**.
+  Source SLM/WG: V1 31,744 B (4 WGs/core), PIPE 40,192 B (3 WGs/core),
+  lower-SLM V1 27,650 B (4 WGs/core). All are register-limited at 2 WGs/core;
+  grid is 32 WGs in a 40-WG (20 Xe-core x 2) wave = 0.8 wave (1 wave).
+  SLM used at 2 WGs/core: 62,240 B (47.5 %) V1, 80,384 B (61.3 %) PIPE,
+  55,300 B (42.2 %) lower-SLM. SLM is not the occupancy limiter.
+- **Microbench (kernel-only event us / unprofiled full-path us):** V1 kernel
+  23.9 us (M=1 60K) and 93.1 us (M=5 262K random), PIPE 22.8 / 87.2 us,
+  lower-SLM 23.8 / 92.0 us. Unprofiled full path (union+kernel+reduce) V1
+  47.7 / 86.4 us (M=1 60K/262K), 99.4 / 164.1 us (M=5 shared/random 262K);
+  lower-SLM +0.05..+0.97 % (max M=5 random), no repeatable >= 5 % gain.
+- **Parity/gates:** V1 == PIPE == lower-SLM 0-ULP on output, `part_o`, `part_ms`
+  for q8_0/q4v, M=1/2/5/8, 60K/262K, including q4v sinks and repeats. Existing
+  `qsa_decode_gpu_test gate` PASS (2676 cases, 0 mismatch, 0 ULP); AOT spill
+  gate unchanged (19 images, 2019 kernels, 3 pre-existing spilling, 63,488 B;
+  lower-SLM/PIPE/q4v decode variants 0 spills). Host CPU suite, Go tests/vet
+  and `git diff --check` PASS. **Verdict: clean negative; no flag shipped.**
