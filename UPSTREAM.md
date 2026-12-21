@@ -70,6 +70,13 @@ repository keeps only what the engine needs to build:
    IQ MoE gate-up/down kernels keep two output rows per subgroup in flight
    (four / two weight rows). Bit-identical to the scalar path; see
    `docs/moe-prefetch.md`.
+8. `shared/xe2_vit_ops.hpp` / `shared/vit_pack.hpp` /
+   `b70-engine/src/models/qwen35_vision.hpp` — opt-in `B70_VIT_PREPACK`
+   (default `0`, **rejected negative**): one-time 16-bit ViT weight prepack to
+   DPAS B layout; bit-exact but 3.8–5.7 % slower encode and +0.23 s load, so
+   the raw hardware-transpose path stays the default. Opt-in
+   `B70_VIT_PROF=1` (with `B70_PROF=1`) reports encode phase timings; see
+   `docs/vision-vit-prepack.md`.
 
 Vendored sources otherwise track the pinned commit; the items above are local
 extensions on top of that snapshot.
