@@ -3,11 +3,12 @@
 // Runs the native XeBit3 per-pair gate_up and down launchers with mode 0 (legacy) and mode 1
 // (exact: load each 3-row 32-K block once, reuse the hi row for sub=0/1; down keeps the legacy
 // t=15 separately rounded product+add) on the same synthetic expert bank and requires bit-identical
-// outputs for M = 1..5, including duplicate expert ids across rows.
+// outputs for M = 1..5, including duplicate expert ids across rows at every M >= 2.
 //
-// Build (AOT):
+// Build (AOT; use the engine's precise FP flags or FMA contraction can differ by body):
 //   eval "$(OCLOC_DIR=../arc-engine/.ocloc bash scripts/bootstrap-ocloc.sh)"
 //   icpx -fsycl -fsycl-targets=intel_gpu_bmg_g21 -O2 -std=c++20 -w -I shared \
+//        -fp-model=precise -ffp-contract=off -foffload-fp32-prec-div -foffload-fp32-prec-sqrt \
 //        b70-engine/tests/moe_decode_exact_gpu_test.cpp -o /tmp/moe_decode_exact_gpu_test
 // JIT: replace -fsycl-targets with spir64.
 #include "device.hpp"
@@ -87,8 +88,12 @@ int main() {
             std::mt19937 rng(700 + M);
             std::vector<int32_t> ids(P);
             for (int i = 0; i < P; ++i) ids[i] = static_cast<int32_t>(rng() % 16);
-            if (M == 5) {
-                ids[8] = ids[0]; ids[9] = ids[0]; ids[20] = ids[3]; // duplicate experts across rows
+            if (M >= 2) ids[TOPK] = ids[0];             // duplicate expert across rows
+            if (M >= 3) ids[2 * TOPK] = ids[0];
+            if (M >= 4) ids[3 * TOPK] = ids[0];
+            if (M >= 5) {
+                ids[4 * TOPK] = ids[0]; ids[4 * TOPK + 1] = ids[0]; // 5-way across rows + within-row duplicate
+                ids[20] = ids[3];
             }
             std::vector<float> wts(P), x(static_cast<size_t>(M) * HID), act_rot(static_cast<size_t>(P) * FFB);
             for (int i = 0; i < P; ++i) wts[i] = 1.0f / (1.0f + static_cast<float>(i % 5));
