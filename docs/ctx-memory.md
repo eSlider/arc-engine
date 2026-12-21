@@ -215,6 +215,24 @@ this is evidence to keep C-RHT-2b opt-in, not a default promotion. `loop tok/s` 
 rate at ~4.6K active context (not the production MTP4 profile); the 68.2 vs 72.2/75.8 difference
 mixes indexer cost and run noise and does not establish a decode-regression claim.
 
+### 104K needle gate (single greedy run per arm)
+
+Qwen4-35B-A3B XeBit3, TP=2, ctx 262144, `q8_0`, MTP 0, balanced; 104,272-token prompt built from
+public repo docs with three six-digit facts at 45k/110k/175k byte offsets and a trailing question;
+32 greedy tokens. All three arms used the same binary and prompt; E4M3 ran the legacy scalar score
+path (`B70_QSA_IDX_XMX` unset).
+
+| arm | prefill tok/s | decode tok/s (32 tok) | VRAM banner | three codes answered |
+|---|---:|---:|---:|---|
+| F16 | 2377.4 | 79.01 | 17.80 GiB | 3/3 |
+| E4M3 (`B70_IDX_POOL_FP8=1`) | 2145.8 | 81.22 | 17.65 GiB | 3/3 |
+| C-RHT-2b (`B70_QSA_INDEX=crht2b`) | 2590.5 | 82.05 | 17.53 GiB | **0/3** |
+
+C-RHT-2b was not slower here (single-run MTP0 prefill/decode), but it **failed the needle**: it
+repeated the question and drifted into document text instead of emitting the three codes. Combined
+with the rank1/top512 drop on real pooled keys, this keeps C-RHT-2b default-off. Higher-context
+412K/512K needle and MTP4 production-profile runs were not measured in this slice.
+
 ## `--kv q4v` — V-side 4-bit KV cache (opt-in)
 
 `--kv q4v` (alias `--kv k8v4`) keeps K in the q8_0 block-32 cache (int8 + f16 scale) and stores V as
