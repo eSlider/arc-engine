@@ -24,6 +24,7 @@
 #include "hc_plan.hpp"
 #include "checkpoint.hpp"
 #include "base_snapshot.hpp"
+#include "session_snapshot_cache.hpp"
 #include "base_restore_plan.hpp"
 #include "deadwork.hpp"
 #include "vision_card.hpp"
@@ -5917,6 +5918,485 @@ static void test_base_snapshot_pinned_map_and_preload() {
     std::printf("[PASS] #90 pinned system-base map (hash/geometry/memcmp collision), pin/LRU budget and background AEB1 preload/promotion\n");
 }
 
+// #141: opt-in incremental AES1 session snapshot cache (host-only, AEB1 untouched).
+static void test_session_snapshot_file_and_validation() {
+    using namespace b70;
+    auto make_geom = [](uint64_t running = 64) {
+        SessionSnapshotGeometry g;
+        g.max_ctx = 4096;
+        g.tp = 2;
+        g.kv_tag = 1;
+        g.kv_layers = 11;
+        g.idx_layers = 11;
+        g.idx_pool_tag = 0;
+        g.kpool = 4;
+        g.running_bytes = running;
+        return g;
+    };
+    auto make_fp = [](uint8_t seed) {
+        std::array<uint8_t, 32> a{};
+        for (size_t i = 0; i < a.size(); ++i) a[i] = static_cast<uint8_t>(seed + i);
+        return a;
+    };
+    auto fill = [](std::vector<uint8_t>* v, size_t n, uint8_t seed) {
+        v->resize(n);
+        for (size_t i = 0; i < n; ++i) (*v)[i] = static_cast<uint8_t>(seed + i * 7);
+    };
+    auto read_file = [](const std::string& p) {
+        std::ifstream in(p, std::ios::binary);
+        return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    auto write_file = [](const std::string& p, const std::vector<uint8_t>& b) {
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+    };
+
+    const std::string base = "/tmp/b70_session_aes1_test_" +
+                             std::to_string(static_cast<long long>(::getpid()));
+    const std::string p = base + ".aes1";
+    ::unlink(p.c_str());
+    const SessionSnapshotGeometry geom = make_geom();
+    const auto fp = make_fp(0x11);
+    const std::array<uint8_t, 32> key = make_fp(0x77);
+    SessionSnapshotDelta first;
+    first.pos = 128;
+    for (int i = 0; i < first.pos; ++i) first.history_append.push_back(1000 + i);
+    fill(&first.running, 64, 0x21);
+    fill(&first.kv_append, 4096, 0x33);
+    fill(&first.pooled_append, 256, 0x44);
+    SessionSnapshotInfo info;
+    std::string why;
+    assert(SessionSnapshotFile::create(p, geom, fp, key, first, &info, &why));
+    struct stat st{};
+    assert(::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600);
+    const uint64_t expect_first = 1024 + 128u * 4u + 64u + 4096u + 256u + 256u;
+    assert(static_cast<uint64_t>(st.st_size) == expect_first);
+    assert(info.generation == 1 && info.pos == 128 && info.manifest_count == 1 && !info.fallback_used);
+
+    SessionSnapshot loaded;
+    assert(SessionSnapshotFile::load(p, geom, fp, &loaded, &info, &key, true, &why));
+    assert(loaded.pos == 128 && loaded.generation == 1 && loaded.history.size() == 128);
+    assert(loaded.history[0] == 1000 && loaded.history[127] == 1127);
+    assert(loaded.running == first.running && loaded.kv == first.kv_append &&
+           loaded.pooled == first.pooled_append);
+    assert(info.manifest_count == 1 && !info.fallback_used && info.committed_end == expect_first);
+
+    // Incremental append: only new history tokens, updated running state and new KV/pooled chunks.
+    SessionSnapshotDelta d2;
+    d2.pos = 160;
+    for (int i = 0; i < 32; ++i) d2.history_append.push_back(5000 + i);
+    fill(&d2.running, 64, 0x55);
+    fill(&d2.kv_append, 2048, 0x66);
+    fill(&d2.pooled_append, 64, 0x77);
+    const uint64_t expect_second = expect_first + 32u * 4u + 64u + 2048u + 64u + 256u;
+    assert(SessionSnapshotFile::append(p, d2, &info, &why));
+    assert(info.generation == 2 && info.pos == 160 && info.committed_end == expect_second);
+    assert(::stat(p.c_str(), &st) == 0 && static_cast<uint64_t>(st.st_size) == expect_second);
+    if (!SessionSnapshotFile::probe(p, nullptr, nullptr, nullptr, &info, &why)) {
+        std::fprintf(stderr, "probe failed: %s\n", why.c_str());
+        assert(false);
+    }
+    assert(info.generation == 2 && info.pos == 160 && info.manifest_count == 2);
+
+    SessionSnapshot snap2;
+    assert(SessionSnapshotFile::load(p, geom, fp, &snap2, &info, &key, true, &why));
+    assert(snap2.generation == 2 && snap2.pos == 160 && snap2.history.size() == 160);
+    assert(snap2.history[128] == 5000 && snap2.history[159] == 5031);
+    assert(std::equal(snap2.history.begin(), snap2.history.begin() + 128, first.history_append.begin()));
+    assert(snap2.running == d2.running);
+    assert(snap2.kv.size() == 4096 + 2048 &&
+           std::equal(snap2.kv.begin(), snap2.kv.begin() + 4096, first.kv_append.begin()) &&
+           std::equal(snap2.kv.begin() + 4096, snap2.kv.end(), d2.kv_append.begin()));
+    assert(snap2.pooled.size() == 256 + 64 &&
+           std::equal(snap2.pooled.begin(), snap2.pooled.begin() + 256, first.pooled_append.begin()) &&
+           std::equal(snap2.pooled.begin() + 256, snap2.pooled.end(), d2.pooled_append.begin()));
+
+    // Append with empty running keeps the previous running state; history/hash and chunks extend.
+    SessionSnapshotDelta d3;
+    d3.pos = 192;
+    for (int i = 0; i < 32; ++i) d3.history_append.push_back(6000 + i);
+    fill(&d3.kv_append, 512, 0x88);
+    const uint64_t expect_third = expect_second + 32u * 4u + 512u + 256u;
+    assert(SessionSnapshotFile::append(p, d3, &info, &why));
+    assert(info.generation == 3 && info.pos == 192 && info.committed_end == expect_third);
+    SessionSnapshot snap3;
+    assert(SessionSnapshotFile::load(p, geom, fp, &snap3, nullptr, &key, true, &why));
+    assert(snap3.pos == 192 && snap3.running == d2.running &&
+           snap3.history[160] == 6000 && snap3.kv.size() == 4096 + 2048 + 512);
+
+    // Delta validation fails closed without changing the committed file.
+    assert(::stat(p.c_str(), &st) == 0);
+    const uint64_t before_bad = static_cast<uint64_t>(st.st_size);
+    SessionSnapshotDelta bad = d3;
+    bad.pos = 220;   // history length no longer matches position delta
+    assert(!SessionSnapshotFile::append(p, bad, nullptr, &why));
+    bad = d3;
+    bad.running.assign(12, 1);   // wrong running state size
+    assert(!SessionSnapshotFile::append(p, bad, nullptr, &why));
+    bad = d3;
+    bad.pos = 100;   // regression
+    bad.history_append.clear();
+    assert(!SessionSnapshotFile::append(p, bad, nullptr, &why));
+    bad = d3;
+    bad.history_append[0] = -1;   // negative token
+    assert(!SessionSnapshotFile::append(p, bad, nullptr, &why));
+    assert(::stat(p.c_str(), &st) == 0 && static_cast<uint64_t>(st.st_size) == before_bad);
+    SessionSnapshot after_bad;
+    assert(SessionSnapshotFile::load(p, geom, fp, &after_bad, nullptr, &key, true, &why));
+    assert(after_bad.generation == 3 && after_bad.pos == 192);
+
+    // Cross-model, geometry/tag/session-key rejection before read/restore.
+    assert(!SessionSnapshotFile::load(p, geom, make_fp(0x99), &loaded, nullptr, &key, true, &why));
+    assert(why.find("mismatch") != std::string::npos);
+    SessionSnapshotGeometry gbad = geom;
+    gbad.max_ctx++;
+    assert(!SessionSnapshotFile::load(p, gbad, fp, &loaded, nullptr, &key, true, &why));
+    gbad = geom; gbad.tp = 4;
+    assert(!SessionSnapshotFile::load(p, gbad, fp, &loaded, nullptr, &key, true, &why));
+    gbad = geom; gbad.kv_tag = 3;
+    assert(!SessionSnapshotFile::load(p, gbad, fp, &loaded, nullptr, &key, true, &why));
+    gbad = geom; gbad.idx_pool_tag = 2;
+    assert(!SessionSnapshotFile::load(p, gbad, fp, &loaded, nullptr, &key, true, &why));
+    gbad = geom; gbad.kpool = 8;
+    assert(!SessionSnapshotFile::load(p, gbad, fp, &loaded, nullptr, &key, true, &why));
+    gbad = geom; gbad.running_bytes = 32;
+    assert(!SessionSnapshotFile::load(p, gbad, fp, &loaded, nullptr, &key, true, &why));
+    const auto other_key = make_fp(0xaa);
+    assert(!SessionSnapshotFile::load(p, geom, fp, &loaded, nullptr, &other_key, true, &why));
+
+    // A valid-header tag corruption (recomputed CRC) is rejected by decode, not loaded.
+    const auto good_file = read_file(p);
+    {
+        auto raw = good_file;
+        for (int s = 0; s < 2; ++s) {
+            std::array<uint8_t, 512> slot{};
+            std::memcpy(slot.data(), raw.data() + s * 512, 512);
+            session_detail::SessionSuperblock s2;
+            assert(session_detail::decode_superblock(slot.data(), 512, &s2, &why));
+            s2.geometry.idx_pool_tag = 9;
+            const auto enc = session_detail::encode_superblock(s2);
+            std::memcpy(raw.data() + s * 512, enc.data(), 512);
+        }
+        const std::string pt = base + ".badtag";
+        write_file(pt, raw);
+        assert(!SessionSnapshotFile::load(pt, geom, fp, &loaded, nullptr, &key, true, &why));
+        ::unlink(pt.c_str());
+    }
+
+    // Corrupt latest commit payload falls back to the previous committed copy when allowed.
+    {
+        auto raw = good_file;
+        raw[raw.size() - 400] ^= 0x40;   // inside commit 3 data (before its manifest)
+        const std::string pc = base + ".corrupt";
+        write_file(pc, raw);
+        SessionSnapshot fallback;
+        SessionSnapshotInfo finfo;
+        assert(SessionSnapshotFile::load(pc, geom, fp, &fallback, &finfo, &key, true, &why));
+        assert(fallback.generation == 2 && fallback.pos == 160 && finfo.fallback_used);
+        assert(!SessionSnapshotFile::load(pc, geom, fp, &fallback, nullptr, &key, false, &why));
+        ::unlink(pc.c_str());
+    }
+    // Truncation in the latest commit also falls back; truncation into the base rejects.
+    {
+        std::vector<uint8_t> trunc(good_file.begin(), good_file.begin() + static_cast<long>(expect_second) + 8);
+        const std::string pt = base + ".trunc";
+        write_file(pt, trunc);
+        SessionSnapshot fallback;
+        SessionSnapshotInfo finfo;
+        assert(SessionSnapshotFile::load(pt, geom, fp, &fallback, &finfo, &key, true, &why));
+        assert(fallback.generation == 2 && fallback.pos == 160 && finfo.fallback_used);
+        std::vector<uint8_t> trunc0(good_file.begin(), good_file.begin() + 600);
+        write_file(pt, trunc0);
+        assert(!SessionSnapshotFile::load(pt, geom, fp, &fallback, nullptr, &key, true, &why));
+        ::unlink(pt.c_str());
+    }
+    // Uncommitted trailing bytes (crash before metadata commit) are ignored and truncated on append.
+    {
+        auto raw = good_file;
+        raw.insert(raw.end(), 1234, 0x5a);
+        const std::string pg = base + ".garbage";
+        write_file(pg, raw);
+        SessionSnapshot ok;
+        assert(SessionSnapshotFile::load(pg, geom, fp, &ok, nullptr, &key, true, &why));
+        assert(ok.generation == 3 && ok.pos == 192);
+        SessionSnapshotDelta d4;
+        d4.pos = 200;
+        d4.history_append.assign(8, 7000);
+        fill(&d4.kv_append, 128, 0x99);
+        SessionSnapshotInfo i4;
+        assert(SessionSnapshotFile::append(pg, d4, &i4, &why));
+        assert(i4.generation == 4 && i4.pos == 200);
+        struct stat pst{};
+        assert(::stat(pg.c_str(), &pst) == 0);
+        assert(static_cast<uint64_t>(pst.st_size) == i4.committed_end);
+        assert(SessionSnapshotFile::load(pg, geom, fp, &ok, nullptr, &key, true, &why) && ok.pos == 200);
+        ::unlink(pg.c_str());
+    }
+    // Crash during metadata write: the newest slot is corrupt, previous slot is used.
+    {
+        auto raw = good_file;
+        raw[20] ^= 0x20;   // corrupt slot 0 (generation 3 header)
+        const std::string ph = base + ".hdr";
+        write_file(ph, raw);
+        SessionSnapshot fallback;
+        SessionSnapshotInfo finfo;
+        assert(SessionSnapshotFile::load(ph, geom, fp, &fallback, &finfo, &key, true, &why));
+        assert(fallback.generation == 2 && fallback.pos == 160 && finfo.fallback_used);
+        auto raw_both = raw;
+        raw_both[512 + 20] ^= 0x20;   // corrupt slot 1 too
+        write_file(ph, raw_both);
+        assert(!SessionSnapshotFile::load(ph, geom, fp, &fallback, nullptr, &key, true, &why));
+        ::unlink(ph.c_str());
+    }
+
+    // Bridge from/to existing BaseSnapshot: exact canonical buffers round-trip, AEB1 untouched.
+    {
+        BaseSnapshot s;
+        s.history.resize(257);
+        for (int i = 0; i < 257; ++i) s.history[static_cast<size_t>(i)] = 5000 + i;
+        s.running.assign(64, 7);
+        s.kv.resize(333, 0x5a);
+        s.pooled.assign(31, 0x77);
+        BaseSnapshotHeader h;
+        h.pos = 257;
+        h.max_ctx = 4096;
+        h.tp = 2;
+        h.kv_q8 = 1;
+        h.kv_layers = 11;
+        h.idx_layers = 11;
+        h.idx_pool_fp8 = 0;
+        h.kpool = 4;
+        h.running_bytes = s.running.size();
+        h.kv_bytes = s.kv.size();
+        h.pooled_bytes = s.pooled.size();
+        h.payload_crc32c = base_snapshot_payload_crc(s);
+        const auto enc = encode_base_snapshot_header(h);
+        s.header.assign(enc.begin(), enc.end());
+        assert(validate_base_snapshot(s, &h, &why));
+        const auto sgeom = session_geometry_from_base_header(h);
+        const std::string pb = base + ".frombase";
+        assert(write_session_snapshot_from_base(pb, s, fp, key, nullptr, &why));
+        SessionSnapshot ss;
+        assert(SessionSnapshotFile::load(pb, sgeom, fp, &ss, nullptr, &key, true, &why));
+        BaseSnapshot back;
+        assert(load_session_snapshot_as_base(ss, sgeom, &back, &why));
+        BaseSnapshotHeader bh;
+        assert(validate_base_snapshot(back, &bh, &why));
+        assert(back.history == s.history && back.running == s.running &&
+               back.kv == s.kv && back.pooled == s.pooled);
+        assert(bh.payload_crc32c == h.payload_crc32c && bh.pos == h.pos);
+        // Existing AEB1 container continues to work unchanged beside AES1.
+        const std::string pa = base + ".aeb1";
+        assert(write_base_snapshot_aeb1(pa, s, key, fp, &why));
+        BaseSnapshot aload;
+        assert(read_base_snapshot_aeb1(pa, &aload, nullptr, &why));
+        assert(aload.history == s.history && aload.kv == s.kv);
+        ::unlink(pb.c_str());
+        ::unlink(pa.c_str());
+    }
+
+    ::unlink(p.c_str());
+    std::printf("[PASS] #141 AES1 incremental session snapshot create/append/load, chunk CRC/SHA chain, "
+                "geometry/tag/cross-model rejection, previous-copy fallback and BaseSnapshot bridge\n");
+}
+
+static void test_session_snapshot_bytes_and_lru() {
+    using namespace b70;
+    auto make_geom = [](uint64_t running) {
+        SessionSnapshotGeometry g;
+        g.max_ctx = 262144;
+        g.tp = 2;
+        g.kv_tag = 1;
+        g.kv_layers = 11;
+        g.idx_layers = 11;
+        g.idx_pool_tag = 0;
+        g.kpool = 4;
+        g.running_bytes = running;
+        return g;
+    };
+    auto make_key = [](uint8_t seed) {
+        std::array<uint8_t, 32> a{};
+        for (size_t i = 0; i < a.size(); ++i) a[i] = static_cast<uint8_t>(seed * 13 + i);
+        return a;
+    };
+    auto first_delta = [](int pos, size_t running, size_t kv, size_t pooled) {
+        SessionSnapshotDelta d;
+        d.pos = pos;
+        d.history_append.reserve(static_cast<size_t>(pos));
+        for (int i = 0; i < pos; ++i) d.history_append.push_back(100 + i);
+        d.running.assign(running, 0x22);
+        d.kv_append.assign(kv, 0x33);
+        d.pooled_append.assign(pooled, 0x44);
+        return d;
+    };
+
+    // Incremental append writes only the new chunks/manifest vs a full snapshot rewrite at the
+    // new position; cumulative multi-save cost stays below repeated full rewrites.
+    {
+        const std::string base = "/tmp/b70_session_bytes_test_" +
+                                 std::to_string(static_cast<long long>(::getpid()));
+        const SessionSnapshotGeometry geom = make_geom(1024);
+        const auto fp = make_key(0x01);
+        const auto key = make_key(0x02);
+        SessionSnapshotDelta d1 = first_delta(64, 1024, 8192, 256);
+        auto d2 = d1;
+        d2.pos = 128;
+        d2.history_append.assign(64, 500);
+        d2.running.assign(1024, 0x55);
+        d2.kv_append.assign(8192, 0x66);
+        d2.pooled_append.assign(256, 0x77);
+        auto d3 = d1;
+        d3.pos = 192;
+        d3.history_append.assign(64, 600);
+        d3.running.assign(1024, 0x88);
+        d3.kv_append.assign(8192, 0x99);
+        d3.pooled_append.assign(256, 0xaa);
+        const std::string pinc = base + ".inc";
+        const std::string pfull = base + ".full";
+        ::unlink(pinc.c_str());
+        ::unlink(pfull.c_str());
+        SessionSnapshotInfo i1, i2, i3;
+        std::string why;
+        assert(SessionSnapshotFile::create(pinc, geom, fp, key, d1, &i1, &why));
+        assert(SessionSnapshotFile::append(pinc, d2, &i2, &why));
+        assert(SessionSnapshotFile::append(pinc, d3, &i3, &why));
+        const uint64_t append2_bytes = i2.committed_end - i1.committed_end;
+        const uint64_t append3_bytes = i3.committed_end - i2.committed_end;
+        // Full rewrite at the final position (single commit with all accumulated chunks).
+        SessionSnapshotDelta full = d1;
+        full.pos = d3.pos;
+        full.history_append = d1.history_append;
+        full.history_append.insert(full.history_append.end(), d2.history_append.begin(), d2.history_append.end());
+        full.history_append.insert(full.history_append.end(), d3.history_append.begin(), d3.history_append.end());
+        full.running = d3.running;
+        full.kv_append = d1.kv_append;
+        full.kv_append.insert(full.kv_append.end(), d2.kv_append.begin(), d2.kv_append.end());
+        full.kv_append.insert(full.kv_append.end(), d3.kv_append.begin(), d3.kv_append.end());
+        full.pooled_append = d1.pooled_append;
+        full.pooled_append.insert(full.pooled_append.end(), d2.pooled_append.begin(), d2.pooled_append.end());
+        full.pooled_append.insert(full.pooled_append.end(), d3.pooled_append.begin(), d3.pooled_append.end());
+        SessionSnapshotInfo ifull;
+        assert(SessionSnapshotFile::create(pfull, geom, fp, key, full, &ifull, &why));
+        assert(append2_bytes < ifull.committed_end && append3_bytes < ifull.committed_end);
+        // Cumulative incremental (create + 2 appends) is smaller than 3 full rewrites at each pos.
+        SessionSnapshotInfo a1, a2, a3;
+        const std::string pfull2 = base + ".full2";
+        const std::string pfull3 = base + ".full3";
+        ::unlink(pfull2.c_str());
+        ::unlink(pfull3.c_str());
+        SessionSnapshotDelta full2 = d1;
+        full2.pos = d2.pos;
+        full2.history_append.insert(full2.history_append.end(), d2.history_append.begin(), d2.history_append.end());
+        full2.running = d2.running;
+        full2.kv_append.insert(full2.kv_append.end(), d2.kv_append.begin(), d2.kv_append.end());
+        full2.pooled_append.insert(full2.pooled_append.end(), d2.pooled_append.begin(), d2.pooled_append.end());
+        assert(SessionSnapshotFile::create(pfull2, geom, fp, key, full2, &a2, &why));
+        assert(SessionSnapshotFile::create(pfull3, geom, fp, key, full, &a3, &why));
+        assert(i3.committed_end < i1.committed_end + a2.committed_end + a3.committed_end);
+        ::unlink(pinc.c_str()); ::unlink(pfull.c_str()); ::unlink(pfull2.c_str()); ::unlink(pfull3.c_str());
+    }
+
+    // Bounded directory cache: LRU eviction, byte budget, max entries, foreign-file coexistence.
+    {
+        const std::string dir = "/tmp/b70_session_lru_test_" +
+                                std::to_string(static_cast<long long>(::getpid()));
+        ::rmdir(dir.c_str());
+        const SessionSnapshotGeometry geom = make_geom(64);
+        const auto fp = make_key(0x10);
+        SessionSnapshotDiskCache cache(dir, 7000, 2);
+        std::string why;
+        assert(cache.init(&why));
+        struct stat dst{};
+        assert(::stat(dir.c_str(), &dst) == 0 && S_ISDIR(dst.st_mode) && (dst.st_mode & 0777) == 0700);
+        // A foreign .aeb1 file in the same directory is ignored and left untouched.
+        const std::string foreign = dir + "/foreign.aeb1";
+        { std::ofstream o(foreign, std::ios::binary); o << "not a session"; }
+        assert(cache.init(&why) && cache.entry_count() == 0 && cache.total_bytes() == 0);
+        assert(::access(foreign.c_str(), F_OK) == 0);
+
+        const auto kA = make_key(0x21), kB = make_key(0x22), kC = make_key(0x23), kD = make_key(0x24);
+        SessionSnapshotDelta dA = first_delta(32, 64, 1000, 100);
+        SessionSnapshotDelta dB = dA, dC = dA;
+        for (auto* d : {&dB, &dC}) {
+            for (auto& t : d->history_append) t += 100;
+        }
+        SessionSnapshotInfo inf;
+        assert(cache.put(kA, geom, fp, dA, &inf, &why));
+        assert(cache.put(kB, geom, fp, dB, &inf, &why));
+        assert(cache.entry_count() == 2 && cache.total_bytes() <= 7000);
+        // Touch A so B becomes the LRU victim.
+        SessionSnapshot s;
+        assert(cache.load(kA, geom, fp, &s, &inf, &why) && s.pos == 32);
+        assert(cache.put(kC, geom, fp, dC, &inf, &why));
+        assert(cache.entry_count() == 2 && cache.total_bytes() <= 7000);
+        assert(cache.has(kA) && cache.has(kC) && !cache.has(kB));
+        assert(::access((dir + "/" + session_detail::hex32(kB) + ".aes1").c_str(), F_OK) != 0);
+        const auto ev = cache.take_evicted();
+        assert(ev.size() == 1 && ev[0] == session_detail::hex32(kB));
+        // Append A within budget, verify bytes accounted and load works.
+        SessionSnapshotDelta da;
+        da.pos = 40;
+        da.history_append.assign(8, 900);
+        da.running.assign(64, 0x31);
+        da.kv_append.assign(256, 0x32);
+        assert(cache.append(kA, da, &inf, &why));
+        assert(inf.generation == 2 && inf.pos == 40 && cache.total_bytes() <= 7000);
+        assert(cache.load(kA, geom, fp, &s, nullptr, &why) && s.pos == 40 && s.generation == 2);
+        // Oversized single entry is refused without touching existing entries.
+        const size_t before_count = cache.entry_count();
+        const uint64_t before_bytes = cache.total_bytes();
+        SessionSnapshotDelta huge = first_delta(32, 64, 9000, 100);
+        assert(!cache.put(kD, geom, fp, huge, nullptr, &why));
+        assert(cache.entry_count() == before_count && cache.total_bytes() == before_bytes);
+        // Append that would exceed budget evicts the other entry, then fits.
+        int cur_pos = 40;
+        for (int i = 0; i < 40; ++i) {
+            if (!cache.has(kA)) break;
+            SessionSnapshotDelta grow;
+            grow.pos = cur_pos + 8;
+            grow.history_append.assign(8, 950 + i);
+            grow.kv_append.assign(1600, static_cast<uint8_t>(i));
+            if (!cache.append(kA, grow, nullptr, &why)) break;
+            cur_pos = grow.pos;
+        }
+        assert(cache.total_bytes() <= 7000 && cache.entry_count() <= 2);
+        assert(cache.has(kA) && cache.load(kA, geom, fp, &s, nullptr, &why) && s.pos == cur_pos);
+        // Re-init recovers the directory index and ignores foreign files/temp files.
+        const size_t count_before = cache.entry_count();
+        const uint64_t bytes_before = cache.total_bytes();
+        SessionSnapshotDiskCache cache2(dir, 7000, 2);
+        assert(cache2.init(&why));
+        assert(cache2.entry_count() == count_before && cache2.total_bytes() == bytes_before);
+        // max_entries = 1 keeps only the newest entry.
+        SessionSnapshotDiskCache small(dir, 7000, 1);
+        assert(small.init(&why));
+        if (small.entry_count() > 1) assert(false);
+        SessionSnapshotInfo i5;
+        assert(small.put(kD, geom, fp, dA, &i5, &why));
+        assert(small.entry_count() == 1 && small.has(kD));
+        assert(small.total_bytes() <= 7000);
+        // Corrupt cache file load fails closed (a single corrupt commit does not restore).
+        for (const auto& name : {session_detail::hex32(kD)}) {
+            const std::string pf = dir + "/" + name + ".aes1";
+            auto raw = std::vector<uint8_t>();
+            { std::ifstream in(pf, std::ios::binary);
+              raw.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()); }
+            if (!raw.empty()) raw[raw.size() - 300] ^= 0x10;
+            { std::ofstream out(pf, std::ios::binary | std::ios::trunc);
+              out.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size())); }
+        }
+        assert(!small.load(kD, geom, fp, &s, nullptr, &why));
+        small.remove(kD);
+        ::unlink(foreign.c_str());
+        for (const auto& kv : {kA, kB, kC, kD}) {
+            ::unlink((dir + "/" + session_detail::hex32(kv) + ".aes1").c_str());
+        }
+        ::rmdir(dir.c_str());
+    }
+    std::printf("[PASS] #141 incremental append bytes vs full rewrite, bounded AES1 directory LRU/budget, "
+                "max entries and foreign-file coexistence\n");
+}
+
 static int lookup_brute_force(const std::vector<int32_t>& hist, int len, int32_t cur, int n, int max_out,
                               int32_t* out) {
     if (n <= 0 || max_out <= 0 || len < n - 1) return 0;
@@ -11630,6 +12110,8 @@ int main() {
     test_base_snapshot_store_and_integrity();
     test_base_snapshot_aeb1_file();
     test_base_snapshot_pinned_map_and_preload();
+    test_session_snapshot_file_and_validation();
+    test_session_snapshot_bytes_and_lru();
     test_base_restore_plan();
     test_moe_router_determinism();
     test_moe_grouping_tile_bounds();

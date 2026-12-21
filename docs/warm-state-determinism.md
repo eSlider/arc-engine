@@ -171,10 +171,90 @@ unless `LcpRetentionPolicy::enabled` is true. The opt-in host helper adds:
   later requests until changed; they are configuration, not hidden warm state.
   Quality controls fail closed unless the sequence is empty.
 
+### Opt-in incremental session snapshot cache (#141)
+
+The existing AEB1 base-snapshot container (`shared/base_snapshot.hpp`,
+`BSN1` + `AEB1`) and all default `--serve`/config behavior are unchanged. The
+opt-in host helper `shared/session_snapshot_cache.hpp` adds a separate,
+default-off `AES1` file format for persistent long-session snapshots that grow
+across restart/sleep boundaries (no serve flag, protocol command, AEB1 header
+or BaseSnapshot layout was changed in this slice):
+
+- **Append-only payload, metadata committed last:** `AES1` has two alternating
+  512-byte superblock slots at offsets 0/512 and append-only payload at offset
+  1024. One commit writes only the new history-token delta, the updated running
+  state (may be reused by leaving it empty), appended KV rows/chunks and
+  appended pooled-blocks/chunks, then a 256-byte manifest, fsyncs, and finally
+  writes the next superblock slot and fsyncs again. The previous committed slot
+  is therefore intact until the metadata commit completes; data written before
+  a crash is trailing garbage beyond `committed_end`, ignored on load and
+  truncated before the next append. Initial creation is an atomic
+  temp+0600+fsync+rename+parent-fsync file write.
+- **Fail-closed validation before read/restore:** each manifest carries
+  generation/offset chain links, chunk offsets/lengths, per-chunk CRC32C, the
+  cumulative history SHA-256, the previous manifest offset and SHA-256, and its
+  own CRC32C. The superblock carries magic/version, geometry (context, TP, KV
+  tag, KV/indexer layer counts, indexer pool codec tag, kpool, running-state
+  size), model fingerprint, session key, cumulative history SHA-256, manifest
+  SHA-256 and header CRC32C. The manifest chain is walked backwards from the
+  newest superblock, then validated forwards for contiguous chunk placement
+  (`manifest` last in every commit), generation order, history-length/position
+  deltas, running-state size, layer/tag consistency, stream sizes and history
+  SHA-256. Cross-model fingerprint, geometry, tag and session-key mismatches
+  are rejected whole without fallback. A corrupt or truncated newest commit
+  falls back to the previous valid superblock slot/copy when
+  `allow_previous=true` (and is rejected when fallback is disabled or no
+  older copy validates).
+- **Bounded reference cache policy:** `SessionSnapshotDiskCache` manages
+  `<session-key-hex>.aes1` regular files in a caller-provided directory with a
+  byte budget and entry cap, LRU eviction (load/append touch), 0700 directory /
+  0600 file permissions, and an evicted-key list for caller bookkeeping. Foreign
+  files (including existing `.aeb1` base snapshots) are ignored. Re-initializing
+  the cache rescans the directory. Oversized sessions are refused without
+  touching existing entries.
+- **Ownership boundary:** the helper owns the `AES1` bytes/layout, append/load,
+  validation/fallback and the reference directory/LRU policy. The server/caller
+  owns the model fingerprint and session-key policy, the directory path and
+  budget, deciding when a session is saved (conversation switch/sleep/idle/
+  periodic growth) and which saved history is a valid prefix of an incoming
+  prompt, enabling the cache (default off), and driving GPU restore. The
+  helper only reads/writes ordinary local files and stores numeric token ids
+  and opaque payload bytes; callers must not put secrets/PII in keys,
+  fingerprints or logs.
+- **BaseSnapshot compatibility bridge:** `write_session_snapshot_from_base`
+  imports an existing full `BaseSnapshot` as the first `AES1` commit and
+  `load_session_snapshot_as_base` rebuilds the canonical history/running/KV/
+  pooled buffers and validated `BSN1` header, so existing AEB1 snapshots remain
+  readable/writable and can seed a session cache when a caller opts in. The
+  canonical `BaseSnapshot` KV is layer-major and P-dependent; `AES1` stores
+  caller-supplied incremental chunks/rows and needs an engine-side token-row
+  adapter before it could feed the device restore path directly (out of scope,
+  no GPU integration in this slice).
+- **Contract for a future server integration:** before restoring, the caller
+  builds the expected geometry and fingerprint, opens the cache by session key,
+  checks that saved history is an exact prefix of the incoming session (use the
+  existing history/LCP checks), and on any validation failure falls back to
+  cold prefill. Restore still goes through the existing base/checkpoint restore
+  path; q8_0/q4v session boundaries remain schedule-sensitive and are reported
+  as such, with exact lossless comparison required only for the same-schedule
+  f16 gate. Running-state bytes are appended per commit; a future compaction
+  policy is needed to reclaim stale running copies on very long sessions.
+
 ## Regression gates
 
 Host-only C++ fixtures in `shared/test_shared_cpu.cpp` (no GPU/SYCL), run by
 CI with the rest of the host suite:
+
+- `test_session_snapshot_file_and_validation` — `AES1` create/append/load
+  round-trip, incremental history/running/KV/pooled streams, chunk CRC32C and
+  cumulative SHA-256 chain, delta validation, cross-model/geometry/tag/
+  session-key rejection, corrupt/truncated latest-commit previous-copy
+  fallback, corrupt metadata slot fallback, trailing-uncommitted-byte
+  truncation, and exact `BaseSnapshot` bridge plus unchanged AEB1 read/write.
+- `test_session_snapshot_bytes_and_lru` — incremental append bytes below a full
+  rewrite at the same/final position, cumulative multi-save savings, bounded
+  directory LRU/byte/entry budgets, touching on load, oversized refusal,
+  re-init directory scan and foreign-file coexistence (including `.aeb1`).
 
 - `test_serve_warm_state_determinism` — deterministic greedy target over the
   real host primitives: repeated identical requests, `A -> B -> A` reset

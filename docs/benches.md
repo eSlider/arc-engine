@@ -1985,3 +1985,61 @@ caps, multi-root pin cap release, pinned-root protection from LRU, all-pinned
 `put` refusal, slot/byte budget accounting (including root-over-budget
 compatibility), and policy-off backward compatibility. The full host suite and
 Go tools tests/vet pass; CI static + G21 AOT gates verify the unchanged build.
+
+## Persistent incremental session snapshot cache (#141, 2026-12-21, host-only)
+
+Host-only evaluation of the existing full-rewrite AEB1 base-snapshot disk path
+and the opt-in `AES1` incremental session-snapshot helper
+(`shared/session_snapshot_cache.hpp`). No GPU/SYCL run and no production
+config/serve/AEB1 change; synthetic snapshot buffers match the public #90/#121
+shapes (Qwen4 TP=2 running state 66,552,832 B; q8_0 KV 13,760 B/token; F16
+pooled indexer 2,816 B per 4 tokens; 190K q4v matches the published
+1,771,626,656 B AEB1 file). Reproducible harness:
+`b70-engine/tests/session_cache_bench.cpp` (`--smoke` is run by CI; full run
+below used 3 reps per cell, host filesystem, fsync per write; `AEB1` reads use
+its O_DIRECT path and `AES1` reads use buffered pread after fadvise drop).
+
+| measurement | 20K q8_0 | 60K q8_0 | 190K q4v |
+|---|---:|---:|---:|
+| snapshot payload bytes | 355,912,832 | 934,632,832 | 1,771,626,144 |
+| AEB1 full write ms / file bytes | 175.0 / 355,913,344 | 442.4 / 934,633,344 | 640.2 / 1,771,626,656 |
+| payload CRC32C ms | 25.5 | 66.4 | 122.8 |
+| AEB1 read + CRC (restart load baseline) ms | 378.8 | 920.3 | 1,815.0 |
+| AES1 full create ms / file bytes | 177.3 / 355,914,112 | 446.3 / 934,634,112 | 605.8 / 1,771,627,424 |
+| AES1 load + validate ms | 241.4 | 784.5 | 1,156.1 |
+| AES1 append 8,192 new tokens: bytes / ms | 185,074,944 / 87.1 | 185,074,944 / 92.2 | 140,068,669 / 73.9 |
+| append bytes saved vs full snapshot | **48.0 %** | **80.2 %** | **92.1 %** |
+
+The append includes the full updated running state (66.55 MiB) plus new
+history tokens, KV rows and pooled blocks (the helper assumes the caller can
+append new KV/pooled rows; canonical `BaseSnapshot` KV is layer-major and
+needs an engine adapter before direct device restore — out of scope here). At
+20K the fixed running state caps the saving near half; at 60K/190K the gap is
+80–92 % per save.
+
+Repeated-save trajectory (q8_0 session growing 20K → 60K in 8K-token saves,
+6 saves):
+
+| policy | total bytes written | total write ms |
+|---|---:|---:|
+| full AEB1 rewrite each save | 3,871,640,064 | 1,712.7 |
+| AES1 create + 5 incremental appends | 1,267,399,552 | 571.0 |
+| savings | **67.3 %** | **66.7 %** |
+
+Validation and policy coverage in `shared/test_shared_cpu.cpp`:
+`test_session_snapshot_file_and_validation` (create/append/load exact stream
+round-trip, chunk CRC32C + manifest/header CRC32C + cumulative SHA-256 chain,
+delta rejection, cross-model/geometry/KV/indexer-tag/session-key rejection,
+corrupt/truncated latest-commit previous-copy fallback, corrupt metadata-slot
+fallback, uncommitted trailing-byte cleanup, BaseSnapshot bridge and unchanged
+AEB1 read/write) and `test_session_snapshot_bytes_and_lru` (incremental bytes
+below full rewrite, cumulative savings, bounded directory LRU/byte/entry
+budgets, touch-on-load, oversized refusal, re-init scan, foreign `.aeb1`
+coexistence). All host CPU tests and Go tools tests/vet pass; CI static smoke
+builds/runs the benchmark harness and the G21 AOT build is unchanged.
+
+Verdict: the full-rewrite gap is confirmed on host disk (write bytes/time);
+the opt-in `AES1` helper is landed default-off with fail-closed validation,
+previous-copy fallback, bounded LRU and backward-compatible AEB1 bridge. No
+serve flag/protocol/default integration in this slice; ownership and caller
+contract are documented in [warm-state-determinism.md](warm-state-determinism.md).
