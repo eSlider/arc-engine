@@ -317,6 +317,18 @@ public:
                                  std::vector<int>* evicted, std::string* err) {
         return graph && graph->base_snapshot_load_file(id, path, pos, bytes, evicted, err);
     }
+    // #129: opt-in per-slot wide prefix snapshots (dense wide Qwen4, ordinary host RAM).
+    bool supports_wide_prefix_snapshots() const {
+        return graph && graph->supports_wide_prefix_snapshots();
+    }
+    bool wide_prefix_snapshot_save(int slot, int id, int* pos, size_t* bytes,
+                                   std::vector<int>* evicted = nullptr) {
+        return graph && graph->wide_prefix_snapshot_save(slot, id, pos, bytes, evicted);
+    }
+    bool wide_prefix_snapshot_restore(int slot, int id, int* pos, size_t* bytes) {
+        return graph && graph->wide_prefix_snapshot_restore(slot, id, pos, bytes);
+    }
+    bool wide_prefix_snapshot_drop(int id) { return graph && graph->wide_prefix_snapshot_drop(id); }
     // #90: adopt AEB1 snapshots loaded in the background before model construction.
     bool install_base_preload(std::unique_ptr<BaseSnapshotPreloader> preloader) {
         auto* q = dynamic_cast<Qwen4Graph*>(graph.get());

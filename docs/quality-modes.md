@@ -108,6 +108,14 @@ Not guaranteed:
   segmentation and stays reported-only like multi-chunk prefill; it never
   enables sparse QSA and q8_0/q4v wide batching remains non-guaranteed/lossy.
   See [docs/wide-chunk-prefill.md](wide-chunk-prefill.md).
+- **opt-in `--wide-prefix-snapshots`.** Per-slot dense wide prefix snapshots
+  (#129) keep the lossless f16 parity target: restored prefix continuation
+  matches cold wide prefill token-for-token for each slot, including after slot
+  reuse/overwrite, and cross-slot/corrupt/geometry-mismatched snapshots are
+  rejected before device state is touched. The payload contract also records
+  q8_0 scales and q4v sinks where present, but q8_0 wide batching stays
+  non-guaranteed and q4v stays opt-in/lossy; wide mode remains dense-only.
+  See [docs/wide-prefix-snapshot.md](wide-prefix-snapshot.md).
 - **opt-in `--kv q4v`.** The V cache is block-32 4-bit with revision 1 (K stays
   q8_0; V is rotated with orthonormal FWHT-256 before quantisation and the
   attention output is un-rotated; exact BF16 attention sinks are kept for

@@ -19,6 +19,7 @@
 #include "xe2_qsa_decode.hpp"
 #include "qsa_virtual_pages.hpp"
 #include "qsa_wide_plan.hpp"
+#include "wide_prefix_snapshot.hpp"
 #include "dispatch_m.hpp"
 #include "hc_plan.hpp"
 #include "checkpoint.hpp"
@@ -10673,6 +10674,218 @@ static void test_qwen4_wide_chunk_prefill_contract() {
                 "guards, deterministic slot/row canonicalization, row-work and per-slot state accounting\n");
 }
 
+static void test_qwen4_wide_prefix_snapshot_contract() {
+    using namespace b70::wide_prefix;
+
+    WidePrefixGeometry live;
+    live.wide_slots = 2;
+    live.slot_ctx = 64;
+    live.dense_pos_limit = 64;
+    live.kpool = 4;
+    live.kv_tag = 0;
+    live.kv_layers = 2;
+    live.kv_heads = 1;
+    live.head_dim = 256;
+    live.tp = 2;
+    live.rec_layers = 2;
+    live.ple_layers = 1;
+    live.conv_bytes = 2 * 384 * 3 * sizeof(float);
+    live.ssm_bytes = 2 * 16 * 128 * 128 * sizeof(float);
+    live.ple_bytes = 8 * 9 * sizeof(float);
+    assert(wide_prefix_check_geometry(live) == Guard::ok);
+
+    auto make_snapshot = [&](const WidePrefixGeometry& g, int slot, int pos) {
+        WidePrefixSnapshot s;
+        for (int i = 0; i < pos; ++i) s.history.push_back(100 + slot * 1000 + i * 7);
+        WidePrefixHeader h;
+        assert(wide_prefix_fill_header(g, slot, pos, s.history, &h) == Guard::ok);
+        const WidePrefixOffsets off = offsets_for_header(h);
+        s.running.assign(off.running_bytes, 0);
+        s.kv.assign(off.kv_total_bytes, 0);
+        for (std::size_t i = 0; i < s.running.size(); ++i) s.running[i] = static_cast<uint8_t>(i * 13u + 1u);
+        for (std::size_t i = 0; i < s.kv.size(); ++i) s.kv[i] = static_cast<uint8_t>(i * 29u + 3u);
+        h.payload_crc32c = wide_prefix_payload_crc(s);
+        const auto enc = encode_wide_prefix_header(h);
+        s.header.assign(enc.begin(), enc.end());
+        return s;
+    };
+
+    const WidePrefixSnapshot good = make_snapshot(live, 0, 12);
+    WidePrefixHeader h;
+    assert(wide_prefix_validate(good, live, 0, &h) == Guard::ok);
+    assert(h.slot == 0 && h.pos == 12 && h.wide_slots == 2 && h.slot_ctx == 64);
+    assert(h.kv_tag == 0 && h.kv_layers == 2 && h.tp == 2 && h.history_bytes == 48);
+    assert(h.kv_bytes == 2ull * 12ull * 256ull * 2ull * 2ull);
+    assert(h.payload_bytes == good.ram_bytes() - kHeaderBytes);
+    const WidePrefixOffsets off = offsets_for_header(h);
+    assert(off.conv_off(0) == 48 && off.ssm_off(0) == 48 + live.conv_bytes &&
+           off.ple_off(0) == 48 + live.conv_bytes + live.ssm_bytes);
+    assert(off.conv_off(1) == 48 + live.conv_bytes + live.ssm_bytes + live.ple_bytes);
+    assert(off.running_bytes == 2ull * (live.conv_bytes + live.ssm_bytes + live.ple_bytes));
+    assert(off.kv_total_bytes == 2ull * h.kv_bytes);
+
+    // KV layout accounting: f16 (scale/sink free), q8_0 (K/V scales), q4v (scales + sinks).
+    WidePrefixGeometry f16 = live, q8 = live, q4v = live;
+    q8.kv_tag = 1;
+    q4v.kv_tag = 3;
+    WidePrefixKvLayerLayout l16, l8, l4;
+    assert(wide_prefix_kv_layer_layout(0, 1, 256, 12, &l16));
+    assert(wide_prefix_kv_layer_layout(1, 1, 256, 12, &l8));
+    assert(wide_prefix_kv_layer_layout(3, 1, 256, 12, &l4));
+    assert(l16.total() == 12ull * 1024ull && l16.k_sc == 0 && l16.k_sink == 0);
+    assert(l8.total() == 12ull * 544ull && l8.k_sc == 12ull * 8ull * 2ull && l8.k_sink == 0);
+    assert(l4.total() == 12ull * 416ull + 4096ull);
+    assert(l4.k_sink == 4ull * 256ull * 2ull && l4.v_sink == l4.k_sink);
+    assert(!wide_prefix_kv_layer_layout(2, 1, 256, 12, &l16));
+    assert(!wide_prefix_kv_layer_layout(3, 1, 128, 12, &l16));
+    assert(!wide_prefix_kv_layer_layout(0, 1, 250, 12, &l16));
+    for (int tag : {0, 1, 3}) {
+        WidePrefixGeometry g = live;
+        g.kv_tag = tag;
+        const WidePrefixSnapshot s = make_snapshot(g, 1, 9);
+        assert(wide_prefix_validate(s, g, 1) == Guard::ok);
+    }
+
+    // Header/fingerprint/geometry/cross-slot/payload guards stay fail-closed.
+    {
+        WidePrefixSnapshot s = good;
+        s.header[0] ^= 0xffu;
+        assert(wide_prefix_validate(s, live, 0) == Guard::corrupt_header);
+        s = good;
+        s.header.pop_back();
+        assert(wide_prefix_validate(s, live, 0) == Guard::bad_header_size);
+        WidePrefixHeader hh;
+        assert(decode_wide_prefix_header(good.header.data(), good.header.size(), &hh) == Guard::ok);
+        hh.magic ^= 1u;
+        auto enc = encode_wide_prefix_header(hh);
+        s.header.assign(enc.begin(), enc.end());
+        assert(wide_prefix_validate(s, live, 0) == Guard::bad_magic_version);
+        hh.magic = kHeaderMagic;
+        hh.version = 99;
+        enc = encode_wide_prefix_header(hh);
+        s.header.assign(enc.begin(), enc.end());
+        assert(wide_prefix_validate(s, live, 0) == Guard::bad_magic_version);
+        hh = WidePrefixHeader{};
+        assert(decode_wide_prefix_header(good.header.data(), good.header.size(), &hh) == Guard::ok);
+        hh.kv_tag = 2;
+        enc = encode_wide_prefix_header(hh);
+        s.header.assign(enc.begin(), enc.end());
+        assert(wide_prefix_validate(s, live, 0) == Guard::bad_kv_tag);
+        hh.kv_tag = 0;
+        hh.slot = 3;
+        enc = encode_wide_prefix_header(hh);
+        s.header.assign(enc.begin(), enc.end());
+        assert(wide_prefix_validate(s, live, 0) == Guard::bad_slot);
+        hh.slot = 0;
+        hh.pos = 0;
+        enc = encode_wide_prefix_header(hh);
+        s.header.assign(enc.begin(), enc.end());
+        assert(wide_prefix_validate(s, live, 0) == Guard::bad_pos);
+        hh.pos = live.dense_pos_limit;
+        enc = encode_wide_prefix_header(hh);
+        s.header.assign(enc.begin(), enc.end());
+        assert(wide_prefix_validate(s, live, 0) == Guard::bad_pos);
+        hh.pos = 12;
+        hh.kv_bytes += 16;
+        enc = encode_wide_prefix_header(hh);
+        s.header.assign(enc.begin(), enc.end());
+        assert(wide_prefix_validate(s, live, 0) == Guard::state_size_mismatch);
+        hh = WidePrefixHeader{};
+        assert(decode_wide_prefix_header(good.header.data(), good.header.size(), &hh) == Guard::ok);
+        enc = encode_wide_prefix_header(hh);
+        s.header.assign(enc.begin(), enc.end());
+        s.kv.pop_back();
+        assert(wide_prefix_validate(s, live, 0) == Guard::payload_size_mismatch);
+        s = good;
+        s.kv[11] ^= 1u;
+        assert(wide_prefix_validate(s, live, 0) == Guard::corrupt_payload);
+        s = good;
+        s.history[3] += 1;
+        assert(wide_prefix_validate(s, live, 0) == Guard::corrupt_payload);
+        hh.payload_crc32c = wide_prefix_payload_crc(s);
+        enc = encode_wide_prefix_header(hh);
+        s.header.assign(enc.begin(), enc.end());
+        assert(wide_prefix_validate(s, live, 0) == Guard::history_fingerprint_mismatch);
+        s = good;
+        s.history[0] = -1;
+        hh.payload_crc32c = wide_prefix_payload_crc(s);
+        enc = encode_wide_prefix_header(hh);
+        s.header.assign(enc.begin(), enc.end());
+        assert(wide_prefix_validate(s, live, 0) == Guard::bad_history);
+    }
+    assert(wide_prefix_validate(good, live, 1) == Guard::cross_slot);
+    assert(wide_prefix_validate(good, live, -1) == Guard::bad_slot);
+    assert(wide_prefix_validate(good, live, 2) == Guard::bad_slot);
+    {
+        WidePrefixGeometry g = live; g.wide_slots = 4;
+        assert(wide_prefix_validate(good, g, 0) == Guard::geometry_mismatch);
+        g = live; g.slot_ctx = 128; g.dense_pos_limit = 128;
+        assert(wide_prefix_validate(good, g, 0) == Guard::geometry_mismatch);
+        g = live; g.kv_layers = 3;
+        assert(wide_prefix_validate(good, g, 0) == Guard::geometry_mismatch);
+        g = live; g.tp = 1;
+        assert(wide_prefix_validate(good, g, 0) == Guard::geometry_mismatch);
+        g = live; g.conv_bytes += 4;
+        assert(wide_prefix_validate(good, g, 0) == Guard::geometry_mismatch);
+    }
+    {
+        WidePrefixHeader bad;
+        std::vector<int32_t> hist(2, 1);
+        assert(wide_prefix_fill_header(live, 2, 2, hist, &bad) == Guard::bad_slot);
+        assert(wide_prefix_fill_header(live, 0, 0, hist, &bad) == Guard::bad_pos);
+        assert(wide_prefix_fill_header(live, 0, live.dense_pos_limit, hist, &bad) == Guard::bad_pos);
+        assert(wide_prefix_fill_header(live, 0, 3, hist, &bad) == Guard::bad_history);
+        hist[0] = -5;
+        assert(wide_prefix_fill_header(live, 0, 2, hist, &bad) == Guard::bad_history);
+        WidePrefixGeometry g = live;
+        g.rec_layers = 0;
+        assert(wide_prefix_check_geometry(g) == Guard::bad_geometry);
+        g = live;
+        g.ple_layers = 0;
+        assert(wide_prefix_check_geometry(g) == Guard::bad_geometry);
+        g = live;
+        g.slot_ctx = 0;
+        assert(wide_prefix_check_geometry(g) == Guard::bad_geometry);
+        g = live;
+        g.kv_heads = 0;
+        assert(wide_prefix_check_geometry(g) == Guard::bad_geometry);
+        g = live;
+        g.head_dim = 250;
+        assert(wide_prefix_check_geometry(g) == Guard::bad_geometry);
+        g = q4v;
+        g.head_dim = 128;
+        assert(wide_prefix_check_geometry(g) == Guard::bad_geometry);
+    }
+
+    // Bounded ordinary host-RAM store: LRU eviction, id reuse, budget refusal, drop.
+    {
+        const std::size_t need = good.ram_bytes();
+        WidePrefixSnapshotStore store(2, need * 2);
+        std::vector<int> evicted;
+        assert(store.put(10, need, &evicted) != nullptr);
+        assert(store.put(11, need, &evicted) != nullptr);
+        assert(store.size() == 2 && store.bytes() == need * 2);
+        assert(store.put(12, need, &evicted) != nullptr);
+        assert(evicted.size() == 1 && evicted[0] == 10);
+        assert(store.peek(10) == nullptr && store.peek(11) != nullptr && store.peek(12) != nullptr);
+        assert(store.find(11) != nullptr);   // touch 11 so 12 is oldest
+        evicted.clear();
+        assert(store.put(13, need, &evicted) != nullptr);
+        assert(evicted.size() == 1 && evicted[0] == 12);
+        assert(store.drop(11) && !store.drop(11));
+        assert(store.put(11, need, nullptr) != nullptr);
+        evicted.clear();
+        assert(store.put(14, need, &evicted) != nullptr);
+        assert(evicted.size() == 1 && evicted[0] == 13);
+        assert(store.put(15, need * 2 + 1, nullptr) == nullptr);
+        WidePrefixSnapshotStore tiny(2, need / 2);
+        assert(tiny.put(1, need, nullptr) == nullptr);
+    }
+
+    std::printf("[PASS] Qwen4 wide per-slot prefix snapshot contract: header/version/geometry tags, "
+                "slot/position/history fingerprint guards, f16/q8_0/q4v KV+state accounting, bounded host store\n");
+}
+
 static void test_unified_update_bits() {
     std::mt19937 rng(8);
     const float specials[] = {0.0f, -0.0f, 1.0f, -1.0f, 1e-45f, -1e-45f, 1e-38f, 3e38f, -3e38f,
@@ -10774,6 +10987,7 @@ int main() {
     test_wave8y_qsa_decode();
     wave8y::test_qwen4_wide_sparse_qsa_contract();
     wave8y::test_qwen4_wide_chunk_prefill_contract();
+    wave8y::test_qwen4_wide_prefix_snapshot_contract();
     test_wave16l_mtp_deadwork_conditions();
     test_e28_e4m3_pool_codec();
     test_qsa_crht2b_host_codec_and_tags();

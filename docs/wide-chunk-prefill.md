@@ -8,7 +8,8 @@ subject: engine
 
 Status: **opt-in host contract and engine/CLI path implemented; wide mode stays
 dense-only**. This is the first bounded slice of the #113 wide-mode follow-up.
-Per-slot host prefix snapshot/restore remains a separate follow-up issue.
+Per-slot host prefix snapshot/restore is documented in
+[wide-prefix-snapshot.md](wide-prefix-snapshot.md).
 
 ## Contract
 
@@ -137,10 +138,10 @@ is an interleaved single-engine schedule rather than parallel slot execution.
 
 ## Remaining follow-up
 
-- **Per-slot host prefix snapshot/restore.** Restoring/checkpointing FP16/q8_0
-  KV, GDN/PLE recurrent state and PLE token history per slot around the wide
-  slab layout, with fail-closed geometry/header validation and online LCP
-  splitting. Separate follow-up issue after this slice.
+- **Per-slot host prefix snapshot/restore.** Implemented in #129
+  ([wide-prefix-snapshot.md](wide-prefix-snapshot.md)) for dense wide f16
+  parity, with ordinary host RAM, fail-closed validation and slot-reuse restore.
+  Online LCP splitting remains separate follow-up work.
 - **Wide sparse QSA.** Per-slot indexer pool/raw-ring/score/top-k and sparse
   wide attention; remains out of scope for dense wide mode.
 - **q8_0/q4v wide batching.** Lossless f16 is the parity target; q8_0 wide

@@ -229,6 +229,14 @@ public:
     virtual bool base_snapshot_load_file(int /*id*/, const std::string& /*path*/, int* /*pos*/,
                                          size_t* /*bytes*/, std::vector<int>* /*evicted*/,
                                          std::string* /*err*/) { return false; }
+    // #129: opt-in per-slot wide prefix snapshots (dense wide Qwen4 only). 0 = off/unsupported.
+    virtual bool supports_wide_prefix_snapshots() const { return false; }
+    virtual bool wide_prefix_snapshot_save(int /*slot*/, int /*id*/, int* /*pos*/, size_t* /*bytes*/,
+                                           std::vector<int>* /*evicted*/) { return false; }
+    virtual bool wide_prefix_snapshot_restore(int /*slot*/, int /*id*/, int* /*pos*/, size_t* /*bytes*/) {
+        return false;
+    }
+    virtual bool wide_prefix_snapshot_drop(int /*id*/) { return false; }
     virtual void decode_step_mtp(
         int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
         int* out_drafted = nullptr, int* out_accepted = nullptr,
