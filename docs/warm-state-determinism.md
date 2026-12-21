@@ -171,6 +171,59 @@ unless `LcpRetentionPolicy::enabled` is true. The opt-in host helper adds:
   later requests until changed; they are configuration, not hidden warm state.
   Quality controls fail closed unless the sequence is empty.
 
+### Opt-in prompt-boundary checkpoint retention (#145)
+
+`CheckpointStore` keeps its original constructor, default single-root/LRU
+behavior and #139 LCP behavior unchanged. The default-off
+`PromptBoundaryPolicy{enabled=false}` adds no anchors and leaves victim
+selection and validation exactly as before; `LcpRetentionPolicy` is untouched.
+When opted in (`CheckpointStore(slots, budget, layout, lcp, prompt)`), the host
+helper adds:
+
+- **Prompt-boundary anchors / end-of-prompt exemption:**
+  `mark_prompt_boundary(id, &released)` marks a stored checkpoint saved at the
+  pre-decode end-of-prompt boundary. Marking is fail-closed: the entry must
+  exist, must not be root id 0 or a currently #139-pinned root, and must pass
+  the same `validate_checkpoint_state` checks (`pos`, history length, running
+  state size, indexer pool tag, non-negative tokens and `max_history`). Up to
+  `max_anchors` non-root anchors are retained (clamped to `slots - 1`); marking
+  beyond the cap releases the oldest anchor by anchor tick, then smallest id,
+  and reports its id in `*released` without deleting the entry. Re-marking an
+  existing anchor refreshes its tick deterministically. `unmark_prompt_boundary`,
+  `anchored_count` and `is_prompt_anchor` expose the same bookkeeping.
+  Anchors are exempt from ordinary victim selection but still count toward the
+  slot and byte budgets; when no unprotected entry remains they are evicted
+  deterministically (reported via the evicted-id list) rather than refusing a
+  save. #139-pinned roots remain non-evictable as before.
+- **Neighbor-closeness eviction (`neighbor_eviction=true`):** among evictable
+  entries (non-root, non-pinned and, first pass, non-anchored), victim selection
+  picks the checkpoint closest to any neighboring stored checkpoint by absolute
+  `pos`; ties prefer the larger position (newer), then the smaller id. This
+  keeps early prompt-boundary and shared anchors when rolling tail checkpoints
+  cluster near a long turn end. With the option off, victim selection is the
+  existing LRU path.
+- **Reuse of #139 fail-closed matching:** candidate selection is unchanged:
+  `select_lcp_candidate`/`find_lcp` validate each entry, require exact history
+  prefix matching, pick the longest prefix and break ties by smallest id; a
+  non-prefix or malformed checkpoint is never selectable. Before restore the
+  caller must still call `validate_checkpoint_prefix_restore` (or equivalent)
+  and ensure positional KV/pooled cells below `pos` still hold its tokens.
+- **Caller/server contract (no protocol/format/default serve change):** the
+  caller saves a checkpoint at the pre-decode end-of-prompt boundary before
+  generating the assistant turn (the current serve loop saves only periodic
+  points and a deferred turn-end tail, so a reasoning-stripped follow-up can
+  fall back to the last periodic point). After filling the saved state, call
+  `mark_prompt_boundary(id)` and, when a #139 policy is enabled, `pin()` shared
+  roots as before (root id 0 plus `max_pinned - 1` extra roots). Keep
+  `max_pinned` and `max_anchors` inside the slot budget: the root counts toward
+  `max_pinned`, and a useful 4-slot layout is two LCP pins plus one anchor,
+  leaving one rolling slot. Pass the incoming token history to
+  `select_lcp_candidate`/`find_lcp`, drop checkpoints invalidated by
+  divergence/compaction or evicted ids returned by `S`, and never restore a
+  candidate that fails the prefix/position checks. Anchors are retention hints,
+  not guarantees: eviction lists stay authoritative. No `S`/`L`/`U` command,
+  checkpoint layout, snapshot format or default serve configuration changed.
+
 ### Opt-in incremental session snapshot cache (#141)
 
 The existing AEB1 base-snapshot container (`shared/base_snapshot.hpp`,
@@ -330,7 +383,14 @@ The #139 host fixtures add `test_lcp_checkpoint_helper` (LCP edge cases,
 deterministic tie-break, fail-closed state/prefix validation, multi-root
 pin/LRU/slot/byte budget accounting and off-policy backward compatibility) and
 `test_lcp_checkpoint_trace` (deterministic agent/subagent trace replay through
-`S/L` and `BS/BL` semantics with baseline vs opt-in LCP totals).
+`S/L` and `BS/BL` semantics with baseline vs opt-in LCP totals). The #145
+fixtures add `test_prompt_boundary_checkpoint_helper` (default-off
+compatibility, fail-closed anchor marking, deterministic cap release/refresh,
+slot/byte budget accounting, anchor-last eviction, neighbor-closeness
+tie-breaks) and `test_prompt_boundary_checkpoint_trace` (reasoning-stripped
+multi-turn, tool-transcript stripping, mixed compaction and project-switch
+traces replayed through checkpoint and pinned base semantics with deterministic
+repeat checks).
 
 Existing related coverage: `test_checkpoint_store_and_layout`,
 `test_base_snapshot_store_and_integrity`, `test_base_snapshot_aeb1_file`,

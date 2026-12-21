@@ -10086,6 +10086,257 @@ static void test_lcp_checkpoint_helper() {
     std::printf("[PASS] LCP checkpoint helper (edge cases, fail-closed validation, tie-break, pin/LRU budget, off compat)\n");
 }
 
+// #145: opt-in prompt-boundary anchor retention, deterministic neighbor/anchored eviction and
+// fail-closed validation, with the default-off path preserving #139 behavior.
+static void test_prompt_boundary_checkpoint_helper() {
+    using Hist = std::vector<int32_t>;
+    b70::RunningStateLayout L;
+    L.tp = 1;
+    L.conv_bytes = 64;
+    L.idx_layers = 1;
+    L.idx_layer_bytes = 16;
+    L.idx_pool_tag = 1;
+    const std::size_t total = L.total();
+    auto fill = [&](b70::RunningState* s, const Hist& hist) {
+        s->pos = static_cast<int>(hist.size());
+        s->history = hist;
+        s->bytes.assign(total, 0x5A);
+    };
+
+    // Default off: prompt-boundary policy is inert, marking is rejected, #139 behavior unchanged.
+    {
+        b70::LcpRetentionPolicy lcp;
+        lcp.enabled = true;
+        lcp.max_pinned = 2;
+        b70::PromptBoundaryPolicy off;
+        off.enabled = false;
+        off.max_anchors = 4;
+        off.neighbor_eviction = true;
+        b70::CheckpointStore st(3, 0, L, lcp, off);
+        assert(!st.prompt_boundary_enabled());
+        assert(st.prompt_boundary_policy().max_anchors == 0 &&
+               !st.prompt_boundary_policy().neighbor_eviction);
+        std::vector<int> ev;
+        auto* r0 = st.put(0, &ev);
+        assert(r0 != nullptr);
+        fill(r0, Hist{1, 2, 3, 4});
+        auto* r1 = st.put(1, &ev);
+        assert(r1 != nullptr);
+        fill(r1, Hist{1, 2, 3, 4, 5});
+        assert(!st.mark_prompt_boundary(1));
+        assert(!st.unmark_prompt_boundary(1));
+        assert(st.anchored_count() == 0 && !st.is_prompt_anchor(1));
+        auto* r2 = st.put(2, &ev);
+        assert(r2 != nullptr);
+        fill(r2, Hist{1, 2, 3, 4, 5, 6});
+        auto* r3 = st.put(3, &ev);
+        assert(r3 != nullptr && ev == std::vector<int>({1}));
+        b70::PromptBoundaryPolicy piped = off;
+        piped.enabled = true;
+        piped.max_anchors = 1;
+        piped.neighbor_eviction = false;
+        b70::CheckpointStore nst(2, 0, L, b70::LcpRetentionPolicy{}, piped);
+        assert(nst.prompt_boundary_policy().max_anchors == 1);
+        b70::CheckpointStore one(1, 0, L, b70::LcpRetentionPolicy{}, piped);
+        assert(one.prompt_boundary_policy().max_anchors == 0);
+    }
+
+    // Fail-closed validation on mark; bad states are rejected without releasing live anchors.
+    {
+        b70::PromptBoundaryPolicy pb;
+        pb.enabled = true;
+        pb.max_anchors = 2;
+        b70::CheckpointStore st(5, 0, L, b70::LcpRetentionPolicy{}, pb);
+        auto* r0 = st.put(0);
+        fill(r0, Hist{1, 2, 3, 4});
+        auto* r1 = st.put(1);
+        fill(r1, Hist{1, 2, 3, 4, 5});
+        assert(st.mark_prompt_boundary(1));
+        assert(!st.mark_prompt_boundary(0));   // root already permanently retained
+        assert(!st.mark_prompt_boundary(9));   // unknown id
+        auto* r2 = st.put(2);
+        fill(r2, Hist{1, 2, 3, 4, 5, 6});
+        r2->pos = 5;   // history length mismatch
+        assert(!st.mark_prompt_boundary(2));
+        assert(st.anchored_count() == 1 && st.is_prompt_anchor(1));
+        auto* r3 = st.put(3);
+        fill(r3, Hist{1, 2, 3, 4, 5, 6, 7});
+        r3->bytes.pop_back();
+        assert(!st.mark_prompt_boundary(3));
+        auto* r4 = st.put(4);
+        fill(r4, Hist{1, 2, 3, 4, 5, 6, 7, 8});
+        r4->idx_pool_tag = 99;
+        assert(!st.mark_prompt_boundary(4));
+        r4->idx_pool_tag = L.idx_pool_tag;
+        r4->history[0] = -1;
+        assert(!st.mark_prompt_boundary(4));
+        assert(st.anchored_count() == 1);
+        // Fail-closed selection/restore still reject non-prefix and malformed states.
+        std::string why;
+        auto c = st.select_lcp_candidate(Hist{1, 2, 3, 4, 5, 9, 9});
+        assert(c.found() && c.id == 1 && c.prefix_len == 5);
+        assert(!b70::validate_checkpoint_prefix_restore(*st.peek(1), Hist{1, 2, 9}, L, 16, &why));
+        b70::RunningState* a1 = st.find(1);
+        assert(a1 != nullptr);
+        a1->bytes.pop_back();
+        auto bad = st.select_lcp_candidate(Hist{1, 2, 3, 4, 5, 6, 7});
+        assert(bad.id == 0 && bad.prefix_len == 4);
+    }
+
+    // Bounded anchors: cap release is deterministic by oldest anchor tick, then smallest id;
+    // refreshing an existing anchor updates its tick; unmark releases without deleting.
+    {
+        b70::PromptBoundaryPolicy pb;
+        pb.enabled = true;
+        pb.max_anchors = 2;
+        b70::CheckpointStore st(6, 0, L, b70::LcpRetentionPolicy{}, pb);
+        auto* r0 = st.put(0);
+        fill(r0, Hist{1, 2, 3, 4});
+        auto* r1 = st.put(1);
+        fill(r1, Hist{1, 2, 3, 4, 5});
+        auto* r2 = st.put(2);
+        fill(r2, Hist{1, 2, 3, 4, 5, 6});
+        auto* r3 = st.put(3);
+        fill(r3, Hist{1, 2, 3, 4, 5, 6, 7});
+        auto* r4 = st.put(4);
+        fill(r4, Hist{1, 2, 3, 4, 5, 6, 7, 8});
+        int released = -1;
+        assert(st.mark_prompt_boundary(1));
+        assert(st.mark_prompt_boundary(2));
+        assert(st.mark_prompt_boundary(1, &released));   // refresh existing anchor: tick updated
+        assert(released == -1 && st.anchored_count() == 2);
+        assert(st.mark_prompt_boundary(3, &released));
+        assert(released == 2 && st.anchored_count() == 2);
+        assert(!st.is_prompt_anchor(2) && st.is_prompt_anchor(1) && st.is_prompt_anchor(3));
+        assert(st.mark_prompt_boundary(4, &released));
+        assert(released == 1 && st.anchored_count() == 2);
+        assert(st.unmark_prompt_boundary(3));
+        assert(!st.unmark_prompt_boundary(3));
+        assert(st.anchored_count() == 1 && st.is_prompt_anchor(4));
+        assert(st.peek(3) != nullptr);   // released/unmarked, not deleted
+        // Pinned roots are protected by the #139 policy and cannot be double-marked as anchors.
+        b70::LcpRetentionPolicy lcp;
+        lcp.enabled = true;
+        lcp.max_pinned = 2;
+        b70::CheckpointStore mixed(5, 0, L, lcp, pb);
+        auto* m0 = mixed.put(0);
+        fill(m0, Hist{1, 2, 3, 4});
+        auto* m1 = mixed.put(1);
+        fill(m1, Hist{1, 2, 3, 4, 5});
+        assert(mixed.pin(1));
+        assert(!mixed.mark_prompt_boundary(1));
+        assert(mixed.is_prompt_anchor(1) == false);
+    }
+
+    // Anchors are exempt from LRU victim selection but count toward slots/byte budgets and are
+    // evicted deterministically when nothing unprotected remains; pinned roots stay protected.
+    {
+        b70::PromptBoundaryPolicy pb;
+        pb.enabled = true;
+        pb.max_anchors = 2;
+        b70::CheckpointStore st(3, 0, L, b70::LcpRetentionPolicy{}, pb);
+        std::vector<int> ev;
+        auto* r0 = st.put(0, &ev);
+        fill(r0, Hist{1, 2, 3, 4});
+        auto* r1 = st.put(1, &ev);
+        fill(r1, Hist{1, 2, 3, 4, 5});
+        assert(st.mark_prompt_boundary(1));
+        auto* r2 = st.put(2, &ev);
+        fill(r2, Hist{1, 2, 3, 4, 5, 6});
+        auto* r3 = st.put(3, &ev);
+        assert(r3 != nullptr && ev == std::vector<int>({2}));
+        assert(st.peek(1) != nullptr && st.peek(3) != nullptr && st.peek(2) == nullptr);
+        // Slots=2: root + one anchor; inserting a new point evicts the anchor as last resort and
+        // reports it instead of refusing.
+        b70::CheckpointStore two(2, 0, L, b70::LcpRetentionPolicy{}, pb);
+        std::vector<int> tev;
+        auto* t0 = two.put(0, &tev);
+        fill(t0, Hist{1, 2});
+        auto* t1 = two.put(1, &tev);
+        fill(t1, Hist{1, 2, 3});
+        assert(two.mark_prompt_boundary(1));
+        auto* t2 = two.put(2, &tev);
+        assert(t2 != nullptr && tev == std::vector<int>({1}));
+        assert(two.peek(0) != nullptr && two.peek(1) == nullptr && two.anchored_count() == 0);
+        // Byte budget: anchors still consume bytes; pin keeps a root while an anchor is evicted.
+        b70::LcpRetentionPolicy lcp;
+        lcp.enabled = true;
+        lcp.max_pinned = 2;
+        b70::CheckpointStore budget(6, 3 * total, L, lcp, pb);
+        std::vector<int> bev;
+        auto* b0 = budget.put(0, &bev);
+        fill(b0, Hist{1, 2});
+        auto* b1 = budget.put(1, &bev);
+        fill(b1, Hist{1, 2, 3});
+        assert(budget.pin(1));
+        auto* b2 = budget.put(2, &bev);
+        fill(b2, Hist{1, 2, 3, 4});
+        assert(budget.mark_prompt_boundary(2));
+        auto* b3 = budget.put(3, &bev);
+        assert(b3 != nullptr && bev == std::vector<int>({2}));
+        assert(budget.bytes() == 3 * total && budget.peek(0) && budget.peek(1) && budget.peek(3));
+        fill(b3, Hist{1, 2, 3, 4, 5});
+        // Only the unpinned anchor is left as a candidate on further pressure.
+        assert(budget.mark_prompt_boundary(3));
+        bev.clear();
+        assert(budget.put(4, &bev) != nullptr && bev == std::vector<int>({3}));
+        assert(budget.bytes() == 3 * total);
+    }
+
+    // Neighbor-closeness eviction: closest to any neighbor wins, ties prefer larger position,
+    // then smaller id; anchors are skipped until no unprotected entry remains.
+    {
+        b70::PromptBoundaryPolicy nb;
+        nb.enabled = true;
+        nb.max_anchors = 0;
+        nb.neighbor_eviction = true;
+        b70::CheckpointStore st(4, 0, L, b70::LcpRetentionPolicy{}, nb);
+        std::vector<int> ev;
+        auto* r0 = st.put(0, &ev);
+        fill(r0, Hist(4, 1));              // pos 4
+        auto* r1 = st.put(1, &ev);
+        fill(r1, Hist(5, 2));              // pos 5
+        auto* r2 = st.put(2, &ev);
+        fill(r2, Hist(8, 3));              // pos 8
+        auto* r3 = st.put(3, &ev);
+        fill(r3, Hist(16, 4));             // pos 16
+        // Positions 4,5,8,16: candidates 1 (dist 1), 2 (dist 3), 3 (dist 8) -> evict 1.
+        auto* r4 = st.put(4, &ev);
+        assert(r4 != nullptr && ev == std::vector<int>({1}));
+        fill(r4, Hist(10, 5));             // pos 10, positions 4,8,10,16
+        ev.clear();
+        // Id2 (pos 8) and id4 (pos 10) both have nearest distance 2; tie prefers the larger
+        // position (id4), then smaller id.
+        auto* r5 = st.put(5, &ev);
+        assert(r5 != nullptr && ev == std::vector<int>({4}));
+        fill(r5, Hist(12, 6));             // pos 12, positions 4,8,12,16
+        // Equal spacing 4 everywhere: deterministic tie prefers larger pos -> id3 at pos 16.
+        ev.clear();
+        auto* r6 = st.put(6, &ev);
+        assert(r6 != nullptr && ev == std::vector<int>({3}));
+
+        b70::PromptBoundaryPolicy nba = nb;
+        nba.max_anchors = 1;
+        b70::CheckpointStore ast(4, 0, L, b70::LcpRetentionPolicy{}, nba);
+        std::vector<int> aev;
+        auto* a0 = ast.put(0, &aev);
+        fill(a0, Hist(4, 1));
+        auto* a1 = ast.put(1, &aev);
+        fill(a1, Hist(5, 2));              // pos 5
+        auto* a2 = ast.put(2, &aev);
+        fill(a2, Hist(8, 3));              // pos 8
+        assert(ast.mark_prompt_boundary(2));
+        auto* a3 = ast.put(3, &aev);
+        fill(a3, Hist(16, 4));             // pos 16, positions 4,5,8(anchor),16
+        aev.clear();
+        // Nearest unprotected pair is 4/5 (dist 1); anchor id2 at pos 8 is skipped.
+        auto* a4 = ast.put(4, &aev);
+        assert(a4 != nullptr && aev == std::vector<int>({1}));
+        assert(ast.peek(2) != nullptr && ast.is_prompt_anchor(2));
+    }
+    std::printf("[PASS] prompt-boundary checkpoint helper (anchors, bounds, neighbor eviction, fail-closed, off compat)\n");
+}
+
 // #139 trace replay: deterministic agent/subagent trace (shared system+tools root, project root,
 // task root, divergent short branches, a long turn, compaction and a project switch) replayed
 // through S/L checkpoint semantics and BS/BL base-snapshot semantics on host. Counts are modeled
@@ -10436,6 +10687,417 @@ static void test_lcp_checkpoint_trace() {
            lcp2.pin_events == lcp.pin_events && lcp2.unpin_events == lcp.unpin_events);
 
     std::printf("[PASS] LCP checkpoint trace replay (baseline vs opt-in multi-root + BS/BL semantics)\n");
+}
+
+// #145 trace replay: deterministic multi-turn agent transcripts where clients strip previous
+// assistant reasoning and tool-call transcripts, with prompt-boundary checkpoints saved before
+// decode. Compares periodic-only server LRU, prompt-end LRU, #139 LCP/pinning and the opt-in
+// prompt-boundary anchor/neighbor policies at 4 slots, with and without pinned BS/BL bases.
+static void test_prompt_boundary_checkpoint_trace() {
+    using Hist = std::vector<int32_t>;
+    auto cat = [](std::initializer_list<Hist> parts) {
+        Hist out;
+        for (const Hist& p : parts) out.insert(out.end(), p.begin(), p.end());
+        return out;
+    };
+    int32_t next_tok = 1;
+    auto fresh = [&](int n) {
+        Hist h(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i) h[static_cast<std::size_t>(i)] = next_tok++;
+        next_tok += 7;
+        return h;
+    };
+    auto is_prefix = [](const Hist& a, const Hist& b) {
+        return a.size() <= b.size() &&
+               b70::lcp_history_length(a, b, a.size()) == a.size();
+    };
+
+    b70::RunningStateLayout L;
+    L.tp = 1;
+    L.conv_bytes = 1024;
+    L.idx_layers = 1;
+    L.idx_layer_bytes = 0;
+    L.idx_pool_tag = 1;
+    const std::size_t total = L.total();
+    const int slots = 4;
+    const std::size_t budget = 8 * total;
+    const int every = 2048;
+    const int max_ctx = 262144;
+
+    struct Variant {
+        const char* name;
+        Hist root0, projA, taskA, projB;
+        std::vector<Hist> prompts;
+    };
+
+    auto build = [&](int v) {
+        Variant d;
+        const Hist sys = fresh(2048);
+        const Hist tools = fresh(2048);
+        d.root0 = cat({sys, tools});
+        d.projA = cat({d.root0, fresh(2048)});
+        d.taskA = cat({d.projA, fresh(2048)});
+        d.projB = cat({d.root0, fresh(4096)});
+        if (v == 0) {
+            d.name = "reasoning-stripped nested";
+            Hist p = d.taskA;
+            for (int t = 0; t < 12; ++t) {
+                p = cat({p, fresh(t % 3 == 1 ? 512 : 96)});
+                d.prompts.push_back(p);
+                // Generated reasoning is stripped by the client; only the visible answer stays.
+                p = cat({p, fresh(t % 4 == 2 ? 256 : 128)});
+            }
+        } else if (v == 1) {
+            d.name = "tool-transcript stripped";
+            Hist clean = cat({d.taskA, fresh(3072)});
+            Hist p = clean;
+            for (int t = 0; t < 12; ++t) {
+                d.prompts.push_back(p);
+                if (t % 2 == 0) {
+                    p = cat({p, fresh(96), fresh(t % 4 == 0 ? 8192 : 6144),
+                             fresh(t % 4 == 0 ? 1024 : 384)});
+                } else {
+                    p = cat({clean, fresh(256), fresh(t % 4 == 3 ? 1536 : 512)});
+                    clean = p;
+                }
+            }
+        } else if (v == 2) {
+            d.name = "mixed compaction";
+            Hist p = cat({d.taskA, fresh(160)});
+            for (int t = 0; t < 14; ++t) {
+                d.prompts.push_back(p);
+                if (t % 4 == 1) {
+                    p = cat({p, fresh(64), fresh(t % 3 == 0 ? 4096 : 1024), fresh(96)});
+                } else if (t % 4 == 3) {
+                    p = cat({d.taskA, fresh(160), fresh(128)});
+                } else {
+                    p = cat({p, fresh(128 + (t % 3) * 64), fresh(96)});
+                }
+                if (t == 7) p = cat({d.projA, fresh(2048), fresh(128)});
+            }
+        } else {
+            d.name = "project switch + tool churn";
+            Hist p = cat({d.taskA, fresh(128)});
+            for (int t = 0; t < 12; ++t) {
+                d.prompts.push_back(p);
+                if (t == 3 || t == 9) {
+                    p = cat({d.projB, fresh(128)});
+                } else if (t == 6) {
+                    p = cat({d.projA, fresh(128), fresh(96)});
+                } else if (t % 2 == 1) {
+                    p = cat({p, fresh(64), fresh(2048 + 512 * (t % 3)), fresh(96)});
+                } else {
+                    p = cat({p, fresh(128), fresh(96)});
+                }
+            }
+        }
+        return d;
+    };
+
+    struct Policy {
+        const char* label;
+        bool lcp;
+        int max_pinned;
+        bool prompt;
+        int max_anchors;
+        bool neighbor;
+        bool prompt_end;
+    };
+    const Policy policies[] = {
+        {"periodic LRU (server)", false, 1, false, 0, false, false},
+        {"prompt-end LRU", false, 1, false, 0, false, true},
+        {"#139 LCP pin3", true, 3, false, 0, false, true},
+        {"#139 LCP pin2", true, 2, false, 0, false, true},
+        {"PB anchor1 + pin2", true, 2, true, 1, false, true},
+        {"PB neighbor + pin2", true, 2, true, 0, true, true},
+        {"PB anchor1+neighbor + pin2", true, 2, true, 1, true, true},
+    };
+
+    struct Result {
+        long prompt_tokens = 0, reused = 0, reprefilled = 0;
+        int ckpt_restores = 0, base_restores = 0, cold = 0;
+        int evictions = 0, root_evictions = 0, anchor_evictions = 0;
+        int anchor_marks = 0, anchor_releases = 0;
+        int nonprefix_drops = 0, refused = 0, pins = 0, unpins = 0;
+        int max_entries = 0;
+        long long select_ns = 0, select_max_ns = 0;
+    };
+
+    auto make_base_snapshot = [&](const Hist& hist, int seed) {
+        b70::BaseSnapshot s;
+        s.history = hist;
+        s.running.assign(8, static_cast<uint8_t>(seed));
+        s.kv.assign(16, 0x33);
+        s.pooled.assign(4, 0x44);
+        b70::BaseSnapshotHeader h;
+        h.pos = static_cast<int>(hist.size());
+        h.max_ctx = max_ctx;
+        h.tp = 1;
+        h.kv_q8 = 1;
+        h.kv_layers = 1;
+        h.idx_layers = 0;
+        h.idx_pool_fp8 = 0;
+        h.kpool = 1;
+        h.running_bytes = s.running.size();
+        h.kv_bytes = s.kv.size();
+        h.pooled_bytes = s.pooled.size();
+        h.payload_crc32c = b70::base_snapshot_payload_crc(s);
+        const auto enc = b70::encode_base_snapshot_header(h);
+        s.header.assign(enc.begin(), enc.end());
+        return s;
+    };
+    auto base_query_header = [&](std::size_t pos) {
+        b70::BaseSnapshotHeader h;
+        h.pos = static_cast<int>(pos);
+        h.max_ctx = max_ctx;
+        h.tp = 1;
+        h.kv_q8 = 1;
+        h.kv_layers = 1;
+        h.idx_layers = 0;
+        h.idx_pool_fp8 = 0;
+        h.kpool = 1;
+        h.running_bytes = 8;
+        h.kv_bytes = 16;
+        h.pooled_bytes = 4;
+        return h;
+    };
+
+    for (int v = 0; v < 4; ++v) {
+        const Variant d = build(v);
+        std::printf("[TRACE #145] variant %d: %s requests=%zu\n", v, d.name, d.prompts.size());
+        auto run = [&](const Policy& pol, bool use_bases, bool print) {
+            Result res;
+            b70::LcpRetentionPolicy lcp;
+            lcp.enabled = pol.lcp;
+            lcp.max_pinned = pol.max_pinned;
+            lcp.max_history = max_ctx;
+            b70::PromptBoundaryPolicy pb;
+            pb.enabled = pol.prompt;
+            pb.max_anchors = pol.max_anchors;
+            pb.neighbor_eviction = pol.neighbor;
+            b70::CheckpointStore ck(slots, budget, L, lcp, pb);
+            b70::BaseSnapshotStore bases(2, 0, 2);
+            std::map<int, Hist> ck_hist, base_hist;
+            std::map<int, bool> anchor_ids;
+            int next_id = 1;
+            auto shared_root = [&](const Hist& h) {
+                return h == d.root0 || h == d.projA || h == d.taskA || h == d.projB;
+            };
+            auto save_base = [&](const Hist& hist) {
+                if (!use_bases) return;
+                if (!(hist == d.projA || hist == d.projB)) return;
+                for (const auto& kv : base_hist)
+                    if (kv.second == hist) return;
+                const int id = (hist == d.projA) ? 1 : 2;
+                b70::BaseSnapshot snap = make_base_snapshot(hist, id);
+                std::vector<int> bev;
+                b70::BaseSnapshot* ptr = bases.put(id, snap.ram_bytes(), &bev);
+                for (int e : bev) base_hist.erase(e);
+                assert(ptr != nullptr);
+                *ptr = std::move(snap);
+                assert(bases.bind_key(id, true));
+                base_hist[id] = hist;
+            };
+            auto save_ck = [&](const Hist& prompt, int pos, bool prompt_end) {
+                Hist hist(prompt.begin(), prompt.begin() + pos);
+                for (const auto& kv : ck_hist) {
+                    if (kv.second.size() == hist.size() &&
+                        b70::lcp_history_length(kv.second, hist, hist.size()) == hist.size()) {
+                        if (prompt_end && pol.prompt && pol.max_anchors > 0) {
+                            int rel = -1;
+                            assert(ck.mark_prompt_boundary(kv.first, &rel));
+                            anchor_ids[kv.first] = true;
+                            ++res.anchor_marks;
+                            if (rel >= 0) {
+                                ++res.anchor_releases;
+                                anchor_ids[rel] = false;
+                            }
+                        }
+                        save_base(hist);
+                        return kv.first;
+                    }
+                }
+                int id = next_id++;
+                if (pos == static_cast<int>(d.root0.size()) && hist == d.root0 &&
+                    ck.peek(0) == nullptr) {
+                    id = 0;
+                    --next_id;
+                }
+                std::vector<int> ev;
+                b70::RunningState* st = ck.put(id, &ev);
+                for (int e : ev) {
+                    ++res.evictions;
+                    auto it = ck_hist.find(e);
+                    if (it != ck_hist.end() && (it->second == d.root0 || it->second == d.projA ||
+                                                it->second == d.taskA || it->second == d.projB)) {
+                        ++res.root_evictions;
+                    }
+                    if (anchor_ids[e]) ++res.anchor_evictions;
+                    anchor_ids.erase(e);
+                    ck_hist.erase(e);
+                }
+                if (st == nullptr) {
+                    ++res.refused;
+                    return -1;
+                }
+                st->pos = pos;
+                st->history = hist;
+                st->bytes.assign(total, static_cast<uint8_t>(id & 0xff));
+                ck_hist[id] = std::move(hist);
+                res.max_entries = std::max(res.max_entries, ck.size());
+                if (pol.prompt && pol.max_anchors > 0 && prompt_end) {
+                    int rel = -1;
+                    assert(ck.mark_prompt_boundary(id, &rel));
+                    anchor_ids[id] = true;
+                    ++res.anchor_marks;
+                    if (rel >= 0) {
+                        ++res.anchor_releases;
+                        anchor_ids[rel] = false;
+                    }
+                }
+                if (pol.lcp && id != 0 && shared_root(ck_hist[id])) {
+                    int unp = -1;
+                    assert(ck.pin(id, &unp));
+                    ++res.pins;
+                    if (unp >= 0) ++res.unpins;
+                }
+                save_base(ck_hist[id]);
+                return id;
+            };
+            auto find_base = [&](const Hist& prompt, int* out_pos) {
+                int best = -1, best_len = 0;
+                for (const auto& kv : base_hist) {
+                    const Hist& h = kv.second;
+                    if (!is_prefix(h, prompt)) continue;
+                    if (static_cast<int>(h.size()) < best_len) continue;
+                    if (static_cast<int>(h.size()) == best_len && best >= 0 && kv.first > best) continue;
+                    const auto q = base_query_header(h.size());
+                    if (bases.lookup_by_history(q, h) != kv.first) continue;
+                    best = kv.first;
+                    best_len = static_cast<int>(h.size());
+                }
+                *out_pos = best_len;
+                return best;
+            };
+            for (const Hist& prompt : d.prompts) {
+                res.prompt_tokens += static_cast<long>(prompt.size());
+                for (auto it = ck_hist.begin(); it != ck_hist.end();) {
+                    if (!is_prefix(it->second, prompt)) {
+                        ck.drop(it->first);
+                        anchor_ids.erase(it->first);
+                        it = ck_hist.erase(it);
+                        ++res.nonprefix_drops;
+                    } else {
+                        ++it;
+                    }
+                }
+                int baseline_id = -1, baseline_len = 0;
+                for (const auto& kv : ck_hist) {
+                    const int len = static_cast<int>(kv.second.size());
+                    if (len > baseline_len ||
+                        (len == baseline_len && (baseline_id < 0 || kv.first < baseline_id))) {
+                        baseline_id = kv.first;
+                        baseline_len = len;
+                    }
+                }
+                const auto t0 = std::chrono::steady_clock::now();
+                const auto c = ck.select_lcp_candidate(prompt, max_ctx);
+                const auto t1 = std::chrono::steady_clock::now();
+                const long long ns =
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+                res.select_ns += ns;
+                res.select_max_ns = std::max(res.select_max_ns, ns);
+                assert(c.found() == (baseline_id >= 0));
+                assert(!c.found() || (c.id == baseline_id && c.prefix_len == baseline_len));
+                int ckpt_id = c.found() ? c.id : -1;
+                int ckpt_len = c.found() ? c.prefix_len : 0;
+                int base_id = -1, base_len = 0;
+                if (use_bases) base_id = find_base(prompt, &base_len);
+                int reuse_pos = 0;
+                if (use_bases && base_id >= 0 && base_len > ckpt_len) {
+                    b70::BaseSnapshot* held = bases.find(base_id);
+                    assert(held != nullptr);
+                    b70::BaseSnapshotHeader hdr;
+                    std::string why;
+                    assert(b70::validate_base_snapshot(*held, &hdr, &why));
+                    assert(hdr.pos == base_len && is_prefix(held->history, prompt));
+                    reuse_pos = base_len;
+                    ++res.base_restores;
+                } else if (ckpt_id >= 0) {
+                    b70::RunningState* st = ck.find(ckpt_id);
+                    assert(st != nullptr);
+                    std::string why;
+                    assert(b70::validate_checkpoint_prefix_restore(*st, prompt, L, max_ctx, &why));
+                    reuse_pos = ckpt_len;
+                    ++res.ckpt_restores;
+                } else {
+                    ++res.cold;
+                }
+                res.reused += reuse_pos;
+                res.reprefilled += static_cast<long>(prompt.size()) - reuse_pos;
+                const int end = static_cast<int>(prompt.size());
+                if (static_cast<int>(d.root0.size()) > reuse_pos &&
+                    static_cast<int>(d.root0.size()) < end) {
+                    save_ck(prompt, static_cast<int>(d.root0.size()), false);
+                }
+                for (int pos = ((reuse_pos / every) + 1) * every; pos < end; pos += every) {
+                    if (pos <= static_cast<int>(d.root0.size())) continue;
+                    save_ck(prompt, pos, false);
+                }
+                if (pol.prompt_end && end > reuse_pos) save_ck(prompt, end, true);
+            }
+            if (print) {
+                std::printf("[TRACE #145] %-27s %s tok=%ld reused=%ld reprefill=%ld ckpt=%d base=%d cold=%d "
+                            "evict=%d root_evict=%d anchor_evict=%d marks=%d releases=%d drops=%d pins=%d "
+                            "unpins=%d refused=%d maxent=%d sel=%.2fus/%.1fus\n",
+                            pol.label, use_bases ? "PB" : "np", res.prompt_tokens, res.reused,
+                            res.reprefilled, res.ckpt_restores, res.base_restores, res.cold,
+                            res.evictions, res.root_evictions, res.anchor_evictions, res.anchor_marks,
+                            res.anchor_releases, res.nonprefix_drops, res.pins, res.unpins,
+                            res.refused, res.max_entries,
+                            static_cast<double>(res.select_ns) / 1000.0,
+                            static_cast<double>(res.select_max_ns) / 1000.0);
+            }
+            return res;
+        };
+        for (int b = 0; b < 2; ++b) {
+            std::vector<Result> rows;
+            for (const Policy& pol : policies) rows.push_back(run(pol, b != 0, true));
+            for (const Result& r : rows) {
+                assert(r.prompt_tokens == rows[0].prompt_tokens);
+                assert(r.reused + r.reprefilled == r.prompt_tokens);
+                assert(r.refused == 0);
+            }
+            const Result& server = rows[0];
+            const Result& end_lru = rows[1];
+            const Result& pin3 = rows[2];
+            const Result& pin2 = rows[3];
+            const Result& anchor = rows[4];
+            const Result& neighbor = rows[5];
+            const Result& combo = rows[6];
+            assert(end_lru.reprefilled <= server.reprefilled);
+            assert(pin3.reprefilled <= end_lru.reprefilled);
+            assert(anchor.reprefilled <= pin2.reprefilled);
+            assert(neighbor.reprefilled <= pin2.reprefilled);
+            assert(combo.reprefilled <= pin2.reprefilled);
+            if (v == 0) assert(end_lru.reprefilled < server.reprefilled);
+            if (v == 1) {
+                assert(anchor.reprefilled * 4 <= pin2.reprefilled * 3);
+                assert(anchor.reprefilled * 4 <= server.reprefilled * 3);
+            }
+            // Deterministic repeat for the opt-in policy.
+            const Result again = run(policies[4], b != 0, false);
+            assert(again.reused == anchor.reused && again.reprefilled == anchor.reprefilled &&
+                   again.evictions == anchor.evictions &&
+                   again.ckpt_restores == anchor.ckpt_restores &&
+                   again.root_evictions == anchor.root_evictions &&
+                   again.anchor_evictions == anchor.anchor_evictions &&
+                   again.anchor_marks == anchor.anchor_marks &&
+                   again.anchor_releases == anchor.anchor_releases &&
+                   again.nonprefix_drops == anchor.nonprefix_drops);
+        }
+    }
+    std::printf("[PASS] prompt-boundary checkpoint trace replay (reasoning/tool stripping, compaction, budgets, bases)\n");
 }
 
 // #62: cross-request warm-state determinism and reset parity fixtures.
@@ -12493,7 +13155,9 @@ int main() {
     test_tp_worker_pool_and_simd_bit_exact();
     test_checkpoint_store_and_layout();
     test_lcp_checkpoint_helper();
+    test_prompt_boundary_checkpoint_helper();
     test_lcp_checkpoint_trace();
+    test_prompt_boundary_checkpoint_trace();
     test_base_snapshot_store_and_integrity();
     test_base_snapshot_aeb1_file();
     test_base_snapshot_pinned_map_and_preload();
