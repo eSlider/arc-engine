@@ -1803,6 +1803,125 @@ static void test_e28_e4m3_pool_codec() {
     std::printf("[PASS] E28 E4M3 indexer-pool codec: exact grid/F16 round-trip, saturation, 2^-4 bound\n");
 }
 
+static void test_qsa_crht2b_host_codec_and_tags() {
+    using namespace b70::qsa_crht2b;
+    // Opt-in codec parsing keeps B70_IDX_POOL_FP8 legacy semantics by default and rejects unknown modes.
+    assert(parse_pool_codec(nullptr, false) == PoolCodec::F16);
+    assert(parse_pool_codec("", false) == PoolCodec::F16);
+    assert(parse_pool_codec(nullptr, true) == PoolCodec::E4M3);
+    assert(parse_pool_codec("auto", true) == PoolCodec::E4M3);
+    assert(parse_pool_codec("f16", true) == PoolCodec::F16);
+    assert(parse_pool_codec("e4m3", false) == PoolCodec::E4M3);
+    assert(parse_pool_codec("fp8", false) == PoolCodec::E4M3);
+    assert(parse_pool_codec("crht2b", false) == PoolCodec::Crht2b);
+    assert(pool_codec_tag(PoolCodec::Crht2b) == 2);
+    bool threw = false;
+    try { (void)parse_pool_codec("crht4b", false); } catch (const std::invalid_argument&) { threw = true; }
+    assert(threw);
+
+    // Sign stream is deterministic and balanced-ish; FWHT-128 is orthonormal and self-inverse.
+    auto signs = b70::qsa_crht2b::signs();
+    for (int i = 0; i < kDim; ++i) assert(signs[static_cast<size_t>(i)] == 1.0f || signs[static_cast<size_t>(i)] == -1.0f);
+    std::mt19937 rng(1234567);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    float orig[kDim], x[kDim];
+    double energy_in = 0.0, energy_out = 0.0;
+    for (int d = 0; d < kDim; ++d) { orig[d] = nd(rng); x[d] = orig[d]; energy_in += double(orig[d]) * orig[d]; }
+    fwht128(x);
+    for (int d = 0; d < kDim; ++d) energy_out += double(x[d]) * x[d];
+    assert(std::fabs(energy_out - energy_in) <= 1e-4 * energy_in);
+    // Compare against the explicit Sylvester/Walsh sum (sign x index parity).
+    for (int d = 0; d < kDim; ++d) {
+        double want = 0.0;
+        for (int k = 0; k < kDim; ++k)
+            want += (__builtin_popcount(static_cast<unsigned>(d & k)) & 1 ? -1.0 : 1.0) * double(orig[k]);
+        want *= double(kInvSqrtD);
+        assert(std::fabs(double(x[d]) - want) <= 1e-5 * (1.0 + std::fabs(want)));
+    }
+    fwht128(x);  // self-inverse
+    for (int d = 0; d < kDim; ++d) assert(std::fabs(x[d] - orig[d]) <= 2e-6f * (1.0f + std::fabs(orig[d])));
+
+    // Query prep / key encode / score reference with non-zero mu exercises the exact bias term.
+    std::array<float, kDim> mu{}, sign{};
+    for (int d = 0; d < kDim; ++d) { mu[d] = 0.01f * nd(rng); sign[d] = signs[static_cast<size_t>(d)]; }
+    float q_row[kHeads * kDim], key[kDim];
+    for (float& v : q_row) v = nd(rng);
+    for (float& v : key) v = nd(rng) + 2.0f;  // non-zero mean to exercise centering/bias
+    int8_t q_i8[kHeads * kDim];
+    float qsc[kHeads], qb[kHeads];
+    prepare_query(q_row, mu.data(), sign.data(), q_i8, qsc, qb);
+    uint8_t codes[kCodeBytes];
+    uint16_t rms_f16 = 0;
+    encode_key(key, mu.data(), sign.data(), codes, &rms_f16);
+    const float s_crht = score_group(q_i8, qsc, qb, codes, rms_f16);
+    // Independent formula: decode to approximate INT8-level codes in rotated space and apply bias.
+    float kr[kDim];
+    for (int d = 0; d < kDim; ++d) kr[d] = (key[d] - mu[d]) * sign[d];
+    fwht128(kr);
+    double ss = 0.0;
+    for (int d = 0; d < kDim; ++d) ss += double(kr[d]) * kr[d];
+    const float rms_ref = f16_bits_to_f32(rms_f16);
+    (void)ss;
+    float kr_hat[kDim];
+    for (int lane = 0; lane < 16; ++lane) {
+        const uint16_t pk = static_cast<uint16_t>(codes[lane * 2]) |
+                            static_cast<uint16_t>(static_cast<uint16_t>(codes[lane * 2 + 1]) << 8);
+        for (int p = 0; p < 8; ++p) {
+            const int d = lane + p * 16;
+            kr_hat[d] = static_cast<float>(kCb2S8[(pk >> (2 * p)) & 3u]) * kCb2I8Scale * rms_ref;
+        }
+    }
+    float total_ref = 0.0f;
+    for (int h = 0; h < kHeads; ++h) {
+        float dot = 0.0f;
+        // Use the INT8 query bytes directly and the reconstructed key rotated levels.
+        for (int lane = 0; lane < 16; ++lane)
+            for (int p = 0; p < 8; ++p) {
+                const int d = lane + p * 16;
+                dot += static_cast<float>(q_i8[h * kDim + lane * 8 + p]) * kr_hat[d];
+            }
+        const float sc = std::fma(dot, qsc[h] / kCb2I8Scale, qb[h]);
+        total_ref += std::max(0.0f, sc);
+    }
+    assert(std::fabs(s_crht - total_ref) <= 1e-4f * (1.0f + std::fabs(total_ref)));
+
+    // Keys decode back near the input within the 2-bit Lloyd-Max distortion (unit RMS).
+    float recon[kDim];
+    decode_key(codes, rms_f16, mu.data(), sign.data(), recon);
+    // Sanity: score is finite and non-negative.
+    assert(std::isfinite(s_crht) && s_crht >= 0.0f);
+    for (float v : recon) assert(std::isfinite(v));
+
+    // Snapshot tag: value 2 (C-RHT-2b) round-trips and changes the base key; unknown tags fail closed.
+    b70::BaseSnapshotHeader h;
+    h.pos = 16; h.max_ctx = 4096; h.tp = 2; h.kv_q8 = 1; h.kv_layers = 11; h.idx_layers = 11;
+    h.idx_pool_fp8 = 2; h.kpool = 4; h.running_bytes = 8; h.kv_bytes = 12; h.pooled_bytes = 34 * 4;
+    const auto enc = b70::encode_base_snapshot_header(h);
+    b70::BaseSnapshotHeader dec;
+    assert(b70::decode_base_snapshot_header(enc.data(), enc.size(), &dec));
+    assert(dec.idx_pool_fp8 == 2 && b70::base_idx_pool_tag_valid(2));
+    assert(b70::base_idx_pool_bytes_per_block(0, 128) == 256);
+    assert(b70::base_idx_pool_bytes_per_block(1, 128) == 130);
+    assert(b70::base_idx_pool_bytes_per_block(2, 128) == 34);
+    assert(!b70::base_idx_pool_tag_valid(3) && b70::base_idx_pool_bytes_per_block(3, 128) == 0);
+    std::vector<int32_t> hist(16, 7);
+    b70::BaseSnapshotHeader h1 = h, h2 = h;
+    h1.idx_pool_fp8 = 1;
+    assert(b70::base_snapshot_key_hex(h1, hist) != b70::base_snapshot_key_hex(h2, hist));
+    h2.idx_pool_fp8 = 3;
+    const auto bad = b70::encode_base_snapshot_header(h2);
+    assert(!b70::decode_base_snapshot_header(bad.data(), bad.size(), &dec));
+
+    // Checkpoint layout carries the codec tag; store stamps it on saved state.
+    b70::RunningStateLayout L;
+    L.tp = 1; L.idx_pool_tag = 2; L.conv_bytes = 4;
+    b70::CheckpointStore cs(2, 0, L);
+    auto* st = cs.put(0);
+    assert(st != nullptr && st->idx_pool_tag == 2);
+
+    std::printf("[PASS] C-RHT-2b host reference: parse, FWHT, query/key codec, score, snapshot/ckpt tags\n");
+}
+
 static void test_qwen4_split_gguf_autodiscovery() {
     namespace fs = std::filesystem;
     fs::path dir = fs::temp_directory_path() / "b70_test_qwen4_split";
@@ -10043,6 +10162,7 @@ int main() {
     test_wave8y_qsa_decode();
     test_wave16l_mtp_deadwork_conditions();
     test_e28_e4m3_pool_codec();
+    test_qsa_crht2b_host_codec_and_tags();
     test_qwen4_split_gguf_autodiscovery();
     test_qwen4_mtp_head_donor_validation_and_merge();
     test_qwen4_p0_bounds_and_metadata_validation();

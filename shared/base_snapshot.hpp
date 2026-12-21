@@ -190,6 +190,23 @@ inline int b70_base_snapshot_kv_tag(int kv_mode) {
     return (kv_mode == 0) ? 0 : (kv_mode == 1) ? 1 : 3;
 }
 
+// Indexer pool codec tag stored in BaseSnapshotHeader::idx_pool_fp8 (legacy field name kept for
+// header ABI). 0 = F16 (256 B/group), 1 = E4M3 + FP16 scale (130 B/group), 2 = C-RHT-2b
+// (32 B 2-bit Lloyd-Max codes + 2 B FP16 RMS = 34 B/group). Existing F16/E4M3 snapshots keep
+// their byte layout; any other tag is rejected fail-closed and geometry checks compare the tag.
+inline bool base_idx_pool_tag_valid(int32_t tag) {
+    return tag == 0 || tag == 1 || tag == 2;
+}
+
+inline std::size_t base_idx_pool_bytes_per_block(int32_t tag, int idx_dim) {
+    switch (tag) {
+        case 0: return static_cast<std::size_t>(idx_dim) * sizeof(uint16_t);
+        case 1: return static_cast<std::size_t>(idx_dim) + sizeof(uint16_t);
+        case 2: return 34u;
+        default: return 0u;
+    }
+}
+
 inline std::array<uint8_t, BaseSnapshotHeader::kEncodedBytes> encode_base_snapshot_header(
         const BaseSnapshotHeader& h) {
     std::array<uint8_t, BaseSnapshotHeader::kEncodedBytes> out{};
@@ -248,6 +265,10 @@ inline bool decode_base_snapshot_header(const uint8_t* data, std::size_t n,
     h.header_crc32c = want_crc;
     if (h.magic != BaseSnapshotHeader::kMagic || h.version != BaseSnapshotHeader::kVersion) {
         if (why) *why = "bad magic/version";
+        return false;
+    }
+    if (!base_idx_pool_tag_valid(h.idx_pool_fp8)) {
+        if (why) *why = "bad indexer pool tag";
         return false;
     }
     if (out) *out = h;
