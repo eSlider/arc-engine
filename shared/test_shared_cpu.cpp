@@ -1068,6 +1068,47 @@ static void test_qwen4_hc_chain_plan() {
         assert(inside.fused && inside.kernels == 1);
     }
 
+    // HC prefill traffic ledger (#133): the traffic flag removes only the FP32
+    // next_xn write from combine and replaces the Xn read with a residual read
+    // in hc_up; P-plane writes/reads and weight re-reads per M tile stay put.
+    {
+        const int M = 512, hc = 4, E = 2048, K = hc * E, hc_lr = 256;
+        const int p_bytes = 2, m_tile = 32, row_bytes = 8192 + 8192 / 32 * 2;
+        const auto c0 = b70::hc_combine_traffic(M, hc, E, p_bytes, /*traffic_p=*/false);
+        const auto c1 = b70::hc_combine_traffic(M, hc, E, p_bytes, /*traffic_p=*/true);
+        const double xn_bytes = static_cast<double>(M) * K * 4.0;
+        const double inv_bytes = static_cast<double>(M) * hc * 4.0;
+        assert(c0.xn_write == xn_bytes && c1.xn_write == 0.0);
+        assert(c1.inv_write == inv_bytes);
+        assert(c0.total() - c1.total() == xn_bytes - inv_bytes);
+        assert(c1.p_write == static_cast<double>(M) * K * p_bytes);
+
+        const auto d = b70::hc_down_gemm_traffic(M, K, hc_lr + hc, 2, m_tile, row_bytes,
+                                                 p_bytes, /*reuse_p=*/true, /*quant_unpack=*/true);
+        assert(d.split_x_read == 0.0 && d.split_x_write == 0.0);
+        assert(d.act_read == static_cast<double>(M) * K * p_bytes);
+        assert(d.weight_read == static_cast<double>(hc_lr + hc) * row_bytes * (M / m_tile));
+        assert(d.weight_unpack == static_cast<double>(hc_lr + hc) * K * 2.0 * (M / m_tile));
+        assert(d.partial_write == 2.0 * static_cast<double>(M) * (hc_lr + hc) * 4.0);
+        const auto dr = b70::hc_down_reduce_traffic(M, hc_lr + hc, hc_lr, hc, 2, true, true, p_bytes);
+        assert(dr.partial_read == d.partial_write);
+        assert(dr.lo_write == static_cast<double>(M) * hc_lr * 4.0);
+        assert(dr.p_lo_write == static_cast<double>(M) * hc_lr * p_bytes);
+
+        const int mpad = ((M + 31) / 32) * 32;
+        const auto u0 = b70::hc_up_prefill_traffic(M, mpad, E, hc_lr, m_tile,
+                                                   (hc_lr + hc_lr / 32 * 2),
+                                                   /*traffic_p=*/false, true);
+        const auto u1 = b70::hc_up_prefill_traffic(M, mpad, E, hc_lr, m_tile,
+                                                   (hc_lr + hc_lr / 32 * 2),
+                                                   /*traffic_p=*/true, true);
+        assert(u0.xn_read == xn_bytes && u0.residual_read == 0.0);
+        assert(u1.residual_read == xn_bytes && u1.xn_read == 0.0);
+        assert(u0.weight_read == u1.weight_read);
+        assert(u0.weight_unpack == u1.weight_unpack);
+        assert(u1.p_rot_write == static_cast<double>(mpad) * E * 2.0);
+    }
+
     std::printf("[PASS] Qwen4 HC chain plan (one kernel per stage up to M=%d, XMX x3 above)\n",
                 kMaxFold);
 }

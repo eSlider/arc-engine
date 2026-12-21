@@ -12,6 +12,7 @@
 #include "arch_config.hpp"
 #include "device.hpp"
 #include "dispatch_m.hpp"
+#include "hc_plan.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/experimental/esimd/memory.hpp>
@@ -4539,6 +4540,22 @@ inline bool launch_xebit4_esimd_xmx_hc_up_pre_mean_fwht(
     constexpr int M_TILE = MT * 8;
     const int gm = mpad_xe / M_TILE;   // mpad_xe is a multiple of 32 = M_TILE
     const int gn = E / (WG_N * 16);
+    if (prof_sink_active()) {
+        const int row_bytes = static_cast<int>(ggml_row_bytes(GGML_Q8_0_P, static_cast<uint64_t>(hc_lr)));
+        const auto ut = hc_up_prefill_traffic(M, mpad_xe, E, hc_lr, M_TILE, row_bytes, xn_res, true);
+        prof_set_sub_phase("hc_up", ut.total());
+        prof_add_bytes("hc_up_weight_read", ut.weight_read);
+        prof_add_bytes("hc_up_weight_unpack", ut.weight_unpack);
+        prof_add_bytes("hc_up_p_lo_read", ut.p_lo_read);
+        if (xn_res) {
+            prof_add_bytes("hc_up_residual_read", ut.residual_read);
+            prof_add_bytes("hc_up_norm_read", ut.norm_w_read + ut.inv_read);
+        } else {
+            prof_add_bytes("hc_up_xn_read", ut.xn_read);
+        }
+        prof_add_bytes("hc_up_cur_write", ut.cur_write);
+        prof_add_bytes("hc_up_p_rot_write", ut.p_rot_write);
+    }
     auto launch_one = [&](auto grf_tag, auto mode_tag) {
         constexpr int GRF_C = decltype(grf_tag)::value;
         constexpr int XN_MODE = decltype(mode_tag)::value;
