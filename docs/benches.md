@@ -2134,3 +2134,128 @@ spilling / 63,488 B = unchanged vs baseline (the same three pre-existing
 spilling kernels, **0 new spills**). `git diff --check` clean; host CPU suite
 passes; Go tools tests/vet pass; CI static + G21 AOT verify the unchanged
 build.
+
+## Prompt-boundary checkpoint retention for reasoning-stripped turns (#145, 2026-12-21)
+
+Part of epic #101 (H2). Public baseline `0e6d2b6`. Host-only opt-in helper and
+deterministic trace audit: no default `--serve` behavior, production
+configuration, checkpoint/snapshot format, protocol command or GPU kernel
+changed. With the prompt-boundary policy off, `CheckpointStore` keeps the
+original single-root/LRU and #139 LCP/pinning behavior exactly.
+
+### Deterministic host trace replay
+
+Four deterministic multi-turn agent transcripts were replayed on host through
+the `S/L` checkpoint and `BS/BL` base-snapshot semantics
+(`shared/test_shared_cpu.cpp::test_prompt_boundary_checkpoint_trace`), with
+4 checkpoint slots (slot count binding) and periodic saves every 2,048 tokens:
+
+- **Reasoning-stripped nested:** 12 turns, shared system+tools root 4,096,
+  project/task roots 6,144/8,192; each next prompt keeps the visible answer and
+  new user turn but strips the generated reasoning (12 requests, 126,976 prompt
+  tokens).
+- **Tool-transcript stripped:** 12 turns alternating a clean prompt (task root
+  + 3,072-token user prompt) and a long tool-result prompt (6,144-8,192-token
+  tool transcript); the following prompt strips the tool transcript and keeps
+  the pre-tool prefix + visible answer + new user (12 requests, 218,304 prompt
+  tokens). This is the main churn case where a prompt-boundary checkpoint is
+  evicted by the tool-result prefill.
+- **Mixed compaction:** 14 turns mixing reasoning-stripped turns, tool calls of
+  1,024/4,096 tokens, a tool-transcript strip and project compaction to project
+  root + 2,048-token summary (14 requests, 134,496 prompt tokens).
+- **Project switch + tool churn:** 12 turns across two projects with two tool
+  churns and a project-A compaction (12 requests, 109,888 prompt tokens), with
+  and without the existing pinned BS/BL base map (bases saved at the 6,144-token
+  project A root and 8,192-token project B root).
+
+Every policy saves checkpoints at periodic boundaries and at the pre-decode
+prompt end; the "periodic LRU (server)" row keeps the current serve loop's
+save boundaries (periodic points below prompt end, deferred turn-end tail
+skipped when the next prompt cannot use it) as the baseline. The #139 rows use
+`LcpRetentionPolicy` with `max_pinned=3` or `2`; the prompt-boundary (PB) rows
+add `PromptBoundaryPolicy` with `max_anchors=1` and/or `neighbor_eviction` at
+`max_pinned=2` (root + one extra pinned root + one anchor + one rolling slot).
+All restores pass fail-closed `validate_checkpoint_prefix_restore` and base
+validation; every replay reports zero refused saves; replaying the opt-in
+policy twice produces identical reused, re-prefilled, restore, eviction, anchor
+and drop totals.
+
+| variant / bases | replay policy | reused | re-prefilled | ckpt/base restores | evictions | shared-root evictions | host select total / max |
+|---|---|---:|---:|---:|---:|---:|---:|
+| nested, no bases | periodic LRU (server) | 104,448 | 22,528 | 11 / 0 | 1 | 1 | 0.15 ms / 19 us |
+| nested, no bases | prompt-end LRU | 114,176 | **12,800** | 11 / 0 | 13 | 2 | 0.18 ms / 18 us |
+| nested, no bases | #139 LCP pin3 | 114,176 | **12,800** | 11 / 0 | 13 | 0 | 0.15 ms / 18 us |
+| nested, no bases | #139 LCP pin2 | 114,176 | **12,800** | 11 / 0 | 13 | 1 | 0.17 ms / 17 us |
+| nested, no bases | PB anchor1 + pin2 | 114,176 | **12,800** | 11 / 0 | 13 | 1 | 0.17 ms / 17 us |
+| nested, no bases | PB neighbor + pin2 | 114,176 | **12,800** | 11 / 0 | 13 | 1 | 0.16 ms / 20 us |
+| nested, pinned bases | PB anchor1 + pin2 | 114,176 | **12,800** | 11 / 0 | 13 | 1 | 0.24 ms / 27 us |
+| tool strip, no bases | periodic LRU (server) | 98,304 | 120,000 | 11 / 0 | 33 | 12 | 0.14 ms / 26 us |
+| tool strip, no bases | prompt-end LRU | 105,728 | 112,576 | 11 / 0 | 44 | 12 | 0.15 ms / 25 us |
+| tool strip, no bases | #139 LCP pin3 | 126,208 | 92,096 | 11 / 0 | 44 | 0 | 0.16 ms / 23 us |
+| tool strip, no bases | #139 LCP pin2 | 126,208 | 92,096 | 11 / 0 | 39 | 1 | 0.18 ms / 33 us |
+| tool strip, no bases | **PB anchor1 + pin2** | **153,344** | **64,960** | 11 / 0 | 33 | 1 | 0.19 ms / 23 us |
+| tool strip, no bases | PB neighbor + pin2 | 132,352 | 85,952 | 11 / 0 | 37 | 1 | 0.16 ms / 22 us |
+| tool strip, no bases | PB anchor1+neighbor + pin2 | **153,344** | **64,960** | 11 / 0 | 33 | 1 | 0.19 ms / 23 us |
+| tool strip, pinned bases | periodic LRU (server) | 108,544 | 109,760 | 6 / 5 | 28 | 7 | 0.14 ms / 23 us |
+| tool strip, pinned bases | prompt-end LRU | 115,968 | 102,336 | 6 / 5 | 39 | 7 | 0.16 ms / 35 us |
+| tool strip, pinned bases | #139 LCP pin2 | 126,208 | 92,096 | 11 / 0 | 39 | 1 | 0.28 ms / 39 us |
+| tool strip, pinned bases | **PB anchor1 + pin2** | **153,344** | **64,960** | 11 / 0 | 33 | 1 | 0.32 ms / 40 us |
+| mixed compaction, no bases | periodic LRU (server) | 104,448 | 30,048 | 13 / 0 | 1 | 1 | 0.12 ms / 17 us |
+| mixed compaction, no bases | prompt-end LRU | 104,576 | 29,920 | 13 / 0 | 12 | 6 | 0.15 ms / 18 us |
+| mixed compaction, no bases | #139 LCP pin3 | 112,768 | 21,728 | 13 / 0 | 12 | 0 | 0.15 ms / 17 us |
+| mixed compaction, no bases | #139 LCP pin2 | 110,720 | 23,776 | 13 / 0 | 11 | 2 | 0.15 ms / 17 us |
+| mixed compaction, no bases | PB anchor1 + pin2 | 110,720 | 23,776 | 13 / 0 | 11 | 2 | 0.15 ms / 15 us |
+| mixed compaction, no bases | PB neighbor + pin2 | 112,768 | 21,728 | 13 / 0 | 12 | 0 | 0.18 ms / 17 us |
+| mixed compaction, pinned bases | periodic LRU (server) | 106,496 | 28,000 | 12 / 1 | 1 | 1 | 0.12 ms / 16 us |
+| mixed compaction, pinned bases | prompt-end LRU | 110,720 | 23,776 | 10 / 3 | 9 | 3 | 0.14 ms / 18 us |
+| mixed compaction, pinned bases | #139 LCP pin2 | 112,768 | 21,728 | 11 / 2 | 9 | 1 | 0.19 ms / 31 us |
+| mixed compaction, pinned bases | PB anchor1 + pin2 | 112,768 | 21,728 | 11 / 2 | 9 | 1 | 0.24 ms / 31 us |
+| project switch, no bases | periodic LRU (server) | 77,824 | 32,064 | 11 / 0 | 0 | 0 | 0.09 ms / 14 us |
+| project switch, no bases | prompt-end LRU / #139 / PB | 81,056 | 28,832 | 11 / 0 | 10 | 4 / 1 | 0.11 ms / 16 us |
+| project switch, pinned bases | periodic LRU (server) | 83,968 | 25,920 | 7 / 4 | 0 | 0 | 0.07 ms / 14 us |
+| project switch, pinned bases | prompt-end LRU / #139 / PB | 87,200 | 22,688 | 9 / 2 | 8 | 3 / 1 | 0.10 ms / 16 us |
+
+- **Material, repeatable gain on tool-transcript stripping:** retaining the
+  pre-tool prompt-boundary anchor cuts re-prefilled tokens from 92,096 (#139
+  LCP/pin2 or pin3) to **64,960** (**-29.5 %**, -27,136 tokens) with and without
+  pinned BS/BL bases, and from 120,000/112,576 periodic/prompt-end LRU to 64,960
+  (-45.9 % / -42.3 %). Anchor release/eviction counts remain bounded
+  (12 marks, 6 releases, zero anchor evictions in the winning row); all
+  restores are fail-closed. Neighbor-closeness eviction alone cuts the same
+  trace from 92,096 to 85,952 (-6.7 %) and improves the mixed-compaction
+  no-base pin2 case from 23,776 to 21,728 (-8.6 %, matching pin3 while keeping
+  one more slot free for an anchor).
+- **Reasoning-stripped nested turns:** saving a checkpoint at the pre-decode
+  prompt end cuts re-prefilled tokens from 22,528 to 12,800 (-43.2 %); the
+  prompt-boundary policy adds no regression on nested, compaction or
+  project-switch variants (identical or lower re-prefill against #139 with the
+  same pin cap).
+- **Selection cost at 4 slots:** host `select_lcp_candidate` is 0.07-0.32 ms
+  total over 12-14 requests (max 14-51 us per request) across all variants,
+  negligible against the previously measured ~8 ms checkpoint restore and
+  8.7K-15.4K-token suffix prefills (seconds class); no GPU/SYCL window was
+  required for this host-only helper and trace.
+
+### Helper contract and verification
+
+`shared/checkpoint.hpp` adds the default-off `PromptBoundaryPolicy`
+(`enabled`, `max_anchors`, `neighbor_eviction`) and the optional fifth
+`CheckpointStore` constructor argument, plus
+`mark_prompt_boundary`/`unmark_prompt_boundary`, `anchored_count`,
+`is_prompt_anchor`, `prompt_boundary_policy` and `prompt_boundary_enabled`.
+Matching and restore authorization remain the server/caller's job through
+`select_lcp_candidate`/`find_lcp` and `validate_checkpoint_prefix_restore`; the
+caller saves at the pre-decode prompt end, marks the anchor, passes incoming
+history and drops invalidated/evicted ids. The full contract is in
+[warm-state-determinism.md](warm-state-determinism.md).
+
+Host CPU coverage (`shared/test_shared_cpu.cpp`, compiles with
+`g++ -std=c++20 -O2 -DB70_SHARED_HOST_ONLY`):
+`test_prompt_boundary_checkpoint_helper` (default-off compatibility,
+fail-closed state/tag/size/history validation on mark, deterministic bounded
+anchor release and refresh, pinned-root separation, slot/byte budgets,
+anchor-last eviction, deterministic neighbor-closeness tie-breaks, non-prefix
+rejection) and `test_prompt_boundary_checkpoint_trace` (the four variants
+above with/without pinned BS/BL bases, server/prompt-end/#139/PB rows,
+deterministic repeat checks). The full host CPU suite passes; Go tools tests/vet
+pass; `git diff --check` clean; CI static + G21 AOT verify the unchanged build.

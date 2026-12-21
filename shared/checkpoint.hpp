@@ -18,6 +18,8 @@
 // prefix every request shares, so dropping it would turn each new session into a full prefill.
 // An opt-in LCP retention/matching helper (#139) adds deterministic prefix validation, candidate
 // selection and bounded multi-root pinning; default off preserves the single-root/LRU behavior.
+// An opt-in prompt-boundary helper (#145) adds bounded pre-decode end-of-prompt anchor retention
+// and deterministic neighbor-closeness eviction; default off preserves both behaviors above.
 
 #include "host_buffer.hpp"
 
@@ -141,6 +143,20 @@ struct LcpRetentionPolicy {
     int max_history = 0;
 };
 
+// Opt-in prompt-boundary retention and deterministic eviction policy (#145). Default off: the
+// store behaves exactly like the #139 policy above. When enabled, the caller can mark checkpoints
+// saved at the pre-decode end-of-prompt boundary with mark_prompt_boundary(); up to max_anchors
+// non-root anchors are exempt from eviction (bounded, oldest anchor released beyond the cap), while
+// still counting toward slot/byte budgets and still evictable when no unprotected entry remains.
+// neighbor_eviction selects the unprotected entry closest to a neighboring checkpoint instead of
+// the oldest by LRU (ties: larger position, then smaller id), so early prompt-boundary anchors
+// survive rolling-tail churn and edited/compacted histories.
+struct PromptBoundaryPolicy {
+    bool enabled = false;
+    int max_anchors = 0;
+    bool neighbor_eviction = false;
+};
+
 // Result of history-prefix candidate selection. id == -1 means no valid prefix checkpoint exists.
 struct LcpCandidate {
     int id = -1;
@@ -161,14 +177,22 @@ public:
 
     // budget_bytes == 0 disables the byte cap (the slot count still applies).
     CheckpointStore(int slots, std::size_t budget_bytes, RunningStateLayout layout,
-                    LcpRetentionPolicy lcp = {})
-        : slots_(std::max(0, slots)), budget_(budget_bytes), layout_(layout), lcp_(lcp) {
+                    LcpRetentionPolicy lcp = {}, PromptBoundaryPolicy prompt = {})
+        : slots_(std::max(0, slots)), budget_(budget_bytes), layout_(layout), lcp_(lcp),
+          prompt_(prompt) {
         if (lcp_.enabled) {
             lcp_.max_pinned = std::max(1, std::min(lcp_.max_pinned, std::max(1, slots_)));
         } else {
             lcp_.max_pinned = 1;
         }
         if (lcp_.max_history < 0) lcp_.max_history = 0;
+        if (prompt_.enabled) {
+            prompt_.max_anchors =
+                std::max(0, std::min(prompt_.max_anchors, std::max(0, slots_ - 1)));
+        } else {
+            prompt_.max_anchors = 0;
+            prompt_.neighbor_eviction = false;
+        }
     }
 
     int slots() const { return slots_; }
@@ -178,6 +202,8 @@ public:
     int size() const { return static_cast<int>(entries_.size()); }
     const LcpRetentionPolicy& lcp_policy() const { return lcp_; }
     bool lcp_enabled() const { return lcp_.enabled; }
+    const PromptBoundaryPolicy& prompt_boundary_policy() const { return prompt_; }
+    bool prompt_boundary_enabled() const { return prompt_.enabled; }
     // Allocated host bytes: what the engine holds for the checkpoints right now.
     std::size_t bytes() const {
         std::size_t n = 0;
@@ -192,6 +218,21 @@ public:
         }
         return n;
     }
+    // Prompt-boundary anchors currently retained (non-root entries only).
+    int anchored_count() const {
+        int n = 0;
+        for (const Entry& e : entries_) {
+            if (e.id != kRootId && e.anchor) ++n;
+        }
+        return n;
+    }
+    bool is_prompt_anchor(int id) const {
+        if (id == kRootId) return false;
+        for (const Entry& e : entries_) {
+            if (e.id == id) return e.anchor;
+        }
+        return false;
+    }
 
     // put reserves (or replaces) id and returns its buffer sized to layout_bytes(). Points that no
     // longer fit the slot count or the byte budget are evicted (LRU non-root first) and their ids
@@ -204,17 +245,20 @@ public:
         const std::size_t total = layout_.total();
         if (e == nullptr) {
             if (!is_root) {
-                // Make room: count and bytes. Never the root.
+                // Make room: count and bytes. Never the root. Anchors are preferred victims last
+                // (when no unprotected entry remains) and are still reported through *evicted.
                 while (static_cast<int>(entries_.size()) >= slots_ || !fits(total)) {
-                    int victim = lru_victim();
-                    if (victim < 0) return nullptr;   // only the root is left
+                    int victim = eviction_victim(false);
+                    if (victim < 0 && prompt_.enabled) victim = eviction_victim(true);
+                    if (victim < 0) return nullptr;   // only the root / protected roots are left
                     if (evicted) evicted->push_back(entries_[static_cast<std::size_t>(victim)].id);
                     unpin_entry(entries_[static_cast<std::size_t>(victim)]);
                     entries_.erase(entries_.begin() + victim);
                 }
             } else if (static_cast<int>(entries_.size()) >= slots_) {
-                int victim = lru_victim();
+                int victim = eviction_victim(false);
                 if (victim < 0 && lcp_.enabled) victim = oldest_extra_pinned();
+                if (victim < 0 && prompt_.enabled) victim = oldest_anchor();
                 if (victim >= 0) {
                     if (evicted) evicted->push_back(entries_[static_cast<std::size_t>(victim)].id);
                     unpin_entry(entries_[static_cast<std::size_t>(victim)]);
@@ -279,6 +323,8 @@ public:
         if (target == nullptr) return false;
         target->pinned = true;
         target->pin_tick = ++pin_clock_;
+        target->anchor = false;   // an additional pinned root is protected by the LCP policy
+        target->anchor_tick = 0;
         return true;
     }
 
@@ -288,6 +334,46 @@ public:
         Entry* e = find_entry(id);
         if (e == nullptr || !e->pinned) return false;
         unpin_entry(*e);
+        return true;
+    }
+
+    // mark_prompt_boundary retains a pre-decode prompt-boundary checkpoint when the opt-in
+    // PromptBoundaryPolicy is enabled. The stored state is validated fail-closed first (same
+    // checks as #139); the root id 0 and currently pinned roots are already protected and are
+    // rejected here. Anchors are bounded by max_anchors: marking beyond the cap releases the
+    // oldest anchor (smallest anchor tick, then smallest id) and reports its id in *released
+    // without deleting the entry. Marking an existing anchor refreshes its deterministic tick.
+    bool mark_prompt_boundary(int id, int* released = nullptr) {
+        if (!prompt_.enabled || prompt_.max_anchors <= 0 || id == kRootId) return false;
+        Entry* target = find_entry(id);
+        if (target == nullptr || target->pinned) return false;
+        if (!validate_checkpoint_state(target->state, layout_, lcp_.max_history)) return false;
+        if (target->anchor) {
+            target->anchor_tick = ++anchor_clock_;
+            return true;
+        }
+        while (anchored_count() >= prompt_.max_anchors) {
+            int victim = oldest_anchor();
+            if (victim < 0) break;
+            Entry& v = entries_[static_cast<std::size_t>(victim)];
+            if (released) *released = v.id;
+            v.anchor = false;
+            v.anchor_tick = 0;
+        }
+        target = find_entry(id);
+        if (target == nullptr) return false;
+        target->anchor = true;
+        target->anchor_tick = ++anchor_clock_;
+        return true;
+    }
+
+    // unmark releases a prompt-boundary anchor without deleting the entry.
+    bool unmark_prompt_boundary(int id) {
+        if (!prompt_.enabled || id == kRootId) return false;
+        Entry* e = find_entry(id);
+        if (e == nullptr || !e->anchor) return false;
+        e->anchor = false;
+        e->anchor_tick = 0;
         return true;
     }
 
@@ -380,7 +466,9 @@ private:
         int id = -1;
         uint64_t used = 0;
         uint64_t pin_tick = 0;
+        uint64_t anchor_tick = 0;
         bool pinned = false;   // extra pinned root when lcp_.enabled; root id 0 is always pinned
+        bool anchor = false;   // prompt-boundary anchor when prompt_.enabled
         RunningState state;
     };
 
@@ -427,16 +515,37 @@ private:
         e.pin_tick = 0;
     }
 
+    int oldest_anchor() const {
+        int best = -1;
+        uint64_t best_tick = std::numeric_limits<uint64_t>::max();
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            const Entry& e = entries_[i];
+            if (e.id == kRootId || !e.anchor) continue;
+            if (e.anchor_tick < best_tick ||
+                (e.anchor_tick == best_tick && best >= 0 &&
+                 e.id < entries_[static_cast<std::size_t>(best)].id)) {
+                best_tick = e.anchor_tick;
+                best = static_cast<int>(i);
+            }
+        }
+        return best;
+    }
+
+    bool protected_entry(const Entry& e, bool include_anchors) const {
+        if (e.id == kRootId) return true;
+        if (lcp_.enabled && e.pinned) return true;
+        if (!include_anchors && prompt_.enabled && e.anchor) return true;
+        return false;
+    }
+
     // Oldest evictable entry. Policy off: oldest non-root by LRU (original behavior). Policy on:
-    // oldest unpinned non-root; pinned roots are never evicted, so -1 is returned when every
-    // remaining entry is pinned and a new non-root point is refused.
-    int lru_victim() const {
+    // oldest unpinned non-root and, unless include_anchors is set, skip prompt-boundary anchors.
+    int lru_victim(bool include_anchors = false) const {
         int best = -1;
         uint64_t best_used = std::numeric_limits<uint64_t>::max();
         for (std::size_t i = 0; i < entries_.size(); ++i) {
             const Entry& e = entries_[i];
-            if (e.id == kRootId) continue;
-            if (lcp_.enabled && e.pinned) continue;
+            if (protected_entry(e, include_anchors)) continue;
             if (e.used < best_used) {
                 best_used = e.used;
                 best = static_cast<int>(i);
@@ -445,12 +554,48 @@ private:
         return best;
     }
 
+    // Neighbor-closeness eviction: pick the evictable entry closest to any neighboring stored
+    // checkpoint by absolute position; ties prefer the larger position (newer), then smaller id.
+    int neighbor_victim(bool include_anchors) const {
+        int best = -1;
+        long long best_dist = std::numeric_limits<long long>::max();
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            const Entry& e = entries_[i];
+            if (protected_entry(e, include_anchors)) continue;
+            long long nearest = std::numeric_limits<long long>::max();
+            for (std::size_t j = 0; j < entries_.size(); ++j) {
+                if (i == j) continue;
+                long long d = static_cast<long long>(e.state.pos) -
+                              static_cast<long long>(entries_[j].state.pos);
+                if (d < 0) d = -d;
+                if (d < nearest) nearest = d;
+            }
+            if (best < 0 || nearest < best_dist ||
+                (nearest == best_dist &&
+                 (e.state.pos > entries_[static_cast<std::size_t>(best)].state.pos ||
+                  (e.state.pos == entries_[static_cast<std::size_t>(best)].state.pos &&
+                   e.id < entries_[static_cast<std::size_t>(best)].id)))) {
+                best_dist = nearest;
+                best = static_cast<int>(i);
+            }
+        }
+        return best;
+    }
+
+    int eviction_victim(bool include_anchors) const {
+        if (prompt_.enabled && prompt_.neighbor_eviction)
+            return neighbor_victim(include_anchors);
+        return lru_victim(include_anchors);
+    }
+
     int slots_ = 0;
     std::size_t budget_ = 0;
     uint64_t clock_ = 0;
     uint64_t pin_clock_ = 0;
+    uint64_t anchor_clock_ = 0;
     RunningStateLayout layout_;
     LcpRetentionPolicy lcp_;
+    PromptBoundaryPolicy prompt_;
     std::vector<Entry> entries_;
 };
 
