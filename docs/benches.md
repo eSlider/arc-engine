@@ -1870,3 +1870,42 @@ Q tiles and `AttentionRows` accumulators. `grf_size<256>` is not honoured for
   `B70_VIT_PREPACK`, `B70_VIT_FAST_FP16`, picture-cache or projector identity
   was changed. Attention remains on `PackQkvAttnKernel` +
   `FullAttentionPrepacked` with `FullAttention` as the no-scratch fallback.
+
+## Current all-flags production configuration (2026-12-21)
+
+Production profile (`262144 / q8_0 / balanced / MTP4 adaptive / TP=2 / vision
+on card3`) with all shipped opt-in accelerations enabled, including the new
+`B70_BASE_COALESCE=1` (#121), `B70_QSA_TOPK_AGG=1` (#131),
+`B70_TP_P2P_POSTED=1` (#119), `B70_QSA_IDX_TP_SPLIT=1` and
+`B70_QSA_IDX_TP_P2P=1` (#88/#92). The same flag set is documented in
+[performance.md](performance.md) and `docker-compose.yml`.
+
+Setup: deployed `b70_engine` built from public main `aa3a43d` / release
+v0.45.2 on 2× Arc B580 (TP=2), live `--serve` endpoint, greedy
+(`temperature=0`), prompts built from the public repo docs corpus (exact token
+counts from `usage`), no concurrent traffic during the runs. Decode rate is
+`completion_tokens / (seconds - prefill_seconds - restore_seconds)`.
+
+| Prompt tokens | Generated | Runs | Prefill | Prefill tok/s | Decode tok/s |
+|---:|---:|---:|---:|---:|---:|
+| 4,229 | 192 | 5 | 0.915-0.922 s (median 0.918 s) | **4,607 median / 4,622 peak** | **213.3 median / 216.5 peak** |
+| 60,452 | 128 | 4 cold | 14.690-15.328 s (median 14.775 s) | **4,092 median / 4,115 peak** | **166.0 median / 168.6 peak** |
+| 60,452 | 512 | 1 cold | 20.126 s | 3,004 | 177.4 |
+| 184,533 | 64 | 1 cold | 55.720 s | 3,312 | 63.6 (short interval) |
+| 184,533 | 256 | 1 | 64.024 s | 2,882 | 128.8 |
+
+Warm-state observations on the same configuration:
+
+- 4,241-token same-system repeat: 4,224 reused, checkpoint 0, restore 8 ms,
+  prefill 49 ms, total 68 ms (~57 ms TTFT).
+- 68,213-token repeat: 65,536 reused, checkpoint 11, restore 8 ms, suffix
+  prefill 0.723 s, total 1.410 s for 128 tokens (188.5 tok/s decode).
+- Live base snapshots (6,082 / 6,715-token system bases) with
+  `B70_BASE_COALESCE=1`: 24 restores after restart, `restore_seconds`
+  0.014-0.019 s (14-19 ms), suffix prefill 0.10-0.15 s.
+
+The live HTTP numbers use a different prompt/response distribution than the
+earlier controlled A/B fixtures; the historical A/B tables above remain the
+before/after source for individual flag deltas, and the 262K context still fits
+in the production 21.99 GiB budget (`B70_QSA_IDX_TP_P2P=1` adds only
+24 KiB/rank).

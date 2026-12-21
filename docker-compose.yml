@@ -22,7 +22,7 @@
 services:
   arc-engine:
     # AOT G21 runtime image with all Qwen4/B580 kernels. Pin the release tag for
-    # reproducible deployments (e.g. ghcr.io/eslider/arc-engine:v0.39.0) or keep
+    # reproducible deployments (e.g. ghcr.io/eslider/arc-engine:v0.45.2) or keep
     # :latest to follow releases. The image must include the HF auto-download
     # entrypoint (first release after issue #97).
     image: ${ARC_ENGINE_IMAGE:-ghcr.io/eslider/arc-engine:latest}
@@ -145,11 +145,30 @@ services:
       # Opt-in deferred Layer-0 TP PLE staging with io_uring (#86; md5-identical);
       # 1 = slightly faster TP decode, 0 = legacy synchronous staging.
       B70_PLE_ASYNC_TP: "1"
+      # Coalesced base snapshot restore (#121; bit-identical bytes/md5 parity):
+      # 1 = bounded staging + GPU scatter, overlapped TP-rank copies and
+      # concurrent CRC32C; BL restore 4K/60K/190K -50/-53/-54%, warm TTFT
+      # 114/215/306 ms, live base restore 14-19 ms; 0 = legacy per-copy path.
+      B70_BASE_COALESCE: "1"
+      # Exact QSA radix top-k subgroup histogram aggregation (#131): 1 = lower
+      # SLM atomic contention; 412K needle prefill +4.1% / decode +3.0%,
+      # qsa_idx_topk -36%; byte-identical selection, 0 = legacy atomics.
+      B70_QSA_TOPK_AGG: "1"
+      # Posted TP2 P2P completion flags (#119; md5-identical): 1 = posted
+      # peer flags, greedy 4K/60K +2.8/+2.9%, sampled +1.2/+2.2%; requires
+      # B70_TP_P2P=1; 0 = legacy non-posted atomics.
+      B70_TP_P2P_POSTED: "1"
+      # M=1 long-context chunked QSA indexer TP split (#88; exact/md5 parity):
+      # 1 = split score/top-k chunks across TP ranks; 393K q8_0 decode +15.1%,
+      # 412K q4v decode up to +23.1% with B70_QSA_FAST=1; 0 = legacy full-row.
+      B70_QSA_IDX_TP_SPLIT: "1"
+      # Peer-VRAM QSA index-split exchange (#92; byte-exact; requires
+      # B70_QSA_IDX_TP_SPLIT=1 and B70_TP_P2P=1): 1 = peer-VRAM mailbox,
+      # +1.2-1.6% at 412K decode, +24 KiB/rank VRAM; 0 = host staging.
+      B70_QSA_IDX_TP_P2P: "1"
       # Optional 512K/experimental flags (commented; uncomment for q4v 512K):
       # B70_QSA_SCORE_CHUNK: "65536"     # chunked score matrix cap; lower VRAM
       # B70_IDX_POOL_FP8: "1"            # E4M3 indexer pool; lower VRAM (lossy)
-      # B70_QSA_IDX_TP_SPLIT: "1"        # M=1 long indexer split across TP ranks
-      # B70_QSA_IDX_TP_P2P: "1"          # P2P exchange for the split (needs TP_P2P)
     # Share host IPC for SYCL/Level Zero USM mappings. Keep host.
     ipc: host
     # Restart policy: unless-stopped (default), on-failure, or "no".

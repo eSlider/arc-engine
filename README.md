@@ -18,33 +18,36 @@ that is enough for Qwen4-35B: fast speculative decode, long context with dense
 IQ or XeBit weights, and a native `--serve` that resumes sessions from warm
 state instead of prefilling them again.
 
-Latest release: **[v0.43.1](https://github.com/eSlider/arc-engine/releases/tag/v0.43.1)**
+Latest release: **[v0.45.2](https://github.com/eSlider/arc-engine/releases/tag/v0.45.2)**
 (AOT G21).
 
 ## Best results (2× Arc B580)
 
 Production profile: **Qwen4-35B-A3B XeBit3 · TP=2 · `262144` context · `q8_0`
-KV · `balanced` · MTP4 adaptive · vision on card3**.
+KV · `balanced` · MTP4 adaptive · vision on card3**, with all shipped opt-in
+accelerations enabled (see [`docker-compose.yml`](docker-compose.yml) and
+[`docs/performance.md`](docs/performance.md)).
 
-**Best verified:** **200.6 tok/s** production-profile decode at 4K
-(**199.6 tok/s** at 60K), **228.2 tok/s** peak live-session decode,
-**190.2 tok/s** in a real ≥100K-context client session, **4,835 tok/s**
-prefill, and **262,144** context in **21.99 GiB**.
+**Best verified:** **216.5 tok/s** peak decode on the current all-flags
+configuration at 4K (median 213.3 over 5 runs), **4,622 / 4,115 tok/s** prefill
+peaks at 4K / 60K, **228.2 tok/s** peak live-session decode, **14–19 ms** live
+base-snapshot restore, and **262,144** context in **21.99 GiB**.
 
 | Metric | Best verified result | Conditions |
 |---|---:|---|
-| Production-profile decode, 4K | **200.6 tok/s** | deployed A/B: 188.25 → 200.60 (+6.6%), md5 parity; documented baseline 190.2 tok/s |
-| Production-profile decode, 60K | **199.6 tok/s** | deployed A/B: 189.56 → 199.60 (+5.3%), md5 parity |
+| Current-config decode, 4K (all flags) | **216.5 tok/s peak** (median 213.3) | live production HTTP, 2026-12-21: 4,229-token prompt, 192 generated, 5 greedy runs; prefill 0.918 s median (**4,607 tok/s**) |
+| Current-config prefill, 4K / 60K / 184K | **4,622 / 4,115 / 3,312 tok/s peak** | 4,229 / 60,452 / 184,533-token docs-corpus prompts; medians 4,607 / 4,092 / 3,312 tok/s; live HTTP, greedy |
+| Current-config decode, 60K / 184K | **168.6 / 128.8 tok/s peak** | 60K: 128-token median 166.0 (4 cold runs), 512-token run 177.4; 184K: 256-token 128.8 (64-token short interval 63.6) |
+| Prior deployed A/B decode, 4K / 60K | **200.6 / 199.6 tok/s** | earlier production-profile A/B: 188.25 → 200.60 (+6.6%) / 189.56 → 199.60 (+5.3%), md5 parity; historical baseline |
 | Peak live `--serve` decode | **228.2 tok/s** | 22K prompt; **194.1** @ 89K, **181.1** @ 163K, **154.5** @ 212K, **142.3** @ 227K cold |
 | Peak ≥100K client-session decode | **190.2 tok/s** | 102,476-token prompt (136 generated); 165.5 tok/s @ 106,245 (3,537 generated) |
-| Prefill | **4,835 / 4,197 tok/s** | 3,926 / 58,191 tokens; TTFT 0.815 / 14.0 s; live cold 225–227K: 3,699–3,775 tok/s |
 | Context / VRAM | **262,144 / 21.99 GiB** | production default; longer contexts are opt-in below |
-| Warm prefix restore | **57.4 ms TTFT** | vs 1,653 ms cold, 6,743-token prompt; A→B→A switch **82.3 / 103.8 ms** @ 5.9K / 11.3K |
-| Checkpoint restore | **~8 ms** | vs ~65 s cold prefill after compaction; ~151 MiB/checkpoint |
-| Base snapshot restore | **119 / 286 / 589 ms** warm TTFT | 4K / 60K `q8_0` / 190K `q4v` vs 3.2 / 48.5 / 158.4 s cold |
+| Warm prefix restore | **57.4 ms TTFT** | live current config: 4,224 / 4,241 tokens reused, 8 ms restore, 49 ms prefill (68 ms total); A→B→A switch **82.3 / 103.8 ms** @ 5.9K / 11.3K |
+| Base snapshot restore | **14–19 ms live** (119 / 286 / 589 ms warm TTFT bench) | live 6,082 / 6,715-token bases with `B70_BASE_COALESCE=1`; 4K / 60K `q8_0` / 190K `q4v` snapshot bench vs 3.2 / 48.5 / 158.4 s cold |
+| Checkpoint restore | **~8 ms** | live 68,213-token repeat: 65,536 tokens reused, 8 ms restore, 0.723 s suffix prefill; ~151 MiB/checkpoint |
 | Live prefix-cache reuse | **75.8% of prompt tokens** | 2026-12-20 `--serve` traffic (14.70M / 19.40M); 64.3% over 2026-12-18..21 (407 requests) |
 
-Full tables, methodology, live-session peaks and caveats:
+Full tables, enabled-flag list, methodology, live-session peaks and caveats:
 **[docs/performance.md](docs/performance.md)**.
 
 ## Context capacity and VRAM (2× Arc B580 12 GB)
@@ -77,7 +80,7 @@ Linux x86-64, an Arc B580 visible as `/dev/dri`, glibc ≥ 2.43.
 docker run --rm -it --device /dev/dri \
   -v "$PWD/models:/models" \
   -e ARC_ENGINE_CARDS=0 \
-  ghcr.io/eslider/arc-engine:v0.43.1
+  ghcr.io/eslider/arc-engine:v0.45.2
 ```
 
 No model in `/models` downloads Qwen2.5-3B Q4_K_M (GGUF). Point
