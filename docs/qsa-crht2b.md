@@ -136,13 +136,28 @@ documented 21.76 GiB E4M3 profile within the flag/vision difference.)
 The static banner is 0.23 GiB lower (pool saving plus the removed 16 MiB/rank
 E4M3 XMX dequant scratch). 4K prefill is at parity (-0.5%) and 4K decode is
 -4.6% vs E4M3 on the same fixture. At 413K tokens the scalar C-RHT-2b score
-kernel dominates prefill: 1,531 tok/s vs the documented E4M3 XMX prefill
+kernel is the bottleneck: 1,531 tok/s vs the documented E4M3 XMX prefill
 3,489 tok/s on the 412,485-token fixture (-56%); decode without the opt-in TP
 split flags is 41.7 vs the documented 44.9 tok/s E4M3 baseline (-7%). The
-2-bit codec reduces pool read traffic, but the simple per-(row, block) scorer is
-the next bottleneck. A tiled/register-reusing CRHT score kernel (and/or an XMX
-decode of codes to F16 scratch) is a follow-up; xe-serve itself notes its scalar
-prefill scorer cost -28% before a tiled scorer is added.
+2-bit codec reduces pool read traffic, but the simple per-(row, block) scorer
+does not scale to deep chunked prefill. A tiled/register-reusing CRHT score
+kernel (and/or an XMX decode of codes to F16 scratch) is a follow-up;
+xe-serve itself notes its scalar prefill scorer cost -28% before a tiled scorer.
+
+`B70_PROF=1` on the 93,959-token `q8_0` MTP4 profile (same fixture as the table):
+
+| profiled bucket | E4M3 + XMX | C-RHT-2b |
+|---|---:|---:|
+| decode `qsa_indexer` | 3.019 ms/step, 76.7 launches/step | **2.650 ms/step, 86.7 launches/step** |
+| decode `gpu_busy` | 13.270 ms/step | **12.874 ms/step** |
+| decode `qsa_attn` | 1.564 ms/step | 1.563 ms/step |
+| prefill `qsa_idx_score` (46 steps) | 207.9 ms/step, 39.1 launches/step | **137.1 ms/step, 78.3 launches/step** |
+| prefill launches | 6,126.8/step | 6,166.0/step |
+
+The C-RHT-2b decode indexer is ~12% faster (smaller pool traffic) while adding
+~10 launches/step for query prepare; the 2x more score launches in prefill are
+the per-chunk prepare+score pair. Profiled wall times include profiler submit
+overhead; unprofiled numbers are in the tables above.
 
 ## Limitations / recommendation
 
