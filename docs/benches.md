@@ -2534,3 +2534,28 @@ kept because f16 parity, spill and >=2 % A/B gates could not be measured on
 the required cells. Full evidence in
 [wide-dense-fast-ops.md](wide-dense-fast-ops.md). **Verdict: clean negative /
 blocker; no engine, default, config, unit, protocol or `dist/` change.**
+
+## Wide dense M=16..32 pagefault fix (#163, 2026-12-22)
+
+Part of epic #101 (H4). Public main `1f2fc7d` + fix, AOT G21, 2x Arc B580
+TP=2, Qwen4-35B-A3B XeBit3 + int8 PLE, `--ctx 2048 --mtp 0`. Root cause: at
+`--slots 16` f16 KV the paged-KV auto path (2 MiB pages, 320 MiB VA/rank) was
+committed only to `pos0 + M` flat rows, not to the wide `slot * slot_ctx + pos`
+bound, so slot 2 faulted on the first wide forward. Slots 9 stayed below the
+256 MiB auto threshold; B=2 (slots 0..1) fit in the first 2 MiB page. Fixed by
+committing `max(slot * slot_ctx + pos + 1)` over active wide rows for both wide
+decode and wide chunked prefill; non-wide commits are unchanged.
+
+Gate (`--tokens 11,22,33,44 --gen 2`, `--ctx 2048 --mtp 0`): lossless f16
+`--slots 16 --wide-bench 16` 38.68 ms/step (413.69 agg tok/s, VMM 320.0
+MiB/rank), `--slots 32 --wide-bench 32` 87.81 ms/step (364.41 agg tok/s);
+balanced q8_0 `--slots 16 --wide-bench 16` 76.97 ms/step (207.87 agg tok/s),
+`--slots 32 --wide-bench 32` 79.56 ms/step (402.22 agg tok/s, VMM 320.0
+MiB/rank). Short-fixture parity unchanged: `WIDE_PARITY slots=0..1 steps=32/32
+| tokens=66/66 (100.00%) | exact_slots=2/2 [EXACT PASS]`; non-wide `--slots 1`
+tokens match slot 0; chunked `--slots 16 --wide-bench 16` f16 parity 48/48
+exact. Token-by-token f16 parity at M=16/32 reported a slot-4 step-0 diff
+(45/48, 93/96) left outside this VMM commit-bound fix; wide q8_0 remains
+non-guaranteed. Spill gate unchanged: 19 images, 2019 kernels, 3 spilling,
+63488 B. **Verdict: wide M=16..32 decode pagefault fixed; opt-in wide only,
+no production defaults/config/unit/dist/snapshot/protocol changes.**

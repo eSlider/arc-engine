@@ -209,6 +209,21 @@ inline int wide_dense_pos_limit(int slot_ctx, int kpool, int top_k) noexcept {
     return slot_ctx < dense_limit ? slot_ctx : dense_limit;
 }
 
+// Exclusive flat KV row bound for a wide batch in the [slot * slot_ctx + pos] layout.
+// Paged KV must commit every page up to this bound before a wide kernel touches any slot.
+inline int wide_kv_flat_end(const int32_t* slots, const int32_t* pos, int rows, int slot_ctx) noexcept {
+    if (!slots || !pos || rows <= 0 || slot_ctx <= 0) return 0;
+    int end = 0;
+    for (int r = 0; r < rows; ++r) {
+        const int s = slots[r];
+        const int p = pos[r];
+        if (s < 0 || p < 0) continue;
+        const int row_end = s * slot_ctx + p + 1;
+        if (row_end > end) end = row_end;
+    }
+    return end;
+}
+
 inline ChunkPlan plan_wide_prefill_chunk(const int32_t* slots, const int32_t* pos, int R,
                                          int wide_slots, int slot_ctx, int max_rows,
                                          int kpool, int top_k, bool opt_in) {
