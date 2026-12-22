@@ -165,6 +165,12 @@ effect. Window-8 is at most **+3.2%** @ 256 and loses up to **~8%** @ 768 →
 default stays EWMA. Per-slot accept (0.84, 0.62, 0.52, 0.52, 0.44, 0.32, 0.27);
 fixed `--spec 3` is +5.8% on that natural text.
 
+Opt-in calibrated cost-aware MTP depth (#153, `B70_MTP_COST_POLICY=1`, default
+off): mixed single-repeat long-context wins but repeatable short prose/sampled
+regressions on balanced `q8_0`; clean negative with the full 4K/60K/184K
+matrix, lossless f16 parity and profile evidence in
+[mtp-depth-audit.md](mtp-depth-audit.md#153--opt-in-calibrated-cost-aware-adaptive-draft-depth-clean-negative).
+
 ## Marginal per-slot draft depth (E17, opt-in)
 
 `B70_DF2_MARGINAL=1` replaces the accepted-drafts table with per-slot survival:

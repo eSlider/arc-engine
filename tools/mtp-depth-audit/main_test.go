@@ -16,7 +16,21 @@ func TestParsePolicies(t *testing.T) {
 	if got[1].Name != "fixed1" || got[1].Adaptive || got[1].Depth != 1 {
 		t.Fatalf("unexpected fixed policy: %+v", got[1])
 	}
-	for _, bad := range []string{"", "adaptive0", "fixed8", "mtp4", "adaptive4,bad"} {
+	base, err := parsePolicies("mtp0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(base) != 1 || base[0].Adaptive || base[0].Cost || base[0].Depth != 0 {
+		t.Fatalf("unexpected mtp0 policy: %+v", base)
+	}
+	cost, err := parsePolicies("cost4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cost) != 1 || !cost[0].Adaptive || !cost[0].Cost || cost[0].Depth != 4 {
+		t.Fatalf("unexpected cost policy: %+v", cost)
+	}
+	for _, bad := range []string{"", "adaptive0", "fixed8", "cost0", "cost8", "mtp4", "adaptive4,bad"} {
 		if _, err := parsePolicies(bad); err == nil {
 			t.Errorf("parsePolicies(%q) should fail", bad)
 		}
@@ -42,6 +56,7 @@ func TestParseStatsAndMetrics(t *testing.T) {
 		"pos_accept":     "0:2/3,1:1/3,2:0/1,3:0/1",
 		"depth_switches": "2", "tau_switches": "0",
 		"tau": "0.900", "tau_cum": "0.100", "decay": "0.950", "tau_skip": "0.000", "drop_tail": "1",
+		"pmax_bins": "0:0/0,7:2/3", "cost_policy": "1",
 	}
 	var row runRow
 	parseStats(stats, &row)
@@ -53,6 +68,9 @@ func TestParseStatsAndMetrics(t *testing.T) {
 	}
 	if row.DepthHist != stats["nd_hist"] || row.PosAccept != stats["pos_accept"] {
 		t.Fatalf("diagnostic strings not preserved: %+v", row)
+	}
+	if row.PmaxBins != stats["pmax_bins"] || row.CostPolicy != 1 {
+		t.Fatalf("calibration fields not preserved: %+v", row)
 	}
 	if row.TauEff != "0.900/0.100/0.950/0.000/1" {
 		t.Fatalf("bad tau descriptor: %q", row.TauEff)

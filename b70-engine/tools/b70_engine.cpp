@@ -1554,6 +1554,45 @@ int main(int argc, char** argv) {
         mtp_adaptive.drop_tail = b70::env_flag("B70_MTP_DROP_TAIL", mtp_adaptive.drop_tail);
         mtp_drop_tail_explicit = true;
     }
+    // #153: opt-in calibrated cost-aware adaptive depth policy (default off; requires adaptive MTP).
+    mtp_adaptive.cost_policy = b70::env_flag("B70_MTP_COST_POLICY", false);
+    if (const char* s = std::getenv("B70_MTP_COST_CAL"); s && s[0] != '\0') {
+        float vals[5]{};
+        int n = 0;
+        const char* p = s;
+        while (*p && n < 5) {
+            char* end = nullptr;
+            const float v = std::strtof(p, &end);
+            if (end == p) break;
+            vals[n++] = v;
+            p = end;
+            while (*p == ',' || *p == ' ') ++p;
+        }
+        if (n == 5) {
+            for (int i = 0; i < 5; ++i) mtp_adaptive.cost_cal[i] = vals[i];
+        }
+    }
+    if (const char* s = std::getenv("B70_MTP_COST_POS"); s && s[0] != '\0') {
+        float vals[4]{};
+        int n = 0;
+        const char* p = s;
+        while (*p && n < 4) {
+            char* end = nullptr;
+            const float v = std::strtof(p, &end);
+            if (end == p) break;
+            vals[n++] = v;
+            p = end;
+            while (*p == ',' || *p == ' ') ++p;
+        }
+        if (n == 4) {
+            for (int i = 0; i < 4; ++i) mtp_adaptive.cost_pos[i] = vals[i];
+        }
+    }
+    if (const char* s = std::getenv("B70_MTP_COST_ROW_MS"))    mtp_adaptive.cost_row_ms    = std::strtof(s, nullptr);
+    if (const char* s = std::getenv("B70_MTP_COST_ROW_DECAY")) mtp_adaptive.cost_row_decay = std::strtof(s, nullptr);
+    if (const char* s = std::getenv("B70_MTP_COST_DRAFT_MS"))  mtp_adaptive.cost_draft_ms  = std::strtof(s, nullptr);
+    if (const char* s = std::getenv("B70_MTP_COST_TOKEN_MS"))  mtp_adaptive.cost_token_ms  = std::strtof(s, nullptr);
+    if (const char* s = std::getenv("B70_MTP_COST_MARGIN"))    mtp_adaptive.cost_margin    = std::strtof(s, nullptr);
     int wide_bench = 0;
     int kv_mode = 1;   // --kv: 0 f16, 1 q8_0, 2 q4v (K q8_0 + V 4-bit)
     bool kv_explicit = false;
