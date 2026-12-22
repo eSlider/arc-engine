@@ -485,3 +485,136 @@ is proposed. V2 remains the production prefill path unchanged.
   prototype reports 3,072 B private and the full-SLM control 0 B private.
 - Host CPU suite (`shared/test_shared_cpu.cpp`) PASS; `go test -race ./...`
   and `go vet ./...` in `tools/` PASS; `git diff --check` clean.
+
+## Short-row QSA gather shape and vector-load probe (#178, clean negative, 2026-12-22)
+
+Part of epic #101 (H5). Baseline public main `073aa4e`, AOT G21
+(`intel_gpu_bmg_g21`, md5 `8b9755ec85b07f53544d1e04c4d68d07`), 2x Arc B580
+TP=2, Qwen4-35B-A3B XeBit3 + int8 PLE, production all-flags environment,
+`--ctx 262144 --kv q8_0 --mode balanced --mtp 4 --mtp-adaptive --mtp-tau 0.9
+--mtp-tau-cum 0.10 --mtp-depth-decay 0.95 --cvec --cvec-layers 1 39`. No
+production kernel, dispatch, default, config, unit, snapshot, protocol or
+dist change; no flag shipped.
+
+### Profile (`B70_PROF=1`)
+
+Profiled runs use the public `tools/mtp-depth-audit` prompt classes (agent
+60,031 tokens, 261,045 tokens) and are compared by GPU bucket time and launch
+counts only (`B70_PROF` disables `discard_events`, so profiled wall time is
+host-starved). Prefill is 2,001-2,039 tokens/step; decode is MTP4 adaptive.
+
+| profile bucket | 60K prefill | 262K prefill | 60K decode | 262K decode |
+|---|---:|---:|---:|---:|
+| steps / tok/step | 30 / 2,001.0 | 128 / 2,039.4 | 35 / 1.80 | 4 / 1.75 |
+| `gpu_busy` ms/step | 441.966 | 510.235 | 16.475 | 15.978 |
+| launches/step | 6,214.4 | 6,303.9 | 1,070.1 | 1,062.5 |
+| `qsa_attn` ms/step | 114.887 | 149.683 | 0.612 | 1.010 |
+| `qsa_idx_topk` ms/step | 11.452 | 29.104 | (in `qsa_indexer`) | (in `qsa_indexer`) |
+| `qsa_idx_score` ms/step | 4.535 (XMX) | 14.815 (XMX) | (in `qsa_indexer`) | (in `qsa_indexer`) |
+| `qsa_idx_pool` ms/step | 0.292 | 0.303 | (in `qsa_indexer`) | (in `qsa_indexer`) |
+| `qsa_idx_gather` host ms/step | 82.109 (23.7 calls) | 173.772 (36.2 calls) | — | — |
+| `qsa_indexer` ms/step | — | — | 0.873 (76.6 launches) | 2.932 (75.0 launches) |
+
+Stage readout:
+
+- `qsa_idx_gather` is the TP prefill row-shard host staging exchange: the
+  timed region includes the in-order queue wait for the preceding top-k and
+  the peer barrier, so it is blocked-wait/transport time, not a GPU row-shape
+  or vector-load kernel. Its GPU-side equivalent for prefill would be a TP P2P
+  transport change (out of this slice), not a 32x16/vec4 gather port.
+- Prefill `qsa_idx_score` is already the XMX `joint_matrix` kernel (4.5 ms =
+  0.42% of prefill wall at 60K; 14.8 ms = 1.25% at 262K) and `qsa_idx_pool`
+  is 0.03% of wall. Neither is shape/vector-load limited.
+- Decode/verify M<=8 uses the scalar indexer score path
+  (`B70_QSA_IDX_DECODE_SCALAR=1`): `launch_qsa_score_128_decode_m1` for M=1
+  and `launch_qsa_score_128_decode_scalar` for M=2..8. Each 16-lane subgroup
+  owns one 128-wide block column; a 16x16 workgroup (16 rows x 16 lanes)
+  covers 16 blocks, reading each 256-byte F16 pool row with 8 scalar loads per
+  lane and each 512-byte FP32 Q row with 8 scalar loads per head per row.
+  `qsa_indexer` is the only QSA decode bucket with material headroom at 262K
+  (2.932 ms/step, 7.78% of profiled wall, 39.1 us/launch).
+
+### Isolated probe: 16-byte subgroup block reads
+
+`b70-engine/tests/qsa_score_block_load_probe_gpu_test.cpp` (one B580, JIT
+SPIR-V, engine precise FP flags) compares the current scalar decode score
+kernels against block-read twins:
+
+- one `us8` (16-byte) per-lane subgroup block read for the 256-byte F16 row;
+- two `u4` (16-byte) block reads for the 512-byte FP32 Q row;
+- one `uc8` (8-byte) block read for the 128-byte E4M3 row (opt-in pool);
+- workgroup row sweeps: 8, 16 and 32 sub-groups (128, 256 and 512 threads).
+
+The subgroup block-read layout is `p[lane + 16 e]`, element for element the
+same as the scalar loads, and the dot accumulation, head order and
+`reduce_over_group` are unchanged, so the output is bit-identical (0 ULP).
+Gate: `GATE cases=116 failed=0 => PASS`, `memcmp` identical over the full
+score buffers (including untouched sentinels) for F16 and E4M3, M=1..8,
+`scan_w` 128..65536, positions up to 262,143, chunk offsets 0/1024 and
+masking boundaries; deterministic, no device faults.
+
+Median event time per launch (us; 9 interleaved reps, warm and after a
+192 MiB L2 flush), F16 pool, 16x16 workgroup:
+
+| M | scan_w / pos0 | warm ref -> block | speedup | cold ref -> block | speedup |
+|---:|---|---:|---:|---:|---:|
+| 1 | 15,360 / 61,439 | 7.92 -> 6.98 | 1.13x | 13.12 -> 12.50 | 1.05x |
+| 2 | 15,360 / 61,439 | 22.40 -> 20.00 | 1.12x | 28.54 -> 25.52 | 1.12x |
+| 5 | 15,360 / 61,439 | 45.21 -> 42.71 | 1.06x | 56.15 -> 51.35 | 1.09x |
+| 8 | 15,360 / 61,439 | 68.44 -> 65.52 | 1.04x | 82.50 -> 77.08 | 1.07x |
+| 1 | 65,536 / 262,143 | 26.36 -> 23.33 | 1.13x | 47.92 -> 46.77 | 1.02x |
+| 2 | 65,536 / 262,143 | 90.42 -> 81.04 | 1.12x | 104.48 -> 91.77 | 1.14x |
+| 5 | 65,536 / 262,143 | 192.60 -> 179.90 | 1.07x | 206.56 -> 191.46 | 1.08x |
+| 8 | 65,536 / 262,143 | 291.98 -> 277.08 | 1.05x | 306.98 -> 290.42 | 1.06x |
+
+At the opt-in E4M3 pool the block reads give 1.08-1.25x warm / 1.11-1.26x
+cold over 15,360/65,536 blocks. The 32x16 (32 row sub-groups, 512 threads)
+shape is consistently slower than 16x16 on F16 (e.g. 60K M=5 44.69 -> 43.02
+us 1.04x, M=8 68.02 -> 66.25 us 1.03x; 262K M=5 190.73 -> 183.23 us 1.04x),
+so 16x16 stays the shape. The isolated row-load speedup is 4-14% (most cold
+M=1/2/5/8 cells and warm M=1/2/5 >=5%), so one temporary default-off opt-in
+variant (`B70_QSA_SCORE_BLOCK`) was wired for the production-profile A/B.
+
+### Same-binary production-profile A/B
+
+Temporary default-off `B70_QSA_SCORE_BLOCK=1` selected the block-read twins
+in `launch_qsa_score_128_decode_m1`/`launch_qsa_score_128_decode_scalar`; the
+generic/tree scalar score and XMX prefill paths were unchanged. AOT G21 build
+with the temporary flag: 19 images, 2,021 kernels (+3), 2 pre-existing
+spilling, 62,336 B, 0 new spills; `verify-aot.sh` PASS. Same binary, 2x B580
+TP=2, production profile (XeBit3 + int8 PLE, ctx 262144, q8_0 balanced, MTP4
+adaptive, cvec layers 1 39), 60K prompt classes (agent 60,031 / prose 60,178
+/ verbatim 60,184 tokens), 64 generated tokens, greedy and sampled
+(T=1.0, top_p=0.95, top_k=20, seed 12345):
+
+| 60K cell | flag 0 tok/s (runs/median) | flag 1 tok/s (runs/median) | delta | token md5 |
+|---|---:|---:|---:|---|
+| greedy agent | 155.1 / 152.0 (153.6) | 149.8 / 149.5 (149.7) | −2.5 % | `711335232a` |
+| greedy prose | 149.5 / 151.5 (150.5) | 139.4 / 154.6 (147.0) | −2.3 % | `7ee9e65358` |
+| greedy verbatim | 240.5 / 213.9 (227.2) | 236.5 / 232.5 (234.5) | +3.2 % | `780091acb3` |
+| sampled agent | 124.6 | 116.8 | −6.3 % | `bd844d5376` |
+| sampled prose | 136.3 | 131.4 | −3.6 % | `708814f8d1` |
+| sampled verbatim | 200.1 | 202.1 | +1.0 % | `780091acb3` |
+
+Acceptance and step counts are identical in every off/on cell; all greedy and
+sampled token streams are md5-identical. The deltas are mixed-sign (agent and
+prose greedy slower, verbatim greedy slightly faster, sampled agent/prose
+slower), with no repeatable >=2% gain. Long-context prefill/TTFT at 261,045
+tokens: feed time 96,910 ms (flag 0) vs 98,960 ms (flag 1); the prefill XMX
+path is unchanged, and the 2.1% difference is clock/order drift. Lossless f16
+parity (ctx 65536, 4K and 60K agent/prose/verbatim, 32 generated tokens): all
+six token md5 pairs identical (4K agent `c40c5b66ef`, prose `9c3de8987a`,
+verbatim `c992847908`; 60K agent `58f2648226`, prose `60e2813e54`, verbatim
+`c992847908`), acceptance identical; decode deltas are mixed-sign and noisy
+(4K +0.6% to +42%, 60K −6.6% to +24%), including regressions on agent/verbatim
+cells, so no gain survives the natural/verbatim gate.
+
+**Verdict: clean negative.** The QSA indexer scalar score row load is
+vectorizable with exact 0-ULP identity and gives a repeatable 4-14% isolated
+score-kernel gain, but that kernel is only a small part of a 60K/262K decode
+step and the same-binary production A/B shows no repeatable >=2% decode/ITL or
+prefill TTFT gain. The temporary flag is removed; the default/engine code is
+unchanged (baseline AOT spill gate 19 images / 2,018 kernels / 2 spilling /
+62,336 B), and the probe harness plus this evidence are retained. Host CPU
+suite, Go tools `go test -race ./...` + `go vet ./...` and `git diff --check`
+PASS.

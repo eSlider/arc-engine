@@ -2848,3 +2848,54 @@ passed; both GPU windows were off-peak and production was restored healthy.
 not 0-ULP; no L0 cross-kernel slow-mode observed). The unused spilling 128-GRF
 QSA instantiation is removed (3 → 2 spilling images, 63,488 → 62,336 B); no
 arithmetic, default, config, unit or dist change.**
+
+## Short-row QSA gather shape and vector-load probe (#178, clean negative, 2026-12-22)
+
+Part of epic #101 (H5). Baseline public main `073aa4e`, AOT G21 (md5
+`8b9755ec85b07f53544d1e04c4d68d07`), 2x Arc B580 TP=2, Qwen4-35B-A3B XeBit3 +
+int8 PLE, production all-flags environment, ctx 262144, q8_0 balanced, MTP4
+adaptive, cvec layers 1 39. No production kernel, dispatch, default, config,
+unit, snapshot, protocol or dist change; no flag shipped. Full tables in
+[qsa-decode-pipeline.md](qsa-decode-pipeline.md#short-row-qsa-gather-shape-and-vector-load-probe-178-clean-negative-2026-12-22).
+
+`B70_PROF=1` on public main shows `qsa_idx_gather` (82.1 ms/step at 60K, 173.8
+ms/step at 262K prefill) is the TP row-shard host staging wait (includes the
+queued top-k and peer barrier), not a GPU row-shape gather; prefill
+`qsa_idx_score` is already XMX (4.5 / 14.8 ms/step, 0.42% / 1.25% wall) and
+`qsa_idx_pool` is 0.29 / 0.30 ms/step (0.03%). The only short-row scalar-load
+stage is the decode/verify M<=8 indexer score (`qsa_indexer` 0.873 ms/step at
+60K, 2.932 ms/step at 262K): 16x16 workgroups, 8 scalar loads per lane for
+each 256-byte 128-wide F16 pool row and 8 scalar FP32 loads per head/row.
+
+The isolated probe `b70-engine/tests/qsa_score_block_load_probe_gpu_test.cpp`
+replaces those loads with 16-byte per-lane subgroup block reads (one `us8` for
+the F16 row, two `u4` for the FP32 Q row, one `uc8` for E4M3), preserving the
+`p[lane + 16 e]` lane layout and dot/reduce order: `GATE cases=116 failed=0
+=> PASS` (bit-identical memcmp, F16+E4M3, M=1..8, scan_w 128..65536, positions
+up to 262,143; no device faults). F16 16x16 median warm/cold us (9 reps):
+60K M=1 7.92 -> 6.98 / 13.12 -> 12.50 (1.13x / 1.05x); M=2 22.40 -> 20.00 /
+28.54 -> 25.52 (1.12x / 1.12x); M=5 45.21 -> 42.71 / 56.15 -> 51.35 (1.06x /
+1.09x); M=8 68.44 -> 65.52 / 82.50 -> 77.08 (1.04x / 1.07x); 262K M=2 90.42
+-> 81.04 / 104.48 -> 91.77 (1.12x / 1.14x); M=5 192.60 -> 179.90 / 206.56 ->
+191.46 (1.07x / 1.08x). 32x16 (512-thread) is slower than 16x16; E4M3 gives
+1.08-1.26x (opt-in pool).
+
+A temporary default-off opt-in flag (`B70_QSA_SCORE_BLOCK`) wired the block
+twins for a same-binary production-profile A/B (AOT with flag: 19 images,
+2,021 kernels, 2 pre-existing spilling, 62,336 B, 0 new spills). 60K q8_0
+adaptive4, 64 generated tokens, greedy medians of two off/on runs: agent 153.6
+-> 149.7 tok/s (−2.5%), prose 150.5 -> 147.0 (−2.3%), verbatim 227.2 -> 234.5
+(+3.2%); sampled (T=1.0, top_p 0.95, top_k 20, seed 12345): agent 124.6 ->
+116.8 (−6.3%), prose 136.3 -> 131.4 (−3.6%), verbatim 200.1 -> 202.1 (+1.0%).
+All greedy/sampled token md5 and acceptance are identical. 261,045-token
+prefill feed 96,910 -> 98,960 ms (path unchanged); lossless f16 4K/60K
+agent/prose/verbatim md5 identical on all six pairs with mixed-sign/noisy
+throughput (60K agent −6.6%, verbatim −12.4% vs prose +24%). No repeatable
+>=2% decode/ITL or prefill TTFT gain; temporary flag removed, engine unchanged.
+Host CPU suite, Go `tools` `go test -race ./...` + `go vet ./...` and
+`git diff --check` pass.
+
+**Verdict: clean negative; the block-read score kernel is exact and 4-14%
+faster in isolation, but it is too small a share of a 60K/262K step and the
+production A/B shows no repeatable >=2% gain with mixed natural/verbatim
+regressions. No flag shipped.**
