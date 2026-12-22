@@ -33,3 +33,14 @@ The XeBit3 grouped-XMX verify candidate (`MoeGroupedXmxXeBit4Kernel<MT>`,
 bits=3, M=2..5) was also measured behind a temporary flag and rejected: it
 made the MoE bucket 1.90 → 4.63 ms/step (route plan + FWHT + gather + extra
 launches) and lost 25 % greedy agreement, so it is not in this change.
+
+The M=2..8 shared-expert/HC-up row-group work-split probe (#170) was also
+rejected on this profile: isolated `sff=256` buckets showed 1.10-1.52x for
+gate/up and down with 0-ULP parity and no new spills, but a same-binary
+production-profile A/B (flag off/on, 4K/60K code/prose/agent/verbatim,
+greedy + sampled, lossless f16 token streams all md5-identical) had no
+repeatable >=2 % decode/ITL gain: the first-pass apparent gain flipped sign
+or collapsed to noise when the arm order was reversed, while untouched
+prefill drifted by up to 3.1 %. No flag or variant is shipped; see
+[benches.md](benches.md#m28-shared-expert--hc-up-work-split-probe-170-clean-negative-2026-12-22).
+`B70_Q8P_ESIMD_M8=1` remains the shipped narrow-M8 opt-in.
