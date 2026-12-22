@@ -245,6 +245,25 @@ M=256 and +2-7 % at M=1; legacy `<8>` +21-66 % at M=256 and +5-33 % at M=1).
 End-to-end parity, bucket and A/B evidence are in
 [benches.md](benches.md#qsa-radix-top-k-subgroup-aggregated-histograms-131-2026-12-21).
 
+## DoSA++ query folding / shared rerank — host feasibility probe (#175, clean negative)
+
+Part of epic #101 (long-context prefill TTFT). Audit and host-only Go simulator
+(`tools/qsa-dosa-probe`) of DoSA++-style query folding, global/local predictors,
+four-query candidate sharing and native-scorer rerank on the Qwen4 4-head QSA
+indexer. No GPU window, kernel, default, config or production change.
+
+**Verdict: no-go for a SYCL/XMX prototype now.** Qwen4 QSA has 4 equal-weight
+(+1) ReLU heads and no signed head weights, so DoSA++ folding degenerates to a
+non-negative linear head predictor (no better than a uniform linear baseline in
+simulation). On the engine-like i.i.d. Gaussian fixture, top-512 set recall is
+below 99% until a 12K-block proposal budget where score-MAC savings are only
+13.9% and candidate count exceeds average visible blocks (projected 262K TTFT
+gain <1%). Only the favourable clustered fixture passes the recall/work gate
+(99.76% recall, 2.9x indexer work reduction, ~6% projected TTFT gain at 262K);
+no public real pooled-key/query fixture exists to confirm that structure. See
+[qsa-dosa-plusplus-feasibility.md](qsa-dosa-plusplus-feasibility.md) for the
+audit, simulator matrix, ablations, cost ceiling and explicit reopen gate.
+
 ## Sparse decode occupancy/SLM headroom probe (#151, clean negative, 2026-12-21)
 
 Part of epic #101 (H5). The production small-M sparse q8_0 decode/verify path is
