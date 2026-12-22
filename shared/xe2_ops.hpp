@@ -12046,24 +12046,15 @@ inline void launch_qsa_sparse_attn_256_xmx_q8(
 ) {
     launch_qsa_tile8_union(q, top_blocks, union_g, union_mask, union_cnt,
                            M, pos0, kpool, n_top_pool, union_cap);
-    static const int grf = env_int("B70_QSA_ATTN_XMX_GRF", 256);
     static const bool attn_xmx_v2 = env_flag("B70_QSA_ATTN_XMX_V2", false);
-    if (attn_xmx_v2 && grf == 256) {
+    if (attn_xmx_v2) {
         launch_qsa_sparse_attn_256_xmx_q8_v2_grf<256, KVV>(
             q, Q, k_q8, k_sc, v_q8, v_sc, union_g, union_mask, union_cnt,
             union_cap, out, M, pos0, n_heads, n_kv_heads, scale, k_sink, v_sink);
         return;
     }
-    if constexpr (KVV == B70_KV_Q8) {
-        if (grf == 128) {
-            launch_qsa_sparse_attn_256_xmx_q8_grf<128, KVV>(
-                q, Q, k_q8, k_sc, v_q8, v_sc, top_blocks, union_g, union_mask, union_cnt,
-                union_cap, out, M, pos0, kpool, n_top_pool, n_heads, n_kv_heads, scale);
-            return;
-        }
-    }
-    // GRF=128 spills for both V codecs (q8_0 has the pre-existing 1152 B image; q4v would add another);
-    // q4v always uses the zero-spill 256-GRF kernel.
+    // 256-GRF only: the old GRF=128 prefill branch spilled (1152 B) and was removed for the AOT
+    // spill-free gate (#174).
     launch_qsa_sparse_attn_256_xmx_q8_grf<256, KVV>(
         q, Q, k_q8, k_sc, v_q8, v_sc, top_blocks, union_g, union_mask, union_cnt,
         union_cap, out, M, pos0, kpool, n_top_pool, n_heads, n_kv_heads, scale, k_sink, v_sink);
@@ -12072,8 +12063,8 @@ inline void launch_qsa_sparse_attn_256_xmx_q8(
 // Small-M (M=1..8) decode/verify sparse attention: build the 8-row union once, run the
 // same XMX tile kernel as a split-K grid over union tiles (n_splits WGs per kv head),
 // then merge the partial (O, max, sum) with the existing flash-decode reducer.
-// GRF=256 only: the optional GRF=128 prefill variant already spills and decode must not
-// add another spilling image (B70_SPILL_GATE=report).
+// GRF=256 only: the old GRF=128 prefill branch was removed (it spilled); decode must not
+// add a spilling image (B70_SPILL_GATE=report).
 template <int KVV = B70_KV_Q8>
 inline void launch_qsa_sparse_attn_256_decode_xmx_q8(
     sycl::queue& q,

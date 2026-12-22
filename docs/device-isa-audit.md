@@ -22,7 +22,7 @@ counters — it narrows what to measure.
 
 ## Method
 
-1. `zebin-extract build/b70_engine -o build/zebin` — 17 Zebin images (one per
+1. `zebin-extract build/b70_engine -o build/zebin` — 19 Zebin images (one per
    translation unit, `e_machine = EM_INTELGT`), `manifest.txt` lists kernels.
 2. `.ze_info` (Zebin metadata version 1.62) parsed per kernel: `grf_count`,
    `simd_size`, `slm_size`, `barrier_count`, `has_dpas`, `eu_thread_count`,
@@ -52,7 +52,11 @@ Image numbering is not stable across builds; map by kernel name, not by index.
 inside `es::simd<T,32>`.
 
 Only **two kernels in the whole binary spill** — both Fa2 attention
-instantiations. Every MoE/GEMV/W8G/decode-attention kernel has `spill_size = 0`.
+instantiations (35 520 + 26 816 = 62 336 B). Every MoE/GEMV/W8G/decode-attention
+kernel has `spill_size = 0`. The third pre-existing spill, the unused 128-GRF
+`QsaSparseAttn256XmxQ8Kernel<128,false,1>` template (1 152 B), was removed in
+#174: the AOT gate is 19 images / 2 018 kernels / 2 spilling / 62 336 B, down
+from 19 / 2 019 / 3 / 63 488 B.
 
 Occupancy from the repo's own statement (`shared/xe2_ops.hpp:1020`): the Xmx
 attention kernel is 25.7 KB SLM/WG → 4 WG per Xe-core, 100 % at GRF < 256, 0 B
@@ -86,6 +90,42 @@ identical (64/64, md5 `d5e4c3fe45e8`), but **q8_0 diverges from token 61**
 are not numerically equivalent on the prod KV format. **Verdict: reject the env
 switch.** The spill still deserves a structural fix (2 SG × 128 dims, `BQ=4`),
 not a mode toggle.
+
+**Spill-free audit 2026-12-22 (#174).** CPU-only `.ze_info`/AOT inventory mapped
+the three spilling images to their exact symbols and reachability:
+
+- `GqaFlashAttn256Fa2Kernel<false,1>` (35 520 B) and `<true,1>` (26 816 B) are
+  in AOT image 001 (65 kernels). Both are **reachable** in production:
+  `launch_gqa_attn_impl` → `launch_gqa_flash_attn_256_xmx` selects Fa2 for
+  `KVV == B70_KV_Q8`, `M >= 32`, `head_dim == 256`, `gqa_ratio == 8`, and dense
+  rows (visible complete `kpool=4` blocks `<= top_k/4 = 512`, positions
+  `<= 2050`). TP=2 prefill micro-batches (`M=512`) at positions 0..2047 run it
+  in both lossless f16 and balanced q8_0 for 1K/4K/60K prompts. Dense
+  decode/verify (`M <= 8`) uses the flash-decode/QSA-fast kernels, sparse
+  long-context rows use the 0-spill 256-GRF QSA V1/V2 kernels, and vision uses
+  the separate 0-spill ViT kernels in `shared/xe2_vit_ops.hpp`.
+- `QsaSparseAttn256XmxQ8Kernel<128,false,1>` (1 152 B) is in AOT image 007
+  (82 kernels). It is reached only through
+  `launch_qsa_sparse_attn_256_xmx_q8_grf<128>` selected by
+  `B70_QSA_ATTN_XMX_GRF=128`; the default is 256, production env never sets it,
+  and the V2 branch requires 256. It was **dead** in production; the branch and
+  env knob were removed, leaving the 256-GRF V1/V2 0-spill kernels unchanged.
+
+Routing reachable dense rows to the existing 0-spill `GqaFlashAttn256XmxKernel`
+was built and measured in a candidate (19 images / 2 016 kernels / 0 spilling /
+0 B). It **fails the 0-ULP fixture gate**: on 2× B580 production-profile A/B,
+lossless f16 token streams diverge from baseline at generated token 21
+(1,611-token prompt) and token 3 (5,707-token prompt); q8_0 diverges at
+generated token 1/1/6 (dense 1K/4K and long sparse prompts). Per-arm repeats are deterministic, but Xmx
+sums 4 × 64-dim D-slices while Fa2 accumulates 256 dims sequentially, so the
+two kernels are not numerically equivalent. Prefill at 4K was +0.5 % in both
+runs (matching the earlier +1.3 % band); f16 decode deltas were mixed and q8_0
+token trajectories differed, so no repeatable L0 cross-kernel slow-mode was
+observed. Vision encode was unchanged (same digests; 1024×768 warm 112.8 ms,
+512×512 45.6 ms). **Verdict: reject the Xmx default route; keep Fa2 and prune
+only the unused 128-GRF QSA branch.** The final binary (19 / 2 018 / 2 /
+62 336 B) matches baseline token MD5 on 1,611/5,707/60,993-token q8_0 and
+lossless f16 1K/4K fixtures; no arithmetic or production-default change.
 
 ### F2 — decode MoE is the scalar IQ path, and it is issue-bound
 
@@ -211,8 +251,10 @@ a defect.
    arithmetic) was built and measured: spill 35 520 → 12 224 B, 15 251 → 8 870
    instructions, **parity exact on f16 and q8_0**, but prefill only **+1.0 %**
    at 4K / +0.5 % at 16K — rejected (< 2 %). Spill is not the prefill bottleneck:
-   the 0-spill Xmx twin sits in the same +1 % band. No further structural work
-   on Fa2 is justified by this data.
+   the 0-spill Xmx twin sits in the same +1 % band. #174 removed the unused
+   128-GRF QSA spill but rejected the Xmx default route on the 0-ULP fixture
+   gate, so Fa2 remains the only spilling kernel; a 0-spill structural rewrite
+   with exact arithmetic would be required to remove it.
 3. Load look-ahead depth in the same ESIMD kernels (one group of look-ahead now;
    +2.8…3.6 % op-level is the observed class from `moe-prefetch.md`).
 4. Route M=16..32 to XMX (`B70_MOE_SMALL_M_MAX=8`).

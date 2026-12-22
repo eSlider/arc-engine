@@ -286,8 +286,9 @@ unchanged):
 
 The QSA sparse-attention XMX kernels (`B70_QSA_ATTN_XMX`, `B70_QSA_ATTN_XMX_V2`, and the small-M split-K
 decode kernels behind `B70_QSA_ATTN_DECODE_XMX` / `B70_QSA_ATTN_DECODE_PIPE`) are templated on the V codec:
-K stays q8_0 and V is read as q8_0 or block-32 4-bit. `B70_QSA_ATTN_XMX_GRF=128` remains q8_0-only; q4v uses
-the 256-GRF kernel so no spilling image is added. The generic mixed dense decode/tree/wide path keeps K on
+K stays q8_0 and V is read as q8_0 or block-32 4-bit. The old `B70_QSA_ATTN_XMX_GRF=128`
+q8_0 branch spilled (1,152 B) and was removed in #174; all sparse-attention kernels use the
+256-GRF zero-spill path. The generic mixed dense decode/tree/wide path keeps K on
 the direct int8x8 path and reads V4 as two 32-bit words per 8 values; the generic sparse M=1 decode path reads
 one packed byte per lane per 32-value block (low = dim `32b+lane`, high = `32b+lane+16`). The read-path
 changes are bit-exact: with the XMX sparse-attention flags off, the 4K greedy md5 and the 412,485-token
