@@ -509,6 +509,8 @@ func main() {
 	topP := flag.Float64("top-p", 1.0, "sampling top-p")
 	topK := flag.Int("top-k", 0, "sampling top-k")
 	seed := flag.Int("seed", 0, "sampling seed")
+	cvec := flag.String("cvec", "", "optional control-vector GGUF path[:coef] (production profile)")
+	cvecLayers := flag.String("cvec-layers", "", "optional control-vector layer range, e.g. \"1 39\"")
 	envFile := flag.String("env-file", "", "optional KEY=VALUE env file (e.g. production B70_* flags)")
 	outDir := flag.String("out", "/tmp/mtp-depth-audit", "output directory")
 	timeout := flag.Duration("timeout", 240*time.Second, "engine load timeout")
@@ -565,7 +567,19 @@ func main() {
 	}
 	args = append(args, "--mtp-tau", strconv.FormatFloat(*mtpTau, 'f', 3, 64),
 		"--mtp-tau-cum", strconv.FormatFloat(*mtpTauCum, 'f', 3, 64),
-		"--mtp-depth-decay", strconv.FormatFloat(*mtpDecay, 'f', 3, 64), "--serve")
+		"--mtp-depth-decay", strconv.FormatFloat(*mtpDecay, 'f', 3, 64))
+	if *cvec != "" {
+		args = append(args, "--cvec", *cvec)
+	}
+	if *cvecLayers != "" {
+		fields := strings.Fields(*cvecLayers)
+		if len(fields) != 2 {
+			fmt.Fprintln(os.Stderr, "mtp-depth-audit: -cvec-layers expects two layer indices")
+			os.Exit(2)
+		}
+		args = append(args, "--cvec-layers", fields[0], fields[1])
+	}
+	args = append(args, "--serve")
 
 	stderrPath := filepath.Join(*outDir, "engine.stderr.log")
 	fmt.Fprintf(os.Stderr, "mtp-depth-audit: starting engine (%s)\n", strings.Join(args, " "))

@@ -2472,3 +2472,26 @@ Full tables and method are in
   spill; production V1/V2 0 B spill/private/scratch); host CPU suite,
   Go `tools` tests `-race` + `vet`, and `git diff --check` PASS. **Verdict:
   clean negative; V2 dispatch/default unchanged; no flag shipped.**
+
+## Narrow MTP verify-step M=2..5 profile and opt-in DC-GDN (#159, clean negative, 2026-12-22)
+
+Part of epic #101 (H5). Production MTP4 `B70_PROF` profile at 60K agent
+(M=2..5, fixed MTP1..4; sampled within ~1-3 %): at M=5, MoE + shared expert
+4.185 ms/step (22 % of profiled `gpu_busy` 19.074), QSA 2.277, HC 1.659,
+GDN 1.599, `lm_head` 0.639; verify launch counts are constant across M=2..5
+(1045.2/1097.2/1154.9/1209.5 total launches/step, the increase is draft
+passes, not verify rows). Unprofiled baseline 4K/60K agent: greedy 154.28 /
+160.25 tok/s, sampled 128.18 / 134.13 tok/s. Opt-in default-off
+`B70_MTP_DCGDN=1` extends the existing 2-slab deferred-commit GDN path to all
+MTP verify widths (full accept flips slab, partial accept replays accepted
+rows; VRAM 18.99 -> 18.82 GiB; 0 new spills; no kernel/default/config/dist
+change). Lossless f16 MD5 identical across baseline/default-off/on for five
+policies x code/prose/agent; q8_0 greedy/sampled MD5 and acceptance identical
+off/on all cells. Same-binary production-profile A/B (4K/60K/184K
+greedy+sampled, code/prose/agent + verbatim-copy; 4K reps=2, 60K/184K reps=1;
+full tables in `docs/mtp-depth-audit.md`): process-order-confounded first
+window flips sign between greedy and sampled; warm-up/alternating confirmation
+is mixed-sign (code 60K +4.8/+5.1 %, prose 60K −5.9 %, agent 60K −1.5 %,
+verbatim 60K −7.9/−4.3 %). No repeatable >=2 % decode/ITL gain without
+natural/verbatim regression. **Verdict: clean negative; flag stays opt-in
+default off; production adaptive MTP4 unchanged.**

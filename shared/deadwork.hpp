@@ -32,5 +32,19 @@ inline bool skip_split_inject_dead(bool flag, bool compute_last_logit) noexcept 
     return flag && !compute_last_logit;
 }
 
+// Opt-in deferred-commit GDN for MTP verify M=2..MV_MAX: only DFlash uses
+// DC-GDN by default, and the flag leaves DFlash and default MTP unchanged.
+inline bool mtp_defer_gdn_enabled(bool flag, int spec_max, int mtp_draft) noexcept {
+    return flag && spec_max == 0 && mtp_draft > 0;
+}
+
+// True when a verify batch takes the 2-slab DC-GDN path (final-only state write
+// + full-accept flip / partial-accept replay). Legacy MTP M=2 lazy-M2 is handled
+// separately by the caller when neither mode is on.
+inline bool gdn_verify_uses_dc(bool df2_dcgdn, bool mtp_defer, int M, int max_rows, int n_ssm_slabs) noexcept {
+    if (M < 2 || M > max_rows || n_ssm_slabs != 2) return false;
+    return df2_dcgdn || mtp_defer;
+}
+
 } // namespace deadwork
 } // namespace b70

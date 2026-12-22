@@ -574,3 +574,215 @@ default-off evaluation code; production adaptive MTP4 remains unchanged. A
 future slice would need a stricter shadow-calibration gate (more than one
 scored proposal / per-step confidence) and a broader real coding-agent corpus
 before retrying this proposal source.
+
+## #159 — narrow MTP verify-step M=2..5 profile and opt-in DC-GDN (clean negative, 2026-12-22)
+
+Part of epic #101 (H5 from external scan 5). This slice profiles the
+production MTP4 verify widths `M=2..5` (anchor + 1..4 drafts) and evaluates one
+bounded, default-off reuse candidate: `B70_MTP_DCGDN=1`, which extends the
+existing two-slab deferred-commit GDN (DC-GDN) path from DFlash-2 and legacy
+MTP `M=2` to all MTP verify widths `M=2..5`. The flag is opt-in; no engine
+default, production configuration, unit, container, `dist/` artifact, DFlash2
+path, snapshot/protocol/format or device kernel changed.
+
+### Baseline and profile method
+
+- Public `main` `0ce787a` built as AOT `intel_gpu_bmg_g21`; 2x Arc B580,
+  Qwen4-35B-A3B XeBit3 + int8 PLE, `--ctx 262144 --kv q8_0 --mode balanced
+  --mtp 4 --mtp-adaptive --mtp-tau 0.9 --mtp-tau-cum 0.10 --mtp-depth-decay
+  0.95 --cvec --cvec-layers 1 39`, `--slots 1`, full production `B70_*` env.
+- `tools/mtp-depth-audit` now accepts `-cvec`, `-cvec-layers` and a
+  deterministic public-safe `verbatim` prompt class (reference block copy
+  regression cell) in addition to `code`, `prose`, `agent`.
+- `B70_PROF=1` gives per-kernel bucket time and launch counts. The profiler
+  disables `discard_events` and inflates profiled wall time, so only bucket
+  kernel times and launch counts are compared; step time and throughput come
+  from unprofiled runs.
+- Unprofiled baseline (`0ce787a`, production env, agent prompt): greedy 4K
+  154.28 tok/s / 6.482 ms ITL, 60K 160.25 tok/s / 6.240 ms; sampled 4K
+  128.18 tok/s / 7.802 ms, 60K 134.13 tok/s / 7.456 ms. Exact prompts:
+  4,028 / 60,031 tokens.
+
+### Verify-step M=2..5 profile (`B70_PROF`, 60K agent greedy)
+
+Fixed MTP caps isolate verify width: `fixed1 -> M=2`, `fixed2 -> M=3`,
+`fixed3 -> M=4`, `fixed4 -> M=5`; sampled buckets are within ~1-3 % of the
+greedy values.
+
+| Bucket (ms/step) | M=2 | M=3 | M=4 | M=5 |
+|---|---:|---:|---:|---:|
+| `moe_router` (router GEMM + route/top-k) | 0.342 | 0.358 | 0.372 | 0.431 |
+| `moe_gate_up` | 0.925 | 1.515 | 1.678 | 1.868 |
+| `moe_down` | 0.611 | 0.959 | 1.043 | 1.085 |
+| `shexp_gate_up` / `shexp_down` | 0.389 / 0.190 | 0.433 / 0.227 | 0.527 / 0.225 | 0.546 / 0.255 |
+| `qsa_indexer` | 0.832 | 0.928 | 1.023 | 1.099 |
+| `qsa_attn` | 0.576 | 0.650 | 0.718 | 0.787 |
+| `qsa_qkv` | 0.172 | 0.175 | 0.180 | 0.192 |
+| `gdn_qkv_gate` | 0.659 | 0.675 | 0.724 | 0.729 |
+| `gdn_fused` (conv + recurrence + norm/gate) | 0.264 | 0.328 | 0.376 | 0.419 |
+| `gdn_out` | 0.244 | 0.259 | 0.299 | 0.319 |
+| `gdn_beta_alpha` | 0.097 | 0.107 | 0.121 | 0.132 |
+| `mtp_gdn_replay` | 0.053 | 0 | 0 | 0 |
+| `hc_up` / `hc_down_inject` / `hc_combine` | 0.583 / 0.580 / 0.174 | 0.623 / 0.619 / 0.179 | 0.652 / 0.670 / 0.189 | 0.719 / 0.736 / 0.200 |
+| `lm_head` (verify target) | 0.612 | 0.623 | 0.632 | 0.639 |
+| `mtp_layer` (draft + resync; launches) | 0.354 (50.4) | 0.599 (88.5) | 0.842 (124.9) | 1.084 (161.2) |
+| `mtp_lm_head` (draft; launches) | 0.145 (10.9) | 0.288 (21.8) | 0.434 (33.0) | 0.569 (43.3) |
+| `mtp_eh` (MTP embedding/projection; launches) | 0.055 (12.0) | 0.089 (19.6) | 0.120 (26.0) | 0.155 (33.3) |
+| decode launches/step | 1045.2 | 1097.2 | 1154.9 | 1209.5 |
+
+`tp_allreduce_attn` + `tp_allreduce_moe` measured 5.89 at M=2, 7.68 at M=3,
+8.52 at M=4 and 6.74 ms/step at M=5 in the same runs (the profiled sync pair
+is noisy and inflated; unprofiled steps are ~2x faster than profiled wall, so
+these are not quoted as a real cost). The clean read from the table is:
+
+- **Verify width adds batched work, not per-row launches.** `moe_router`
+  (80 launches/step: 40 router GEMMs + 40 `moe_route` calls), `moe_gate_up`
+  (80), `moe_down` (80), HC mixes (81 each), QSA and GDN launch counts are
+  constant across M=2..5. The +52..55 launches per extra draft pass
+  (`mtp_layer` +37, `mtp_lm_head` +11, `mtp_eh` +7) are the draft loop, not
+  the verify trunk. Public `main` has no separate expert-group setup kernel: the
+  route ids/weights are written by `moe_router` and consumed directly. The
+  duplicate-expert reuse attempt was already closed negative (#109).
+- **Verify work is dominated by irreducible MoE/weight traffic, HC/QSA/GDN
+  and TP collectives.** At M=5, MoE + shared expert = 4.185 ms/step (22 % of
+  profiled `gpu_busy=19.074`), QSA = 2.277, HC = 1.659, GDN = 1.599,
+  `lm_head` = 0.639; draft MTP buckets total 1.808. The GDN ring-vs-DC state
+  write delta visible between M=2 and M=5 is only 0.155 ms/step in
+  `gdn_fused` (0.8 % of profiled `gpu_busy`), before any partial-accept
+  replay, so this is a small headroom class rather than a 2 % wall lever.
+- **Adaptive MTP4 at 184K (agent greedy):** 56 steps, `nd_hist`
+  `0:1,1:29,2:18,3:8,4:0` (verify M=2/3/4/5 weighted mean ~2.3), 1079.8
+  launches/step, `qsa_indexer` 2.246, `qsa_attn` 0.897, `moe_gate_up` 1.231,
+  `moe_down` 0.788, `gdn_fused` 0.301, `lm_head` 0.618 ms/step. Sampled
+  184K had `nd_hist 0:0,1:28,2:6,3:3,4:1`; the split is the same (long-context
+  QSA indexer grows, verify MoE remains the largest kernel family).
+
+### Candidate under test: `B70_MTP_DCGDN=1`
+
+Default off. `shared/deadwork.hpp` predicates (`mtp_defer_gdn_enabled`,
+`gdn_verify_uses_dc`) gate the existing DC-GDN machinery in
+`b70-engine/src/models/qwen4_graph.hpp`:
+
+- With the flag on, MTP verify allocates the 2-slab SSM pair (`n_ssm_slabs=2`
+  instead of the `1 + mtp_draft` ring) and routes Q/K/V/g/beta of verify rows
+  into the existing replay slice; `gdn_step` writes only the final `S_M` to
+  the alternate slab.
+- After exact target verification, full acceptance (`k_accept == M_ver`)
+  flips the active slab O(1); partial acceptance replays the first `k_accept`
+  stored rows on the untouched active slab. This is the same deferred-commit
+  contract already used by DFlash-2 and legacy MTP `M=2`; per-row GDN
+  arithmetic, target verification, sampling, acceptance and the `M=1` path
+  are unchanged. Default-off and DFlash paths are bit-identical to baseline.
+- VRAM: `Loaded ... VRAM=18.99 GiB` (off) -> `18.82 GiB` (on), ~0.17 GiB
+  lower from the two-slab SSM state pair.
+
+Host tests cover the flag/width/slab predicates and default/DFlash
+compatibility; `shared/test_shared_cpu.cpp` passes, Go `go test -race ./...`
+and `go vet ./...` pass, `git diff --check` is clean. AOT G21 build and
+`scripts/verify-aot.sh` pass; spill gate is unchanged: 19 images, 2,019
+kernels, 3 pre-existing prefill spills, 63,488 B total, 0 new spills (no
+device kernel changed).
+
+### Parity and determinism gates
+
+- **Lossless f16 exact parity** (`--mode lossless --kv f16 --ctx 8192`, 4K,
+  128 tokens, five policies `adaptive4,fixed1..fixed4`, code/prose/agent):
+  token-id MD5 is identical for baseline `0ce787a`, candidate default-off and
+  `B70_MTP_DCGDN=1` across every policy/class: code `b63925ba15`, prose
+  `9ad74306c1`, agent `0a4abfc69e`. This covers MTP verify widths M=2..5 and
+  both full-accept and partial-accept GDN commits.
+- **Balanced q8_0 parity and determinism:** off vs on token MD5 and
+  acceptance/depth histograms are identical in every measured cell (greedy
+  and sampled, 4K/60K/184K, code/prose/agent/verbatim); repeats are
+  deterministic and the default-off candidate matches baseline MD5s (e.g.
+  agent greedy 4K `0876a73bfa`, 60K `89e29f4b7c`; sampled 4K `fbe5ccaa8f`,
+  60K `99b983ef64`). Because target verification and arithmetic are
+  bit-identical, quality and needle behaviour are unchanged by construction;
+  no sampling/verification semantics changed.
+
+### Same-binary production-profile A/B (`0ce787a` + candidate, flag off vs on)
+
+2x B580, AOT G21, XeBit3 + int8 PLE, TP=2, ctx 262144, q8_0 balanced, cvec,
+production `B70_*` env; 4K/60K/184K, greedy and sampled, code/prose/agent plus
+verbatim-copy; 4K medians of 2 reps, 60K/184K 1 rep. All cells had identical
+steps/acceptance/avg_nd and token MD5 between arms. Two windows were run to
+separate the flag from process-order drift:
+
+**Full matrix (first window; greedy arms ran off->on, sampled arms on->off,
+so later-process warm-up/drift affects absolute deltas):**
+
+| Mode | Class | Size | off tok/s | on tok/s | delta |
+|---|---|---:|---:|---:|---:|
+| greedy | code | 4K | 188.16 | 192.21 | +2.15% |
+| greedy | prose | 4K | 157.42 | 175.78 | +11.66% |
+| greedy | agent | 4K | 168.48 | 182.55 | +8.35% |
+| greedy | verbatim | 4K | 241.42 | 247.16 | +2.38% |
+| greedy | code | 60K | 155.16 | 179.01 | +15.37% |
+| greedy | prose | 60K | 152.50 | 165.36 | +8.43% |
+| greedy | agent | 60K | 145.25 | 162.55 | +11.91% |
+| greedy | verbatim | 60K | 250.17 | 237.64 | −5.01% |
+| greedy | code | 184K | 135.81 | 149.86 | +10.34% |
+| greedy | prose | 184K | 133.61 | 140.24 | +4.96% |
+| greedy | agent | 184K | 147.59 | 152.91 | +3.60% |
+| sampled | code | 4K | 145.12 | 138.55 | −4.53% |
+| sampled | prose | 4K | 147.88 | 135.20 | −8.58% |
+| sampled | agent | 4K | 137.52 | 126.62 | −7.93% |
+| sampled | verbatim | 4K | 216.36 | 223.09 | +3.11% |
+| sampled | code | 60K | 147.53 | 135.30 | −8.29% |
+| sampled | prose | 60K | 151.63 | 134.32 | −11.42% |
+| sampled | agent | 60K | 146.10 | 137.24 | −6.07% |
+| sampled | verbatim | 60K | 211.88 | 210.75 | −0.53% |
+| sampled | code | 184K | 140.84 | 134.59 | −4.44% |
+| sampled | prose | 184K | 121.83 | 120.30 | −1.26% |
+| sampled | agent | 184K | 120.67 | 113.86 | −5.65% |
+
+The greedy and sampled signs flip with arm order (later process faster),
+confirming process-order thermal/cache drift; the full matrix therefore does
+not show a consistent flag effect.
+
+**Confirmation window (warm-up run first, 4K/60K, alternating order with
+off->on greedy and on->off sampled, all four classes incl. verbatim):**
+
+| Mode | Class | Size | off tok/s | on tok/s | delta |
+|---|---|---:|---:|---:|---:|
+| greedy | code | 4K | 181.42 | 186.68 | +2.90% |
+| greedy | prose | 4K | 173.45 | 175.19 | +1.00% |
+| greedy | agent | 4K | 176.63 | 178.95 | +1.31% |
+| greedy | verbatim | 4K | 243.82 | 251.54 | +3.16% |
+| greedy | code | 60K | 170.23 | 178.43 | +4.82% |
+| greedy | prose | 60K | 170.28 | 160.24 | −5.90% |
+| greedy | agent | 60K | 157.25 | 154.94 | −1.47% |
+| greedy | verbatim | 60K | 241.08 | 222.14 | −7.86% |
+| sampled | code | 4K | 146.14 | 146.24 | +0.07% |
+| sampled | prose | 4K | 142.37 | 147.17 | +3.37% |
+| sampled | agent | 4K | 138.79 | 138.70 | −0.06% |
+| sampled | verbatim | 4K | 213.25 | 220.56 | +3.43% |
+| sampled | code | 60K | 136.53 | 143.47 | +5.08% |
+| sampled | prose | 60K | 145.07 | 148.79 | +2.56% |
+| sampled | agent | 60K | 141.41 | 146.93 | +3.90% |
+| sampled | verbatim | 60K | 208.89 | 199.85 | −4.33% |
+
+With warm-up and alternating order, the candidate is mixed-sign: some code
+60K cells gain ~5 %, but prose 60K (−5.9 %), agent 60K (−1.5 %) and the
+verbatim-copy 60K cell regress in greedy and sampled modes (verbatim 60K
+−7.9 % / −4.3 %); 4K deltas are mostly ~0-3 %. There is no repeatable
+>=2 % decode/ITL gain without natural/verbatim regression, matching the small
+profile headroom (the GDN ring-state delta is <1 % of profiled busy time and
+partial-accept replay adds back writes/launches). **Verdict: clean negative
+for shipping; keep `B70_MTP_DCGDN` opt-in default off (audit/evaluation code
+only), production adaptive MTP4 unchanged.**
+
+### Reproduce
+
+```sh
+# profile one verify width at 60K (production env; B70_PROF=1 prints buckets)
+B70_PROF=1 go run ./mtp-depth-audit -bin <b70_engine> -model <XeBit3 dir> \
+  -ple <ngram_int8_row128.bin> -cvec <cvec.gguf>:1.0 -cvec-layers "1 39" \
+  -cards 0,1 -ctx 262144 -kv q8_0 -mode balanced -mtp 4 -mtp-adaptive \
+  -policies fixed1 -classes agent -sizes 4k,60k -gen 128 -reps 1 -long-reps 1 \
+  -env-file <production.env> -out <dir>
+
+# same-binary A/B (run one arm per process; warm-up first and alternate order)
+B70_MTP_DCGDN=1 go run ./mtp-depth-audit ... -policies adaptive4 \
+  -classes code,prose,agent,verbatim -sizes 4k,60k -reps 2 -long-reps 1 ...
+```
