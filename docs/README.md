@@ -46,6 +46,9 @@ Reference material for `arc-engine`. Start with
   path, radix top-k, long sparse attention and TP index split.
 - [qsa-virtual-pages.md](qsa-virtual-pages.md) — offline recall/scan gate for
   training-free virtual-page QSA indexer grouping (no-go).
+- [qsa-dosa-plusplus-feasibility.md](qsa-dosa-plusplus-feasibility.md) —
+  host-only feasibility probe of DoSA++ query folding/shared rerank for Qwen4
+  QSA (no-go).
 - [gdn-fusion.md](gdn-fusion.md) — fused single-launch GDN decode/verify.
 - [async-ple.md](async-ple.md) — async TP PLE staging.
 - [mtp-deadwork.md](mtp-deadwork.md) — MTP dead-work skips.
