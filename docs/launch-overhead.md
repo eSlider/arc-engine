@@ -285,3 +285,16 @@ b70_engine … --gen 256 --prompt "$(cat prompt.txt)"
 
 Per-launch floor: 2 000 dependent trivial kernels on one in-order queue with
 `discard_events` — 3.825 ms total, 1.913 µs each.
+
+A 2026-12-22 production-profile audit (#172) confirmed the public P2P path has
+no separate mailbox, wait or barrier launch beside the peer-VRAM allreduce:
+`B70_PROF=1 B70_TP_DIAG=1` on production flags at 4K/60K shows 40
+`tp_allreduce_attn` + 40 `tp_allreduce_moe` kernels/step, 0
+`tp_wire_pack`/`tp_wire_unpack` launches, and no barrier/mailbox bucket;
+`B70_TP_DIAG` records only prefill host-wire collectives. The only adjacent
+launch is the `hc_combine` compute kernel (81 launches/step). Fusing it could
+remove at most 80 launches/step = 0.140 ms/step at the 1.75 µs launch floor,
+about 1.0 % of the 13.11/13.43 ms unprofiled 4K/60K steps and below the 2 %
+gate; the peer wait itself is correctness. No engine change or flag was shipped;
+the profile and bound are in
+[benches.md](benches.md#fused-tp-peer-barrier-with-hc-reducenorm-profile-172-clean-negative-2026-12-22).

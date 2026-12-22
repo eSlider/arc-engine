@@ -2712,3 +2712,60 @@ gain was observed without natural/verbatim regression. Host CPU suite, Go
 snapshot, protocol or `dist/` change shipped. The probe harness and evidence
 above are kept; production MTP4 adaptive and `B70_Q8P_ESIMD_M8` are
 unchanged.**
+
+## Fused TP peer barrier with HC reduce/norm profile (#172, clean negative, 2026-12-22)
+
+Part of epic #101 (H3). Production-profile profile/audit of the public TP=2
+peer-VRAM decode allreduce (`B70_TP_P2P=1` + `B70_TP_P2P_POSTED=1`,
+`shared/tp_allreduce.hpp::TpP2PArBf16Kernel`) and the adjacent Qwen4 HC
+reduce/norm chain (`launch_hc_post_combine_and_norm`). No production kernel,
+dispatch, default, config, unit, snapshot, protocol or dist change; no flag
+shipped. Baseline: public main `24f1129`, AOT G21, 2× Arc B580, production
+config (XeBit3 + int8 PLE, TP=2, ctx 262144, q8_0 balanced, MTP4 adaptive,
+cvec, all shipped opt-in flags).
+
+Method: one binary, production environment, raw 4,095-token and 60,544-token
+public docs prompts, greedy `--gen 48`, each run unprofiled and with
+`B70_PROF=1 B70_TP_DIAG=1`.
+
+| profile | steps | unprofiled decode | ms/step | `B70_PROF` launches/step | P2P kernels/step |
+|---|---:|---:|---:|---:|---:|
+| 4K (4,095 tok) | 23 | 48 tok / 301.47 ms / 159.22 tok/s | 13.11 | 1060.2 | 80 (40 `tp_allreduce_attn` + 40 `tp_allreduce_moe`) |
+| 60K (60,544 tok) | 27 | 48 tok / 362.72 ms / 132.33 tok/s | 13.43 | 1063.1 | 80 (40 + 40) |
+
+The profiled runs show the public P2P path has no separate mailbox, wait or
+barrier launch on the decode critical path: `tp_allreduce_attn` and
+`tp_allreduce_moe` are 40 launches/step each (one `TpP2PArBf16Kernel` per
+collective), `tp_wire_pack`/`tp_wire_unpack` are absent (0 launches/step;
+`prof_allreduce_rank_overlap` returns after `p2p_bf16_rank` and never enters
+the host BF16 wire), and there is no barrier/mailbox bucket. The only separate
+device launch immediately after a collective is the HC compute kernel
+`hc_combine` (81.0 launches/step) and `hc_norm` (3.0 launches/step). `B70_TP_DIAG` records only prefill host-wire
+collectives: 320 `part_attn` + 320 `part_moe` calls at 4K (matching 160
+prefill launches/step × 2 prefill steps) and 4,760 + 4,760 at 60K (matching
+158.7 × 30); decode P2P contributes zero host mailbox/barrier entries. Profiled
+bucket wall times are host-starved (`B70_PROF` drops `discard_events`) and are
+used only for launch counts.
+
+Headroom bound: fusing the peer wait into HC reduce/norm can at best remove one
+`hc_combine` launch per trunk collective (80 launches/step) on top of the
+existing one-kernel P2P collective. At the 1.75 µs dependent-launch floor
+([launch-overhead.md](launch-overhead.md)) that is 80 × 1.75 µs = **0.140
+ms/step**, i.e. **1.07 %** of the 13.11 ms/step 4K cell and **1.04 %** of the
+13.43 ms/step 60K cell even if the fused kernel were free. The peer wait itself
+is correctness, not plumbing (the rank-ordered FP32 sum, unpack and HC combine
+consume the peer payload), and almost all HC combine work (block read, residual
+add, RMS norm, output write) depends on the allreduced result; only small
+inject/norm weight loads could overlap the wait. The reference lab result for
+2× lossless was +0.92 %, consistent with launch-removal scale and below the
+>=2 % production gate. A prototype flag and same-binary production A/B were
+therefore not triggered; no engine code was changed.
+
+AOT G21 spill gate unchanged: 19 images, 2,019 kernels, 3 pre-existing
+spilling, 63,488 B, 0 new. Host CPU suite, Go `tools` tests `-race` + `vet`
+and `git diff --check` pass. QSA index P2P (#92) and production defaults are
+untouched.
+
+**Verdict: clean negative; public P2P already has one kernel per collective
+with no separate mailbox/barrier launch, and HC launch fusion is bounded below
+the 2 % gate.**
