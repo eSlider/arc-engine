@@ -2769,3 +2769,82 @@ untouched.
 **Verdict: clean negative; public P2P already has one kernel per collective
 with no separate mailbox/barrier launch, and HC launch fusion is bounded below
 the 2 % gate.**
+
+## Spill-free AOT attention audit (#174, clean negative on Fa2, 2026-12-22)
+
+Part of epic #101 (H4). Baseline public main `bed8e3d`, AOT G21, 2× Arc B580
+TP=2, Qwen4-35B-A3B XeBit3 + int8 PLE, production env (`q8_0` balanced, MTP4
+adaptive, cvec, all shipped opt-in flags; `--mtp 0` for lossless parity). No
+production default/config/unit/dist change and no arithmetic change.
+
+### Reachability map (CPU-only `.ze_info`/AOT inventory)
+
+- `GqaFlashAttn256Fa2Kernel<false,1>` (35,520 B) and `<true,1>` (26,816 B) are
+  in AOT image 001 (65 kernels). Both are reachable in production:
+  `launch_gqa_attn_impl` → `launch_gqa_flash_attn_256_xmx` selects Fa2 for
+  `KVV == B70_KV_Q8`, `M >= 32`, `head_dim == 256`, `gqa_ratio == 8`, and dense
+  rows (visible complete `kpool=4` blocks `<= top_k/4 = 512`, positions
+  `<= 2050`). TP=2 prefill micro-batches (`M=512`) at positions 0..2047 invoke
+  it in both lossless f16 and balanced q8_0 for 1K/4K/60K prompts. Dense
+  decode/verify (`M <= 8`) uses the flash-decode/QSA-fast kernels, sparse
+  long-context rows use the 0-spill 256-GRF QSA V1/V2 kernels, and vision uses
+  the separate 0-spill ViT kernels (`shared/xe2_vit_ops.hpp`).
+- `QsaSparseAttn256XmxQ8Kernel<128,false,1>` (1,152 B) is in AOT image 007
+  (82 kernels). It is reached only through
+  `launch_qsa_sparse_attn_256_xmx_q8_grf<128>` with
+  `B70_QSA_ATTN_XMX_GRF=128`; default is 256, production env never sets it, and
+  the V2 branch requires 256. Dead in production.
+
+### Spill gate and rejected dense Fa2 → Xmx route
+
+Baseline gate: 19 images, 2,019 kernels, **3 spilling, 63,488 B** (Fa2 f16/q8
+35,520 + 26,816 B; unused QSA 128-GRF 1,152 B). A candidate that also routed
+reachable dense rows to the existing 0-spill `GqaFlashAttn256XmxKernel` built
+at **19 / 2,016 / 0 / 0 B**, but **failed the 0-ULP fixture gate**:
+
+| fixture | tokens | token MD5 baseline vs Xmx route | first diff (generated token) | prefill tok/s base → Xmx | decode tok/s base → Xmx |
+|---|---:|---|---:|---:|---:|
+| dense 1K, q8_0 | 1,611 | differ | 1 | 2,768–3,136 → 3,320–3,331 | 148.9–152.0 → 173.6–174.7 |
+| 4K, q8_0 | 5,707 | differ | 1 | 3,438–3,603 → 3,456–3,620 | 124.8–137.9 → 139.9–150.1 |
+| long sparse, q8_0 | 96,740 | differ | 6 | 2,991 → 2,947 | 125.9 → 152.1 |
+| dense 1K, lossless f16 | 1,611 | differ | 21 | — | — |
+| 4K, lossless f16 | 5,707 | differ | 3 | — | — |
+
+Per-arm repeats were deterministic, but Xmx sums 4 × 64-dim D-slices while Fa2
+accumulates 256 dims sequentially, so the two kernels are not numerically
+equivalent (the existing q8_0 note in `device-isa-audit.md` already showed a
+token-61 drift; the f16 fixture also diverges). Prefill at 4K was +0.5 % in
+both runs (same band as the earlier +1.3 % measurement); f16 decode deltas were
+mixed and q8_0 token trajectories/acceptance differed, so no repeatable L0
+cross-kernel slow-mode was observed. Vision encode was unchanged: 1024×768
+warm median 0.1128 s, 512×512 0.0456 s, digests
+`f7e48dc0d5e5…c8016e` / `fdbe4e93a68f…cc8c50`. **Verdict: reject the Xmx
+default route; keep Fa2.**
+
+### Final change: prune the unused 128-GRF QSA template
+
+Removed the `B70_QSA_ATTN_XMX_GRF=128` branch and env knob in
+`launch_qsa_sparse_attn_256_xmx_q8` (the 256-GRF V1/V2 kernels are unchanged).
+Final AOT gate: **19 images, 2,018 kernels, 2 spilling, 62,336 B** (the two Fa2
+images; 0 new spills). Same-binary production-profile A/B (single run,
+baseline → final):
+
+| fixture | tokens | token MD5 (both arms) | prefill tok/s base → final | decode tok/s base → final |
+|---|---:|---|---:|---:|
+| dense 1K, q8_0 | 1,611 | `9b3283955ca2` | 3,050.4 → 3,181.9 | 150.6 → 166.9 |
+| 4K, q8_0 | 5,707 | `5fc807b14aaf` | 3,460.8 → 3,666.4 | 134.8 → 145.4 |
+| 60K sparse, q8_0 | 60,993 | `b835a9cb9f44` | 3,128.3 → 3,160.6 | 176.1 → 174.8 |
+| dense 1K, lossless f16 | 1,611 | `7160d5ae4782` | 2,552.4 → 2,428.7 | 93.7 → 92.3 |
+| 4K, lossless f16 | 5,707 | `218295a530ea` | 2,417.5 → 2,245.9 | 84.0 → 85.0 |
+
+The shifted code path is dead under production env, so prefill/decode deltas
+are clock/order noise; token MD5 is identical on every cell. Vision encoder
+harnesses from baseline and candidate trees were byte-identical and produced
+the same digests above. Host CPU suite, Go `tools` tests `-race` + `vet`,
+`git diff --check`, AOT G21 build + `verify-aot.sh` and the spill-gate report
+passed; both GPU windows were off-peak and production was restored healthy.
+
+**Verdict: clean negative on removing the reachable Fa2 spills (Xmx route is
+not 0-ULP; no L0 cross-kernel slow-mode observed). The unused spilling 128-GRF
+QSA instantiation is removed (3 → 2 spilling images, 63,488 → 62,336 B); no
+arithmetic, default, config, unit or dist change.**

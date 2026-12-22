@@ -21,8 +21,10 @@ M=1..8 and splits 32/7). Staging is pipelined:
 ISA/spill (`18 images, 1872 kernels, 3 spilling, total 63488 B`, AOT
 `intel_gpu_bmg_g21`): the new kernel is 256 GRF, SIMD16, 0 B spill / 0 B
 private / 0 B scratch, SLM 39.75 KiB/WG (was 31 KiB for the single-buffer V1).
-The 3 spilling kernels are the pre-existing `GqaFlashAttn256Fa2Kernel` x2 and
-the unused 128-GRF `QsaSparseAttn256XmxQ8Kernel<128, false>`.
+The 3 spilling kernels at that baseline were the pre-existing `GqaFlashAttn256Fa2Kernel` x2
+and the unused 128-GRF `QsaSparseAttn256XmxQ8Kernel<128, false>`; #174 removed the unused
+128-GRF template, so the current AOT spill gate is 19 images / 2,018 kernels / 2 spilling /
+62,336 B (the two Fa2 images).
 
 Microbench (one B580, rank-local geometry n_heads=8/n_kv_heads=1, pos0=60000,
 n_top_pool=512, 32 splits; union builder + kernel + reduce):
