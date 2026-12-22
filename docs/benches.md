@@ -2645,3 +2645,70 @@ isolated 3840-element >=5 % gate did not trigger and no variant was wired.
 
 **Verdict: clean negative; `TpP2PArBf16Kernel` and production defaults stay
 unchanged; no flag shipped.**
+
+## M=2..8 shared-expert / HC-up work-split probe (#170, clean negative, 2026-12-22)
+
+Part of epic #101 (H2). Isolated one-card B580 microbenchmark on public main
+`98d9df1` with the harness
+`b70-engine/tests/shexp_m8_work_split_probe_gpu_test.cpp`: XeBit4 shared-expert
+layout (`E=2048`, `sff=128/256/512`), 32 rotating weight banks to emulate cold
+per-layer weights, 64 calls x 9 interleaved reps, medians in µs/call. The
+comparison uses the public multi-GPU workgroup shapes (`<M, 8, 8>` for
+`sff<=256`, `<M, 16, 8>` for `sff=512`, and the public two-launch w8g path for
+`sff=512, M=6..8`) against row-group workgroups with the 16 gate-dot partials
+and block FWHT distributed over `TPW x KS` threads. All shapes passed exact
+bitwise (0-ULP) output comparison against both the public fused kernels and
+the w8g path (`SHEXP M8 WORK SPLIT PROBE PASSED`, failures=0); the candidate
+kernels report `grf_size<128>` with 0 spill.
+
+Production TP=2 shape (`sff=256`):
+
+| M | gate_up ref -> cand µs (speedup) | down ref -> cand µs (speedup) |
+|---:|---:|---:|
+| 2 | 6.94 -> 6.92 (1.00x) | 2.89 -> 2.62 (1.10x) |
+| 3 | 7.94 -> 7.23 (1.10x) | 3.39 -> 3.02 (1.12x) |
+| 4 | 9.81 -> 7.87 (1.25x) | 3.83 -> 3.07 (1.25x) |
+| 5 | 10.11 -> 9.00 (1.12x) | 4.60 -> 3.49 (1.32x) |
+| 6 | 10.57 -> 8.13 (1.30x) | 5.13 -> 3.53 (1.45x) |
+| 7 | 12.03 -> 14.39 (0.82x) | 5.75 -> 4.10 (1.40x) |
+| 8 | 14.11 -> 9.26 (1.52x) | 6.26 -> 4.13 (1.52x) |
+
+At `sff=128` the row split gave gate_up 1.05-1.89x and down 1.07-1.48x across
+M=2..8; at `sff=512` down gave 1.12-1.67x, while the multi-GPU gate_up
+`NT=8, KS=8` row split regressed 0.55-0.92x for M=3..8 and was not wired. The
+64-thread HC-up M=5 row-group candidate was slower than public on both paths
+(TP=1 fused 8.66 -> 9.90 µs, 0.875x; TP=2 cur-only 7.02 -> 8.87 µs, 0.792x)
+and was dropped.
+
+A temporary default-off `B70_QWEN4_M8_WORKSPLIT` build wired gate_up
+(`sff=128` M=2..8; `sff=256` M=3..6,8) and down (`sff=128/256/512` M=2..8)
+for a same-binary production-profile A/B: 2x Arc B580 TP=2, Qwen4-35B-A3B
+XeBit3 + int8 PLE, ctx 262144, `q8_0` balanced, MTP4 adaptive (decay 0.95,
+cum 0.10, tau 0.9), cvec layers 1 39, greedy + sampled, 4K/60K
+code/prose/agent/verbatim prompts. The AOT G21 spill gate was unchanged in
+image count and spills: 19 images, 2,042 kernels (+23), 3 pre-existing
+spilling, 63,488 B, 0 new. Every q8_0 greedy/sampled token stream (16/16
+cells) and every lossless f16 4K code/prose/agent/verbatim + 60K code stream
+(5/5 cells) was md5-identical between flag 0 and flag 1, confirming per-row bit
+identity.
+
+The first A/B pass (off then on) showed apparent decode gains of 3-15 % in
+all 16 cells, but untouched 60K prefill also drifted by up to 3.1 %, so a
+reversed-order confirmation run (on then off; 4K all eight cells + 60K code
+greedy) was required. There the sign flipped or collapsed to noise:
+code 4K greedy 325.18 (on) vs 322.56 ms (off, 0.8 % slower), code 4K sampled
+395.08 vs 413.49 ms (4.5 % faster), prose 4K greedy 433.29 vs 459.85 ms
+(5.8 % faster), prose 4K sampled 483.77 vs 485.19 ms (0.3 %), agent 4K greedy
+350.56 vs 345.98 ms (1.3 % slower), agent 4K sampled 375.14 vs 384.67 ms
+(2.5 % faster), verbatim 4K greedy 360.66 vs 403.37 ms (10.6 % faster),
+verbatim 4K sampled 508.39 vs 507.28 ms (0.2 % slower), code 60K greedy
+383.58 vs 358.16 ms (6.6 % slower; it had been 5.4 % faster in the first
+pass). The process-order / DVFS drift dominates the ~0.6 % expected wall
+delta from the ~0.09 ms/step isolated saving; no repeatable >=2 % decode/ITL
+gain was observed without natural/verbatim regression. Host CPU suite, Go
+`tools` tests `-race` + `vet` and `git diff --check` pass.
+
+**Verdict: clean negative; no engine variant, flag, default, config, unit,
+snapshot, protocol or `dist/` change shipped. The probe harness and evidence
+above are kept; production MTP4 adaptive and `B70_Q8P_ESIMD_M8` are
+unchanged.**
