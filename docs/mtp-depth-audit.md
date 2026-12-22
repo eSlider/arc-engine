@@ -260,3 +260,166 @@ The harness writes one row per request to `runs.tsv` (including `nd_hist`,
 medians/ranges to `summary.tsv`; engine stderr goes to `engine.stderr.log`.
 Run it only on exclusive cards and restore any co-located production service
 when finished.
+
+## #153 — opt-in calibrated cost-aware adaptive draft depth (clean negative)
+
+Part of epic #101 (H1 from external scan 5). This slice evaluates an opt-in,
+default-off cost-aware MTP depth policy on the same production profile as #117,
+extends the audit diagnostics/harness (`pmax_bins`, `cost_policy`, `costN` and
+`mtp0` policies, `184k` matrix), and records a **clean negative**: the policy is
+kept only as an opt-in evaluation path behind `B70_MTP_COST_POLICY=1`; no
+engine default, production configuration, systemd unit, container, `dist/`
+artifact, or DFlash2 path was changed.
+
+### Policy under test
+
+`AdaptiveMtpConfig::cost_policy` (host code in `shared/xe2_ops.hpp`, wired in
+`decode_step_mtp_impl`; disabled by default, requires adaptive MTP):
+
+- **Calibrated acceptance curve.** Draft `p_max` maps through a monotone
+  piecewise-linear 5-knot curve (`q(p_max)` knots at `p = 0, 0.25, 0.5, 0.75,
+  1` default `{0.10, 0.28, 0.48, 0.68, 0.95}`) and a per-position conditional
+  survival factor `{1.00, 0.60, 0.30, 0.15}` for draft slots `d = 0..3`.
+  Calibration was derived from the baseline `B70_MTP_STATS` `pmax_bins`
+  histograms and fixed-depth `pos_accept` ratios:
+  `bin (p_max) 0..7 = 0:0/9, 1:11/55 (20.0%), 2:42/97 (43.3%), 3:72/137
+  (52.6%), 4:46/87 (52.9%), 5:50/88 (56.8%), 6:54/67 (80.6%), 7:294/321
+  (91.6%)` on baseline adaptive 4K+60K greedy runs. Fixed-depth conditional
+  slot survival falls from ~0.67–0.84 at slot 0 to ~0.43–0.51 at slot 1,
+  ~0.17–0.25 at slot 2, and ~0–0.10 at slot 3.
+- **Concave verify-row cost vs acceptance.** Marginal verify-row cost is
+  `row(d) = cost_row_ms * cost_row_decay^d` (default `1.0 * 0.86^d`); one MTP
+  draft pass is `cost_draft_ms = 1.5`, reference per-token step time is
+  `cost_token_ms = 6.0`, safety `cost_margin = 1.0`. A draft is kept when its
+  expected accepted-token value `P_d * cost_token_ms` covers the marginal
+  verify-row cost; drafting continues only when the predicted next slot
+  `P_d * q_next * cost_token_ms` covers `draft + next verify row`, bounded to
+  `[0, max_nd]` (no depth beyond the MTP cap or remaining tokens).
+- **Per-request recovery.** A deterministic EWMA scale (clamped `[0.35, 1.60]`)
+  compares observed accepted drafts with the policy's predicted expected
+  accepted count: a miss lowers the scale quickly (alpha 0.55) and a hit
+  increases it again (alpha 0.40; faster right after a low-acceptance step) to
+  retry deeper before staying conservative. State is reset per request, and is
+  pure host arithmetic over `p_max` and observed acceptance — no wall-clock or
+  random input, so one request/seed is deterministic.
+- **Verification contract.** Target verification, sampling, penalties and
+  structured-output paths are untouched; the policy only changes draft depth.
+  Legacy adaptive behavior is bit-identical when `cost_policy` is off.
+- **Opt-in controls.** `B70_MTP_COST_POLICY=1` enables the policy (default
+  off); optional calibration overrides are `B70_MTP_COST_CAL` (5 comma values),
+  `B70_MTP_COST_POS` (4 values), `B70_MTP_COST_ROW_MS`,
+  `B70_MTP_COST_ROW_DECAY`, `B70_MTP_COST_DRAFT_MS`,
+  `B70_MTP_COST_TOKEN_MS`, `B70_MTP_COST_MARGIN`; runtime `O mtp_cost_policy
+  0|1` exists only for same-process audit control. Host tests cover the curve,
+  concave row cost, decisions, bounds, determinism, recovery/reset,
+  diagnostics, and legacy compatibility.
+
+### Method
+
+2x Intel Arc B580, AOT `intel_gpu_bmg_g21`, TP=2, Qwen4 XeBit3 + int8 PLE,
+`--ctx 262144 --kv q8_0 --mode balanced --slots 1`, production `B70_*` env;
+same binary for all arms (`79a8684` + this slice). One production-profile
+window per matrix after an off-peak UTC check; production service restored and
+health-checked after every window. Same-process policies were rotated per cell
+and request state reset between arms (`R`). 4K cells: medians of 2 repeats;
+60K/184K cells: 1 repeat (run-to-run noise is material at 60K/184K; see
+Limitations). Prompt classes/sizes are the existing deterministic synthetic
+code/prose/agent prompts (4K actual 3,956/4,022/4,028; 60K 59,739/60,178/60,031;
+184K agent 184,049 tokens). `B70_MTP_STATS=1` was set for every arm.
+
+### Results — production-profile greedy (`tok/s`, median)
+
+| Class | Size | adaptive4 (production) | cost4 (opt-in) | Δ cost vs adaptive | fixed1 | fixed2 | fixed3 | fixed4 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| code | 4K | **187.31** | 184.45 | −1.53% | 182.38 | 183.47 | 173.06 | 145.36 |
+| prose | 4K | **178.80** | 157.54 | −11.89% | 167.22 | 157.86 | 147.06 | 143.47 |
+| agent | 4K | 184.22 | 183.15 | −0.58% | **188.37** | 180.55 | 165.45 | 156.81 |
+| code | 60K | 170.94 | **181.21** | +6.01% | 174.25 | 170.67 | 151.23 | 145.59 |
+| prose | 60K | 156.48 | 157.30 | +0.52% | **158.70** | 151.22 | 136.73 | 131.79 |
+| agent | 60K | **179.61** | 170.51 | −5.07% | 169.33 | 164.91 | 157.64 | 154.76 |
+| agent | 184K | 128.73 | 131.82 | +2.40% | 140.43 | 132.82 | **140.67** | 135.86 |
+
+Acceptance / depth context (greedy, final greedy matrix; `accept% / avg_nd /
+tok_per_step`):
+
+| Cell | adaptive4 | cost4 |
+|---|---|---|
+| code 4K | 69.15% / 1.516 / 2.048 | 69.57% / 1.460 / 2.016 |
+| prose 4K | 67.78% / 1.364 / 1.924 | 57.95% / 1.158 / 1.671 |
+| agent 4K | 63.81% / 1.750 / 2.117 | 71.91% / 1.413 / 2.016 |
+| code 60K | 69.47% / 1.583 / 2.100 | 75.86% / 1.426 / 2.082 |
+| prose 60K | 54.64% / 1.311 / 1.716 | 65.88% / 1.197 / 1.789 |
+| agent 60K | 69.79% / 1.600 / 2.117 | 65.96% / 1.446 / 1.954 |
+| agent 184K | 72.73% / 1.397 / 2.016 | 65.91% / 1.275 / 1.841 |
+
+### Results — sampled (`T=1.0, top-p=0.95, top-k=20, seed=12345`)
+
+4K medians of 2 repeats; 60K/184K single repeat (60K fixed arms were a separate
+window/process; compare within the adaptive/cost pair, not cross-window
+absolute times):
+
+| Class | Size | adaptive4 | cost4 | Δ | fixed1 | fixed2 | fixed3 | fixed4 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| code | 4K | **164.46** | 138.73 | −15.65% | 151.76 | 151.65 | 125.77 | 129.15 |
+| prose | 4K | 143.92 | 131.31 | −8.76% | **149.05** | 127.12 | 112.51 | 110.06 |
+| agent | 4K | **146.25** | 143.25 | −2.05% | 136.77 | 133.56 | 122.70 | 113.97 |
+| code | 60K | 127.32 | **134.20** | +5.40% | 139.60 | 137.71 | 121.28 | 114.76 |
+| prose | 60K | **131.96** | 122.47 | −7.19% | 132.07 | 120.01 | 120.53 | 108.37 |
+| agent | 60K | 118.92 | **135.34** | +13.81% | 137.89 | 143.47 | 127.58 | 131.87 |
+| agent | 184K | 120.23 | **127.38** | +5.95% | — | — | — | — |
+
+The 60K/184K sampled differences are single-repeat and mixed in sign; the
+repeatable, consistent regression is short-context natural/prose and sampled
+code, where different verify widths change the balanced `q8_0` token stream
+and the cost policy's depth schedule lands on lower-acceptance continuations
+(e.g. 4K prose cost4 accept 57.95%, tok/step 1.671 vs adaptive 67.78%, 1.924;
+4K sampled code −15.65% with non-overlapping repeat ranges).
+
+### Parity, determinism, profiling and build gates
+
+- **Lossless f16 exact parity.** `--mode lossless --kv f16 --ctx 8192`, 4K
+  greedy, policies `mtp0`, `adaptive4`, `cost4`, `fixed1`: token-id MD5 identical
+  across every policy/class (`code e9971a33d1`, `prose 5f9f5f9ccb`, `agent
+  b112418b92`); `mtp0` runs at 104.8–107.4 tok/s vs adaptive 133.0–175.0 and
+  cost 138.2–168.5. The policy never changes target verification.
+- **q8_0 determinism.** Repeated greedy and sampled 4K runs of each policy
+  produced identical `tok_md5` (and identical acceptance/depth histograms);
+  cross-policy MD5s differ as expected from balanced `q8_0` verify-width
+  non-invariance. The env opt-in check (`B70_MTP_COST_POLICY=1` with the
+  `adaptive4` policy name) reported `cost_policy=1` and the same `tok_md5`
+  (`2302874c09`) as the runtime-toggled `cost4` agent 4K arm.
+- **`B70_PROF` evidence.** 4K agent, profiled single request: adaptive decode
+  `mtp_layer 0.530 ms/step` (85.1 launches/step), `mtp_lm_head 0.274`,
+  `launches 1094.1/step`, `gpu_busy 13.465 ms/step` (56.2% of GPU span);
+  cost decode `mtp_layer 0.518`, `mtp_lm_head 0.260`, `launches 1088.9/step`,
+  `gpu_busy 13.158 ms/step` (55.3%). The profiler itself inflates wall/gaps via
+  per-launch events, so only launch counts/kernel buckets are compared (see
+  `docs/launch-overhead.md`); the draft/verify buckets are a small share and
+  do not contain an unexploited cost-model win.
+- **AOT G21 and spills.** `scripts/build.sh` AOT G21 succeeded (5m10s);
+  `scripts/verify-aot.sh` passed. Spill gate: 19 images, 2,019 kernels, 3
+  spilling (`GqaFlashAttn256Fa2Kernel<0/1>` prefill 35,520/26,816 B and
+  `QsaSparseAttn256XmxQ8Kernel` prefill 1,152 B), total 63,488 B — all three
+  pre-existing prefill kernels; the slice changes no device kernel and adds 0
+  new spills.
+- **Host tests.** `shared/test_shared_cpu.cpp` adds
+  `test_adaptive_mtp_cost_policy` (calibration curve monotonicity/clamping,
+  concave row cost, keep/drop/continue decisions, `max_nd` bound, position
+  scaling, determinism/recovery/reset, legacy `cost_policy=0` compatibility,
+  `pmax_bins`/`cost_policy` diagnostics) and passes. Go tool tests/vet pass.
+
+### Conclusion
+
+**Clean negative.** The calibrated cost-aware policy shows isolated long-context
+wins (60K code greedy +6.0%, 60K agent sampled +13.8%, 184K sampled +6.0%,
+184K greedy +2.4%), but those are single-repeat mixed-sign cells while short
+natural/prose and sampled code regress repeatably (−8.8% to −15.7%) because
+the changed verify-width schedule alters balanced `q8_0` continuations. It
+does not meet the repeatable >=1% decode gate without natural/verbatim
+regression. The baseline still has genuine long-context headroom — at 184K
+greedy agent fixed1/fixed3 reach 140.4/140.7 tok/s vs adaptive 128.7 — but
+this policy does not capture it; a future slice would need lossless/batch-
+invariant verification or a stronger per-position/per-request acceptance model
+and a broader prompt corpus before shipping. Keep the opt-in helper, harness
+extensions and host tests as default-off evaluation code; production adaptive
+MTP4 remains unchanged.

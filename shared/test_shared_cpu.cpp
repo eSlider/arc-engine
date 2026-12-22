@@ -3627,6 +3627,161 @@ static void test_w4a_argmax_prob_and_adaptive_mtp() {
     std::printf("[PASS] W4-A Milakov-Gimelshein global TP=1/2/4 p_max + Adaptive MTP stopping policy + runtime tau\n");
 }
 
+static void test_adaptive_mtp_cost_policy() {
+    // 1. Calibration curve: monotone piecewise-linear knots, clamped to [0,1].
+    {
+        b70::AdaptiveMtpConfig cfg{};
+        cfg.cost_policy = true;
+        const float knots[5] = {0.0f, 0.20f, 0.40f, 0.60f, 0.80f};
+        for (int i = 0; i < 5; ++i) cfg.cost_cal[i] = knots[i];
+        assert(std::fabs(b70::adaptive_mtp_cost_accept(cfg, 0.0f) - 0.0f) < 1e-6f);
+        assert(std::fabs(b70::adaptive_mtp_cost_accept(cfg, 0.125f) - 0.10f) < 1e-6f);
+        assert(std::fabs(b70::adaptive_mtp_cost_accept(cfg, 0.25f) - 0.20f) < 1e-6f);
+        assert(std::fabs(b70::adaptive_mtp_cost_accept(cfg, 0.50f) - 0.40f) < 1e-6f);
+        assert(std::fabs(b70::adaptive_mtp_cost_accept(cfg, 0.75f) - 0.60f) < 1e-6f);
+        assert(std::fabs(b70::adaptive_mtp_cost_accept(cfg, 1.00f) - 0.80f) < 1e-6f);
+        assert(std::fabs(b70::adaptive_mtp_cost_accept(cfg, -0.5f) - 0.0f) < 1e-6f);
+        assert(std::fabs(b70::adaptive_mtp_cost_accept(cfg, 1.5f) - 0.80f) < 1e-6f);
+        float prev = -1.0f;
+        for (int i = 0; i <= 100; ++i) {
+            const float q = b70::adaptive_mtp_cost_accept(cfg, static_cast<float>(i) / 100.0f);
+            assert(q >= prev - 1e-6f && q >= 0.0f && q <= 1.0f);
+            prev = q;
+        }
+    }
+
+    // 2. Concave verify-row cost: marginal row cost decreases geometrically and stays positive.
+    {
+        b70::AdaptiveMtpConfig cfg{};
+        cfg.cost_row_ms = 1.0f;
+        cfg.cost_row_decay = 0.5f;
+        assert(std::fabs(b70::adaptive_mtp_cost_row_ms(cfg, 0) - 1.0f) < 1e-6f);
+        assert(std::fabs(b70::adaptive_mtp_cost_row_ms(cfg, 1) - 0.5f) < 1e-6f);
+        assert(std::fabs(b70::adaptive_mtp_cost_row_ms(cfg, 2) - 0.25f) < 1e-6f);
+        assert(b70::adaptive_mtp_cost_row_ms(cfg, 20) > 0.0f);
+        assert(b70::adaptive_mtp_cost_row_ms(cfg, 1) < b70::adaptive_mtp_cost_row_ms(cfg, 0));
+    }
+
+    // 3. Decisions: high confidence keeps/continues to cap, low confidence stops, tail can be dropped,
+    //    max_nd bound is never exceeded.
+    {
+        b70::AdaptiveMtpConfig cfg{};
+        cfg.cost_policy = true;
+        cfg.tau_step = 0.0f;
+        cfg.tau_cum = 0.0f;
+        const float ident[5] = {0.0f, 0.25f, 0.50f, 0.75f, 1.0f};
+        for (int i = 0; i < 5; ++i) cfg.cost_cal[i] = ident[i];
+        for (int i = 0; i < 4; ++i) cfg.cost_pos[i] = 1.0f;
+        cfg.cost_row_ms = 1.0f;
+        cfg.cost_row_decay = 0.9f;
+        cfg.cost_draft_ms = 1.0f;
+        cfg.cost_token_ms = 10.0f;
+        cfg.cost_margin = 1.0f;
+        b70::AdaptiveMtpCostState st{};
+
+        float cum = 1.0f;
+        for (int d = 0; d < 4; ++d) {
+            auto dec = b70::adaptive_mtp_cost_step_decision(cfg, st, d, 4, 0.95f, cum);
+            assert(dec.keep_draft);
+            assert(dec.continue_next == (d + 1 < 4));
+            cum = dec.new_cum_prob;
+        }
+        auto low = b70::adaptive_mtp_cost_step_decision(cfg, st, 0, 4, 0.05f, 1.0f);
+        assert(!low.keep_draft && !low.continue_next);
+        auto capped = b70::adaptive_mtp_cost_step_decision(cfg, st, 0, 1, 0.95f, 1.0f);
+        assert(capped.keep_draft && !capped.continue_next);
+        // Tail drop at d=1: cumulative probability is too small for the d=1 verify row.
+        auto tail = b70::adaptive_mtp_cost_step_decision(cfg, st, 1, 4, 0.05f, 0.90f);
+        assert(!tail.keep_draft && !tail.continue_next);
+        // Moderate confidence still beats the small verify-row cost.
+        auto mid = b70::adaptive_mtp_cost_step_decision(cfg, st, 0, 4, 0.50f, 1.0f);
+        assert(mid.keep_draft && mid.continue_next);
+        // Position survival factor discounts deeper slots: the same p_max keeps less deep.
+        const float pos[4] = {1.0f, 0.4f, 0.2f, 0.1f};
+        b70::AdaptiveMtpConfig poscfg = cfg;
+        for (int i = 0; i < 4; ++i) poscfg.cost_pos[i] = pos[i];
+        auto p0 = b70::adaptive_mtp_cost_step_decision(poscfg, st, 0, 4, 0.95f, 1.0f);
+        assert(p0.keep_draft);
+        auto p1 = b70::adaptive_mtp_cost_step_decision(poscfg, st, 1, 4, 0.95f, p0.new_cum_prob);
+        assert(p1.new_cum_prob < p0.new_cum_prob * 0.5f);
+    }
+
+    // 4. Determinism and per-request recovery: identical inputs/states produce identical decisions,
+    //    a miss lowers the calibration scale and a hit retries/recover quickly, reset restores defaults.
+    {
+        b70::AdaptiveMtpConfig cfg{};
+        cfg.cost_policy = true;
+        const float ident[5] = {0.0f, 0.25f, 0.50f, 0.75f, 1.0f};
+        for (int i = 0; i < 5; ++i) cfg.cost_cal[i] = ident[i];
+        b70::AdaptiveMtpCostState a{};
+        b70::AdaptiveMtpCostState b{};
+        const float ps[6] = {0.95f, 0.82f, 0.40f, 0.55f, 0.91f, 0.77f};
+        for (int i = 0; i < 6; ++i) {
+            const auto da = b70::adaptive_mtp_cost_step_decision(cfg, a, i % 4, 4, ps[i], 0.8f);
+            const auto db = b70::adaptive_mtp_cost_step_decision(cfg, b, i % 4, 4, ps[i], 0.8f);
+            assert(da.keep_draft == db.keep_draft && da.continue_next == db.continue_next);
+            assert(std::fabs(da.new_cum_prob - db.new_cum_prob) < 1e-7f);
+            b70::adaptive_mtp_cost_observe(a, 2, i % 3, 1.2f);
+            b70::adaptive_mtp_cost_observe(b, 2, i % 3, 1.2f);
+            assert(std::fabs(a.cal_scale - b.cal_scale) < 1e-7f && a.low_streak == b.low_streak);
+        }
+        b70::AdaptiveMtpCostState st{};
+        b70::adaptive_mtp_cost_observe(st, 2, 0, 1.0f);
+        assert(st.cal_scale < 0.6f && st.low_streak == 1);
+        const float dropped = st.cal_scale;
+        b70::adaptive_mtp_cost_observe(st, 1, 1, 1.0f);
+        assert(st.low_streak == 0 && st.cal_scale > dropped + 0.15f);
+        b70::adaptive_mtp_cost_observe(st, 1, 100, 0.001f);
+        assert(st.cal_scale <= 1.60f + 1e-6f);
+        b70::adaptive_mtp_cost_observe(st, 1, 0, 1000.0f);
+        assert(st.cal_scale >= 0.35f - 1e-6f);
+        st.reset();
+        assert(st.cal_scale == 1.0f && st.low_streak == 0 && st.steps == 0);
+    }
+
+    // 5. Backward compatibility: legacy config ignores cost fields and keeps the old threshold policy.
+    {
+        b70::AdaptiveMtpConfig legacy{};
+        legacy.enabled = true;
+        legacy.tau_step = 0.90f;
+        legacy.tau_cum = 0.10f;
+        legacy.depth_decay = 0.95f;
+        legacy.cost_policy = false;
+        const auto d0 = b70::adaptive_mtp_step_decision(legacy, 0, 4, 0.89f, 1.0f);
+        assert(d0.keep_draft && !d0.continue_next);
+        const auto d1 = b70::adaptive_mtp_step_decision(legacy, 0, 4, 0.95f, 1.0f);
+        assert(d1.keep_draft && d1.continue_next);
+        b70::AdaptiveMtpCostState st{};
+        b70::adaptive_mtp_cost_observe(st, 2, 0, 1.0f);
+        assert(legacy.cost_policy == false);
+    }
+
+    // 6. Diagnostics: p_max bins record drafted/accepted by p_max bucket and reset cleanly.
+    {
+        b70::MtpRequestStats stats{};
+        const float pm0[2] = {0.95f, 0.55f};
+        stats.observe(2, 2, pm0);
+        const float pm1[2] = {0.15f, 0.20f};
+        stats.observe(2, 0, pm1);
+        const float pm_unknown[2] = {-1.0f, -1.0f};
+        stats.observe(2, 1, pm_unknown);
+        assert(stats.prob_drafted[7] == 1 && stats.prob_accepted[7] == 1);
+        assert(stats.prob_drafted[4] == 1 && stats.prob_accepted[4] == 1);
+        assert(stats.prob_drafted[1] == 2 && stats.prob_accepted[1] == 0);
+        assert(stats.steps == 3 && stats.drafted == 6);
+        b70::AdaptiveMtpConfig cfg{};
+        cfg.enabled = true;
+        cfg.cost_policy = true;
+        const std::string desc = stats.format(cfg, 4);
+        assert(desc.find("cost_policy=1") != std::string::npos);
+        assert(desc.find("pmax_bins=") != std::string::npos);
+        stats.reset_request();
+        assert(stats.prob_drafted[7] == 0 && stats.prob_accepted[1] == 0);
+    }
+
+    std::printf("[PASS] #153 calibrated cost-aware adaptive MTP policy (curve/cost/decisions/determinism/recovery/compat)\n");
+}
+
 static void test_tp_q12_64_pack_and_reduce() {
     // Verify Q12_64 planar SoA layout, packing/unpacking accuracy, and 0-ULP scalar vs AVX-512F parity (tp=2 & tp=4)
     const size_t n_blocks = 37;
@@ -13701,6 +13856,7 @@ int main() {
     test_qwen4_chat_template_effort();
     test_qwen4_native_tokenizer();
     test_w4a_argmax_prob_and_adaptive_mtp();
+    test_adaptive_mtp_cost_policy();
     test_xebit4_format_and_safetensors();
     test_xebit3_and_lm4_ple();
     test_dflash2_and_verify_scope();

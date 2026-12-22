@@ -38,6 +38,7 @@ type policy struct {
 	Name     string
 	Depth    int
 	Adaptive bool
+	Cost     bool
 }
 
 func parsePolicies(raw string) ([]policy, error) {
@@ -49,12 +50,20 @@ func parsePolicies(raw string) ([]policy, error) {
 		}
 		var p policy
 		switch {
+		case item == "mtp0":
+			p = policy{Name: item, Depth: 0, Adaptive: false}
 		case strings.HasPrefix(item, "adaptive"):
 			n, err := strconv.Atoi(strings.TrimPrefix(item, "adaptive"))
 			if err != nil || n < 1 || n > 7 {
 				return nil, fmt.Errorf("bad policy %q (want adaptive1..adaptive7)", item)
 			}
 			p = policy{Name: item, Depth: n, Adaptive: true}
+		case strings.HasPrefix(item, "cost"):
+			n, err := strconv.Atoi(strings.TrimPrefix(item, "cost"))
+			if err != nil || n < 1 || n > 7 {
+				return nil, fmt.Errorf("bad policy %q (want cost1..cost7)", item)
+			}
+			p = policy{Name: item, Depth: n, Adaptive: true, Cost: true}
 		case strings.HasPrefix(item, "fixed"):
 			n, err := strconv.Atoi(strings.TrimPrefix(item, "fixed"))
 			if err != nil || n < 1 || n > 7 {
@@ -62,7 +71,7 @@ func parsePolicies(raw string) ([]policy, error) {
 			}
 			p = policy{Name: item, Depth: n, Adaptive: false}
 		default:
-			return nil, fmt.Errorf("bad policy %q (want adaptiveN or fixedN)", item)
+			return nil, fmt.Errorf("bad policy %q (want adaptiveN, costN or fixedN)", item)
 		}
 		out = append(out, p)
 	}
@@ -312,14 +321,22 @@ func (c *client) close() {
 	}
 	c.closed = true
 	_ = c.writeLine("Q")
-	select {
-	case _, ok := <-c.lines:
-		_ = ok
-	case <-time.After(3 * time.Second):
+	// Drain until the engine exits so its destructor diagnostics (e.g. B70_PROF)
+	// reach the stderr log; kill only if it does not exit promptly.
+	deadline := time.After(10 * time.Second)
+	for {
+		select {
+		case _, ok := <-c.lines:
+			if !ok {
+				_ = c.cmd.Wait()
+				return
+			}
+		case <-deadline:
+			_ = c.cmd.Process.Kill()
+			_ = c.cmd.Wait()
+			return
+		}
 	}
-	_ = c.stdin.Flush()
-	_ = c.cmd.Process.Kill()
-	_ = c.cmd.Wait()
 }
 
 type runRow struct {
@@ -341,6 +358,8 @@ type runRow struct {
 	ITLms         float64
 	DepthHist     string
 	PosAccept     string
+	PmaxBins      string
+	CostPolicy    int
 	DepthSwitches int
 	TauEff        string
 	TauSwitches   int
@@ -353,6 +372,8 @@ func parseStats(stats map[string]string, r *runRow) {
 	r.Accepted, _ = strconv.Atoi(stats["accepted"])
 	r.DepthHist = stats["nd_hist"]
 	r.PosAccept = stats["pos_accept"]
+	r.PmaxBins = stats["pmax_bins"]
+	r.CostPolicy, _ = strconv.Atoi(stats["cost_policy"])
 	r.DepthSwitches, _ = strconv.Atoi(stats["depth_switches"])
 	r.TauSwitches, _ = strconv.Atoi(stats["tau_switches"])
 	r.TauEff = fmt.Sprintf("%s/%s/%s/%s/%s", stats["tau"], stats["tau_cum"], stats["decay"], stats["tau_skip"], stats["drop_tail"])
@@ -470,6 +491,8 @@ func main() {
 	longReps := flag.Int("long-reps", 1, "repeats per policy for 60k prompts")
 	shortTarget := flag.Int("short-tokens", 4000, "4k prompt token target")
 	longTarget := flag.Int("long-tokens", 60000, "60k prompt token target")
+	veryLongTarget := flag.Int("xlong-tokens", 184000, "184k prompt token target")
+	xlongReps := flag.Int("xlong-reps", 1, "repeats per policy for 184k prompts")
 	temp := flag.Float64("temperature", 0, "sampling temperature (0 = greedy)")
 	topP := flag.Float64("top-p", 1.0, "sampling top-p")
 	topK := flag.Int("top-k", 0, "sampling top-k")
@@ -581,6 +604,12 @@ func main() {
 		return toks, nil
 	}
 
+	anyCost := false
+	for _, p := range policies {
+		if p.Cost {
+			anyCost = true
+		}
+	}
 	rows := make([]runRow, 0)
 	cellIndex := 0
 	globalRun := 0
@@ -590,6 +619,9 @@ func main() {
 		if size == "60k" {
 			target = *longTarget
 			repCount = *longReps
+		} else if size == "184k" {
+			target = *veryLongTarget
+			repCount = *xlongReps
 		}
 		for _, class := range classes {
 			toks, err := getPrompt(class, target)
@@ -611,13 +643,24 @@ func main() {
 					if p.Adaptive {
 						adaptVal = 1
 					}
+					// Set the cap before the adaptive flag so a prior mtp0 arm can be re-enabled.
+					if err := cli.commandOK(fmt.Sprintf("O mtp %d", p.Depth), 30*time.Second); err != nil {
+						fmt.Fprintln(os.Stderr, "mtp-depth-audit: set mtp failed:", err)
+						os.Exit(1)
+					}
 					if err := cli.commandOK(fmt.Sprintf("O mtp_adaptive %d", adaptVal), 30*time.Second); err != nil {
 						fmt.Fprintln(os.Stderr, "mtp-depth-audit: set adaptive failed:", err)
 						os.Exit(1)
 					}
-					if err := cli.commandOK(fmt.Sprintf("O mtp %d", p.Depth), 30*time.Second); err != nil {
-						fmt.Fprintln(os.Stderr, "mtp-depth-audit: set mtp failed:", err)
-						os.Exit(1)
+					if anyCost {
+						costVal := 0
+						if p.Cost {
+							costVal = 1
+						}
+						if err := cli.commandOK(fmt.Sprintf("O mtp_cost_policy %d", costVal), 30*time.Second); err != nil {
+							fmt.Fprintln(os.Stderr, "mtp-depth-audit: set cost policy failed:", err)
+							os.Exit(1)
+						}
 					}
 					if err := cli.commandOK(fmt.Sprintf("K %.3f %.3f %d %d", *temp, *topP, *topK, *seed), 30*time.Second); err != nil {
 						fmt.Fprintln(os.Stderr, "mtp-depth-audit: set sampling failed:", err)
@@ -643,11 +686,14 @@ func main() {
 						row.ITLms = res.DecodeMS / float64(maxInt(res.GenTokens, 1))
 					}
 					if len(res.Stats) == 0 {
-						fmt.Fprintf(os.Stderr, "mtp-depth-audit: missing MTP_STATS for %s %s %s rep=%d gen=%d tokens=%d raw=%q\n",
-							p.Name, class, size, rep, res.GenTokens, len(res.Tokens), res.RawLines)
-						os.Exit(1)
+						if p.Depth != 0 {
+							fmt.Fprintf(os.Stderr, "mtp-depth-audit: missing MTP_STATS for %s %s %s rep=%d gen=%d tokens=%d raw=%q\n",
+								p.Name, class, size, rep, res.GenTokens, len(res.Tokens), res.RawLines)
+							os.Exit(1)
+						}
+					} else {
+						parseStats(res.Stats, &row)
 					}
-					parseStats(res.Stats, &row)
 					rows = append(rows, row)
 					fmt.Fprintf(os.Stderr, "run=%d order=%d %-9s %-5s %-3s rep=%d prompt=%d gen=%d steps=%d tok/s=%.1f itl=%.2fms acc=%.1f%% avg_nd=%.2f tok/step=%.2f switches=%d\n",
 						globalRun, oi, p.Name, class, size, rep, row.PromptTokens, row.GenTokens, row.Steps,
@@ -664,13 +710,13 @@ func main() {
 		fmt.Fprintln(os.Stderr, "mtp-depth-audit:", err)
 		os.Exit(1)
 	}
-	fmt.Fprintln(f, "policy\tclass\tsize\trep\torder\tprompt_tokens\tgen_tokens\tsteps\tdrafted\taccepted\taccept_pct\tavg_nd\ttok_per_step\tdecode_ms\tdecode_tok_s\titl_ms\tnd_hist\tpos_accept\tdepth_switches\ttau_eff\ttau_switches\ttok_md5")
+	fmt.Fprintln(f, "policy\tclass\tsize\trep\torder\tprompt_tokens\tgen_tokens\tsteps\tdrafted\taccepted\taccept_pct\tavg_nd\ttok_per_step\tdecode_ms\tdecode_tok_s\titl_ms\tnd_hist\tpos_accept\tpmax_bins\tcost_policy\tdepth_switches\ttau_eff\ttau_switches\ttok_md5")
 	for _, r := range rows {
-		fmt.Fprintf(f, "%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%.2f\t%.3f\t%.3f\t%.2f\t%.2f\t%.3f\t%s\t%s\t%d\t%s\t%d\t%s\n",
+		fmt.Fprintf(f, "%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%.2f\t%.3f\t%.3f\t%.2f\t%.2f\t%.3f\t%s\t%s\t%s\t%d\t%d\t%s\t%d\t%s\n",
 			r.Policy, r.Class, r.Size, r.Rep, r.Order, r.PromptTokens, r.GenTokens, r.Steps,
 			r.Drafted, r.Accepted, r.AcceptPct, r.AvgND, r.TokPerStep, r.DecodeMS,
-			r.DecodeTokS, r.ITLms, r.DepthHist, r.PosAccept, r.DepthSwitches, r.TauEff,
-			r.TauSwitches, r.TokenMD5)
+			r.DecodeTokS, r.ITLms, r.DepthHist, r.PosAccept, r.PmaxBins, r.CostPolicy,
+			r.DepthSwitches, r.TauEff, r.TauSwitches, r.TokenMD5)
 	}
 	f.Close()
 

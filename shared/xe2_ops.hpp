@@ -968,6 +968,18 @@ struct AdaptiveMtpConfig {
     float tau_skip    = 0.0f;  // if > 0 and d == 0 && p_max_0 < tau_skip, skip draft 0 (verify M=1 only)
     float depth_decay = 0.70f; // per-step Markov confidence discount for recursive drafts d >= 1
     bool  drop_tail   = true;  // if true and stopping due to cum_prob < tau_cum (d > 0), drop low-conf tail draft d
+
+    // Opt-in calibrated cost-aware depth policy (#153). Inactive unless enabled && cost_policy.
+    // Defaults are calibrated on the 2x B580 XeBit3 q8_0 production profile (see docs/mtp-depth-audit.md);
+    // env overrides exist only for calibration experiments and leave the default policy untouched.
+    bool  cost_policy    = false;
+    float cost_cal[5]    = {0.10f, 0.28f, 0.48f, 0.68f, 0.95f}; // q(p_max) knots at p=0,.25,.5,.75,1
+    float cost_pos[4]    = {1.00f, 0.60f, 0.30f, 0.15f};       // per-draft-position conditional survival factor
+    float cost_row_ms    = 1.00f;  // marginal verify cost of the first extra row (M=1 -> M=2)
+    float cost_row_decay = 0.86f;  // concave marginal-row decay: next extra row costs *decay
+    float cost_draft_ms  = 1.50f;  // one MTP draft pass cost
+    float cost_token_ms  = 6.00f;  // reference per-token step time for expected-token value
+    float cost_margin    = 1.00f;  // safety multiplier applied to marginal cost
 };
 
 // Runtime `O mtp_tau_milli <int>` / `O mtp_tau_cum_milli <int>` for serve policy (P4):
@@ -1020,16 +1032,109 @@ inline AdaptiveMtpStepDecision adaptive_mtp_step_decision(
     return dec;
 }
 
+// ---- Calibrated cost-aware adaptive MTP draft-depth policy (#153) ----
+// Maps the draft model's per-step p_max through an empirical piecewise-linear acceptance curve,
+// compares expected accepted-token value against a concave marginal verify-row cost plus the
+// next draft pass cost, and keeps/drops/continues within bounded [0, max_nd] depth. Target
+// verification is unchanged and exact. The per-request EWMA scale adapts the calibrated curve
+// to the observed acceptance ratio (fast drop after a miss, fast retry/recovery after a hit)
+// without wall-clock or random state, so one request/seed stays deterministic.
+struct AdaptiveMtpCostState {
+    float cal_scale  = 1.0f; // EWMA correction to the calibrated acceptance curve
+    int   low_streak = 0;    // consecutive steps with zero accepted drafts
+    int   steps      = 0;
+    void reset() { cal_scale = 1.0f; low_streak = 0; steps = 0; }
+};
+
+inline float adaptive_mtp_cost_accept(const AdaptiveMtpConfig& cfg, float p_max) {
+    const float p = (p_max < 0.0f) ? 0.0f : ((p_max > 1.0f) ? 1.0f : p_max);
+    constexpr int kKnots = 5;
+    const float x = p * static_cast<float>(kKnots - 1);
+    int i = static_cast<int>(x);
+    if (i < 0) i = 0;
+    if (i > kKnots - 2) i = kKnots - 2;
+    const float t = x - static_cast<float>(i);
+    const float q = cfg.cost_cal[i] + (cfg.cost_cal[i + 1] - cfg.cost_cal[i]) * t;
+    return (q < 0.0f) ? 0.0f : ((q > 1.0f) ? 1.0f : q);
+}
+
+// marginal verify cost of extra row index d (0-based: d=0 is M=1 -> M=2), concave in row count.
+inline float adaptive_mtp_cost_row_ms(const AdaptiveMtpConfig& cfg, int d) {
+    float c = cfg.cost_row_ms;
+    const float decay = (cfg.cost_row_decay < 0.0f) ? 0.0f : ((cfg.cost_row_decay > 1.0f) ? 1.0f : cfg.cost_row_decay);
+    for (int i = 0; i < d && i < 16; ++i) c *= decay;
+    return c;
+}
+
+inline float adaptive_mtp_cost_clamp_scale(float v) {
+    return (v < 0.35f) ? 0.35f : ((v > 1.60f) ? 1.60f : v);
+}
+
+inline float adaptive_mtp_cost_pos(const AdaptiveMtpConfig& cfg, int d) {
+    if (d < 0) d = 0;
+    if (d > 3) d = 3;
+    const float s = cfg.cost_pos[d];
+    return (s < 0.0f) ? 0.0f : ((s > 1.0f) ? 1.0f : s);
+}
+
+inline AdaptiveMtpStepDecision adaptive_mtp_cost_step_decision(
+    const AdaptiveMtpConfig& cfg, const AdaptiveMtpCostState& st,
+    int d, int max_nd, float p_max_d, float prev_cum_prob
+) {
+    AdaptiveMtpStepDecision dec{};
+    const float scale = adaptive_mtp_cost_clamp_scale(st.cal_scale);
+    const float base_q = adaptive_mtp_cost_accept(cfg, p_max_d) * scale;
+    float q = base_q * adaptive_mtp_cost_pos(cfg, d);
+    q = (q < 0.0f) ? 0.0f : ((q > 1.0f) ? 1.0f : q);
+    const float prev = (prev_cum_prob < 0.0f) ? 0.0f : ((prev_cum_prob > 1.0f) ? 1.0f : prev_cum_prob);
+    const float cum = prev * q;
+    dec.new_cum_prob = cum;
+    const float token_ms = (cfg.cost_token_ms > 1e-3f) ? cfg.cost_token_ms : 1e-3f;
+    const float margin = (cfg.cost_margin > 0.1f) ? cfg.cost_margin : 0.1f;
+    const float keep_cost = adaptive_mtp_cost_row_ms(cfg, d) * margin;
+    const bool keep = (cum * token_ms >= keep_cost);
+    dec.keep_draft = keep;
+    if (!keep) {
+        dec.continue_next = false;
+        return dec;
+    }
+    const float next_q = base_q * adaptive_mtp_cost_pos(cfg, d + 1);
+    const float next_gain = cum * next_q * token_ms;
+    const float next_cost = (cfg.cost_draft_ms + adaptive_mtp_cost_row_ms(cfg, d + 1)) * margin;
+    dec.continue_next = (d + 1 < max_nd) && (next_gain >= next_cost);
+    return dec;
+}
+
+inline void adaptive_mtp_cost_observe(
+    AdaptiveMtpCostState& st, int drafted, int accepted_n, float pred_accepted
+) {
+    st.steps += 1;
+    if (pred_accepted > 1e-4f) {
+        float ratio = static_cast<float>(accepted_n) / pred_accepted;
+        if (ratio < 0.0f) ratio = 0.0f;
+        if (ratio > 2.0f) ratio = 2.0f;
+        // Faster correction after a miss, quicker retry/recovery after a good step.
+        const bool down = ratio < st.cal_scale || st.low_streak > 0;
+        const float alpha = down ? 0.55f : 0.40f;
+        st.cal_scale = adaptive_mtp_cost_clamp_scale(st.cal_scale + alpha * (ratio - st.cal_scale));
+    }
+    if (drafted > 0 && accepted_n == 0) st.low_streak += 1;
+    else st.low_streak = 0;
+}
+
 // Opt-in per-request MTP decode diagnostics (B70_MTP_STATS=1): draft-depth histogram,
 // per-draft-position acceptance, and how often the adaptive depth changed between steps.
 struct MtpRequestStats {
     static constexpr int kMaxDraft = 7;
+    static constexpr int kProbBins = 8;
     long long steps = 0;
     long long drafted = 0;
     long long accepted = 0;
     long long depth_hist[kMaxDraft + 1]{};
     long long pos_drafted[kMaxDraft]{};
     long long pos_accepted[kMaxDraft]{};
+    long long prob_drafted[kProbBins]{};
+    long long prob_accepted[kProbBins]{};
     long long depth_switches = 0;
     long long tau_switches = 0;   // session-level: runtime `O mtp_tau_milli` / `O mtp_tau_cum_milli` changes
     int prev_nd = -1;
@@ -1038,11 +1143,12 @@ struct MtpRequestStats {
         steps = drafted = accepted = 0;
         for (int i = 0; i <= kMaxDraft; ++i) depth_hist[i] = 0;
         for (int i = 0; i < kMaxDraft; ++i) pos_drafted[i] = pos_accepted[i] = 0;
+        for (int b = 0; b < kProbBins; ++b) prob_drafted[b] = prob_accepted[b] = 0;
         depth_switches = 0;
         prev_nd = -1;
     }
 
-    void observe(int nd, int accepted_n) {
+    void observe(int nd, int accepted_n, const float* pmax = nullptr) {
         if (nd < 0) nd = 0;
         if (nd > kMaxDraft) nd = kMaxDraft;
         if (accepted_n < 0) accepted_n = 0;
@@ -1056,6 +1162,15 @@ struct MtpRequestStats {
         for (int d = 0; d < nd; ++d) {
             ++pos_drafted[d];
             if (d < accepted_n) ++pos_accepted[d];
+            if (pmax && pmax[d] >= 0.0f) {
+                float p = pmax[d];
+                if (p > 0.999999f) p = 0.999999f;
+                int b = static_cast<int>(p * static_cast<float>(kProbBins));
+                if (b < 0) b = 0;
+                if (b >= kProbBins) b = kProbBins - 1;
+                ++prob_drafted[b];
+                if (d < accepted_n) ++prob_accepted[b];
+            }
         }
     }
 
@@ -1066,11 +1181,11 @@ struct MtpRequestStats {
         if (max_nd > kMaxDraft) max_nd = kMaxDraft;
         const double avg_nd = steps > 0 ? static_cast<double>(drafted) / static_cast<double>(steps) : 0.0;
         const double tok_step = steps > 0 ? static_cast<double>(steps + accepted) / static_cast<double>(steps) : 0.0;
-        char buf[1024];
+        char buf[2048];
         int pos = std::snprintf(buf, sizeof(buf),
-                                "adaptive=%d max_nd=%d steps=%lld drafted=%lld accepted=%lld "
+                                "adaptive=%d cost_policy=%d max_nd=%d steps=%lld drafted=%lld accepted=%lld "
                                 "avg_nd=%.2f tok_per_step=%.2f nd_hist=",
-                                cfg.enabled ? 1 : 0, max_nd, steps, drafted, accepted, avg_nd, tok_step);
+                                cfg.enabled ? 1 : 0, cfg.cost_policy ? 1 : 0, max_nd, steps, drafted, accepted, avg_nd, tok_step);
         for (int d = 0; d <= max_nd && pos > 0 && static_cast<size_t>(pos) < sizeof(buf); ++d) {
             pos += std::snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos),
                                  "%s%d:%lld", d ? "," : "", d, depth_hist[d]);
@@ -1079,6 +1194,11 @@ struct MtpRequestStats {
         for (int d = 0; d < max_nd && pos > 0 && static_cast<size_t>(pos) < sizeof(buf); ++d) {
             pos += std::snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos),
                                  "%s%d:%lld/%lld", d ? "," : "", d, pos_accepted[d], pos_drafted[d]);
+        }
+        pos += std::snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos), " pmax_bins=");
+        for (int b = 0; b < kProbBins && pos > 0 && static_cast<size_t>(pos) < sizeof(buf); ++b) {
+            pos += std::snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos),
+                                 "%s%d:%lld/%lld", b ? "," : "", b, prob_accepted[b], prob_drafted[b]);
         }
         std::snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos),
                       " depth_switches=%lld tau=%.3f tau_cum=%.3f decay=%.3f tau_skip=%.3f "

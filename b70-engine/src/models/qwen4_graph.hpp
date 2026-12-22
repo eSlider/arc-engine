@@ -685,6 +685,7 @@ public:
     int mtp_draft = 0;
     std::vector<uint32_t> json_step_mask_;   // E32: host copy of the current allowed-token row for rank uploads
     AdaptiveMtpConfig mtp_adaptive{};
+    AdaptiveMtpCostState mtp_cost_state_{};
     MtpRequestStats mtp_stats_{};
     int mtp_min_nd = 1;
     int mtp_drop_tail_min_d = 1;
@@ -1449,6 +1450,7 @@ public:
         }
         mtp_adaptive = req_mtp_adaptive;
         if (mtp_draft <= 0) mtp_adaptive.enabled = false;
+        if (!mtp_adaptive.enabled) mtp_adaptive.cost_policy = false;
         if (mtp_adaptive.enabled) {
             const int def_min_nd = 1;
             const int def_dt_min_d = (tp > 1) ? 2 : 1;
@@ -2567,6 +2569,7 @@ public:
         }
         mtp_adaptive = req_mtp_adaptive;
         if (mtp_draft <= 0) mtp_adaptive.enabled = false;
+        if (!mtp_adaptive.enabled) mtp_adaptive.cost_policy = false;
         if (mtp_adaptive.enabled) {
             const int def_min_nd = 1;
             const int def_dt_min_d = (tp > 1) ? 2 : 1;
@@ -4242,6 +4245,7 @@ public:
             speed_topk_pending = false;
         }
         df2_depth.reset();    // Wave-8C/8K: every request starts at full draft depth
+        mtp_cost_state_.reset(); // #153: per-request calibrated cost-policy state
         if (df2) df2->xedraft_reset_history();
         df2_ctx_lo = -1;      // E9: no prefill-total hint until the next prefill() call
         lookup.clear();       // Wave-8G: the n-gram index follows slot_token_history[0]
@@ -5815,7 +5819,7 @@ public:
     bool supports_json_schema() const override { return true; }
     int mtp_draft_count() const override { return (spec_max > 0) ? spec_max : mtp_draft; }
     void set_spec_stats(bool on) override { df2_stats = df2_stats || on; }
-    void reset_mtp_stats() override { mtp_stats_.reset_request(); }
+    void reset_mtp_stats() override { mtp_stats_.reset_request(); mtp_cost_state_.reset(); }
     std::string mtp_stats_desc() const override { return mtp_stats_.format(mtp_adaptive, mtp_draft_count()); }
 
 private:
@@ -5926,6 +5930,13 @@ public:
             const bool on = val != 0;
             if (on && mtp_draft <= 0) return false;
             mtp_adaptive.enabled = on;
+            if (!on) mtp_adaptive.cost_policy = false;
+            return true;
+        }
+        if (key == "mtp_cost_policy") {
+            if (val != 0 && mtp_draft <= 0) return false;
+            mtp_adaptive.cost_policy = val != 0;
+            mtp_cost_state_.reset();
             return true;
         }
         if (key == "mtp_tau_milli" || key == "mtp_tau_cum_milli") {
@@ -10541,7 +10552,11 @@ public:
             double draft_t0 = pr ? now_s() : 0.0;
             int cur_nd = 0;
             float cum_prob = 1.0f;
+            float step_pmax[MtpRequestStats::kMaxDraft];
+            for (int j = 0; j < MtpRequestStats::kMaxDraft; ++j) step_pmax[j] = -1.0f;
+            float step_pred_accepted = 0.0f;
             const bool want_prob = mtp_adaptive.enabled;
+            const bool cost_mode = want_prob && mtp_adaptive.cost_policy;
             const size_t d2h_bytes = want_prob ? (3u * sizeof(uint32_t)) : sizeof(int32_t);
             for (int j = 0; j < nd; ++j) {
                 const float* h_src = (j == 0) ? rk.d_last_h : rk.d_mtp_res_hc;
@@ -10584,11 +10599,15 @@ public:
                     float local_se = 1.0f;
                     std::memcpy(&local_se, dst_p + 2, sizeof(float));
                     const float p_max = (local_se > 0.0f) ? (1.0f / local_se) : 0.0f;
-                    const auto dec = adaptive_mtp_step_decision(mtp_adaptive, j, nd, p_max, cum_prob);
+                    step_pmax[j] = p_max;
+                    const auto dec = cost_mode
+                        ? adaptive_mtp_cost_step_decision(mtp_adaptive, mtp_cost_state_, j, nd, p_max, cum_prob)
+                        : adaptive_mtp_step_decision(mtp_adaptive, j, nd, p_max, cum_prob);
                     cum_prob = dec.new_cum_prob;
                     if (dec.keep_draft) {
                         ver_toks[j + 1] = draft_tok;
                         cur_nd = j + 1;
+                        if (cost_mode) step_pred_accepted += dec.new_cum_prob;
                     }
                     if (!dec.continue_next) break;
                 } else {
@@ -10748,7 +10767,8 @@ public:
             out_tokens.assign(emit, emit + k_accept);
             if (out_drafted) *out_drafted = cur_nd;
             if (out_accepted) *out_accepted = k_accept - 1;
-            mtp_stats_.observe(cur_nd, k_accept - 1);
+            mtp_stats_.observe(cur_nd, k_accept - 1, step_pmax);
+            if (cost_mode) adaptive_mtp_cost_observe(mtp_cost_state_, cur_nd, k_accept - 1, step_pred_accepted);
             for (int j = 0; j < M_ver_cur; ++j) final_ver_toks[j] = ver_toks[j];
             final_k_accept = k_accept;
 
@@ -10787,6 +10807,9 @@ public:
                                           ple_uring.enabled;
             PleUringGuard uring_guard{ple_uring, ple_async_tp_arm};
 
+            int cost_obs_nd = 0;
+            int cost_obs_acc = 0;
+            float cost_obs_pred = 0.0f;
             allreduce.run_parallel([&](int r) {
                 auto& q = devs[r].q;
                 auto& rk = ranks[r];
@@ -10814,12 +10837,17 @@ public:
                 int cur_nd = 0;
                 int ple_done_tok = -1;
                 float cum_prob = 1.0f;
+                float step_pmax[MtpRequestStats::kMaxDraft];
+                for (int j = 0; j < MtpRequestStats::kMaxDraft; ++j) step_pmax[j] = -1.0f;
+                float step_pred_accepted = 0.0f;
+                const bool cost_mode = mtp_adaptive.enabled && mtp_adaptive.cost_policy;
                 for (int j = 0; j < nd; ++j) {
                     const float* h_src = (j == 0) ? rk.d_last_h : rk.d_mtp_res_hc;
                     int32_t draft_tok = 0;
                     ArgmaxProbResult prob_res{};
                     const bool last_keep_only = (j + 1 == nd) && (!mtp_adaptive.drop_tail || j < mtp_drop_tail_min_d);
-                    ArgmaxProbResult* prob_ptr = (mtp_adaptive.enabled && !last_keep_only) ? &prob_res : nullptr;
+                    const bool need_prob = mtp_adaptive.enabled && (cost_mode || !last_keep_only);
+                    ArgmaxProbResult* prob_ptr = need_prob ? &prob_res : nullptr;
                     if (pre_dequant_ple) {
                         if (j == 0) {
                             run_mtp_layers_rank_impl(r, &ver_toks[0], h_src, 1, saved_mtp_pos,
@@ -10841,18 +10869,22 @@ public:
                         run_mtp_layers_rank_impl(r, &ver_toks[j], h_src, 1, saved_mtp_pos + j,
                                                  /*compute_last_logit=*/true, &draft_tok, []() noexcept {}, prob_ptr, j);
                     }
-                    if (mtp_adaptive.enabled && !last_keep_only) {
-                        auto dec = adaptive_mtp_step_decision(mtp_adaptive, j, nd, prob_res.p_max, cum_prob);
+                    if (need_prob) {
+                        auto dec = cost_mode
+                            ? adaptive_mtp_cost_step_decision(mtp_adaptive, mtp_cost_state_, j, nd, prob_res.p_max, cum_prob)
+                            : adaptive_mtp_step_decision(mtp_adaptive, j, nd, prob_res.p_max, cum_prob);
+                        step_pmax[j] = prob_res.p_max;
                         cum_prob = dec.new_cum_prob;
                         if (j + 1 < mtp_min_nd) {
                             dec.keep_draft = true;
                             dec.continue_next = (j + 1 < nd);
-                        } else if (!dec.keep_draft && j < mtp_drop_tail_min_d) {
+                        } else if (!cost_mode && !dec.keep_draft && j < mtp_drop_tail_min_d) {
                             dec.keep_draft = true;
                         }
                         if (dec.keep_draft) {
                             ver_toks[j + 1] = draft_tok;
                             cur_nd = j + 1;
+                            if (cost_mode) step_pred_accepted += dec.new_cum_prob;
                         }
                         if (!dec.continue_next) break;
                     } else {
@@ -10934,7 +10966,10 @@ public:
                     out_tokens.assign(emit, emit + k_accept);
                     if (out_drafted) *out_drafted = cur_nd;
                     if (out_accepted) *out_accepted = k_accept - 1;
-                    mtp_stats_.observe(cur_nd, k_accept - 1);
+                    mtp_stats_.observe(cur_nd, k_accept - 1, step_pmax);
+                    cost_obs_nd = cur_nd;
+                    cost_obs_acc = k_accept - 1;
+                    cost_obs_pred = step_pred_accepted;
                     for (int j = 0; j < M_ver_cur; ++j) final_ver_toks[j] = ver_toks[j];
                     final_k_accept = k_accept;
                     final_relaxed = n_relaxed;
@@ -10963,6 +10998,9 @@ public:
                 }
             });
             uring_guard.disarm();
+            if (mtp_adaptive.enabled && mtp_adaptive.cost_policy) {
+                adaptive_mtp_cost_observe(mtp_cost_state_, cost_obs_nd, cost_obs_acc, cost_obs_pred);
+            }
         }
 
         spec_relaxed_tot += final_relaxed;
