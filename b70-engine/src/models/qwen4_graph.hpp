@@ -1369,7 +1369,7 @@ public:
     bool wide_chunk_prefill_on = false;
     bool wide_chunk_rows_ = false;
     int wide_chunk_active_slots_ = 0;
-    int wide_chunk_max_seq_len_ = 1;
+    int wide_vmm_end_pos_ = 0;  // exclusive flat KV bound of the current wide call
     std::vector<int32_t> wide_chunk_meta_host_;
     bool wide_prefix_on = false;
     std::unique_ptr<wide_prefix::WidePrefixSnapshotStore> wide_prefixes;
@@ -7001,7 +7001,7 @@ private:
         const int q_dim_loc = h_loc * cfg.head_dim;
         const int kv_dim_loc = kv_loc * cfg.head_dim;
         // Commit KV pages for the rows this launch writes before any KV kernel runs.
-        ensure_vmm_kv_rank(r, (wide && wide_chunk_rows_) ? wide_chunk_max_seq_len_ : pos0 + M);
+        ensure_vmm_kv_rank(r, wide ? wide_vmm_end_pos_ : pos0 + M);
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
         const char* l_idx  = prof_override ? prof_override : "qsa_indexer";
         const char* l_qkv  = prof_override ? prof_override : "qsa_qkv";
@@ -10261,6 +10261,7 @@ public:
             }
             sum_pos += p;
         }
+        wide_vmm_end_pos_ = qsa_wide::wide_kv_flat_end(slots, pos_arr, B, slot_ctx);
 
         const bool own_prof = prof_on && (active_prof == nullptr);
         double step_t0 = 0.0;
@@ -10392,22 +10393,19 @@ public:
         struct ChunkRowsGuard {
             bool& flag;
             int& active_slots;
-            int& max_seq;
             bool prev_flag;
             int prev_active;
-            int prev_max_seq;
-            ChunkRowsGuard(bool& f, int& a, int& m) noexcept
-                : flag(f), active_slots(a), max_seq(m), prev_flag(f), prev_active(a), prev_max_seq(m) {
+            ChunkRowsGuard(bool& f, int& a) noexcept
+                : flag(f), active_slots(a), prev_flag(f), prev_active(a) {
                 flag = true;
             }
             ~ChunkRowsGuard() noexcept {
                 flag = prev_flag;
                 active_slots = prev_active;
-                max_seq = prev_max_seq;
             }
-        } chunk_guard(wide_chunk_rows_, wide_chunk_active_slots_, wide_chunk_max_seq_len_);
+        } chunk_guard(wide_chunk_rows_, wide_chunk_active_slots_);
         wide_chunk_active_slots_ = plan.n_active_slots;
-        wide_chunk_max_seq_len_ = plan.max_seq_len;
+        wide_vmm_end_pos_ = qsa_wide::wide_kv_flat_end(cslots.data(), cpos.data(), plan.n_rows, slot_ctx);
 
         const bool defer_ple_to_l0 = can_defer_ple_to_l0();
         bool async_ple_started = false;

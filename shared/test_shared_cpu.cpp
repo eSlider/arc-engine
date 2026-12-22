@@ -19,6 +19,7 @@
 #include "xe2_qsa_decode.hpp"
 #include "qsa_virtual_pages.hpp"
 #include "qsa_wide_plan.hpp"
+#include "vmm_page_math.hpp"
 #include "wide_prefix_snapshot.hpp"
 #include "dispatch_m.hpp"
 #include "hc_plan.hpp"
@@ -13243,8 +13244,31 @@ static void test_qwen4_wide_chunk_prefill_contract() {
         assert(threw);
     }
 
+    // Paged-KV prefix bound: cover the highest slot base + position, not just the row count.
+    {
+        int32_t slots[4] = {15, 0, 1, 2};
+        int32_t pos[4] = {3, 0, 2047, 0};
+        assert(wide_kv_flat_end(slots, pos, 4, 2048) == 15 * 2048 + 4);
+        assert(wide_kv_flat_end(slots, pos, 1, 2048) == 15 * 2048 + 4);
+        assert(wide_kv_flat_end(slots, pos, 0, 2048) == 0);
+        assert(wide_kv_flat_end(nullptr, pos, 4, 2048) == 0);
+        int32_t bad_slots[2] = {-1, 0}, bad_pos[2] = {0, -1};
+        assert(wide_kv_flat_end(bad_slots, bad_pos, 2, 2048) == 0);
+
+        // A 2 MiB page holds 4096 rows of 512 B. Slot 2 starts on page 1, which a prefix
+        // sized by pos+M (few rows) never commits: the old wide-batch fault.
+        constexpr size_t page = 2ull << 20, row_bytes = 512;
+        const int end = wide_kv_flat_end(slots, pos, 4, 2048);
+        assert(b70::vmm_page_math::page_of_row(2 * 2048, row_bytes, page) == 1);
+        assert(b70::vmm_page_math::pages_for_bytes(end * row_bytes, page) == 8);
+        assert(b70::vmm_page_math::rows_covered(1, page, row_bytes) == 4096);
+        assert(b70::vmm_page_math::page_of_row(2 * 2048, row_bytes, page) >=
+               b70::vmm_page_math::pages_for_bytes(3 * row_bytes, page));
+    }
+
     std::printf("[PASS] Qwen4 wide dense chunked-prefill host contract: opt-in/geometry/dense/duplicate/contiguity "
-                "guards, deterministic slot/row canonicalization, row-work and per-slot state accounting\n");
+                "guards, deterministic slot/row canonicalization, row-work and per-slot state accounting, "
+                "and paged-KV flat-end bound covering all active slot bases\n");
 }
 
 static void test_qwen4_wide_prefix_snapshot_contract() {
