@@ -2559,3 +2559,89 @@ exact. Token-by-token f16 parity at M=16/32 reported a slot-4 step-0 diff
 non-guaranteed. Spill gate unchanged: 19 images, 2019 kernels, 3 spilling,
 63488 B. **Verdict: wide M=16..32 decode pagefault fixed; opt-in wide only,
 no production defaults/config/unit/dist/snapshot/protocol changes.**
+
+## TP P2P all-reduce workgroup/fence probe (#168, clean negative, 2026-12-22)
+
+Part of epic #101 (H1). Isolated 2× Arc B580 microbenchmark of the existing
+`TpP2PArBf16Kernel` (`shared/tp_allreduce.hpp`) with the probe harness
+`b70-engine/tests/tp_p2p_wg_probe_gpu_test.cpp` (JIT SPIR-V, baseline
+`2d14813`). No production kernel, dispatch, default, config, unit or dist
+change; no flag shipped.
+
+Production all-flags already runs direct peer-VRAM `B70_TP_P2P=1` +
+`B70_TP_P2P_POSTED=1`. This kernel has no per-work-item host-memory store, so
+CrocInfer's host-USM fence-fan-out mechanism does not map directly: each
+work-item packs BF16 RNE and writes uncompressed peer VRAM, then a system-scope
+group barrier, one leader monotonic-epoch publish/wait, and a second
+system-scope group barrier release the rank-ordered FP32 sum and unpack. The
+probe measures 64/128/256 work-items for counts
+2048/3840/4096/6144/8192/10240/16384 (M=1..8 x hidden 2048, plus the
+3840-element decode-sized point), both posted=0 and posted=1, with K=512
+back-to-back collectives queued ahead per arm and 15 interleaved rotated reps
+(median µs/collective). Every config x count x 3 epochs (147 checks per posted
+path) matched `tp_p2p_bf16_wire_ref` bit-for-bit (0 ULP, including
+NaN/Inf/-0/subnormal specials); no device fault occurred.
+
+Posted=1 (production-opt-in completion path), median µs/collective:
+
+| elements | 64 WI | 128 WI | 256 WI (current) | 512 WI (exploratory) |
+|---:|---:|---:|---:|---:|
+| 2048 | 5.965 | 6.312 | 6.698 | 5.537 |
+| 3840 | 9.228 | 6.127 | 6.178 | 6.322 |
+| 4096 | 9.168 | 6.179 | 5.651 | 5.597 |
+| 6144 | 12.596 | 8.143 | 6.520 | 7.065 |
+| 8192 | 16.010 | 10.124 | 7.792 | 6.766 |
+| 10240 | 19.464 | 12.095 | 9.142 | 8.093 |
+| 16384 | 29.785 | 18.004 | 13.225 | 11.048 |
+
+Posted=0 (non-posted release-atomic path), median µs/collective:
+
+| elements | 64 WI | 128 WI | 256 WI (current) | 512 WI (exploratory) |
+|---:|---:|---:|---:|---:|
+| 2048 | 7.509 | 6.307 | 5.882 | 6.401 |
+| 3840 | 10.983 | 7.902 | 6.789 | 6.566 |
+| 4096 | 10.917 | 7.991 | 7.023 | 6.607 |
+| 6144 | 14.357 | 9.965 | 8.263 | 7.795 |
+| 8192 | 17.803 | 11.936 | 9.648 | 8.606 |
+| 10240 | 21.244 | 13.905 | 10.979 | 9.911 |
+| 16384 | 31.533 | 19.790 | 15.039 | 12.868 |
+
+Lowering the workgroup does not reduce a fence fan-out at decode sizes: 64
+work-items regress at every count on both paths (at 3840 elements +49.4 %
+posted=1 and +61.8 % posted=0 vs 256), and 128 is slower at 3840 posted=0
+(+16.4 %), 8192 (+30.0 %/+23.7 %) and most large counts, while at 3840 posted=1
+128 and 256 are tied within noise (6.127 vs 6.178 µs). The 256 work-items current
+kernel is the best or tied of the requested 64/128/256 set across decode and
+large counts. The exploratory 512 point is mixed at 3840/4096 (posted=1 +2.3 %
+/−1.0 %, posted=0 −3.3 %/−5.9 %) and at 6144 posted=1 is +8.4 % slower; it
+helps only at the largest posted=1 widths (8192-16384, −13..−17 %) and does not
+meet the >=5 % 3840 gate. The posted completion path remains faster than
+non-posted at 256 WI (3840 6.178 vs 6.789, 8192 7.792 vs 9.648, 16384 13.225
+vs 15.039 µs).
+
+Fence/ordering variants were also probed at 256 WI: relaxed spin load plus one
+system-scope acquire fence after success (`relaxed_256`), and a second barrier
+with device or work-group scope instead of system scope (`b2_dev_256`,
+`b2_wg_256`). At 3840 elements medians were 7.084/5.895 µs (relaxed),
+6.801/6.386 (device second barrier), 6.745/6.556 (work-group second barrier)
+vs baseline 6.789/6.178 (posted=0/1); at 8192 and above all variants were
+within 0.1 µs of baseline. No variant gave a repeatable >=5 % gain; the weaker
+barrier scopes also discard cross-device ordering, so no fence variant was
+wired. The probe confirms the current 256-work-item, system-scope P2P kernel is
+already at the collective floor for decode-sized calls, and the host-USM 64-WI
+fallback was not added because peer VRAM is available on the target cards and
+the isolated P2P path already beats the smaller-workgroup alternatives.
+
+Baseline AOT G21 `B70_PROF=1` on public main `2d14813` (production all-flags
+environment, cvec, 7,483-token public docs prompt, `--gen 64`, greedy) shows
+the existing P2P collective remains in the same budget: launches 1,078.4/step,
+`tp_allreduce_attn` 4.045 ms/step (40 kernels/step) and `tp_allreduce_moe`
+3.752 ms/step (40 kernels/step), 7.797 ms/step profiled bucket (host-starved
+profiled run; use bucket/launch counts only). Prefill is untouched by this
+slice. AOT G21 spill gate unchanged: 19 images, 2,019 kernels, 3 pre-existing
+spilling, 63,488 B, 0 new. Host CPU suite, Go `tools` tests `-race` + `vet` and
+`git diff --check` pass; no same-binary production A/B was run because the
+isolated 3840-element >=5 % gate did not trigger and no variant was wired.
+
+**Verdict: clean negative; `TpP2PArBf16Kernel` and production defaults stay
+unchanged; no flag shipped.**

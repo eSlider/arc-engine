@@ -255,6 +255,15 @@ protocol audit and gates are recorded in
 [benches.md](benches.md#posted-tp-p2p-completion-flags-audit-and-qsa-exchange-119-2026-12-21).
 Production configuration is unchanged.
 
+A 2026-12-22 isolated workgroup/fence probe (#168) tested 64/128/256 work-items
+at counts 2048-16384, posted on/off and release/acquire or second-barrier-scope
+variants. At 3840 elements 64/128 work-items do not improve on the current 256
+(posted=1: 9.228/6.127 vs 6.178 µs; posted=0: 10.983/7.902 vs 6.789 µs), fence
+variants were neutral at 8192 and above, and the exploratory 512 point was
+mixed at 3840 and below the 5 % gate. No production flag was added; the full
+table is in
+[benches.md](benches.md#tp-p2p-all-reduce-workgroupfence-probe-168-clean-negative-2026-12-22).
+
 ## Parity
 
 No engine behaviour changed (defaults untouched). Lossless f16 with `--mtp 0` vs
