@@ -2899,3 +2899,85 @@ Host CPU suite, Go `tools` `go test -race ./...` + `go vet ./...` and
 faster in isolation, but it is too small a share of a 60K/262K step and the
 production A/B shows no repeatable >=2% gain with mixed natural/verbatim
 regressions. No flag shipped.**
+
+## Narrow M=3..5 dense GDN QKV work split probe (#180, clean negative, 2026-12-22)
+
+Part of epic #101 (H1). Baseline public main `0f5e996`, AOT G21. The public
+issue premise listed planar `Q8_0_P`/`Q6_K`/`IQ4_XS` as production dense types,
+but the production XeBit3 safetensors profile packs its dense GDN/QSA
+projections as 4-bit XeBit4 (`shared/safetensors.hpp` rejects 3-bit packing
+outside `.mlp.experts.`); only routed MoE experts are 3-bit. The probe therefore
+targeted the actual production dense path, `launch_xebit4_gemm` ->
+`GemvXeBit4EsimdKernel`, not `Q8_0_P`. At TP=2 (`xebit4_is_multi_gpu()`), GDN
+QKV gate (`N=6144, K=2048`) dispatches M<=7 to
+`GemvXeBit4EsimdKernel<M, 32, 4, 2>` (WG=8, KS=4 ascending sum); GDN out and QSA
+out (`N=2048, K=2048`) use `<M, 32, 8, 1>`; QSA QKV uses the fused
+`GemvXeBit4QkvEsimdKernel<M, 32, 8, 1>`.
+
+### Isolated one-card B580 microbenchmark
+
+Harness: `b70-engine/tests/gdn_qkv_m3_work_split_probe_gpu_test.cpp`. One B580
+with `xebit4_set_multi_gpu(true)` to reproduce the production TP=2 dispatch
+geometry, 32 rotating weight banks (6.7 MiB each, cold-DRAM layer emulation),
+64 calls x 9 interleaved reps, medians in us/call, two independent runs.
+
+The candidate keeps the public `NT=32, KL=4, TPW=2` (WG=8) tile/K split and the
+per-row arithmetic and KS=4 ascending sum tree; it changes only load/work order:
+one 64-input activation load per 64-K unit, weight loads with L1 bypass/L2
+cache hint, AHEAD prefetch of the next unit, and one thread per output row in
+the final sum (plus the runtime zero add that preserves `-0.0 -> +0.0`). Row
+split/tile variants (G=2 `NT=32`, or G=1 `NT=16`) regressed 0.72-0.83x and were
+dropped.
+
+| M | public us (run1 / run2) | candidate us (run1 / run2) | speedup (run1 / run2) |
+|---:|---:|---:|---:|
+| 3 | 18.01 / 18.00 | 17.26 / 17.25 | 1.043x / 1.043x |
+| 4 | 20.05 / 20.07 | 17.26 / 17.21 | 1.163x / 1.166x |
+| 5 | 20.26 / 20.21 | 18.37 / 18.38 | 1.100x / 1.100x |
+
+Parity was bit-identical (0-ULP memcmp) against the public kernel over all 32
+weight banks for M=3..5 (32 x M x 6144 floats per case, 0 mismatches, 0 device
+faults). The harness AOT G21 `.ze_info` gate is 8 images / 307 kernels / 0
+spilling; candidate kernels are GRF=128 with 0 B spill/private/scratch (SLM
+3,072 / 4,096 / 5,120 B for M=3/4/5). M=4 and M=5 passed the >=5% isolated
+bucket gate; M=3 at +4.3% did not and was excluded from the temporary variant.
+
+### Production-profile A/B (2x B580 TP=2)
+
+A temporary default-off `B70_XEBIT4_M45_WORKSPLIT` build wired only the TP=2
+low-WG `N=6144, K=2048, M=4/5` GDN QKV gate. AOT G21 spill gate: 19 images,
+2,020 kernels (+2), 2 pre-existing spilling Fa2 images, 62,336 B, 0 new spills.
+Production profile: Qwen4-35B-A3B XeBit3 + int8 PLE, ctx 262144, `q8_0`
+balanced, MTP4 adaptive (decay 0.95, cum 0.10, tau 0.9), cvec layers 1 39,
+code/prose/agent/verbatim deterministic prompts at 4K/60K (2 reps at 4K, 1 at
+60K, `gen 128`), greedy and sampled (T=1.0, top_p 0.95, top_k 20, seed 1).
+Medians in tok/s; the reversed pass swaps arm order (on then off), and the
+"on gain" column is the on-arm relative to the off-arm.
+
+| cell | greedy off -> on | greedy rev on <-> off (on gain) | sampled off -> on | sampled rev on <-> off (on gain) |
+|---|---:|---:|---:|---:|
+| code 4k | 175.76 -> 173.14 (-1.5%) | 178.06 <-> 175.20 (+1.6%) | 132.47 -> 141.45 (+6.8%) | 143.33 <-> 140.75 (+1.8%) |
+| prose 4k | 159.28 -> 159.25 (-0.0%) | 152.61 <-> 155.56 (-1.9%) | 122.98 -> 138.22 (+12.4%) | 140.26 <-> 129.20 (+8.6%) |
+| agent 4k | 144.72 -> 149.39 (+3.2%) | 168.21 <-> 145.98 (+15.2%) | 123.78 -> 132.75 (+7.2%) | 125.41 <-> 132.00 (-5.0%) |
+| verbatim 4k | 256.37 -> 232.74 (-9.2%) | 230.71 <-> 233.96 (-1.4%) | 209.74 -> 192.17 (-8.4%) | 203.01 <-> 201.73 (+0.6%) |
+| code 60k | 166.28 -> 158.21 (-4.9%) | 155.31 <-> 162.27 (-4.3%) | 123.42 -> 125.73 (+1.9%) | 142.49 <-> 142.57 (-0.1%) |
+| prose 60k | 155.74 -> 157.94 (+1.4%) | 152.14 <-> 146.63 (+3.8%) | 123.09 -> 135.82 (+10.3%) | 146.50 <-> 140.49 (+4.3%) |
+| agent 60k | 139.05 -> 144.35 (+3.8%) | 153.58 <-> 150.39 (+2.1%) | 110.63 -> 128.01 (+15.7%) | 126.93 <-> 131.39 (-3.4%) |
+| verbatim 60k | 221.71 -> 235.84 (+6.4%) | 229.91 <-> 222.74 (+3.2%) | 194.61 -> 193.32 (-0.7%) | 188.37 <-> 200.74 (-6.2%) |
+
+Every q8_0 greedy and sampled token stream was md5-identical between flag 0 and
+flag 1 (12/12 cells in each pass, 24/24 per mode), with identical acceptance
+and step counts; lossless f16 token streams were also md5-identical on 8/8 cells
+(4K and 60K code/prose/agent/verbatim) with mixed-sign noisy timing (prose 60K
++7.1%, verbatim 60K -9.3%). The production A/B shows no repeatable >=2%
+decode/ITL gain: first-pass sampled gains collapsed or flipped sign in the
+reversed pass (agent 4k +7.2% -> -5.0%, agent 60k +15.7% -> -3.4%, verbatim 60k
+-0.7% -> -6.2%), while greedy verbatim 4k regressed in the first pass (-9.2%)
+and sampled verbatim 4k in both passes (-8.4% / +0.6%). Process-order/clock
+drift dominates the isolated ~0.2-0.5% expected wall delta.
+
+**Verdict: clean negative; no engine variant, flag, default, config, unit,
+snapshot, protocol or dist change shipped. Only the probe harness and this
+evidence are kept. Host CPU suite, Go `tools` tests `-race` + `vet` and
+`git diff --check` pass; all GPU windows were off-peak and production was
+restored healthy.**

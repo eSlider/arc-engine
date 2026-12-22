@@ -44,3 +44,14 @@ or collapsed to noise when the arm order was reversed, while untouched
 prefill drifted by up to 3.1 %. No flag or variant is shipped; see
 [benches.md](benches.md#m28-shared-expert--hc-up-work-split-probe-170-clean-negative-2026-12-22).
 `B70_Q8P_ESIMD_M8=1` remains the shipped narrow-M8 opt-in.
+
+The M=3..5 dense GDN/QKV work-split probe (#180) was also rejected on this
+profile. Production XeBit3 safetensors dense GDN/QSA projections are XeBit4
+(4-bit); in an isolated one-card B580 probe the 64-input-load/AHEAD work split
+was bit-identical (0-ULP, GRF=128, 0 B spill/private/scratch) and reached
+1.17x / 1.10x on GDN QKV gate M=4 / M=5 (M=3 1.04x, below the 5% gate), but a
+same-binary production-profile A/B (flag off/on and reversed order, 4K/60K
+code/prose/agent/verbatim, greedy + sampled) had no repeatable >=2% decode/ITL
+gain and showed natural/verbatim regressions; all q8_0 and lossless f16 token
+streams were md5-identical. No flag or variant is shipped; see
+[benches.md](benches.md#narrow-m35-dense-gdn-qkv-work-split-probe-180-clean-negative-2026-12-22).
