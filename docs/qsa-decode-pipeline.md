@@ -338,3 +338,129 @@ result; its higher SLM still has no occupancy effect because registers bind.
 adds no spills and changes no production dispatch, but does not move occupancy
 (register-limited at 2 WGs/Xe-core, 32 WGs in a 40-WG wave) or deliver a
 repeatable >= 5 % kernel gain. Leave V1/PIPE dispatch unchanged.
+
+## Sparse prefill attention SLM/staging/barrier probe (#157, clean negative, 2026-12-22)
+
+Part of epic #101 (H3). Isolated one-B580 profile of the production QSA sparse
+prefill attention kernels `QsaSparseAttn256XmxQ8Kernel<256>` (V1) and
+`QsaSparseAttn256XmxQ8V2Kernel<256>` (V2, production
+`B70_QSA_ATTN_XMX_V2=1`), plus a bounded reduced-SLM / two-barrier
+double-buffered-V prototype preserving exact union/block selection, split
+boundaries, FP32 reduction and online-softmax order, q8_0/q4v sinks and TP row
+geometry. Harness: `b70-engine/tests/qsa_prefill_probe_gpu_test.cpp` (JIT with
+the engine's precise FP flags; `gate` and `bench`). No production kernel,
+dispatch, default, config, unit or dist file was changed; no flag is shipped.
+Baseline public main `49860b1`.
+
+### Geometry and occupancy (B580)
+
+Device query: Intel Arc(TM) B580 Graphics, 160 EUs (20 Xe cores), SIMD16,
+`local_mem_size` 131,072 B, max work-group 1024. AOT `.ze_info` for V1/V2
+q8_0/q4v: 256 GRF, SIMD16, 0 B spill / 0 B private / 0 B scratch. With 16
+sub-groups per work-group, the 256-GRF register limit fixes co-residency at
+**2 WGs per Xe core** (40 WGs machine-wide). Source SLM per work-group:
+
+| kernel | GRF | source SLM/WG | SLM WGs/core | reg WGs/core | max WGs/core | grid (M=2048, KV=1) | waves |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| V1 q8_0/q4v | 256 | 31,744 B (31.0 KiB) | 4 | 2 | 2 | 256 WGs | 6.4 |
+| V2 q8_0/q4v | 256 | 55,040 B (53.75 KiB) | 2 | 2 | 2 | 256 WGs | 6.4 |
+| prototype `PROBE=64` | 256 | 63,936 B (62.4 KiB) | 2 | 2 | 2 | 256 WGs | 6.4 |
+| control `PROBE=128` | 256 | 71,936 B (70.25 KiB) | 1 | 2 | 1 | 256 WGs | 12.8 |
+
+V2's SLM staging does not limit occupancy: it fits 2 WGs/core at 107.5 KiB of
+the 128 KiB budget, the same as the register cap. The full-SLM double-buffered
+control exceeds 64 KiB/WG and halves occupancy to 1 WG/core.
+
+### Harness profile and ablation (one B580, M=2048 prefill)
+
+TP=2 rank-local geometry H=8/KV=1, kpool=4, n_top_pool=512, positions
+60K/190K/412K. Shared top-k uses one 512-block selection for all rows; random
+top-k draws independent selections per row (union 3,639-4,036 blocks at V2
+kernel level; 3,639-4,020 for q4v). Event-profiled kernel times and unprofiled
+full-path (union builder + kernel) wall times in microseconds, median of 8
+iterations (kernel) / 4 iterations (full path):
+
+| pos0 | top-k | union | V1 kernel | V2 kernel | V2/V1 | full V1 | full V2 | full Δ |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 60K | shared | 512 | 4,004.8 | 3,463.4 | 0.865 | 4,084.9 | 3,533.4 | -13.50 % |
+| 60K | random | 3,639 | 25,861.5 | 22,893.3 | 0.885 | 25,943.7 | 22,976.9 | -11.44 % |
+| 190K | shared | 512 | 4,013.8 | 3,464.0 | 0.863 | 4,190.3 | 3,638.1 | -13.18 % |
+| 190K | random | 3,959 | 28,822.9 | 25,766.2 | 0.894 | 28,987.2 | 25,925.9 | -10.56 % |
+| 412K | shared | 512 | 4,022.2 | 3,467.9 | 0.862 | 4,362.6 | 3,802.0 | -12.85 % |
+| 412K | random | 4,036 | 30,389.2 | 27,193.2 | 0.895 | 31,221.7 | 27,553.7 | -11.75 % |
+
+q4v (K q8_0 + V 4-bit + BF16 sinks): V2 is 0.898-0.910 of V1 kernel time
+(60K shared 4,108.6 -> 3,694.9 us, 412K random 31,308.4 -> 28,124.2 us);
+unprofiled full path 60K shared 4,192.7 -> 3,760.6 us (-10.31 %), 412K random
+32,459.3 -> 28,480.5 us (-12.26 %). The tile8 union builder is 55-65 us
+(shared/random 60K), 150-162 us (190K), 313-333 us (412K shared/random), i.e.
+about 9 % of the shared 412K kernel and 1.2 % of the random 412K kernel.
+
+V2 ablation controls (event-profiled kernel, us; ratios relative to V2):
+
+| pos0 | top-k | V2 | skip global K/V loads | skip all loop staging | skip next-V only | remove in-loop barriers |
+|---:|---|---:|---:|---:|---:|---:|
+| 60K | shared | 3,463.4 | 2,645.2 (-23.6 %) | 2,444.3 (-29.4 %) | 3,022.2 (-12.7 %) | 3,105.4 (-10.3 %) |
+| 60K | random | 22,893.3 | 18,055.8 (-21.1 %) | 16,230.9 (-29.1 %) | 19,562.6 (-14.5 %) | 21,011.7 (-8.2 %) |
+| 190K | shared | 3,464.0 | 2,656.6 (-23.3 %) | 2,445.6 (-29.4 %) | 3,037.0 (-12.3 %) | 3,110.4 (-10.2 %) |
+| 190K | random | 25,766.2 | 19,542.2 (-24.2 %) | 17,559.4 (-31.9 %) | 21,817.8 (-15.3 %) | 23,204.8 (-9.9 %) |
+| 412K | shared | 3,467.9 | 2,647.9 (-23.7 %) | 2,449.1 (-29.4 %) | 3,033.9 (-12.5 %) | 3,107.7 (-10.4 %) |
+| 412K | random | 27,193.2 | 19,928.1 (-26.7 %) | 17,893.9 (-34.2 %) | 22,696.3 (-16.5 %) | 24,480.6 (-10.0 %) |
+
+ISOLATED breakdown: loop K/V staging costs 29-34 % of V2 kernel time, of
+which global K/V loads (with dequant and SLM stores kept) are 21-27 points and
+the barriers are 8-10 %. This is the remaining headroom, but it cannot be
+taken by overlapping staging in a second V buffer or double-buffering the
+tiles without hitting either the register or SLM occupancy limit (below).
+
+### Bounded prototype: reduced-SLM score exchange + two-barrier double-V
+
+The bounded path keeps V2's BK=32 fused score pass and exact arithmetic, but:
+
+- exchanges only the partner-half MatC rows through SLM using
+  `joint_matrix_apply` (the Xe2 8x16 float fragment maps lane = key column,
+  element order = row 0..7), halving `s_slm` from 16,384 B to 8,192 B;
+- double-buffers the 32-key `v_slm` (2 x 16,896 B), moving next-V staging
+  next to next-K staging after the score barrier and removing the trailing PV
+  barrier: 2 WG barriers per 32 keys instead of 3. SLM stays at 63,936 B/WG
+  (2 WGs/core).
+
+Outputs are bit-identical (0 ULP) to V2 for q8_0 and q4v, shared and random
+top-k, all four gate cells `V1 == V2 == probe baseline == prototype ==
+full-SLM control`, deterministic repeats and finite non-zero output.
+
+Result: **rejected.** The extra live register state across the score barrier
+uses 3,072 B of AOT private memory (`spill_size=0`, `private_size=3072` on
+both q8_0 and q4v `PROBE=64` instantiations, violating the 0-private/0-spill
+gate), and runtime regresses: q8_0 kernel 4,086-4,100 us vs 3,464-3,468 us
+(1.18-1.22x slower) shared, 27,978-33,006 us vs 22,893-27,193 us
+(1.21-1.22x slower) random; q4v 1.008-1.022x slower. The full-SLM double-V
+control (`PROBE=128`, 71,936 B/WG, 1 WG/core, 0 B private) regresses
+1.64-1.80x q8_0 and 1.68-1.81x q4v, confirming the 2-WG/core occupancy cliff.
+A zero-SLM / 2D global block-read K/V path is not viable for this kernel:
+Xe2 XMX `joint_matrix` operands are loaded from SLM, q8_0/q4v dequantization
+and union gather still need ALU on the staged tile, and the 256-GRF kernel
+has no register headroom for a cross-barrier raw prefetch (any extra live tile
+pushed AOT private memory to 3,072 B in the prototype).
+
+**Verdict: clean negative.** No isolated prefill-attention path reaches the
+required >= 5 % long-context gain with 0 new spills/private memory and intact
+2-WG/core occupancy, so no opt-in flag, prefill dispatch change or engine A/B
+is proposed. V2 remains the production prefill path unchanged.
+
+### Gates
+
+- Harness gate: `GATE ALL => PASS` (q8_0/q4v, shared/random, M=2048 pos 60K;
+  V1 == V2 == probe == 2-barrier prototype == full-SLM control bit-identical,
+  deterministic, finite, non-zero).
+- Existing sparse-attention GPU gates: `qsa_sparse_attn_xmx_gpu_test` all
+  comparisons and V2-vs-V1 bit-identity checks PASS; `qsa_decode_gpu_test gate`
+  PASS (`cases=2676 failed_cases=0 total_mismatch=0 max_ulp=0
+  row_invariance_mismatch=0 determinism_mismatch=0 nonfinite=0`, `TOPK` 1656
+  cases PASS, `Q4V` 90 cases 0 mismatch/0 ULP).
+- AOT G21 (`intel_gpu_bmg_g21`): harness build PASS; spill audit 10 images,
+  129 kernels, 0 B total spill. Production V1/V2 q8_0/q4v instantiations are
+  256 GRF, SIMD16, 0 B spill / 0 B private / 0 B scratch; the reduced-SLM
+  prototype reports 3,072 B private and the full-SLM control 0 B private.
+- Host CPU suite (`shared/test_shared_cpu.cpp`) PASS; `go test -race ./...`
+  and `go vet ./...` in `tools/` PASS; `git diff --check` clean.

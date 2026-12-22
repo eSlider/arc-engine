@@ -2437,3 +2437,38 @@ tables and limitations are in
   host CPU + Go tests/vet + `git diff --check` pass. **Verdict: clean
   negative; keep opt-in helper default off; production adaptive MTP4
   unchanged.**
+
+## QSA sparse prefill attention SLM/staging/barrier probe (#157, clean negative, 2026-12-22)
+
+Part of epic #101 (H3). Isolated one-B580 profile and bounded prototype for
+production QSA sparse prefill attention V1/V2 (`b70-engine/tests/qsa_prefill_probe_gpu_test.cpp`
+at baseline `49860b1`; no production kernel/dispatch/default/config change).
+Full tables and method are in
+[qsa-decode-pipeline.md](qsa-decode-pipeline.md#sparse-prefill-attention-slmstagingbarrier-probe-157-clean-negative-2026-12-22).
+
+- **Occupancy:** V1 31,744 B and V2 55,040 B SLM/WG both run at the 256-GRF
+  register limit of 2 WGs per Xe core (40 WGs machine-wide; M=2048 grid = 256
+  WGs = 6.4 waves). V2 SLM is not the occupancy limiter; a full 2x32-key V
+  buffer is 71,936 B/WG and drops to 1 WG/core.
+- **Profile/ablation (M=2048, H=8/KV=1, kpool=4, n_top_pool=512, event kernel
+  us):** V2 is 11-14 % faster than V1 (412K shared 4,022.2 -> 3,467.9 us;
+  412K random 30,389.2 -> 27,193.2 us; unprofiled union+kernel full path
+  -11.75 % random / -12.85 % shared). q4v V2 is 0.90x V1, full path -9.49 to
+  -12.26 %. Union builder is 55-333 us (1.2 % of 412K random kernel, ~9 % of
+  412K shared). Skipping loop K/V staging saves 29-34 % of V2 kernel time
+  (global loads 21-27 points, dequant/SLM store the rest); removing in-loop
+  barriers saves 8-10 %.
+- **Bounded prototype:** reduced-SLM partner-half score exchange (8 KiB
+  `s_slm`, 3,072 B AOT private memory) + double-buffered V + 2 barriers is
+  0-ULP exact for q8_0/q4v but 1.18-1.22x slower q8_0 (1.01-1.02x q4v) and
+  fails the 0-private memory gate; the full-SLM control (71,936 B, 1 WG/core)
+  is 1.64-1.81x slower. Zero-SLM/2D block-read K/V cannot transfer to
+  q8_0/q4v XMX `joint_matrix` operands plus dequant/union gather without
+  register spill or occupancy loss.
+- **Gates:** `qsa_prefill_probe_gpu_test gate` PASS (V1 == V2 == prototype
+  bit-exact, q8_0/q4v); `qsa_sparse_attn_xmx_gpu_test` PASS;
+  `qsa_decode_gpu_test gate` PASS (2676 cases, 0 mismatch/0 ULP), TOPK 1656
+  PASS, Q4V 90 PASS; AOT G21 harness build PASS (10 images, 129 kernels, 0 B
+  spill; production V1/V2 0 B spill/private/scratch); host CPU suite,
+  Go `tools` tests `-race` + `vet`, and `git diff --check` PASS. **Verdict:
+  clean negative; V2 dispatch/default unchanged; no flag shipped.**
