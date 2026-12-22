@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -1110,6 +1111,175 @@ private:
     int n_ = 0;
     int indexed_ = 0;
     std::unordered_map<uint64_t, int32_t> map_;
+};
+
+// Wave-8G edit-aware suffix + MTF prompt lookup (opt-in, #155): bounded suffix tables for lengths
+// min(2, n)..n, each mapping an n-gram hash to up to four candidate follower positions in recency /
+// move-to-front order. The latest occurrence is no longer overwritten: a retried/edited coding-agent span
+// can still match an older copy, and shorter suffix fallback re-syncs right after a local edit. A proposal
+// is chosen from the longest available continuation (ties: longer suffix, then MTF order); acceptance
+// promotes the winning candidate. Every candidate is fully re-checked against the history, so a hash
+// collision or stale entry can only lose a proposal, never change a token. Memory is bounded per suffix
+// length (MAX_ENTRIES keys x MAX_CANDIDATES positions) and sync is append-only; a rewind rebuilds.
+inline constexpr int kEditLookupMinSuffix = 2;
+inline constexpr int kEditLookupMaxCandidates = 4;
+inline constexpr int kEditLookupMaxEntries = 16384;
+
+class EditAwarePromptLookup {
+public:
+    static constexpr int MAX_N = 16;
+    static constexpr int MIN_SUFFIX = kEditLookupMinSuffix;
+    static constexpr int MAX_CANDIDATES = kEditLookupMaxCandidates;
+    static constexpr int MAX_ENTRIES = kEditLookupMaxEntries;
+
+    void configure(int n) {
+        n_ = (n < MIN_SUFFIX) ? 0 : std::min(n, MAX_N);
+        clear();
+    }
+    int n() const noexcept { return n_; }
+    bool enabled() const noexcept { return n_ > 0; }
+    void clear() noexcept {
+        for (auto& t : tables_) { t.map.clear(); t.fifo.clear(); t.next_seq = 1; }
+        indexed_ = 0;
+        last_hash_ = 0;
+        last_len_ = 0;
+        last_pos_ = -1;
+    }
+    size_t entries() const noexcept {
+        size_t n = 0;
+        for (int l = MIN_SUFFIX; l <= n_; ++l) n += tables_[static_cast<size_t>(l)].map.size();
+        return n;
+    }
+    int indexed() const noexcept { return indexed_; }
+
+    void sync(const int32_t* hist, int len) {
+        if (n_ <= 0 || len < 0) return;
+        if (len < indexed_) clear();
+        const int start = std::max(0, indexed_ - 1);   // previous tail may now have a follower
+        for (int e = start; e + 1 < len; ++e) {
+            const int max_l = std::min(n_, e + 1);
+            for (int l = MIN_SUFFIX; l <= max_l; ++l) {
+                insert_pos(l, PromptLookup::hash_ngram(hist + (e - l + 1), l), e + 1);
+            }
+        }
+        indexed_ = std::max(indexed_, len);
+    }
+
+    // Same pos0 contract as PromptLookup::propose. Picks the candidate with the longest continuation
+    // available in the history (ties: longer suffix, then MTF/recent order) and returns its token count.
+    int propose(const int32_t* hist, int len, int32_t cur_tok, int max_out, int32_t* out) {
+        last_pos_ = -1;
+        last_len_ = 0;
+        last_hash_ = 0;
+        if (n_ <= 0 || max_out <= 0 || len < 1) return 0;
+        sync(hist, len);
+        int best_cnt = 0, best_l = 0, best_j = -1;
+        uint64_t best_h = 0;
+        int32_t q[MAX_N];
+        for (int l = n_; l >= MIN_SUFFIX; --l) {
+            if (len < l - 1) continue;
+            for (int i = 0; i < l - 1; ++i) q[i] = hist[len - (l - 1) + i];
+            q[l - 1] = cur_tok;
+            const uint64_t h = PromptLookup::hash_ngram(q, l);
+            auto& tbl = tables_[static_cast<size_t>(l)];
+            const auto it = tbl.map.find(h);
+            if (it == tbl.map.end()) continue;
+            const Entry& en = it->second;
+            for (int c = 0; c < en.count; ++c) {
+                const int j = en.pos[c];
+                if (j < l || j >= len) continue;
+                bool eq = true;
+                for (int i = 0; i < l; ++i) {
+                    if (hist[j - l + i] != q[i]) { eq = false; break; }
+                }
+                if (!eq) continue;
+                const int cnt = std::min(max_out, len - j);
+                if (cnt > best_cnt || (cnt == best_cnt && best_j >= 0 && l > best_l)) {
+                    best_cnt = cnt; best_l = l; best_j = j; best_h = h;
+                }
+            }
+        }
+        if (best_j < 0 || best_cnt <= 0) return 0;
+        std::copy_n(hist + best_j, best_cnt, out);
+        last_pos_ = best_j;
+        last_len_ = best_l;
+        last_hash_ = best_h;
+        return best_cnt;
+    }
+
+    // Promote the last proposed candidate to the front of its suffix-table bucket when the target
+    // accepted at least one token from it (MTF / recent-priority feedback).
+    void note_accepted(int accepted_tokens) noexcept {
+        if (accepted_tokens <= 0 || last_len_ < MIN_SUFFIX || last_pos_ < 0) return;
+        auto& tbl = tables_[static_cast<size_t>(last_len_)];
+        const auto it = tbl.map.find(last_hash_);
+        if (it == tbl.map.end()) return;
+        Entry& en = it->second;
+        int idx = -1;
+        for (int c = 0; c < en.count; ++c) {
+            if (en.pos[c] == last_pos_) { idx = c; break; }
+        }
+        if (idx <= 0) return;
+        const int32_t p = en.pos[idx];
+        for (int c = idx; c > 0; --c) en.pos[c] = en.pos[c - 1];
+        en.pos[0] = p;
+    }
+
+    // Test hook: plant an arbitrary candidate entry at the given suffix length.
+    void insert_raw(int l, uint64_t h, int32_t next_pos) {
+        if (l >= MIN_SUFFIX && l <= n_) insert_pos(l, h, next_pos);
+    }
+
+private:
+    struct Entry {
+        int32_t pos[MAX_CANDIDATES]{};
+        uint8_t count = 0;
+        uint64_t seq = 0;
+    };
+    struct Table {
+        std::unordered_map<uint64_t, Entry> map;
+        std::deque<std::pair<uint64_t, uint64_t>> fifo;
+        uint64_t next_seq = 1;
+    };
+
+    void insert_pos(int l, uint64_t h, int32_t p) {
+        auto& tbl = tables_[static_cast<size_t>(l)];
+        auto it = tbl.map.find(h);
+        if (it == tbl.map.end() && tbl.map.size() >= static_cast<size_t>(MAX_ENTRIES)) {
+            while (!tbl.fifo.empty()) {
+                const auto [old_h, old_seq] = tbl.fifo.front();
+                tbl.fifo.pop_front();
+                const auto oit = tbl.map.find(old_h);
+                if (oit != tbl.map.end() && oit->second.seq == old_seq) {
+                    tbl.map.erase(oit);
+                    break;
+                }
+            }
+        }
+        Entry& en = tbl.map[h];
+        en.seq = tbl.next_seq++;
+        tbl.fifo.emplace_back(h, en.seq);
+        int found = -1;
+        for (int c = 0; c < en.count; ++c) {
+            if (en.pos[c] == p) { found = c; break; }
+        }
+        if (found >= 0) {
+            for (int c = found; c > 0; --c) en.pos[c] = en.pos[c - 1];
+            en.pos[0] = p;
+            return;
+        }
+        const int keep = std::min(static_cast<int>(en.count), MAX_CANDIDATES - 1);
+        for (int c = keep; c > 0; --c) en.pos[c] = en.pos[c - 1];
+        en.pos[0] = p;
+        en.count = static_cast<uint8_t>(std::min(MAX_CANDIDATES, static_cast<int>(en.count) + 1));
+    }
+
+    int n_ = 0;
+    int indexed_ = 0;
+    int32_t last_pos_ = -1;
+    int last_len_ = 0;
+    uint64_t last_hash_ = 0;
+    std::array<Table, MAX_N + 1> tables_;
 };
 
 // A lookup proposal that was NOT verified (DFlash-2 drafted instead) is scored against the tokens the target

@@ -7193,6 +7193,90 @@ static void test_wave8g_prompt_lookup() {
     }
 }
 
+// #155: edit-aware suffix + MTF prompt lookup (opt-in MTP path proposal source).
+static void test_mtp_edit_aware_prompt_lookup() {
+    using b70::qdf2::EditAwarePromptLookup;
+
+    // 1. Older candidate with a longer continuation is preserved (the exact n-gram map overwrites it).
+    {
+        EditAwarePromptLookup lk;
+        lk.configure(3);
+        const std::vector<int32_t> hist = {1, 2, 3, 8, 9, 10, 1, 2, 3, 4, 1, 2};
+        int32_t out[8]{};
+        assert(lk.propose(hist.data(), static_cast<int>(hist.size()), 3, 4, out) == 4);
+        assert(out[0] == 8 && out[1] == 9 && out[2] == 10 && out[3] == 1);
+        // MTF promotion of the accepted older candidate makes it win an equal-length tie.
+        lk.note_accepted(4);
+        assert(lk.propose(hist.data(), static_cast<int>(hist.size()), 3, 2, out) == 2);
+        assert(out[0] == 8 && out[1] == 9);
+    }
+    // 2. Shorter-suffix fallback re-syncs after a local edit (4/3-gram miss, 2-gram hit).
+    {
+        EditAwarePromptLookup lk;
+        lk.configure(4);
+        const std::vector<int32_t> hist = {50, 99, 1, 2, 3, 4, 50};
+        int32_t out[8]{};
+        assert(lk.propose(hist.data(), static_cast<int>(hist.size()), 99, 4, out) == 4);
+        assert(out[0] == 1 && out[1] == 2 && out[2] == 3 && out[3] == 4);
+    }
+    // 3. Rewind rebuild, incremental append-only sync, disabled / clamped / empty guards.
+    {
+        EditAwarePromptLookup lk;
+        int32_t out[8]{};
+        const std::vector<int32_t> hist = {5, 6, 7, 8, 9, 5, 6, 7};
+        assert(!lk.enabled() && lk.propose(hist.data(), 8, 8, 4, out) == 0);
+        lk.configure(4);
+        assert(lk.propose(hist.data(), 8, 8, 4, out) == 4);
+        assert(out[0] == 9 && out[1] == 5 && out[2] == 6 && out[3] == 7);
+        assert(lk.indexed() == 8);
+        const size_t before = lk.entries();
+        lk.propose(hist.data(), 8, 8, 4, out);
+        assert(lk.entries() == before);                 // append-only: same history does not grow the index
+        assert(lk.propose(hist.data(), 7, 8, 4, out) == 0);  // rewound: rebuilt, tail n-gram has no follower
+        assert(lk.indexed() == 7);
+        assert(lk.propose(hist.data(), 4, 8, 0, out) == 0);
+        lk.configure(99);
+        assert(lk.n() == EditAwarePromptLookup::MAX_N);
+        lk.configure(1);
+        assert(!lk.enabled());
+    }
+    // 4. Bounded memory with > MAX_ENTRIES keys; collisions / stale entries only lose proposals.
+    {
+        EditAwarePromptLookup lk;
+        lk.configure(4);
+        std::vector<int32_t> hist;
+        hist.reserve(static_cast<size_t>(EditAwarePromptLookup::MAX_ENTRIES) + 512);
+        for (int i = 0; i < EditAwarePromptLookup::MAX_ENTRIES + 512; ++i) hist.push_back(i + 1);
+        int32_t out[8]{};
+        (void)lk.propose(hist.data(), static_cast<int>(hist.size()), 77, 4, out);
+        assert(lk.entries() <= static_cast<size_t>(EditAwarePromptLookup::MAX_ENTRIES) * 3);
+        assert(lk.indexed() == static_cast<int>(hist.size()));
+        // Forged collision must not produce a token.
+        EditAwarePromptLookup bad;
+        bad.configure(3);
+        const std::vector<int32_t> h2 = {1, 2, 3, 4, 5, 6, 7, 8};
+        const int32_t q[3] = {7, 8, 42};
+        bad.insert_raw(3, b70::qdf2::PromptLookup::hash_ngram(q, 3), 4);
+        assert(bad.propose(h2.data(), 8, 42, 4, out) == 0);
+        bad.insert_raw(3, b70::qdf2::PromptLookup::hash_ngram(q, 3), 8);
+        assert(bad.propose(h2.data(), 8, 42, 4, out) == 0);
+        bad.insert_raw(3, b70::qdf2::PromptLookup::hash_ngram(q, 3), 2);
+        assert(bad.propose(h2.data(), 8, 42, 4, out) == 0);
+        bad.clear();
+        assert(bad.entries() == 0 && bad.indexed() == 0);
+    }
+    // 5. Shadow scorer remains shared with the MTP path.
+    {
+        b70::qdf2::LookupShadow sh;
+        const int32_t prop[3] = {5, 6, 7};
+        sh.start(prop, 3);
+        const int32_t e[2] = {5, 9};
+        assert(sh.feed(e, 2) == 1 && !sh.active());
+    }
+    std::printf("[PASS] #155 edit-aware suffix + MTF prompt lookup (multi-candidate, suffix fallback, "
+                "bounded append-only index, collision safety)\n");
+}
+
 // Wave-8G BF16 TP decode wire: exact RNE (independent oracle), scalar == AVX-512F bit for bit, specials, order.
 static uint16_t bf16_rne_oracle(float x) {
     const uint32_t u = std::bit_cast<uint32_t>(x);
@@ -13864,6 +13948,7 @@ int main() {
     test_xedraft_ar32_contract();
     test_wave8e_quality_mode_and_spec_accept();
     test_wave8g_prompt_lookup();
+    test_mtp_edit_aware_prompt_lookup();
     test_wave8g_bf16_decode_wire();
     test_wave8h_df2_shortlist();
     test_wave8i_ddtree();

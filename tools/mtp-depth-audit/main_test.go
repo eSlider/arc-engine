@@ -57,6 +57,8 @@ func TestParseStatsAndMetrics(t *testing.T) {
 		"depth_switches": "2", "tau_switches": "0",
 		"tau": "0.900", "tau_cum": "0.100", "decay": "0.950", "tau_skip": "0.000", "drop_tail": "1",
 		"pmax_bins": "0:0/0,7:2/3", "cost_policy": "1",
+		"lookup_steps": "2", "lookup_drafted": "5", "lookup_accepted": "3",
+		"lookup_accept": "0.600", "lookup_yield": "1.75", "mtp_yield": "1.20",
 	}
 	var row runRow
 	parseStats(stats, &row)
@@ -74,6 +76,10 @@ func TestParseStatsAndMetrics(t *testing.T) {
 	}
 	if row.TauEff != "0.900/0.100/0.950/0.000/1" {
 		t.Fatalf("bad tau descriptor: %q", row.TauEff)
+	}
+	if row.LookupSteps != 2 || row.LookupDrafted != 5 || row.LookupAccepted != 3 ||
+		row.LookupAccept != 0.600 || row.LookupYield != 1.75 || row.MTPYield != 1.20 {
+		t.Fatalf("lookup accounting not preserved: %+v", row)
 	}
 }
 

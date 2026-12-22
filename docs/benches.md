@@ -2404,3 +2404,36 @@ default change). Full occupancy table and method are in
   gate unchanged (19 images, 2019 kernels, 3 pre-existing spilling, 63,488 B;
   lower-SLM/PIPE/q4v decode variants 0 spills). Host CPU suite, Go tests/vet
   and `git diff --check` PASS. **Verdict: clean negative; no flag shipped.**
+
+## Edit-aware prompt lookup on the MTP path (#155, opt-in, clean negative, 2026-12-22)
+
+Part of epic #101 (H2). Opt-in default-off `B70_MTP_LOOKUP=1` proposal source:
+bounded suffix tables (lengths 2..n, 16,384 keys x 4 MTF/recent candidates,
+append-only incremental sync) and a shadow-calibrated yield gate; when a
+lookup proposal has >= 2 tokens and its calibrated yield beats MTP drafting,
+the Layer-40 draft pass is skipped and the lookup tokens enter the unchanged
+exact verify path. No default/config/unit/dist/DFlash2 change. Full method,
+tables and limitations are in
+[mtp-depth-audit.md](mtp-depth-audit.md#155--edit-aware-prompt-lookup-on-the-mtp-path-opt-in-clean-negative).
+
+- **Host trace (`tools/mtp-lookup-trace`, 4K/60K code/agent/natural/random-edit):**
+  edit-aware suffix+MTF vs current exact n-gram raises accepted drafts/step
+  23-64% on synthetic repeat/edit streams at 0.34-0.74 us/step host cost and
+  bounded entries (max 18,880 observed; one-time 60K sync 14 ms); natural
+  trace gain is synthetic and not a production claim.
+- **Same-binary production A/B (2x B580, AOT G21, XeBit3, TP=2, ctx 262144,
+  q8_0 balanced, MTP4 adaptive, 4K/60K reps=2, greedy+sampled):** no
+  repeatable coding-agent win without regression. Greedy deltas off→on:
+  code 4K +1.65%, prose 4K +2.01%, agent 4K −4.80%, code 60K +0.79%, prose
+  60K −1.60%, agent 60K −6.12%; sampled: code 4K +1.98%, prose 4K +2.34%,
+  agent 4K −5.97%, code 60K −4.01%, prose 60K +1.80%, agent 60K −1.89%.
+  Lookup fired on 0-5 steps per 128-token request; fires on agent cells often
+  accepted 0/4-0/8 drafts and widened verify.
+- **Parity/gates:** lossless f16 fixed-MTP4 4K token MD5 identical off/on
+  (code `d259fba53b`, prose `242101704f`, agent `b112418b92`); q8_0 repeats
+  deterministic per arm; 10/12 cross-arm MD5 match (differences only on cells
+  where lookup skipped drafting). AOT G21 + verify-aot pass; spill gate
+  unchanged (19 images, 2,019 kernels, 3 pre-existing spills, 63,488 B, 0 new);
+  host CPU + Go tests/vet + `git diff --check` pass. **Verdict: clean
+  negative; keep opt-in helper default off; production adaptive MTP4
+  unchanged.**
