@@ -171,6 +171,19 @@ regressions on balanced `q8_0`; clean negative with the full 4K/60K/184K
 matrix, lossless f16 parity and profile evidence in
 [mtp-depth-audit.md](mtp-depth-audit.md#153--opt-in-calibrated-cost-aware-adaptive-draft-depth-clean-negative).
 
+#164 extends this evaluation with an opt-in per-step `B70_MTP_TRACE=1`
+capture and Go offline fitter (`tools/mtp-depth-audit -fit`), plus verbatim
+and 60K needle quality cells. Production-profile A/B (4K/60K/184K greedy and
+sampled, code/prose/agent/verbatim): existing `cost4` sampled regresses on
+every cell (−4.3% to −19.1%), greedy loses prose 60K −12.8% and verbatim 60K
+−8.5% despite isolated 4K code/60K agent gains; a trace-fitted calibration
+over-drafts and regresses further. Lossless f16 token MD5 is identical across
+`mtp0/adaptive4/cost4/fixed1/fixed2`, q8_0 per-policy repeats are deterministic,
+verbatim match is 99.2% everywhere and 60K needle recall is 100% for both
+arms. **Verdict: clean negative; default remains adaptive MTP4, cost toggle
+stays opt-in default off**; full tables and fit in
+[mtp-depth-audit.md](mtp-depth-audit.md#164--per-step-mtp-trace-fit-and-calibrated-cost-aware-depth-re-audit-clean-negative-2026-12-22).
+
 ## Marginal per-slot draft depth (E17, opt-in)
 
 `B70_DF2_MARGINAL=1` replaces the accepted-drafts table with per-slot survival:

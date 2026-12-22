@@ -786,3 +786,213 @@ B70_PROF=1 go run ./mtp-depth-audit -bin <b70_engine> -model <XeBit3 dir> \
 B70_MTP_DCGDN=1 go run ./mtp-depth-audit ... -policies adaptive4 \
   -classes code,prose,agent,verbatim -sizes 4k,60k -reps 2 -long-reps 1 ...
 ```
+
+## #164 — per-step MTP trace fit and calibrated cost-aware depth re-audit (clean negative, 2026-12-22)
+
+Part of epic #101 (H1 follow-up to #153). This slice reuses the existing
+opt-in `B70_MTP_COST_POLICY=1` host policy from #153 (default off; production
+adaptive MTP4 unchanged) and completes the missing capture/calibration and
+quality gates: per-step `p_max`/acceptance/verify-width/timing trace, an
+offline Go fitter for the calibrated acceptance curve and empirical marginal
+verify-row cost, a deterministic `verbatim` copy cell, a 60K needle quality
+check, lossless f16 exact parity for every policy width, and the production
+q8_0 A/B including verbatim-copy. No engine default, production configuration,
+unit, container, `dist/` artifact, DFlash2 path, snapshot/protocol/format or
+device kernel changed.
+
+### Instrumentation and offline fit (Go/C++ only)
+
+- `B70_MTP_TRACE=1` (default off, requires the request to run MTP) emits one
+  `MTP_TRACE` diagnostic per decode step: prompt position, drafted depth `nd`,
+  accepted drafts, verify width `M = nd + 1`, total step ms, draft-loop ms,
+  verify-host ms, and the per-draft `p_max` sequence. With the flag unset the
+  trace is not collected and `MTP_STATS` output is unchanged.
+- `tools/mtp-depth-audit -trace` captures those lines into `traces.tsv`;
+  `tools/mtp-depth-audit -fit traces.tsv [-fit-policy adaptive4]` fits offline:
+  empirical `q(p_max)` bins/knots, per-position acceptance/survival, linear
+  verify-width marginal cost, adjacent-width marginals, and draft-pass cost.
+  The harness also records `quality_match_pct` for `verbatim` (longest common
+  token run against the reference block) and a new `needle` class (60K
+  context, hidden access code, 32 generated tokens).
+- No Python is used; the fitter is Go stdlib-only and covered by host tests
+  (`TestParseTraceLineAndFit`, `TestVerbatimReferenceAndMatch`). Shared C++
+  host tests cover the trace accumulator/format and default-off behaviour.
+
+### Baseline trace fit (`adaptive4`, production profile)
+
+Production profile: 2x Intel Arc B580, AOT `intel_gpu_bmg_g21`, TP=2, Qwen4
+XeBit3 + int8 PLE + cvec layers `1 39`, `--ctx 262144 --kv q8_0 --mode
+balanced --mtp 4 --mtp-adaptive --mtp-tau 0.9 --mtp-tau-cum 0.10
+--mtp-depth-decay 0.95`, full production `B70_*` env, `--slots 1`. Public
+main `6590125` plus this slice; same binary for every arm.
+
+Greedy `adaptive4` trace over 4K/60K code/prose/agent/verbatim (609 steps,
+1,017 drafts, 746 accepted, 73.35% accept, mean 5.347 ms/token):
+
+| Verify width | Steps | Mean step ms | Mean draft ms | Mean verify ms | Accept |
+|---:|---:|---:|---:|---:|---:|
+| M=2 | 300 | 10.601 | 0.766 | 9.375 | 63.0% |
+| M=3 | 217 | 12.708 | 1.264 | 10.903 | 72.6% |
+| M=4 | 85 | 13.805 | 1.688 | 11.635 | 84.7% |
+| M=5 | 7 | 19.059 | 2.401 | 15.716 | 92.9% |
+
+- Linear fit: verify base 6.70 ms/step, marginal verify-row cost **1.35
+  ms/row** (r2 0.25); adjacent-width marginals M2->M3 +1.53 ms, M3->M4 +0.73
+  ms (decay ~0.48; M4->M5 +4.08 ms from only 7 noisy steps), draft-pass
+  slope **0.48 ms/draft**. The default #153 policy uses `row_ms=1.0`,
+  `row_decay=0.86`, `draft_ms=1.5`, `token_ms=6.0`.
+- Empirical acceptance bins (`p_max` low to high): 0.143, 0.214, 0.384,
+  0.504, 0.628, 0.736, 0.797, 0.975; fitted 5-knot curve
+  `{0.143, 0.299, 0.566, 0.767, 0.975}` vs default
+  `{0.10, 0.28, 0.48, 0.68, 0.95}`. Conditional position survival fitted
+  `{1.00, 0.777, 0.952, 1.00}` vs default `{1.00, 0.60, 0.30, 0.15}`.
+- Sampled `adaptive4` trace (708 steps, 1,180 drafts, 799 accepted, 67.71%):
+  draft-pass slope 0.52 ms/draft; fitted knots
+  `{0.143, 0.295, 0.431, 0.718, 0.959}` and pos factors
+  `{1.00, 0.802, 0.846, 1.00}`. Sampled verify-host timing is asynchronous
+  in the fast verify path (negative slope, r2 0.004), so the verify-row cost
+  fit uses the greedy trace; total `step_ms` and acceptance remain reliable.
+- Offline trace rows and fit output are reproducible with the commands below;
+  no calibration constants were changed in the default-off policy in this
+  slice.
+
+### Same-binary production-profile A/B (median tok/s)
+
+4K medians of 2 repeats; 60K/184K single repeats. `adaptive4` is the
+production baseline; `cost4` enables the existing default-off policy via the
+runtime `O mtp_cost_policy 1` control (same binary). Best fixed depth per cell
+is shown from `fixed1`/`fixed2` (also measured; full rows in `runs.tsv`).
+
+| Mode | Class | Size | adaptive4 | cost4 | Δ cost | fixed1 | fixed2 | best |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| greedy | code | 4K | 192.12 | 201.97 | +5.13% | 183.42 | 182.02 | cost4 |
+| greedy | prose | 4K | 168.78 | 166.05 | −1.62% | 158.25 | 163.00 | adaptive4 |
+| greedy | agent | 4K | 171.24 | 162.41 | −5.16% | 181.45 | 139.18 | fixed1 |
+| greedy | verbatim | 4K | 248.38 | 245.89 | −1.00% | 198.28 | 249.33 | fixed2 |
+| greedy | code | 60K | 172.37 | 167.50 | −2.83% | 159.41 | 140.35 | adaptive4 |
+| greedy | prose | 60K | 165.52 | 144.41 | −12.75% | 156.28 | 148.76 | adaptive4 |
+| greedy | agent | 60K | 154.31 | 164.87 | +6.84% | 165.50 | 144.26 | fixed1 |
+| greedy | verbatim | 60K | 239.05 | 218.75 | −8.49% | 179.91 | 199.41 | adaptive4 |
+| greedy | agent | 184K | 140.52 | 156.99 | +11.73% | 133.76 | 157.92 | fixed2 |
+| sampled | code | 4K | 141.73 | 127.12 | −10.31% | 133.43 | 135.26 | adaptive4 |
+| sampled | prose | 4K | 144.24 | 132.92 | −7.85% | 141.20 | 124.85 | adaptive4 |
+| sampled | agent | 4K | 133.11 | 127.45 | −4.25% | 139.64 | 133.55 | fixed1 |
+| sampled | verbatim | 4K | 208.81 | 194.51 | −6.85% | 169.43 | 203.73 | adaptive4 |
+| sampled | code | 60K | 139.61 | 126.39 | −9.47% | 136.81 | 138.60 | adaptive4 |
+| sampled | prose | 60K | 143.61 | 116.13 | −19.14% | 119.22 | 114.96 | adaptive4 |
+| sampled | agent | 60K | 146.25 | 138.30 | −5.44% | 139.06 | 120.69 | adaptive4 |
+| sampled | verbatim | 60K | 196.64 | 177.09 | −9.94% | 171.22 | 188.78 | adaptive4 |
+
+Acceptance / depth (`accept% / avg_nd / tok_per_step`):
+
+| Cell | adaptive4 | cost4 |
+|---|---|---|
+| greedy code 4K | 74.4% / 1.50 / 2.12 | 76.9% / 1.60 / 2.23 |
+| greedy prose 4K | 64.5% / 1.39 / 1.90 | 60.4% / 1.26 / 1.76 |
+| greedy agent 4K | 67.7% / 1.31 / 1.89 | 65.7% / 1.35 / 1.89 |
+| greedy verbatim 4K | 87.0% / 2.70 / 3.35 | 97.6% / 2.00 / 2.95 |
+| greedy code 60K | 70.0% / 1.41 / 1.98 | 69.6% / 1.46 / 2.02 |
+| greedy prose 60K | 65.6% / 1.41 / 1.92 | 68.2% / 1.23 / 1.84 |
+| greedy agent 60K | 60.4% / 1.53 / 1.92 | 71.1% / 1.43 / 2.02 |
+| greedy verbatim 60K | 87.9% / 2.68 / 3.35 | 94.2% / 2.00 / 2.88 |
+| greedy agent 184K | 70.8% / 1.63 / 2.15 | 79.8% / 1.59 / 2.27 |
+| sampled code 4K | 61.0% / 1.51 / 1.92 | 62.9% / 1.25 / 1.79 |
+| sampled prose 4K | 62.0% / 1.31 / 1.81 | 61.4% / 1.21 / 1.74 |
+| sampled agent 4K | 52.9% / 1.44 / 1.76 | 60.0% / 1.14 / 1.68 |
+| sampled verbatim 4K | 87.0% / 2.70 / 3.35 | 97.6% / 2.00 / 2.95 |
+| sampled code 60K | 66.7% / 1.52 / 2.02 | 64.8% / 1.34 / 1.87 |
+| sampled prose 60K | 68.5% / 1.35 / 1.92 | 58.6% / 1.15 / 1.67 |
+| sampled agent 60K | 64.4% / 1.73 / 2.12 | 76.7% / 1.55 / 2.19 |
+| sampled verbatim 60K | 87.9% / 2.68 / 3.35 | 94.2% / 2.00 / 2.88 |
+
+Greedy `cost4` has isolated wins (4K code +5.1%, 60K agent +6.8%, 184K
+agent +11.7% vs adaptive; fixed2 still edges it at 184K), but loses prose
+60K −12.8%, verbatim 60K −8.5%, agent 4K −5.2% and code 60K −2.8%. Sampled
+`cost4` loses every measured cell (−4.3% to −19.1%), including all natural
+prose, code and verbatim cells. The 4K repeat ranges are non-overlapping
+where the effect is large (e.g. sampled code 4K −10.3%), and per-policy
+`tok_md5` repeats match in all 16 repeated 4K cells of both modes.
+
+### Fitted-calibration check (same binary, env overrides)
+
+The existing env overrides were used to test one fitted parameter set from the
+greedy baseline trace without rebuilding: `B70_MTP_COST_CAL=0.143,0.299,0.566,
+0.767,0.975`, `B70_MTP_COST_POS=1.0,0.777,0.952,1.0`,
+`B70_MTP_COST_ROW_MS=1.351`, `B70_MTP_COST_ROW_DECAY=0.479`,
+`B70_MTP_COST_DRAFT_MS=0.481`, `B70_MTP_COST_TOKEN_MS=5.347`. Same production
+profile, same binary, 4K medians of 2 repeats and 60K single repeats:
+
+| Mode | code 4K | prose 4K | agent 4K | verbatim 4K | code 60K | prose 60K | agent 60K | verbatim 60K |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| greedy Δ vs adaptive4 | −12.70% | −12.58% | −2.14% | −7.39% | −12.06% | −8.56% | −8.11% | +1.97% |
+| sampled Δ vs adaptive4 | −9.72% | −6.19% | −0.82% | −0.34% | −4.30% | −20.61% | −11.50% | +4.99% |
+
+The fitted cost model over-drafts on mixed workloads (`avg_nd` rose to
+2.0–3.5 while acceptance fell to 45.6–73.0% versus adaptive4 52.9–87.9%);
+only 60K verbatim improved (+2.0% greedy, +5.0% sampled) while code, prose
+and agent regressed, including −20.6% sampled prose 60K. Both the existing
+#153 calibration and the trace-fitted variant fail the gate, so the default
+off opt-in calibration was left unchanged.
+
+### Parity, determinism and quality gates
+
+- **Lossless f16 exact continuation:** `--mode lossless --kv f16 --ctx 8192`,
+  4K greedy, 128 tokens, policies `mtp0,adaptive4,cost4,fixed1,fixed2` on
+  code/prose/agent/verbatim. Token-id MD5 is identical across every policy
+  and class: code `e9971a33d1`, prose `5f9f5f9ccb`, agent `b112418b92`,
+  verbatim `c35de8574a`. The cost policy never changes target verification;
+  fixed-width exactness is preserved.
+- **Balanced q8_0 determinism:** repeated greedy and sampled 4K runs produced
+  identical per-policy token-id MD5s (and identical `MTP_STATS`
+  acceptance/depth histograms); cross-policy MD5s differ as expected from
+  balanced `q8_0` verify-width non-invariance. Legacy adaptive4 behavior with
+  the cost toggle off is unchanged.
+- **Verbatim-copy quality:** longest-common-token-run match against the
+  reference block was 99.2% for every policy in both modes and both sizes
+  (adaptive4, cost4, fixed1, fixed2), so the policy does not degrade verbatim
+  copying even when its verify schedule changes.
+- **60K needle quality:** hidden access-code task with 32 generated tokens;
+  both `adaptive4` and `cost4` returned the exact access code (100% token
+  match) in greedy and sampled runs. The short-answer throughput cell
+  favoured cost4 (greedy 180.8 vs 107.0 tok/s; sampled 155.8 vs 121.5 tok/s)
+  with fewer wasted drafts (avg_nd 1.50 vs 2.75), but this cell is a quality
+  check, not a decode gate.
+- **Host/build gates:** shared CPU suite passes including the new trace test;
+  `go test -race ./...` and `go vet ./...` pass; AOT `intel_gpu_bmg_g21` build
+  and `scripts/verify-aot.sh` pass; the kernel set is unchanged (19 images,
+  2,019 kernels, 3 pre-existing prefill spills, 63,488 B, 0 new spills).
+
+### Conclusion
+
+**Clean negative.** The reused calibrated cost-aware policy does not meet
+the repeatable >=2% decode/ITL gate on coding/prose/agent without
+natural/verbatim regression: sampled mode regresses on every cell, and greedy
+long prose/verbatim and short agent regress while isolated code/agent cells
+gain. The new trace fit shows why the fixed cost proxy was imperfect (measured
+marginal verify-row cost ~1.35 ms, draft pass ~0.48 ms, steeper concave decay,
+and a higher empirical acceptance curve than the #153 defaults), but the
+changed verify-width schedule still perturbs balanced `q8_0` continuations
+enough to lose on mixed workloads; recalibrating with the fitted curve/cost
+over-drafted and also regressed. Keep the default-off opt-in policy, per-step
+trace diagnostics and Go fitter as evaluation code; production adaptive MTP4
+remains unchanged.
+
+### Reproduce
+
+```sh
+# Trace + A/B matrix (production env; greedy shown, repeat with sampling flags)
+go run ./mtp-depth-audit -bin <b70_engine> -model <XeBit3 dir> \
+  -ple <ngram_int8_row128.bin> -cvec <cvec.gguf>:1.0 -cvec-layers "1 39" \
+  -cards 0,1 -ctx 262144 -kv q8_0 -mode balanced -mtp 4 -mtp-adaptive \
+  -policies adaptive4,cost4,fixed1,fixed2 \
+  -classes code,prose,agent,verbatim -sizes 4k,60k -gen 128 \
+  -reps 2 -long-reps 1 -trace -env-file <production.env> -out <dir>
+
+# Offline fit from traces.tsv
+go run ./mtp-depth-audit -fit <dir>/traces.tsv -fit-policy adaptive4
+
+# Lossless f16 exact gate (same binary, mode lossless / kv f16 / ctx 8192)
+go run ./mtp-depth-audit ... --mode lossless --kv f16 --ctx 8192 \
+  -policies mtp0,adaptive4,cost4,fixed1,fixed2 \
+  -classes code,prose,agent,verbatim -sizes 4k -gen 128 -reps 1 -out <dir>
+```

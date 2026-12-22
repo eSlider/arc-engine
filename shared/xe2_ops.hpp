@@ -1122,6 +1122,18 @@ inline void adaptive_mtp_cost_observe(
     else st.low_streak = 0;
 }
 
+// Opt-in per-step MTP trace (B70_MTP_TRACE=1) for offline acceptance/cost calibration.
+struct MtpStepTrace {
+    int   pos = 0;
+    int   nd = 0;
+    int   accepted = 0;
+    int   verify_m = 0;
+    float step_ms = 0.0f;
+    float draft_ms = 0.0f;
+    float verify_ms = 0.0f;
+    float pmax[7] = {-1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
+};
+
 // Opt-in per-request MTP decode diagnostics (B70_MTP_STATS=1): draft-depth histogram,
 // per-draft-position acceptance, and how often the adaptive depth changed between steps.
 struct MtpRequestStats {
@@ -1137,6 +1149,9 @@ struct MtpRequestStats {
     long long prob_accepted[kProbBins]{};
     long long depth_switches = 0;
     long long tau_switches = 0;   // session-level: runtime `O mtp_tau_milli` / `O mtp_tau_cum_milli` changes
+    // #164: opt-in per-step trace for offline acceptance/cost calibration (B70_MTP_TRACE=1).
+    bool trace_enabled = false;
+    std::vector<MtpStepTrace> trace;
     // #155: opt-in MTP prompt-lookup accounting (appended to the line only when enabled).
     bool lookup_enabled = false;
     long long lookup_steps = 0;
@@ -1152,8 +1167,53 @@ struct MtpRequestStats {
         for (int i = 0; i < kMaxDraft; ++i) pos_drafted[i] = pos_accepted[i] = 0;
         for (int b = 0; b < kProbBins; ++b) prob_drafted[b] = prob_accepted[b] = 0;
         depth_switches = 0;
+        trace.clear();
         lookup_steps = lookup_drafted = lookup_accepted = 0;
         prev_nd = -1;
+    }
+
+    void add_step(int pos, int nd, int accepted, const float* pmax,
+                  float step_ms, float draft_ms, float verify_ms) {
+        if (!trace_enabled) return;
+        if (nd < 0) nd = 0;
+        if (nd > kMaxDraft) nd = kMaxDraft;
+        if (accepted < 0) accepted = 0;
+        if (accepted > nd) accepted = nd;
+        MtpStepTrace t{};
+        t.pos = pos;
+        t.nd = nd;
+        t.accepted = accepted;
+        t.verify_m = nd + 1;
+        t.step_ms = step_ms;
+        t.draft_ms = draft_ms;
+        t.verify_ms = verify_ms;
+        for (int j = 0; j < kMaxDraft; ++j) {
+            t.pmax[j] = (pmax && j < nd) ? pmax[j] : -1.0f;
+        }
+        trace.push_back(t);
+    }
+
+    std::string trace_desc() const {
+        if (trace.empty()) return {};
+        std::string out;
+        char buf[512];
+        for (const auto& t : trace) {
+            const int n = std::snprintf(
+                buf, sizeof(buf),
+                "MTP_TRACE pos=%d nd=%d accepted=%d verify_m=%d step_ms=%.3f draft_ms=%.3f verify_ms=%.3f pmax=",
+                t.pos, t.nd, t.accepted, t.verify_m,
+                static_cast<double>(t.step_ms), static_cast<double>(t.draft_ms),
+                static_cast<double>(t.verify_ms));
+            if (n > 0) out.append(buf, static_cast<size_t>(n));
+            for (int j = 0; j < t.nd; ++j) {
+                if (j) out.push_back(',');
+                const int m = std::snprintf(buf, sizeof(buf), "%.5f",
+                                            static_cast<double>(t.pmax[j]));
+                if (m > 0) out.append(buf, static_cast<size_t>(m));
+            }
+            out.push_back('\n');
+        }
+        return out;
     }
 
     void observe(int nd, int accepted_n, const float* pmax = nullptr, bool is_lookup = false) {
