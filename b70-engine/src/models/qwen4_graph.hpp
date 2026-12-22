@@ -695,6 +695,7 @@ public:
     int spec_max = 0;
     int n_ssm_slabs = 1;        // SSM slabs used by save_snaps verify (2 with DC-GDN, else n_state_slabs)
     bool dcgdn_on = false;      // Deferred-Commit GDN for M = 2..MV_MAX (DFlash only; B70_DCGDN=0 -> legacy ring)
+    bool mtp_dcgdn_on = false;  // Opt-in DC-GDN for MTP verify M=2..MV_MAX (B70_MTP_DCGDN=1, default off)
     std::string dflash_dir;
     bool xedraft_mode = false;  // --xedraft <Glimpse dir>: opt-in XeDraft v2 path, full target LM head
     std::unique_ptr<qdf2::Qwen4DFlash2> df2;
@@ -3620,13 +3621,14 @@ private:
     }
 
     // Conv/PLE state rings keep 1 + drafts slabs. The SSM state uses a 2-slab Deferred-Commit pair under DFlash
-    // (B70_DCGDN=1, default) and the legacy n_state_slabs ring otherwise.
+    // (B70_DCGDN=1, default) or opt-in MTP DC-GDN (B70_MTP_DCGDN=1, default off) and the legacy ring otherwise.
     void configure_state_slabs() {
         const int nd = (mtp_draft > 0) ? mtp_draft : spec_max;
         n_state_slabs = (nd > 0) ? (1 + nd) : 1;
         state_slabs = std::max(wide_slots, n_state_slabs);
         dcgdn_on = (spec_max > 0) && env_flag("B70_DCGDN", true);
-        n_ssm_slabs = dcgdn_on ? 2 : n_state_slabs;
+        mtp_dcgdn_on = deadwork::mtp_defer_gdn_enabled(env_flag("B70_MTP_DCGDN", false), spec_max, mtp_draft);
+        n_ssm_slabs = (dcgdn_on || mtp_dcgdn_on) ? 2 : n_state_slabs;
     }
 
     // #582/#760: size the running-state layout once, from the allocated slabs and the layer list.
@@ -4003,7 +4005,7 @@ private:
         conv_snap_stride = static_cast<size_t>(n_rec_layers) * conv_layer_elems;
         ssm_snap_stride  = static_cast<size_t>(n_rec_layers) * ssm_layer_elems;
         // Per-layer replay slice for up to MV_MAX verify rows: Q[MV*qk] + K[MV*qk] + V[MV*v] + g[MV*hv] + beta[MV*hv].
-        // Lazy-M2 (MTP) uses the first two rows of each sub-array; DC-GDN (DFlash) uses up to MV_MAX rows.
+        // Lazy-M2 (MTP M=2) uses the first two rows of each sub-array; DC-GDN (DFlash or B70_MTP_DCGDN) uses up to MV_MAX rows.
         gdn_replay_layer_stride = static_cast<size_t>(MV_MAX) * (2 * qk_dim + v_dim_loc + 2 * hv_local);
         // SSM slabs: wide slots, the MTP ring (1 + drafts) or the DC-GDN pair (2): DFlash never pays 1 + spec slabs.
         const size_t ssm_slabs_alloc = static_cast<size_t>(std::max(wide_slots, n_ssm_slabs));
@@ -7529,10 +7531,12 @@ private:
         // route Q/K/V/g/beta of the verify rows into this layer's replay slice and let gdn_step write ONLY
         // S_M to the alternate SSM slab (final_only_dst). The active slab keeps S_0 untouched; commit either
         // flips the slab (all rows accepted) or replays the first k rows in place (replay_gdn_rank).
-        // Legacy (B70_DCGDN=0 or plain --mtp): M == 2 with the state ring, exactly as before.
+        // Opt-in B70_MTP_DCGDN=1 extends DC-GDN to all MTP verify widths (M=2..MV_MAX) with a 2-slab pair.
+        // Legacy (B70_DCGDN=0 and B70_MTP_DCGDN=0, or plain --mtp): M == 2 lazy-M2, exactly as before.
         const bool use_dc = (!wide) && save_snaps && (rk.d_gdn_replay_buf != nullptr) && (lw.rec_idx >= 0) &&
-                            (dcgdn_on ? (M >= 2 && M <= MV_MAX && n_ssm_slabs == 2)
-                                      : (M == 2 && n_state_slabs > 1));
+                            ((dcgdn_on || mtp_dcgdn_on)
+                                 ? deadwork::gdn_verify_uses_dc(dcgdn_on, mtp_dcgdn_on, M, MV_MAX, n_ssm_slabs)
+                                 : (M == 2 && n_state_slabs > 1));
         if (save_snaps && !wide) rk.dc_used = use_dc;  // read by commit_or_rollback_recurrent_states_rank
         float* q_buf    = rk.d_gdn_q;
         float* k_buf    = rk.d_gdn_k;
@@ -7736,8 +7740,9 @@ private:
                     : (lw.ssm_state + static_cast<size_t>(rk.active_ssm_slab) * ssm_snap_stride);
                 // DC-GDN: S_M goes to the other slab of the pair (legacy lazy-M2: the next ring slab).
                 float* final_dst = use_dc
-                    ? (lw.ssm_state + static_cast<size_t>(dcgdn_on ? (rk.active_ssm_slab ^ 1)
-                                                                   : ((rk.active_ssm_slab + 1) % n_ssm_slabs)) * ssm_snap_stride)
+                    ? (lw.ssm_state + static_cast<size_t>((dcgdn_on || mtp_dcgdn_on)
+                                                              ? (rk.active_ssm_slab ^ 1)
+                                                              : ((rk.active_ssm_slab + 1) % n_ssm_slabs)) * ssm_snap_stride)
                     : nullptr;
                 static const bool xmx_prefill_gdn = env_flag("B70_XMX_PREFILL", true);
                 const bool gdn_xe_fuse_dec = (lw.ssm_out.type == GGML_XEBIT4) && (S == 128) && (cfg.had_block == 128) && (Md <= 7);
@@ -7882,8 +7887,9 @@ private:
         a.ssm_ring_n = ssm_ring ? n_ssm_slabs : 0;
         a.ssm_ring_active = rk.active_ssm_slab;
         a.final_only_dst = use_dc
-            ? (lw.ssm_state + static_cast<size_t>(dcgdn_on ? (rk.active_ssm_slab ^ 1)
-                                                           : ((rk.active_ssm_slab + 1) % n_ssm_slabs)) * ssm_snap_stride)
+            ? (lw.ssm_state + static_cast<size_t>((dcgdn_on || mtp_dcgdn_on)
+                                                      ? (rk.active_ssm_slab ^ 1)
+                                                      : ((rk.active_ssm_slab + 1) % n_ssm_slabs)) * ssm_snap_stride)
             : nullptr;
         a.norm_out = rk.d_gdn_norm;
         if (gdn_xe_fuse_dec && M <= 8) {   // the chain's FWHT-rotated rows for the XeBit4 ssm_out GEMM (reuse_rot)
@@ -9938,7 +9944,7 @@ private:
         if (n_rec_layers > 0) {
             if (rk.dc_used) {
                 rk.dc_used = false;
-                if (dcgdn_on) {
+                if (dcgdn_on || mtp_dcgdn_on) {
                     if (k_accept == M_ver) rk.active_ssm_slab ^= 1;
                     else replay_gdn_rank(r, k_accept);
                 } else if (k_accept == 2) {          // legacy MTP=1 lazy-M2 (M_ver == 2)

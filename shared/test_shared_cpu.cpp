@@ -12740,7 +12740,21 @@ static void test_wave16l_mtp_deadwork_conditions() {
     assert(!skip_split_inject_dead(true, true));
     assert(skip_split_inject_dead(true, false));
 
-    std::printf("[PASS] Wave-16L MTP dead-work conditions (QSA index reuse/adaptive boundaries, dead argmax, split inject)\n");
+    // Opt-in MTP DC-GDN: requires the explicit flag, MTP-only (no DFlash), M=2..MV_MAX and 2 SSM slabs.
+    assert(!mtp_defer_gdn_enabled(false, 0, 4));
+    assert(!mtp_defer_gdn_enabled(true, 4, 0));      // DFlash / MTP-off
+    assert(!mtp_defer_gdn_enabled(true, 4, 4));      // never changes DFlash DC-GDN
+    assert(mtp_defer_gdn_enabled(true, 0, 4));
+    assert(!gdn_verify_uses_dc(false, false, 3, 8, 5));
+    assert(!gdn_verify_uses_dc(true, false, 1, 8, 2));   // M=1 serial decode is not a verify batch
+    assert(!gdn_verify_uses_dc(true, false, 9, 8, 2));   // above MV_MAX
+    assert(!gdn_verify_uses_dc(true, false, 3, 8, 5));   // needs the 2-slab pair
+    assert(!gdn_verify_uses_dc(false, true, 3, 8, 5));
+    assert(gdn_verify_uses_dc(true, false, 5, 8, 2));    // DFlash unchanged
+    assert(gdn_verify_uses_dc(false, true, 2, 8, 2));    // MTP M=2 full accept/partial replay
+    assert(gdn_verify_uses_dc(false, true, 5, 8, 2));    // MTP M=5
+
+    std::printf("[PASS] Wave-16L MTP dead-work conditions (QSA index reuse/adaptive boundaries, dead argmax, split inject, MTP DC-GDN)\n");
 }
 
 // ================================================================================================================

@@ -38,7 +38,7 @@ func TestParsePolicies(t *testing.T) {
 }
 
 func TestBuildPromptClasses(t *testing.T) {
-	for _, class := range []string{"code", "prose", "agent"} {
+	for _, class := range []string{"code", "prose", "agent", "verbatim"} {
 		text := buildPrompt(class, 4000)
 		if len(text) < 10000 {
 			t.Errorf("%s prompt too short: %d bytes", class, len(text))

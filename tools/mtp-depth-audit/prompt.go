@@ -147,6 +147,16 @@ func buildPrompt(class string, targetTokens int) string {
 			filler + "\n" +
 			"assistant: The latest test run passed after the cache guard was added. What is the next concrete step?\n" +
 			"Respond as the assistant with one short tool call or a brief verification summary.\n"
+	case "verbatim":
+		// Verbatim-copy regression cell: the reference block sits right before the
+		// instruction so a model continuation can echo it exactly for 128 tokens.
+		filler = proseFiller(max(0, targetBytes-1200))
+		var ref strings.Builder
+		for i := 0; i < 6; i++ {
+			fmt.Fprintf(&ref, "STATE line %d: the cache entry is valid and the retry budget is %d units.\n", i+1, 3*i+7)
+		}
+		user = filler + "\nReference block to reproduce:\n" + ref.String() +
+			"\nTask: Output the reference block above verbatim, character for character, starting with STATE line 1. Do not summarize it.\n"
 	default:
 		filler = proseFiller(max(0, targetBytes-600))
 		user = filler + "\nTask: summarize the main points. Respond in clear English.\n"
