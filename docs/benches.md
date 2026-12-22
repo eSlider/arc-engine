@@ -2495,3 +2495,29 @@ is mixed-sign (code 60K +4.8/+5.1 %, prose 60K −5.9 %, agent 60K −1.5 %,
 verbatim 60K −7.9/−4.3 %). No repeatable >=2 % decode/ITL gain without
 natural/verbatim regression. **Verdict: clean negative; flag stays opt-in
 default off; production adaptive MTP4 unchanged.**
+
+## Wide dense M=16..32 profile and blocker (#161, clean negative, 2026-12-22)
+
+Part of epic #101 (H4). Public main `28ccfc0`, AOT G21, 2x Arc B580 TP=2,
+Qwen4-35B-A3B XeBit3 + int8 PLE, `--ctx 2048 --mtp 0`. Lossless f16 short
+fixture (`--slots 2 --wide-bench 2 --tokens 11,22,33,44 --gen 32`):
+`WIDE_PARITY slots=0..1 steps=32/32 | tokens=66/66 (100.00%) | exact_slots=2/2
+[EXACT PASS]`, `WIDE_DECODE 13.36 ms/step` (149.71 agg tok/s). Chunked prefill
+at `--slots 16` (`--wide-chunk-prefill`, f16 lossless, `B70_PROF=1`):
+M=16 rows `hc_down_gemm` 1.314 ms, `gdn_beta_alpha` 0.301 ms, `moe_router`
+0.720 ms, `moe_ffn_xmx` 8.871 ms, 1687 launches/step; M=32 rows 1.530 / 0.517 /
+1.187 / 16.209 ms, 1687 launches/step. Wide token-by-token decode B=2 f16
+profile: `hc_down_inject` 0.562 ms/step, `moe_router` 0.351, `gdn_beta_alpha`
+0.076, 896 launches/step.
+
+Required wide decode cells at `--slots 16 --wide-bench 16` (M=16..32) are
+blocked on public main: the engine takes a GPU pagefault on both cards during
+the first wide forward (`dmesg`: `PAGEFAULT: Unsuccessful response`,
+`Timedout job ... in b70_engine`). The fault reproduces with parity skipped,
+async PLE disabled, `B70_XMX_PREFILL=0`, `B70_SIMD_WIDE_MAX=8`, BF16 GDN
+beta/alpha and BF16 LM head; `--slots 9 --wide-bench 9 --gen 2` and
+`--slots 16 --wide-bench 2 --gen 2` complete. No batched-row prototype was
+kept because f16 parity, spill and >=2 % A/B gates could not be measured on
+the required cells. Full evidence in
+[wide-dense-fast-ops.md](wide-dense-fast-ops.md). **Verdict: clean negative /
+blocker; no engine, default, config, unit, protocol or `dist/` change.**
