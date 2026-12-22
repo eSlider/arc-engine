@@ -3779,7 +3779,24 @@ static void test_adaptive_mtp_cost_policy() {
         assert(stats.prob_drafted[7] == 0 && stats.prob_accepted[1] == 0);
     }
 
-    std::printf("[PASS] #153 calibrated cost-aware adaptive MTP policy (curve/cost/decisions/determinism/recovery/compat)\n");
+    // 7. Opt-in per-step trace: records p_max, acceptance, verify width and timings; default off.
+    {
+        b70::MtpRequestStats stats{};
+        const float pm[2] = {0.95f, 0.40f};
+        stats.add_step(7, 2, 1, pm, 5.5f, 1.2f, 3.1f);
+        assert(stats.trace.empty());
+        stats.trace_enabled = true;
+        stats.add_step(7, 2, 1, pm, 5.5f, 1.2f, 3.1f);
+        stats.add_step(9, 2, 0, pm, 4.0f, 1.0f, 2.5f);
+        const std::string trace = stats.trace_desc();
+        assert(trace.find("MTP_TRACE pos=7 nd=2 accepted=1 verify_m=3 step_ms=5.500") != std::string::npos);
+        assert(trace.find("draft_ms=1.200 verify_ms=3.100 pmax=0.95000,0.40000\n") != std::string::npos);
+        assert(trace.find("MTP_TRACE pos=9 nd=2 accepted=0") != std::string::npos);
+        stats.reset_request();
+        assert(stats.trace.empty() && stats.trace_enabled && stats.trace_desc().empty());
+    }
+
+    std::printf("[PASS] #153/#164 calibrated cost-aware adaptive MTP policy (curve/cost/decisions/determinism/recovery/compat/trace)\n");
 }
 
 static void test_tp_q12_64_pack_and_reduce() {

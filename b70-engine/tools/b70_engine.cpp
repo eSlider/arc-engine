@@ -801,6 +801,13 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                     std::fflush(stdout);
                 }
             }
+            if (mtp_steps > 0 && b70::env_flag("B70_MTP_TRACE", false) && eng.graph) {
+                const std::string trace = eng.graph->mtp_trace_desc();
+                if (!trace.empty()) {
+                    std::fwrite(trace.data(), 1, trace.size(), stdout);
+                    std::fflush(stdout);
+                }
+            }
             if (constrained) {
                 std::printf("@@DONE %d %.2f json_complete=%d\n", gen_n, ms, json.complete() ? 1 : 0);
             } else {
@@ -2662,6 +2669,10 @@ int main(int argc, char** argv) {
         if (mtp_steps > 0 && b70::env_flag("B70_MTP_STATS", false) && eng.graph) {
             const std::string stats = eng.graph->mtp_stats_desc();
             if (!stats.empty()) std::printf("MTP_STATS %s\n", stats.c_str());
+        }
+        if (mtp_steps > 0 && b70::env_flag("B70_MTP_TRACE", false) && eng.graph) {
+            const std::string trace = eng.graph->mtp_trace_desc();
+            if (!trace.empty()) std::fwrite(trace.data(), 1, trace.size(), stdout);
         }
         std::printf("TOKENS ");
         for (size_t i = 0; i < gen.size(); ++i) std::printf("%s%d", i ? "," : "", gen[i]);

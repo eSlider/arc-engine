@@ -193,6 +193,7 @@ public:
     // Opt-in per-request MTP diagnostics (B70_MTP_STATS=1); empty when unsupported.
     virtual void reset_mtp_stats() {}
     virtual std::string mtp_stats_desc() const { return {}; }
+    virtual std::string mtp_trace_desc() const { return {}; }
     virtual bool set_runtime_option(const std::string& /*key*/, int /*val*/) { return false; }
     // Wave-8E quality/speed mode (0 lossless, 1 balanced, 2 speed; see shared/dispatch_m.hpp).
     // speed_topk / speed_delta are the speed-mode settings (< 0 keeps the stored value; speed_topk 0 =

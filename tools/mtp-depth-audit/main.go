@@ -254,6 +254,7 @@ type genResult struct {
 	DecodeLine string
 	Stats      map[string]string
 	StatsRaw   string
+	Trace      []traceStep
 	RawLines   []string
 }
 
@@ -273,10 +274,17 @@ func (c *client) generate(maxNew int) (genResult, error) {
 		if err != nil {
 			return out, err
 		}
-		if !strings.HasPrefix(line, "@@TOK ") && !strings.HasPrefix(line, "@@EOS ") {
+		if !strings.HasPrefix(line, "@@TOK ") && !strings.HasPrefix(line, "@@EOS ") &&
+			!strings.HasPrefix(line, "MTP_TRACE ") && !strings.HasPrefix(line, "MTP_TRACE\t") {
 			out.RawLines = append(out.RawLines, line)
 		}
 		switch {
+		case strings.HasPrefix(line, "MTP_TRACE "):
+			ts, err := parseTraceLine(line)
+			if err != nil {
+				return out, err
+			}
+			out.Trace = append(out.Trace, ts)
 		case strings.HasPrefix(line, "@@ERR"):
 			return out, fmt.Errorf("engine error: %s", line)
 		case strings.HasPrefix(line, "@@TOK "):
@@ -369,6 +377,7 @@ type runRow struct {
 	LookupAccept   float64
 	LookupYield    float64
 	MTPYield       float64
+	VerbatimMatch  float64
 	TokenMD5       string
 }
 
@@ -410,6 +419,27 @@ func md5Tokens(tokens []int) string {
 		_, _ = h.Write(buf[:])
 	}
 	return hex.EncodeToString(h.Sum(nil))[:10]
+}
+
+// maxCommonTokenRun returns the longest contiguous run of token ids shared by a and b.
+func maxCommonTokenRun(a, b []int) int {
+	best := 0
+	prev := make([]int, len(b)+1)
+	cur := make([]int, len(b)+1)
+	for _, x := range a {
+		for j, y := range b {
+			if x == y {
+				cur[j+1] = prev[j] + 1
+				if cur[j+1] > best {
+					best = cur[j+1]
+				}
+			} else {
+				cur[j+1] = 0
+			}
+		}
+		prev, cur = cur, prev
+	}
+	return best
 }
 
 func median(vals []float64) float64 {
@@ -512,10 +542,20 @@ func main() {
 	cvec := flag.String("cvec", "", "optional control-vector GGUF path[:coef] (production profile)")
 	cvecLayers := flag.String("cvec-layers", "", "optional control-vector layer range, e.g. \"1 39\"")
 	envFile := flag.String("env-file", "", "optional KEY=VALUE env file (e.g. production B70_* flags)")
+	trace := flag.Bool("trace", false, "capture per-step MTP_TRACE lines (sets B70_MTP_TRACE=1) and write traces.tsv")
+	fitPath := flag.String("fit", "", "offline mode: fit acceptance curve and verify-row cost from traces.tsv and exit")
+	fitPolicy := flag.String("fit-policy", "", "optional comma-separated policy filter for -fit")
 	outDir := flag.String("out", "/tmp/mtp-depth-audit", "output directory")
 	timeout := flag.Duration("timeout", 240*time.Second, "engine load timeout")
 	flag.Parse()
 
+	if *fitPath != "" {
+		if err := runFit(*fitPath, *fitPolicy); err != nil {
+			fmt.Fprintln(os.Stderr, "mtp-depth-audit fit:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *model == "" {
 		fmt.Fprintln(os.Stderr, "mtp-depth-audit: -model is required")
 		os.Exit(2)
@@ -554,6 +594,9 @@ func main() {
 		overrides[k] = v
 	}
 	overrides["B70_MTP_STATS"] = "1"
+	if *trace {
+		overrides["B70_MTP_TRACE"] = "1"
+	}
 	env := makeEnv(os.Environ(), overrides)
 
 	args := []string{*bin, "--model", *model}
@@ -598,6 +641,27 @@ func main() {
 		ready["mtp"], ready["mtp_adaptive"], ready["mode"], ready["kv"])
 
 	promptCache := map[string][]int{}
+	qualityRefTokens := map[string][]int{}
+	getQualityRef := func(class string) ([]int, error) {
+		if toks, ok := qualityRefTokens[class]; ok {
+			return toks, nil
+		}
+		var text string
+		switch class {
+		case "verbatim":
+			text = verbatimReferenceBlock()
+		case "needle":
+			text = needleAccessCode()
+		default:
+			return nil, nil
+		}
+		toks, err := cli.tokenize(text)
+		if err != nil {
+			return nil, err
+		}
+		qualityRefTokens[class] = toks
+		return toks, nil
+	}
 	getPrompt := func(class string, target int) ([]int, error) {
 		key := fmt.Sprintf("%s/%d", class, target)
 		if toks, ok := promptCache[key]; ok {
@@ -637,6 +701,7 @@ func main() {
 		}
 	}
 	rows := make([]runRow, 0)
+	traceRows := make([]traceRow, 0)
 	cellIndex := 0
 	globalRun := 0
 	for _, size := range sizes {
@@ -711,6 +776,16 @@ func main() {
 						row.DecodeTokS = float64(res.GenTokens) * 1000.0 / res.DecodeMS
 						row.ITLms = res.DecodeMS / float64(maxInt(res.GenTokens, 1))
 					}
+					if class == "verbatim" || class == "needle" {
+						refToks, err := getQualityRef(class)
+						if err != nil {
+							fmt.Fprintln(os.Stderr, "mtp-depth-audit: quality reference tokenize failed:", err)
+							os.Exit(1)
+						}
+						if len(refToks) > 0 {
+							row.VerbatimMatch = 100.0 * float64(maxCommonTokenRun(res.Tokens, refToks)) / float64(len(refToks))
+						}
+					}
 					if len(res.Stats) == 0 {
 						if p.Depth != 0 {
 							fmt.Fprintf(os.Stderr, "mtp-depth-audit: missing MTP_STATS for %s %s %s rep=%d gen=%d tokens=%d raw=%q\n",
@@ -721,6 +796,12 @@ func main() {
 						parseStats(res.Stats, &row)
 					}
 					rows = append(rows, row)
+					for si, ts := range res.Trace {
+						traceRows = append(traceRows, traceRow{
+							Policy: p.Name, Class: class, Size: size, Rep: rep, Step: si,
+							traceStep: ts,
+						})
+					}
 					fmt.Fprintf(os.Stderr, "run=%d order=%d %-9s %-5s %-3s rep=%d prompt=%d gen=%d steps=%d tok/s=%.1f itl=%.2fms acc=%.1f%% avg_nd=%.2f tok/step=%.2f switches=%d\n",
 						globalRun, oi, p.Name, class, size, rep, row.PromptTokens, row.GenTokens, row.Steps,
 						row.DecodeTokS, row.ITLms, row.AcceptPct, row.AvgND, row.TokPerStep, row.DepthSwitches)
@@ -736,14 +817,14 @@ func main() {
 		fmt.Fprintln(os.Stderr, "mtp-depth-audit:", err)
 		os.Exit(1)
 	}
-	fmt.Fprintln(f, "policy\tclass\tsize\trep\torder\tprompt_tokens\tgen_tokens\tsteps\tdrafted\taccepted\taccept_pct\tavg_nd\ttok_per_step\tdecode_ms\tdecode_tok_s\titl_ms\tnd_hist\tpos_accept\tpmax_bins\tcost_policy\tdepth_switches\ttau_eff\ttau_switches\tlookup_steps\tlookup_drafted\tlookup_accepted\tlookup_accept\tlookup_yield\tmtp_yield\ttok_md5")
+	fmt.Fprintln(f, "policy\tclass\tsize\trep\torder\tprompt_tokens\tgen_tokens\tsteps\tdrafted\taccepted\taccept_pct\tavg_nd\ttok_per_step\tdecode_ms\tdecode_tok_s\titl_ms\tnd_hist\tpos_accept\tpmax_bins\tcost_policy\tdepth_switches\ttau_eff\ttau_switches\tlookup_steps\tlookup_drafted\tlookup_accepted\tlookup_accept\tlookup_yield\tmtp_yield\tquality_match_pct\ttok_md5")
 	for _, r := range rows {
-		fmt.Fprintf(f, "%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%.2f\t%.3f\t%.3f\t%.2f\t%.2f\t%.3f\t%s\t%s\t%s\t%d\t%d\t%s\t%d\t%d\t%d\t%d\t%.4f\t%.2f\t%.2f\t%s\n",
+		fmt.Fprintf(f, "%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%.2f\t%.3f\t%.3f\t%.2f\t%.2f\t%.3f\t%s\t%s\t%s\t%d\t%d\t%s\t%d\t%d\t%d\t%d\t%.4f\t%.2f\t%.2f\t%.1f\t%s\n",
 			r.Policy, r.Class, r.Size, r.Rep, r.Order, r.PromptTokens, r.GenTokens, r.Steps,
 			r.Drafted, r.Accepted, r.AcceptPct, r.AvgND, r.TokPerStep, r.DecodeMS,
 			r.DecodeTokS, r.ITLms, r.DepthHist, r.PosAccept, r.PmaxBins, r.CostPolicy,
 			r.DepthSwitches, r.TauEff, r.TauSwitches, r.LookupSteps, r.LookupDrafted,
-			r.LookupAccepted, r.LookupAccept, r.LookupYield, r.MTPYield, r.TokenMD5)
+			r.LookupAccepted, r.LookupAccept, r.LookupYield, r.MTPYield, r.VerbatimMatch, r.TokenMD5)
 	}
 	f.Close()
 
@@ -794,6 +875,29 @@ func main() {
 		fmt.Fprintf(os.Stderr, "%-9s %-5s %-3s %d %8.2f [%6.2f..%6.2f] %6.2f %7.1f %7.2f %8.2f\n",
 			k.policy, k.class, k.size, len(rr), median(tps), lo, hi, median(itl),
 			median(acc), median(nd), median(tpsS))
+	}
+	tracePath := filepath.Join(*outDir, "traces.tsv")
+	if len(traceRows) > 0 {
+		tf, err := os.Create(tracePath)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "mtp-depth-audit:", err)
+			os.Exit(1)
+		}
+		fmt.Fprintln(tf, "policy\tclass\tsize\trep\tstep\tpos\tnd\taccepted\tverify_m\tstep_ms\tdraft_ms\tverify_ms\tpmax")
+		for _, r := range traceRows {
+			var pm strings.Builder
+			for i, p := range r.Pmax {
+				if i > 0 {
+					pm.WriteByte(',')
+				}
+				fmt.Fprintf(&pm, "%.5f", p)
+			}
+			fmt.Fprintf(tf, "%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%.3f\t%.3f\t%.3f\t%s\n",
+				r.Policy, r.Class, r.Size, r.Rep, r.Step, r.Pos, r.ND, r.Accepted,
+				r.VerifyM, r.StepMS, r.DraftMS, r.VerifyMS, pm.String())
+		}
+		tf.Close()
+		fmt.Fprintf(os.Stderr, "mtp-depth-audit: wrote %s (%d steps)\n", tracePath, len(traceRows))
 	}
 	fmt.Fprintf(os.Stderr, "\nmtp-depth-audit: wrote %s and %s\n", runsPath, sumPath)
 }

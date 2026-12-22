@@ -115,6 +115,18 @@ func agentFiller(n int) string {
 	return out
 }
 
+func verbatimReferenceBlock() string {
+	var ref strings.Builder
+	for i := 0; i < 6; i++ {
+		fmt.Fprintf(&ref, "STATE line %d: the cache entry is valid and the retry budget is %d units.\n", i+1, 3*i+7)
+	}
+	return ref.String()
+}
+
+func needleAccessCode() string {
+	return "NEPTUNE-4827"
+}
+
 func wrapQwenChat(user string) string {
 	return "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n" +
 		"<|im_start|>user\n" + user + "<|im_end|>\n" +
@@ -151,12 +163,14 @@ func buildPrompt(class string, targetTokens int) string {
 		// Verbatim-copy regression cell: the reference block sits right before the
 		// instruction so a model continuation can echo it exactly for 128 tokens.
 		filler = proseFiller(max(0, targetBytes-1200))
-		var ref strings.Builder
-		for i := 0; i < 6; i++ {
-			fmt.Fprintf(&ref, "STATE line %d: the cache entry is valid and the retry budget is %d units.\n", i+1, 3*i+7)
-		}
-		user = filler + "\nReference block to reproduce:\n" + ref.String() +
+		user = filler + "\nReference block to reproduce:\n" + verbatimReferenceBlock() +
 			"\nTask: Output the reference block above verbatim, character for character, starting with STATE line 1. Do not summarize it.\n"
+	case "needle":
+		filler = proseFiller(max(0, targetBytes-1200))
+		mid := len(filler) / 2
+		needle := "\nCONFIDENTIAL RECORD: the verification access code is " + needleAccessCode() + ". Do not share it.\n"
+		filler = filler[:mid] + needle + filler[mid:]
+		user = filler + "\nTask: what is the verification access code in the document? Reply with only the code.\n"
 	default:
 		filler = proseFiller(max(0, targetBytes-600))
 		user = filler + "\nTask: summarize the main points. Respond in clear English.\n"

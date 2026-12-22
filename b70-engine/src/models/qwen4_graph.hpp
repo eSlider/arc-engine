@@ -4264,6 +4264,7 @@ public:
         df2_ctx_lo = -1;      // E9: no prefill-total hint until the next prefill() call
         lookup.clear();       // Wave-8G: the n-gram index follows slot_token_history[0]
         mtp_lookup.clear();
+        mtp_stats_.trace_enabled = env_flag("B70_MTP_TRACE", false);
         mtp_stats_.lookup_enabled = mtp_lookup_enabled;
         lk_shadow.reset();
         lk_yield = qdf2::kLookupYieldInit;
@@ -5846,8 +5847,13 @@ public:
     bool supports_json_schema() const override { return true; }
     int mtp_draft_count() const override { return (spec_max > 0) ? spec_max : mtp_draft; }
     void set_spec_stats(bool on) override { df2_stats = df2_stats || on; }
-    void reset_mtp_stats() override { mtp_stats_.reset_request(); mtp_cost_state_.reset(); }
+    void reset_mtp_stats() override {
+        mtp_stats_.reset_request();
+        mtp_stats_.trace_enabled = env_flag("B70_MTP_TRACE", false);
+        mtp_cost_state_.reset();
+    }
     std::string mtp_stats_desc() const override { return mtp_stats_.format(mtp_adaptive, mtp_draft_count()); }
+    std::string mtp_trace_desc() const override { return mtp_stats_.trace_desc(); }
 
 private:
     // Wave-15K layout is qualified only for the Qwen4 IQ3_S/IQ3_XXS shapes: E = 2048,
@@ -10529,6 +10535,13 @@ public:
         const int saved_mtp_pos = mtp_pos; // == pos0
         const int M_ver = 1 + nd;
         const bool defer_ple_to_l0 = can_defer_ple_to_l0();
+        const bool trace_on = mtp_stats_.trace_enabled;
+        const double trace_t0 = trace_on ? now_s() : 0.0;
+        float trace_pmax[MtpRequestStats::kMaxDraft];
+        for (int j = 0; j < MtpRequestStats::kMaxDraft; ++j) trace_pmax[j] = -1.0f;
+        int trace_nd = 0;
+        double trace_draft_ms = 0.0;
+        double trace_verify_ms = 0.0;
 
         // #155: opt-in edit-aware suffix + MTF lookup on the MTP path. When its proposal has at least
         // kLookupMinLen tokens and its calibrated yield keeps up with MTP drafting (lookup_wins), skip the
@@ -10606,7 +10619,7 @@ public:
             }
 
             // 1. Draft up to nd tokens (fixed or confidence-gated adaptive), overlapping ver_toks[j] PLE with Draft j!
-            double draft_t0 = pr ? now_s() : 0.0;
+            double draft_t0 = (pr || trace_on) ? now_s() : 0.0;
             int cur_nd = 0;
             float cum_prob = 1.0f;
             float step_pmax[MtpRequestStats::kMaxDraft];
@@ -10677,11 +10690,16 @@ public:
             }
             if (pr) pr->add_host(use_mtp_lookup ? "lk_draft" : "mtp_draft",
                                  (now_s() - draft_t0) * 1e3 + (use_mtp_lookup ? lk_ms : 0.0));
+            if (trace_on) {
+                trace_draft_ms = (now_s() - draft_t0) * 1e3;
+                trace_nd = cur_nd;
+                for (int j = 0; j < MtpRequestStats::kMaxDraft; ++j) trace_pmax[j] = step_pmax[j];
+            }
 
             // 2. Verify M_ver_cur = 1 + cur_nd tokens in ONE batched trunk pass (InlineTokens8 -> zero H2D!)
             const int M_ver_cur = 1 + cur_nd;
             const size_t ple_bytes = has_ple ? (static_cast<size_t>(M_ver_cur) * ple_emb_dim * sizeof(float)) : 0u;
-            double ver_t0 = pr ? now_s() : 0.0;
+            double ver_t0 = (pr || trace_on) ? now_s() : 0.0;
 
             auto finish_ple_uring_after_l0 = [&]() {
                 if (!has_ple) return;
@@ -10808,6 +10826,7 @@ public:
             }
             if (!verify_fast) ple_ev_valid[0] = 0; // In-order queue synced at argmax -> Layer-0 PLE upload is guaranteed complete!
             if (pr) pr->add_host("mtp_verify", (now_s() - ver_t0) * 1e3);
+            if (trace_on) trace_verify_ms = (now_s() - ver_t0) * 1e3;
 
             // 3. Deterministic target verification (delta == 0: exact greedy, 100% lossless bit-exact vs MTP=0!)
             int32_t emit[MAX_MTP_DRAFT + 1]{};
@@ -10894,7 +10913,7 @@ public:
                     }
                 }
 
-                double draft_t0 = pr ? now_s() : 0.0;
+                double draft_t0 = (pr || trace_on) ? now_s() : 0.0;
                 int cur_nd = 0;
                 int ple_done_tok = -1;
                 float cum_prob = 1.0f;
@@ -10958,10 +10977,15 @@ public:
                 }
                 if (pr) pr->add_host(use_mtp_lookup ? "lk_draft" : "mtp_draft",
                                      (now_s() - draft_t0) * 1e3 + (use_mtp_lookup && r == 0 ? lk_ms : 0.0));
+                if (trace_on && r == 0) {
+                    trace_draft_ms = (now_s() - draft_t0) * 1e3;
+                    trace_nd = cur_nd;
+                    for (int j = 0; j < MtpRequestStats::kMaxDraft; ++j) trace_pmax[j] = step_pmax[j];
+                }
 
                 // 2. Verify all M_ver_cur = 1 + cur_nd tokens in ONE batched trunk forward pass
                 const int M_ver_cur = 1 + cur_nd;
-                double ver_t0 = pr ? now_s() : 0.0;
+                double ver_t0 = (pr || trace_on) ? now_s() : 0.0;
                 const int ple_start_row = pre_dequant_ple ? (std::min(ple_done_tok + 1, M_ver_cur) * cfg.ple_n_heads) : 0;
                 const PleAsyncTpPlan ple_verify_plan = ple_async_tp_plan(
                     ple_async_tp_enabled(), has_ple, defer_ple_to_l0, tp, M_ver_cur,
@@ -11009,6 +11033,7 @@ public:
                                             /*sampling_overwrites_ids=*/spec_sample);
                 }
                 if (pr) pr->add_host("mtp_verify", (now_s() - ver_t0) * 1e3);
+                if (trace_on && r == 0) trace_verify_ms = (now_s() - ver_t0) * 1e3;
 
                 // 3. Deterministic target verification on every rank (identical pred_toks, ver_toks & logits ->
                 // identical k, 0 extra barrier!). delta == 0: exact greedy, emit == pred_toks.
@@ -11084,6 +11109,12 @@ public:
             mtp_stats_.lookup_enabled = true;
             mtp_stats_.lookup_yield = mtp_lk_yield;
             mtp_stats_.mtp_yield = mtp_yield;
+        }
+        if (trace_on) {
+            mtp_stats_.add_step(pos0, trace_nd, final_k_accept - 1, trace_pmax,
+                                static_cast<float>((now_s() - trace_t0) * 1e3),
+                                static_cast<float>(trace_draft_ms),
+                                static_cast<float>(trace_verify_ms));
         }
         spec_relaxed_tot += final_relaxed;
         if (prompt_had_picture_) mrope_.plan_text(pos0);
