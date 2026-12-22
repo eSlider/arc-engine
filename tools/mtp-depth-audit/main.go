@@ -340,30 +340,36 @@ func (c *client) close() {
 }
 
 type runRow struct {
-	Policy        string
-	Class         string
-	Size          string
-	Rep           int
-	Order         int
-	PromptTokens  int
-	GenTokens     int
-	Steps         int
-	Drafted       int
-	Accepted      int
-	AcceptPct     float64
-	AvgND         float64
-	TokPerStep    float64
-	DecodeMS      float64
-	DecodeTokS    float64
-	ITLms         float64
-	DepthHist     string
-	PosAccept     string
-	PmaxBins      string
-	CostPolicy    int
-	DepthSwitches int
-	TauEff        string
-	TauSwitches   int
-	TokenMD5      string
+	Policy         string
+	Class          string
+	Size           string
+	Rep            int
+	Order          int
+	PromptTokens   int
+	GenTokens      int
+	Steps          int
+	Drafted        int
+	Accepted       int
+	AcceptPct      float64
+	AvgND          float64
+	TokPerStep     float64
+	DecodeMS       float64
+	DecodeTokS     float64
+	ITLms          float64
+	DepthHist      string
+	PosAccept      string
+	PmaxBins       string
+	CostPolicy     int
+	DepthSwitches  int
+	TauEff         string
+	TauSwitches    int
+	LookupSteps    int
+	LookupDrafted  int
+	LookupAccepted int
+	LookupAccept   float64
+	LookupYield    float64
+	MTPYield       float64
+	TokenMD5       string
 }
 
 func parseStats(stats map[string]string, r *runRow) {
@@ -377,6 +383,12 @@ func parseStats(stats map[string]string, r *runRow) {
 	r.DepthSwitches, _ = strconv.Atoi(stats["depth_switches"])
 	r.TauSwitches, _ = strconv.Atoi(stats["tau_switches"])
 	r.TauEff = fmt.Sprintf("%s/%s/%s/%s/%s", stats["tau"], stats["tau_cum"], stats["decay"], stats["tau_skip"], stats["drop_tail"])
+	r.LookupSteps, _ = strconv.Atoi(stats["lookup_steps"])
+	r.LookupDrafted, _ = strconv.Atoi(stats["lookup_drafted"])
+	r.LookupAccepted, _ = strconv.Atoi(stats["lookup_accepted"])
+	r.LookupAccept, _ = strconv.ParseFloat(stats["lookup_accept"], 64)
+	r.LookupYield, _ = strconv.ParseFloat(stats["lookup_yield"], 64)
+	r.MTPYield, _ = strconv.ParseFloat(stats["mtp_yield"], 64)
 	if r.Steps > 0 {
 		r.AvgND = float64(r.Drafted) / float64(r.Steps)
 		r.TokPerStep = float64(r.Steps+r.Accepted) / float64(r.Steps)
@@ -710,13 +722,14 @@ func main() {
 		fmt.Fprintln(os.Stderr, "mtp-depth-audit:", err)
 		os.Exit(1)
 	}
-	fmt.Fprintln(f, "policy\tclass\tsize\trep\torder\tprompt_tokens\tgen_tokens\tsteps\tdrafted\taccepted\taccept_pct\tavg_nd\ttok_per_step\tdecode_ms\tdecode_tok_s\titl_ms\tnd_hist\tpos_accept\tpmax_bins\tcost_policy\tdepth_switches\ttau_eff\ttau_switches\ttok_md5")
+	fmt.Fprintln(f, "policy\tclass\tsize\trep\torder\tprompt_tokens\tgen_tokens\tsteps\tdrafted\taccepted\taccept_pct\tavg_nd\ttok_per_step\tdecode_ms\tdecode_tok_s\titl_ms\tnd_hist\tpos_accept\tpmax_bins\tcost_policy\tdepth_switches\ttau_eff\ttau_switches\tlookup_steps\tlookup_drafted\tlookup_accepted\tlookup_accept\tlookup_yield\tmtp_yield\ttok_md5")
 	for _, r := range rows {
-		fmt.Fprintf(f, "%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%.2f\t%.3f\t%.3f\t%.2f\t%.2f\t%.3f\t%s\t%s\t%s\t%d\t%d\t%s\t%d\t%s\n",
+		fmt.Fprintf(f, "%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%.2f\t%.3f\t%.3f\t%.2f\t%.2f\t%.3f\t%s\t%s\t%s\t%d\t%d\t%s\t%d\t%d\t%d\t%d\t%.4f\t%.2f\t%.2f\t%s\n",
 			r.Policy, r.Class, r.Size, r.Rep, r.Order, r.PromptTokens, r.GenTokens, r.Steps,
 			r.Drafted, r.Accepted, r.AcceptPct, r.AvgND, r.TokPerStep, r.DecodeMS,
 			r.DecodeTokS, r.ITLms, r.DepthHist, r.PosAccept, r.PmaxBins, r.CostPolicy,
-			r.DepthSwitches, r.TauEff, r.TauSwitches, r.TokenMD5)
+			r.DepthSwitches, r.TauEff, r.TauSwitches, r.LookupSteps, r.LookupDrafted,
+			r.LookupAccepted, r.LookupAccept, r.LookupYield, r.MTPYield, r.TokenMD5)
 	}
 	f.Close()
 
@@ -738,12 +751,12 @@ func main() {
 		os.Exit(1)
 	}
 	defer sf.Close()
-	fmt.Fprintln(sf, "policy\tclass\tsize\tn\ttok_s_median\ttok_s_min\ttok_s_max\titl_ms_median\taccept_pct_median\tavg_nd_median\ttok_step_median\tsteps_median")
+	fmt.Fprintln(sf, "policy\tclass\tsize\tn\ttok_s_median\ttok_s_min\ttok_s_max\titl_ms_median\taccept_pct_median\tavg_nd_median\ttok_step_median\tsteps_median\tlookup_steps_median\tlookup_drafted_median\tlookup_accepted_median\tlookup_accept_median\tlookup_yield_median\tmtp_yield_median")
 	fmt.Fprintln(os.Stderr, "\npolicy    class  size n  tok/s(med) [min..max]   ITLms  accept%  avg_nd  tok/step")
 	for _, k := range order {
 		rr := group[k]
 		var tps, itl, acc, nd, tpsS []float64
-		var steps []float64
+		var steps, lkSteps, lkDrafted, lkAccepted, lkAccept, lkYield, mtpYield []float64
 		for _, r := range rr {
 			tps = append(tps, r.DecodeTokS)
 			itl = append(itl, r.ITLms)
@@ -751,11 +764,19 @@ func main() {
 			nd = append(nd, r.AvgND)
 			tpsS = append(tpsS, r.TokPerStep)
 			steps = append(steps, float64(r.Steps))
+			lkSteps = append(lkSteps, float64(r.LookupSteps))
+			lkDrafted = append(lkDrafted, float64(r.LookupDrafted))
+			lkAccepted = append(lkAccepted, float64(r.LookupAccepted))
+			lkAccept = append(lkAccept, r.LookupAccept)
+			lkYield = append(lkYield, r.LookupYield)
+			mtpYield = append(mtpYield, r.MTPYield)
 		}
 		lo, hi := minMax(tps)
-		fmt.Fprintf(sf, "%s\t%s\t%s\t%d\t%.2f\t%.2f\t%.2f\t%.3f\t%.2f\t%.3f\t%.3f\t%.1f\n",
+		fmt.Fprintf(sf, "%s\t%s\t%s\t%d\t%.2f\t%.2f\t%.2f\t%.3f\t%.2f\t%.3f\t%.3f\t%.1f\t%.1f\t%.1f\t%.1f\t%.3f\t%.2f\t%.2f\n",
 			k.policy, k.class, k.size, len(rr), median(tps), lo, hi, median(itl),
-			median(acc), median(nd), median(tpsS), median(steps))
+			median(acc), median(nd), median(tpsS), median(steps),
+			median(lkSteps), median(lkDrafted), median(lkAccepted), median(lkAccept),
+			median(lkYield), median(mtpYield))
 		fmt.Fprintf(os.Stderr, "%-9s %-5s %-3s %d %8.2f [%6.2f..%6.2f] %6.2f %7.1f %7.2f %8.2f\n",
 			k.policy, k.class, k.size, len(rr), median(tps), lo, hi, median(itl),
 			median(acc), median(nd), median(tpsS))

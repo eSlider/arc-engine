@@ -423,3 +423,154 @@ invariant verification or a stronger per-position/per-request acceptance model
 and a broader prompt corpus before shipping. Keep the opt-in helper, harness
 extensions and host tests as default-off evaluation code; production adaptive
 MTP4 remains unchanged.
+
+## #155 — edit-aware prompt lookup on the MTP path (opt-in, clean negative)
+
+Part of epic #101 (H2). `B70_MTP_LOOKUP=1` (default off) adds an edit-aware
+suffix + MTF/recent-priority prompt-lookup proposal source on the production
+MTP path. It builds on public `PromptLookup`/`LookupShadow` and
+`lookup_wins()` accounting without changing target verification, protocol,
+snapshots or model formats; the existing exact n-gram `PromptLookup` stays
+unchanged for the DFlash2 path when the flag is off. Defaults, production
+config/unit/container/dist and DFlash2 are untouched.
+
+### Proposal source and MTP integration
+
+- `EditAwarePromptLookup` (`b70-engine/src/models/qwen4_dflash2_host.hpp`):
+  suffix tables for lengths 2..n (default n=4 via `B70_LOOKUP_N`), each bounded
+  to 16,384 keys; up to four candidate follower positions per key in
+  recency/MTF order; append-only incremental sync with rewind rebuild; every
+  candidate is fully re-checked against the history, so hash collisions or
+  stale entries only lose proposals. Longest available continuation wins
+  (ties: longer suffix, then MTF order); acceptance promotes the winning
+  candidate (`note_accepted`). Shorter-suffix fallback re-syncs after local
+  1-4-token edits, while multi-candidate buckets keep older copies when a newer
+  retry overwrote the exact map entry.
+- `decode_step_mtp_impl`: when a proposal has >= 2 tokens and its
+  shadow-calibrated yield keeps up with MTP drafting
+  (`mtp_lookup_calibrated && lookup_wins(lk_nd, mtp_lk_yield, mtp_yield)`, where
+  `mtp_lk_yield` starts at 0 and only rises from `LookupShadow` scores on
+  ordinary MTP steps), the Layer-40 draft pass is skipped and the lookup tokens
+  enter the existing exact verify/commit/resync path. Pictures, JSON/structured
+  output, sampling penalties, speed-mode relaxed acceptance and cost-policy
+  calibration fall back to normal MTP drafting. `MTP_STATS` appends lookup
+  counters only when the flag is enabled.
+
+### Host trace benchmark (`tools/mtp-lookup-trace`, no GPU)
+
+Deterministic public-safe pseudo-token streams: 4K/60K prompt/history shapes,
+512-token continuations, n=4, max proposal 4. `code` and `agent` copy/edit
+tool-schema/retry spans; `natural` is mostly fresh prose with short phrase
+copies; `random-edit` repeats one template with local 1-4-token edits.
+`sync ms` is the one-time first-query index build; `host us/step` excludes that
+first bulk sync. Values are from one run on the host CPU (median; mean stayed
+within 0.08-1.24 us/step).
+
+| class | history | index | steps | avg prop | hit% | useful>=2% | acc/step | acc/draft | sync ms | host us/step | entries |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| code | 4K | exact-ngram | 204 | 2.23 | 55.9 | 55.9 | 1.50 | 0.676 | 0.18 | 0.10 | 1302 |
+| code | 4K | edit-suffix-mtf | 167 | 2.96 | 74.3 | 74.3 | 2.06 | 0.695 | 1.07 | 0.37 | 3133 |
+| agent | 4K | exact-ngram | 190 | 2.12 | 53.2 | 53.2 | 1.69 | 0.799 | 0.11 | 0.08 | 1012 |
+| agent | 4K | edit-suffix-mtf | 152 | 2.92 | 73.0 | 73.0 | 2.36 | 0.809 | 1.27 | 0.43 | 2469 |
+| natural | 4K | exact-ngram | 261 | 1.67 | 42.1 | 41.8 | 0.96 | 0.572 | 0.08 | 0.08 | 869 |
+| natural | 4K | edit-suffix-mtf | 199 | 2.99 | 74.9 | 74.9 | 1.57 | 0.524 | 0.45 | 0.34 | 2001 |
+| random-edit | 4K | exact-ngram | 176 | 2.38 | 59.7 | 59.7 | 1.90 | 0.801 | 0.11 | 0.13 | 790 |
+| random-edit | 4K | edit-suffix-mtf | 152 | 2.99 | 75.0 | 75.0 | 2.36 | 0.791 | 0.76 | 0.43 | 1861 |
+| code | 60K | exact-ngram | 199 | 2.16 | 54.3 | 54.3 | 1.57 | 0.726 | 4.84 | 0.08 | 8369 |
+| code | 60K | edit-suffix-mtf | 168 | 3.11 | 78.6 | 78.0 | 2.04 | 0.656 | 14.08 | 0.74 | 18880 |
+| agent | 60K | exact-ngram | 184 | 2.24 | 56.0 | 56.0 | 1.78 | 0.794 | 0.82 | 0.11 | 1802 |
+| agent | 60K | edit-suffix-mtf | 145 | 3.12 | 77.9 | 77.9 | 2.52 | 0.810 | 14.04 | 0.48 | 4208 |
+| natural | 60K | exact-ngram | 258 | 1.67 | 41.9 | 41.9 | 0.98 | 0.588 | 0.88 | 0.07 | 2302 |
+| natural | 60K | edit-suffix-mtf | 197 | 3.00 | 75.1 | 75.1 | 1.59 | 0.531 | 14.59 | 0.72 | 4606 |
+| random-edit | 60K | exact-ngram | 191 | 2.17 | 54.5 | 54.5 | 1.68 | 0.773 | 1.22 | 0.09 | 2239 |
+| random-edit | 60K | edit-suffix-mtf | 167 | 2.77 | 69.5 | 69.5 | 2.06 | 0.745 | 13.90 | 0.41 | 4508 |
+
+Host proposal cost is 0.34-0.74 us/step (one-time 1.1-14.6 ms full-history
+index build) with bounded memory (max 18,880 entries observed, hard cap
+3 x 16,384 at n=4). On these synthetic streams edit-aware suffix+MTF raises
+accepted drafts/step 23-64% over exact n-gram (code 4K 1.50->2.06, agent 4K
+1.69->2.36, random-edit 4K 1.90->2.36), at similar or better acceptance per
+draft on code/agent. The natural stream is synthetic and over-repetitive, so
+its trace gain is not a production claim; it only bounds non-repeat host
+overhead.
+
+### Same-binary production-profile A/B
+
+2x Intel Arc B580, AOT `intel_gpu_bmg_g21`, Qwen4-35B-A3B XeBit3, TP=2,
+ctx 262144, `q8_0` balanced, MTP4 adaptive (`tau 0.90`, `tau_cum 0.10`,
+decay 0.95), production `B70_*` env, same binary with `B70_MTP_LOOKUP=0`
+(off) vs `=1` (on). Deterministic public-safe code/prose/agent prompts:
+4K = 3,956/4,022/4,028 tokens, 60K = 59,739/60,178/60,031 tokens; 128
+generated tokens; medians of 2 repeats per cell/arm. Greedy and sampled
+(`T=1.0, top-p=0.95, top-k=20, seed=12345`) were separate windows/processes.
+
+| class | size | mode | off tok/s | on tok/s | delta | ITL ms off→on | lookup steps | drafted/accepted | accept% off→on |
+|---|---|---|---:|---:|---:|---|---:|---|---|
+| code | 4K | greedy | 185.64 | 188.71 | +1.65% | 5.387→5.299 | 0 | 0/0 | 69.15→69.15 |
+| prose | 4K | greedy | 181.54 | 185.18 | +2.01% | 5.509→5.401 | 0 | 0/0 | 67.78→67.78 |
+| agent | 4K | greedy | 189.91 | 180.80 | −4.80% | 5.268→5.534 | 1 | 4/0 | 63.81→61.47 |
+| code | 60K | greedy | 172.88 | 174.25 | +0.79% | 5.791→5.741 | 1 | 4/0 | 69.47→68.04 |
+| prose | 60K | greedy | 150.79 | 148.38 | −1.60% | 6.633→6.742 | 0 | 0/0 | 54.64→54.64 |
+| agent | 60K | greedy | 177.27 | 166.42 | −6.12% | 5.643→6.011 | 5 | 20/3 | 69.79→60.55 |
+| code | 4K | sampled | 163.38 | 166.62 | +1.98% | 6.121→6.002 | 3 | 12/8 | 79.31→78.02 |
+| prose | 4K | sampled | 144.00 | 147.37 | +2.34% | 6.945→6.791 | 0 | 0/0 | 57.73→57.73 |
+| agent | 4K | sampled | 154.00 | 144.81 | −5.97% | 6.494→6.906 | 2 | 8/0 | 67.35→61.17 |
+| code | 60K | sampled | 146.28 | 140.42 | −4.01% | 6.842→7.122 | 0 | 0/0 | 70.00→70.00 |
+| prose | 60K | sampled | 134.92 | 137.35 | +1.80% | 7.412→7.282 | 0 | 0/0 | 60.64→60.64 |
+| agent | 60K | sampled | 135.30 | 132.74 | −1.89% | 7.393→7.534 | 0 | 0/0 | 57.43→57.43 |
+
+Lookup ran on 0-5 steps per 128-token request: calibrated yield (EWMA from
+`LookupShadow` scores, shown in `MTP_STATS`) stayed below the drafting yield
+(`mtp_yield` 0.72-1.69 vs lookup yield 0.47-2.25) on most cells. When it did
+fire, accepted drafts were low or zero on agent cells (sampled agent 4K: 2
+steps, 8 drafted, 0 accepted; greedy agent 60K: 5 steps, 20 drafted, 3
+accepted) and the larger verify width lowered acceptance/throughput. The one
+positive coding-agent cell (sampled code 4K +1.98%, 3 steps, 8/12 accepted)
+is isolated and does not offset repeatable agent regressions; the small
+prose/code positive cells are within 2 repeats' timing noise (no lookup steps
+fired there).
+
+### Parity, determinism and build gates
+
+- **Lossless f16 fixed-policy-width identity.** `--mode lossless --kv f16
+  --ctx 8192`, fixed MTP4 (`--mtp 4`, adaptive off), 4K greedy, off vs on:
+  token-id MD5 identical for code (`d259fba53b`), prose (`242101704f`) and
+  agent (`b112418b92`). The on arm scored shadow proposals during the run
+  (`lookup_yield` 0.20-0.40, `mtp_yield` 0.78-1.49) and declined to skip the
+  draft pass because calibrated yield did not beat drafting; target
+  verification is unchanged.
+- **q8_0 determinism.** Both repeats of every off and on cell produced
+  identical `tok_md5` and identical acceptance/depth histograms. Cross-arm
+  MD5 matches in 10/12 cells; it differs only in greedy agent 60K
+  (`b60f958448` off → `ee23b1a910` on) and sampled agent 4K
+  (`2f39792e03` off → `993367a749` on), cells where lookup skipped drafting;
+  balanced `q8_0` verify-width non-invariance explains cross-arm differences
+  while per-policy determinism holds.
+- **AOT G21 and spills.** `scripts/build.sh` AOT G21 succeeded;
+  `scripts/verify-aot.sh` passed. Spill gate: 19 images, 2,019 kernels,
+  3 spilling (`GqaFlashAttn256Fa2Kernel<0/1>` prefill 35,520/26,816 B and
+  `QsaSparseAttn256XmxQ8Kernel` prefill 1,152 B), total 63,488 B — all
+  pre-existing prefill kernels; no device kernel changed, 0 new spills.
+- **Host tests.** `shared/test_shared_cpu.cpp` adds
+  `test_mtp_edit_aware_prompt_lookup` (multi-candidate longest continuation,
+  MTF promotion, suffix fallback after edits, bounded append-only index,
+  collision/stale safety, reset/shadow contract) and passes. Go `go test
+  -race ./...` and `go vet ./...` pass, including new
+  `tools/mtp-lookup-trace` tests and extended `tools/mtp-depth-audit` lookup
+  accounting tests; `git diff --check` is clean.
+
+### Conclusion
+
+**Clean negative for shipping.** The host trace shows a real proposal-quality
+and host-cost headroom for edit-aware suffix+MTF on synthetic repeat/edit
+streams, and the opt-in MTP path is lossless and deterministic. On the
+production-profile 4K/60K matrix, however, calibrated lookup still fired on
+low-evidence agent steps (sometimes with zero accepted drafts), and coding-
+agent decode/ITL regressed on the greedy agent cells (−4.8% 4K, −6.1% 60K)
+and sampled agent 4K (−6.0%)/code 60K (−4.0%) without a repeatable coding-agent
+win; the natural/prose deltas were small and mixed-sign (within repeat noise
+where lookup never fired). Keep the opt-in helper, trace tool and tests as
+default-off evaluation code; production adaptive MTP4 remains unchanged. A
+future slice would need a stricter shadow-calibration gate (more than one
+scored proposal / per-step confidence) and a broader real coding-agent corpus
+before retrying this proposal source.

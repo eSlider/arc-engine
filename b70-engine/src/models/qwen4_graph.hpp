@@ -734,6 +734,18 @@ public:
     float df2_yield = qdf2::kDf2YieldInit;
     long long lk_steps = 0, lk_drafted = 0, lk_accepted = 0;              // per request
     long long lk_tot_steps = 0, lk_tot_drafted = 0, lk_tot_accepted = 0;  // session
+    // #155: opt-in edit-aware suffix + MTF prompt lookup on the MTP path (B70_MTP_LOOKUP=1, default off).
+    // Reuses the lookup shadow/yield EWMA and lookup_wins() rule; the MTP draft-pass yield calibrates the
+    // comparison (mtp_yield). Lossless: lookup tokens go through the unchanged exact verify path.
+    qdf2::EditAwarePromptLookup mtp_lookup = []() {
+        qdf2::EditAwarePromptLookup l;
+        if (env_flag("B70_MTP_LOOKUP", false)) l.configure(env_int("B70_LOOKUP_N", 4));
+        return l;
+    }();
+    bool mtp_lookup_enabled = env_flag("B70_MTP_LOOKUP", false);
+    float mtp_lk_yield = 0.0f;          // shadow-calibrated lookup yield (0 until a proposal is scored)
+    float mtp_yield = qdf2::kDf2YieldInit;
+    bool mtp_lookup_calibrated = false;
     // Wave-8H draft LM-head shortlist (B70_DF2_SHORTLIST, default auto = rows [0, 98304) U [248000, vocab) at TP = 1
     // on a full head with an exact in-place row slice; qdf2::plan_df2_shortlist). Draft-only: the verify head is
     // always the full vocab. A request widens to the full draft head for good once its prompt or output holds a
@@ -4249,8 +4261,13 @@ public:
         if (df2) df2->xedraft_reset_history();
         df2_ctx_lo = -1;      // E9: no prefill-total hint until the next prefill() call
         lookup.clear();       // Wave-8G: the n-gram index follows slot_token_history[0]
+        mtp_lookup.clear();
+        mtp_stats_.lookup_enabled = mtp_lookup_enabled;
         lk_shadow.reset();
         lk_yield = qdf2::kLookupYieldInit;
+        mtp_lk_yield = 0.0f;
+        mtp_lookup_calibrated = false;
+        mtp_yield = qdf2::kDf2YieldInit;
         df2_yield = qdf2::kDf2YieldInit;
         df2_shortlist_widened = false;   // Wave-8H: every request starts on the draft shortlist
         df2_widen.reset();
@@ -4913,8 +4930,12 @@ public:
         // Everything derived from "what the sequence has seen so far" is rebuilt from the restored history;
         // the drafter's proposals stay verified exactly, so this changes speed, never the emitted tokens.
         lookup.clear();
+        mtp_lookup.clear();
         lk_shadow.reset();
         lk_yield = qdf2::kLookupYieldInit;
+        mtp_lk_yield = 0.0f;
+        mtp_lookup_calibrated = false;
+        mtp_yield = qdf2::kDf2YieldInit;
         df2_yield = qdf2::kDf2YieldInit;
         df2_widen.reset();
         df2_sl_scanned = 0;
@@ -5464,8 +5485,12 @@ public:
         for (size_t s = 1; s < slot_token_history.size(); ++s) slot_token_history[s].clear();
         if (df2) df2->xedraft_reset_history();
         lookup.clear();
+        mtp_lookup.clear();
         lk_shadow.reset();
         lk_yield = qdf2::kLookupYieldInit;
+        mtp_lk_yield = 0.0f;
+        mtp_lookup_calibrated = false;
+        mtp_yield = qdf2::kDf2YieldInit;
         df2_yield = qdf2::kDf2YieldInit;
         df2_widen.reset();
         df2_sl_scanned = 0;
@@ -10499,6 +10524,32 @@ public:
         const int M_ver = 1 + nd;
         const bool defer_ple_to_l0 = can_defer_ple_to_l0();
 
+        // #155: opt-in edit-aware suffix + MTF lookup on the MTP path. When its proposal has at least
+        // kLookupMinLen tokens and its calibrated yield keeps up with MTP drafting (lookup_wins), skip the
+        // Layer-40 draft pass and feed the host tokens into the unchanged exact verify path. Unsafe lanes
+        // (pictures, penalties, structured/JSON, speed-mode relaxed acceptance, cost-policy calibration) fall
+        // back to normal MTP drafting.
+        int32_t lk_toks[MAX_MTP_DRAFT + 1]{};
+        lk_toks[0] = cur_tok;
+        int lk_nd = 0;
+        double lk_ms = 0.0;
+        bool use_mtp_lookup = false;
+        const bool mtp_lookup_safe = mtp_lookup_enabled && !prompt_had_picture_ &&
+                                     !(mtp_adaptive.enabled && mtp_adaptive.cost_policy) &&
+                                     !(spec_sample && sp->penalty_active()) &&
+                                     speed_delta <= 0.0f &&
+                                     slot_token_history[0].size() == static_cast<size_t>(pos0);
+        if (mtp_lookup_safe) {
+            const double lt0 = prof_on ? now_s() : 0.0;
+            lk_nd = mtp_lookup.propose(slot_token_history[0].data(), pos0, cur_tok, nd, lk_toks + 1);
+            if (prof_on) lk_ms = (now_s() - lt0) * 1e3;
+            // Require shadow-calibrated evidence before skipping the draft pass: the lookup yield starts at
+            // 0 and only rises from LookupShadow scores on ordinary MTP steps.
+            use_mtp_lookup = mtp_lookup_calibrated && qdf2::lookup_wins(lk_nd, mtp_lk_yield, mtp_yield);
+            if (!use_mtp_lookup && lk_nd >= qdf2::kLookupMinLen && !lk_shadow.active())
+                lk_shadow.start(lk_toks + 1, lk_nd);
+        }
+
         auto is_stop_tok = [&](int32_t id) -> bool {
             if (stop_ids) {
                 for (int32_t s : *stop_ids) if (s == id) return true;
@@ -10558,7 +10609,10 @@ public:
             const bool want_prob = mtp_adaptive.enabled;
             const bool cost_mode = want_prob && mtp_adaptive.cost_policy;
             const size_t d2h_bytes = want_prob ? (3u * sizeof(uint32_t)) : sizeof(int32_t);
-            for (int j = 0; j < nd; ++j) {
+            if (use_mtp_lookup) {
+                cur_nd = lk_nd;
+                for (int j = 0; j < cur_nd; ++j) ver_toks[j + 1] = lk_toks[j + 1];
+            } else for (int j = 0; j < nd; ++j) {
                 const float* h_src = (j == 0) ? rk.d_last_h : rk.d_mtp_res_hc;
                 run_mtp_layers_inline_rank0(ver_toks[j], h_src, saved_mtp_pos + j, want_prob, j);
 
@@ -10615,7 +10669,8 @@ public:
                     cur_nd = j + 1;
                 }
             }
-            if (pr) pr->add_host("mtp_draft", (now_s() - draft_t0) * 1e3);
+            if (pr) pr->add_host(use_mtp_lookup ? "lk_draft" : "mtp_draft",
+                                 (now_s() - draft_t0) * 1e3 + (use_mtp_lookup ? lk_ms : 0.0));
 
             // 2. Verify M_ver_cur = 1 + cur_nd tokens in ONE batched trunk pass (InlineTokens8 -> zero H2D!)
             const int M_ver_cur = 1 + cur_nd;
@@ -10767,7 +10822,7 @@ public:
             out_tokens.assign(emit, emit + k_accept);
             if (out_drafted) *out_drafted = cur_nd;
             if (out_accepted) *out_accepted = k_accept - 1;
-            mtp_stats_.observe(cur_nd, k_accept - 1, step_pmax);
+            mtp_stats_.observe(cur_nd, k_accept - 1, step_pmax, use_mtp_lookup);
             if (cost_mode) adaptive_mtp_cost_observe(mtp_cost_state_, cur_nd, k_accept - 1, step_pred_accepted);
             for (int j = 0; j < M_ver_cur; ++j) final_ver_toks[j] = ver_toks[j];
             final_k_accept = k_accept;
@@ -10841,7 +10896,10 @@ public:
                 for (int j = 0; j < MtpRequestStats::kMaxDraft; ++j) step_pmax[j] = -1.0f;
                 float step_pred_accepted = 0.0f;
                 const bool cost_mode = mtp_adaptive.enabled && mtp_adaptive.cost_policy;
-                for (int j = 0; j < nd; ++j) {
+                if (use_mtp_lookup) {
+                    cur_nd = lk_nd;
+                    for (int j = 0; j < cur_nd; ++j) ver_toks[j + 1] = lk_toks[j + 1];
+                } else for (int j = 0; j < nd; ++j) {
                     const float* h_src = (j == 0) ? rk.d_last_h : rk.d_mtp_res_hc;
                     int32_t draft_tok = 0;
                     ArgmaxProbResult prob_res{};
@@ -10892,7 +10950,8 @@ public:
                         cur_nd = j + 1;
                     }
                 }
-                if (pr) pr->add_host("mtp_draft", (now_s() - draft_t0) * 1e3);
+                if (pr) pr->add_host(use_mtp_lookup ? "lk_draft" : "mtp_draft",
+                                     (now_s() - draft_t0) * 1e3 + (use_mtp_lookup && r == 0 ? lk_ms : 0.0));
 
                 // 2. Verify all M_ver_cur = 1 + cur_nd tokens in ONE batched trunk forward pass
                 const int M_ver_cur = 1 + cur_nd;
@@ -10966,7 +11025,7 @@ public:
                     out_tokens.assign(emit, emit + k_accept);
                     if (out_drafted) *out_drafted = cur_nd;
                     if (out_accepted) *out_accepted = k_accept - 1;
-                    mtp_stats_.observe(cur_nd, k_accept - 1, step_pmax);
+                    mtp_stats_.observe(cur_nd, k_accept - 1, step_pmax, use_mtp_lookup);
                     cost_obs_nd = cur_nd;
                     cost_obs_acc = k_accept - 1;
                     cost_obs_pred = step_pred_accepted;
@@ -11003,6 +11062,23 @@ public:
             }
         }
 
+        // #155 lookup accounting: reuse the lookup shadow scorer and EWMA policy on the MTP path.
+        if (mtp_lookup_enabled) {
+            const int shadow_score = lk_shadow.feed(out_tokens.data(), final_k_accept);
+            if (shadow_score >= 0) {
+                mtp_lk_yield = qdf2::lookup_ewma(mtp_lk_yield, static_cast<float>(shadow_score));
+                mtp_lookup_calibrated = true;
+            }
+            if (use_mtp_lookup) {
+                mtp_lookup.note_accepted(final_k_accept - 1);
+                mtp_lk_yield = qdf2::lookup_ewma(mtp_lk_yield, static_cast<float>(final_k_accept - 1));
+            } else {
+                mtp_yield = qdf2::lookup_ewma(mtp_yield, static_cast<float>(final_k_accept - 1));
+            }
+            mtp_stats_.lookup_enabled = true;
+            mtp_stats_.lookup_yield = mtp_lk_yield;
+            mtp_stats_.mtp_yield = mtp_yield;
+        }
         spec_relaxed_tot += final_relaxed;
         if (prompt_had_picture_) mrope_.plan_text(pos0);
         cur_pos = pos0 + final_k_accept;

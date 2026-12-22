@@ -1137,6 +1137,13 @@ struct MtpRequestStats {
     long long prob_accepted[kProbBins]{};
     long long depth_switches = 0;
     long long tau_switches = 0;   // session-level: runtime `O mtp_tau_milli` / `O mtp_tau_cum_milli` changes
+    // #155: opt-in MTP prompt-lookup accounting (appended to the line only when enabled).
+    bool lookup_enabled = false;
+    long long lookup_steps = 0;
+    long long lookup_drafted = 0;
+    long long lookup_accepted = 0;
+    float lookup_yield = 0.0f;
+    float mtp_yield = 0.0f;
     int prev_nd = -1;
 
     void reset_request() {
@@ -1145,10 +1152,11 @@ struct MtpRequestStats {
         for (int i = 0; i < kMaxDraft; ++i) pos_drafted[i] = pos_accepted[i] = 0;
         for (int b = 0; b < kProbBins; ++b) prob_drafted[b] = prob_accepted[b] = 0;
         depth_switches = 0;
+        lookup_steps = lookup_drafted = lookup_accepted = 0;
         prev_nd = -1;
     }
 
-    void observe(int nd, int accepted_n, const float* pmax = nullptr) {
+    void observe(int nd, int accepted_n, const float* pmax = nullptr, bool is_lookup = false) {
         if (nd < 0) nd = 0;
         if (nd > kMaxDraft) nd = kMaxDraft;
         if (accepted_n < 0) accepted_n = 0;
@@ -1159,6 +1167,11 @@ struct MtpRequestStats {
         ++depth_hist[nd];
         drafted += nd;
         accepted += accepted_n;
+        if (is_lookup) {
+            ++lookup_steps;
+            lookup_drafted += nd;
+            lookup_accepted += accepted_n;
+        }
         for (int d = 0; d < nd; ++d) {
             ++pos_drafted[d];
             if (d < accepted_n) ++pos_accepted[d];
@@ -1200,12 +1213,22 @@ struct MtpRequestStats {
             pos += std::snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos),
                                  "%s%d:%lld/%lld", b ? "," : "", b, prob_accepted[b], prob_drafted[b]);
         }
-        std::snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos),
-                      " depth_switches=%lld tau=%.3f tau_cum=%.3f decay=%.3f tau_skip=%.3f "
-                      "drop_tail=%d tau_switches=%lld",
-                      depth_switches, static_cast<double>(cfg.tau_step), static_cast<double>(cfg.tau_cum),
-                      static_cast<double>(cfg.depth_decay), static_cast<double>(cfg.tau_skip),
-                      cfg.drop_tail ? 1 : 0, tau_switches);
+        pos += std::snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos),
+                             " depth_switches=%lld tau=%.3f tau_cum=%.3f decay=%.3f tau_skip=%.3f "
+                             "drop_tail=%d tau_switches=%lld",
+                             depth_switches, static_cast<double>(cfg.tau_step), static_cast<double>(cfg.tau_cum),
+                             static_cast<double>(cfg.depth_decay), static_cast<double>(cfg.tau_skip),
+                             cfg.drop_tail ? 1 : 0, tau_switches);
+        if (lookup_enabled && pos > 0 && static_cast<size_t>(pos) < sizeof(buf)) {
+            pos += std::snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos),
+                                 " lookup_steps=%lld lookup_drafted=%lld lookup_accepted=%lld "
+                                 "lookup_accept=%.3f lookup_yield=%.2f mtp_yield=%.2f",
+                                 lookup_steps, lookup_drafted, lookup_accepted,
+                                 lookup_drafted > 0
+                                     ? static_cast<double>(lookup_accepted) / static_cast<double>(lookup_drafted)
+                                     : 0.0,
+                                 static_cast<double>(lookup_yield), static_cast<double>(mtp_yield));
+        }
         return std::string(buf);
     }
 };
