@@ -2981,3 +2981,91 @@ snapshot, protocol or dist change shipped. Only the probe harness and this
 evidence are kept. Host CPU suite, Go `tools` tests `-race` + `vet` and
 `git diff --check` pass; all GPU windows were off-peak and production was
 restored healthy.**
+
+## INT8 XMX sparse prefill attention for balanced q8_0 (#183, opt-in)
+
+Part of epic #101 (H1). Baseline public main `62e2e2a`. New opt-in
+`B70_QSA_ATTN_XMX_INT8=1` (default off) selects
+`b70::qsa_int8_prefill::Kernel` for flat balanced `q8_0` prefill on the TP=2
+local geometry (`H=8, KV=1, kpool=4, n_top_pool=512`), excluding
+lossless/f16, speed, tree, wide, q4v, decode, MTP layer/verify and unsupported
+shapes. V2 remains the default q8_0 prefill kernel. Full method and tables:
+[qsa-decode-pipeline.md](qsa-decode-pipeline.md#int8-xmx-sparse-prefill-attention-for-balanced-q8_0-183-opt-in).
+
+### CPU reference / AOT / isolated B580
+
+Host reference (`b70-engine/tests/qsa_int8_prefill_ref_cpu_test.cpp`, M=2001
+geometry, q8_0 KV, 10/10 pass): normal shared/random rel-L2 3.80e-4 / 3.87e-4,
+lognormal 1.06e-3, 40x outlier 1.21e-3 / 8.82e-4, negative `v_sc` 3.83e-4,
+mixed signs 4.19e-4, dense/sparse boundary 3.87e-4, masked/future blocks
+3.89e-4, Inf/NaN query heads cleanly zeroed and finite.
+
+AOT G21 `.ze_info`: INT8 kernel GRF=128, SIMD=1 (ESIMD internal width), SLM
+4,096 B, DPAS yes, 0 B spill/private/scratch; full engine spill gate 19 images
+/ 2,019 kernels (+1) / 2 pre-existing Fa2 spilling / 62,336 B / 0 new spills;
+`verify-aot.sh` PASS. V2 source SLM 55,040 B vs 4 KiB for INT8, both fit the
+2-WG/core target.
+
+Isolated one-B580 M=2048 event kernel / unprofiled full path (us; union+V2 vs
+INT8 direct), median of 8:
+
+| pos0 | top-k | V2 kernel -> INT8 | kernel x | V2 full -> INT8 full | full x |
+|---:|---|---:|---:|---:|---:|
+| 4K | shared | 3,451.3 -> 1,751.1 | 1.971x | 3,481.2 -> 1,750.9 | 1.988x |
+| 4K | random | 8,037.0 -> 1,463.8 | 5.491x | 8,084.7 -> 1,459.4 | 5.540x |
+| 60K | shared | 3,466.0 -> 1,783.1 | 1.944x | 3,524.0 -> 1,783.1 | 1.976x |
+| 60K | random | 22,838.9 -> 1,718.6 | 13.289x | 22,903.8 -> 1,717.0 | 13.339x |
+| 262K | shared | 3,466.6 -> 1,805.2 | 1.920x | 3,689.2 -> 1,800.8 | 2.049x |
+| 262K | random | 26,336.4 -> 2,457.0 | 10.719x | 26,563.2 -> 2,455.5 | 10.818x |
+
+Isolated gates PASS: rel-L2 3.73e-4-3.86e-4 normal, 1.22e-3/1.34e-3 40x
+outlier, deterministic repeats, f16 control exact/finite, non-finite query
+heads zeroed.
+
+### Same-binary production-profile A/B (2x B580 TP=2)
+
+AOT G21 same binary; production profile XeBit3 + int8 PLE, TP=2, ctx 262144,
+q8_0 balanced, MTP4 adaptive (tau 0.9, cum 0.10, decay 0.95), cvec layers
+1 39; env differs only by `B70_QSA_ATTN_XMX_INT8=0/1`. `tools/mtp-depth-audit`
+greedy (agent/needle) and sampled (agent, T=1.0, top_p 0.95, top_k 20,
+seed 12345); feed time is TTFT prefill.
+
+| cell | greedy prefill ms 0 -> 1 | prefill delta | prefill tok/s 0 -> 1 | decode tok/s 0 -> 1 |
+|---|---:|---:|---:|---:|
+| agent 4K | 849.72 -> 807.05 | +5.0% | 4,740.4 -> 4,991.0 | 179.5 -> 202.9 |
+| agent 60K | 14,344.97 -> 11,513.26 | +19.7% | 4,184.8 -> 5,214.1 | 176.8 -> 182.0 |
+| agent 262K | 70,804.32 -> 54,502.07 | +23.0% | 3,686.9 -> 4,789.6 | 159.3 -> 156.6 |
+| needle 60K | 14,358.40 -> 11,560.65 | +19.5% | 4,194.3 -> 5,209.3 | 147.4 -> 171.8 |
+| needle 262K | 69,239.04 -> 54,222.98 | +21.7% | 3,772.7 -> 4,817.5 | 132.0 -> 132.7 |
+
+Reversed-order greedy agent: 60K 14,339.48 -> 11,491.24 ms (+19.9%), 262K
+70,850.89 -> 54,504.63 ms (+23.1%). Sampled agent prefill: 4K 846.36 -> 808.16
+ms (+4.5%), 60K 14,358.52 -> 11,612.87 (+19.1%), 262K 70,734.64 -> 54,489.84
+(+23.0%); sampled decode tok/s 145.8 -> 159.8 / 143.9 -> 142.2 / 127.1 ->
+140.7 (mixed acceptance-driven). Per-step decode ms at 262K greedy: 14.41 ->
+13.63 (first), 13.67 -> 13.27 (reversed); decode kernels are untouched.
+Needle 60K/262K `quality_match_pct=100.0` both arms (md5 `8b20349478` both at
+60K/262K); verbatim 60K 14,371.28 -> 11,528.00 ms (+19.7%), match 51.2% both,
+identical md5 `780091acb3`.
+
+### Quality / determinism / vision
+
+- Strict JSON (`tools/json-schema-gate`): PASS both arms, 3/3 tool schemas
+  complete with identical JSON text, unmasked 3/3 md5 identical, constrained
+  ratio 1.05x/1.06x.
+- Sparse PPL/KL (public `docs/qsa-decode-pipeline.md` corpus, prefill 4,096,
+  512 scored rows, q8_0 balanced, MTP0): PPL 5.8173 -> 5.7870, NLL delta
+  -0.005211, point -0.5197%, upper95 +0.3712%, mean KL 0.003649, max KL
+  0.214767, top-1 492/512 (96.094%).
+- Agent-quality fixtures (math/code/tool JSON) pass identically; vision
+  fixture (64x64 solid red, native mmproj-F16) answers `red` in both arms
+  (0.032/0.033 s encode).
+- q8_0 determinism: flag 1 repeat 4K agent greedy md5 `e6bc386883`, steps=18,
+  accept 18/26 identical. Lossless f16 control md5 `c40c5b66ef` identical for
+  flag 0/1 (lossless/f16 excluded by mode/KV/tree guards).
+
+**Verdict: retained as default-off opt-in `B70_QSA_ATTN_XMX_INT8=1`.** It
+clears the isolated kernel/occupancy gates, repeatable +19.5-23.1%
+prefill/TTFT at 60K/262K and +4.5-5.5% at 4K, and JSON/needle/PPL/agent/
+vision/determinism/lossless gates. No production default, config, unit,
+snapshot, protocol or dist change.

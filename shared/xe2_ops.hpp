@@ -96,6 +96,7 @@ inline float b70_kv_sink_read(const uint16_t* sink, int slot, int pos, int kvh, 
   #include <sycl/ext/oneapi/matrix/matrix.hpp>
   #include <sycl/ext/oneapi/sub_group_mask.hpp>
   #include "xe2_qsa_v2_kernels.hpp"
+  #include "xe2_qsa_int8_prefill.hpp"
 #endif
 
 namespace b70 {
@@ -12146,7 +12147,8 @@ inline bool launch_qsa_sparse_attn_256(
     [[maybe_unused]] float* split_scratch = nullptr,
     [[maybe_unused]] size_t split_scratch_floats = 0,
     [[maybe_unused]] const uint16_t* k_sink = nullptr,
-    [[maybe_unused]] const uint16_t* v_sink = nullptr
+    [[maybe_unused]] const uint16_t* v_sink = nullptr,
+    [[maybe_unused]] bool allow_int8 = false
 ) {
     if constexpr (TREE) {
         if (M != tree.n || M < 2 || M > kDdTreeRows) throw std::invalid_argument("launch_qsa_sparse_attn_256: tree rows");
@@ -12167,6 +12169,14 @@ inline bool launch_qsa_sparse_attn_256(
                     union_g && union_mask && union_cnt &&
                     union_cap >= qsa_tile8_union_cap(n_top_pool);
                 if (xmx_ok && (attn_xmx_q8 || attn_xmx_q8_v2) && M >= 32) {
+                    if constexpr (KVK == B70_KV_Q8 && KVV == B70_KV_Q8) {
+                        if (allow_int8) {
+                            qsa_int8_prefill::Args a{
+                                Q, k_q8, k_sc, v_q8, v_sc, top_blocks, out,
+                                M, pos0, n_top_pool, n_heads, n_kv_heads, scale};
+                            if (qsa_int8_prefill::try_launch(q, a, 256, kpool)) return false;
+                        }
+                    }
                     launch_qsa_sparse_attn_256_xmx_q8<KVV>(
                         q, Q, k_q8, k_sc, v_q8, v_sc, top_blocks,
                         union_g, union_mask, union_cnt, union_cap, out,
