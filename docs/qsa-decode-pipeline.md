@@ -618,3 +618,139 @@ unchanged (baseline AOT spill gate 19 images / 2,018 kernels / 2 spilling /
 62,336 B), and the probe harness plus this evidence are retained. Host CPU
 suite, Go tools `go test -race ./...` + `go vet ./...` and `git diff --check`
 PASS.
+
+## INT8 XMX sparse prefill attention for balanced q8_0 (#183, opt-in)
+
+Part of epic #101 (H1). Opt-in `B70_QSA_ATTN_XMX_INT8=1` (default **off**)
+selects `b70::qsa_int8_prefill::Kernel` for flat balanced `q8_0` prefill
+attention on the production TP=2 rank-local geometry (`H=8, KV=1, kpool=4,
+n_top_pool=512`). It is adapted from the public B70 optimization lab Wave-26P
+header (`769bcbaa`, Unlicense): one work-group per (row, KV head), 4 threads
+x 64 dims, raw `int8` K/V with q8_0 block scales, 16-bit hi/lo Q codes across
+DPAS lanes against raw K, and `weight * v_sc` as chained signed-high /
+unsigned-low 16-bit INT8 DPAS (negative `v_sc` exact) with hardware VNNI4 V
+loads. It reads per-row `top_blocks` directly (no tile8 union builder), keeps
+FP32 online softmax, and emits clean zeros for a query head holding NaN/Inf.
+`QsaSparseAttn256XmxQ8V2Kernel<256>` remains the default q8_0 prefill kernel;
+the INT8 path is excluded from lossless/f16, speed, tree, wide, q4v, decode,
+MTP layer/verify and unsupported geometry, and falls back to V2/legacy.
+
+### CPU reference and compile/ISA gates
+
+`b70-engine/tests/qsa_int8_prefill_ref_cpu_test.cpp` models the INT8 DPAS math
+against the current FP16-dequant QSA path at production geometry (`M=2001`,
+`H=8`, `KV=1`, `kpool=4`, `n_top_pool=512`, q8_0 KV; scalar host reference, no
+GPU/SYCL). All 10 cases pass:
+
+| case | rel-L2 | max abs | notes |
+|---|---:|---:|---|
+| normal shared 60K (full M=2001) | 3.80e-4 | 2.23e-4 | shared top-k |
+| normal random 60K (full M=2001) | 3.87e-4 | 1.74e-4 | random top-k |
+| lognormal shared 60K | 1.06e-3 | 6.33e-2 | max ref 26.9 |
+| 40x outlier shared/random 60K | 1.21e-3 / 8.82e-4 | 4.53e-1 / 3.16e-1 | max ref ~152 |
+| negative `v_sc` / mixed signs | 3.83e-4 / 4.19e-4 | 1.06e-4 / 1.31e-4 | exact negative handling |
+| dense/sparse boundary + all tails | 3.87e-4 | 1.14e-4 | M=64, pos0=2040 |
+| masked/future invalid blocks | 3.89e-4 | 1.91e-4 | invalid top_blocks masked |
+| Inf/NaN queries | — | — | finite output, poisoned heads exactly zero |
+
+The CPU reference test is part of the static CI host-only suite. Compile-only
+AOT G21 `.ze_info` on the standalone probe: `qsa_int8_prefill::Kernel` is
+GRF=128, SIMD=1 (ESIMD internal width, see
+[device-isa-audit.md](device-isa-audit.md)), SLM=4,096 B, DPAS yes, 0 B
+spill / 0 B private / 0 B scratch. Source SLM/WG is 4 KiB vs V2's 55,040 B;
+the 128-GRF/4-KiB footprint fits the 2-WG/core occupancy target (the kernel's
+grid is 2,048 work-groups at M=2048). Full engine AOT G21 build:
+`scripts/verify-aot.sh` PASS; spill gate 19 images / 2,019 kernels (+1 new
+INT8 kernel) / 2 pre-existing spilling Fa2 kernels / 62,336 B / **0 new
+spills** (baseline before this opt-in is 19 / 2,018 / 2 / 62,336 B).
+
+### Isolated one-B580 microbenchmark and parity gate
+
+`b70-engine/tests/qsa_int8_prefill_probe_gpu_test.cpp` (JIT, precise FP flags,
+one B580, M=2048 prefill rows, TP=2 local H=8/KV=1, shared/random top-k)
+compares INT8 directly against the production V2 kernel and full union+V2
+path. Kernel-only event times / unprofiled full-path times in microseconds
+(warm median of 8 iterations):
+
+| pos0 | top-k | union blocks | V2 kernel | INT8 kernel | kernel x | V2 full | INT8 full | full x |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 4K | shared | 512 | 3,451.3 | 1,751.1 | 1.971x | 3,481.2 | 1,750.9 | 1.988x |
+| 4K | random | 1,025 | 8,037.0 | 1,463.8 | 5.491x | 8,084.7 | 1,459.4 | 5.540x |
+| 60K | shared | 512 | 3,466.0 | 1,783.1 | 1.944x | 3,524.0 | 1,783.1 | 1.976x |
+| 60K | random | 3,671 | 22,838.9 | 1,718.6 | 13.289x | 22,903.8 | 1,717.0 | 13.339x |
+| 262K | shared | 512 | 3,466.6 | 1,805.2 | 1.920x | 3,689.2 | 1,800.8 | 2.049x |
+| 262K | random | 3,998 | 26,336.4 | 2,457.0 | 10.719x | 26,563.2 | 2,455.5 | 10.818x |
+
+All isolated gates pass: normal shared/random M=2048 rel-L2 3.73e-4 /
+3.86e-4, negative `v_sc` and mixed signs 3.79e-4 / 4.14e-4, 40x outliers
+1.22e-3 / 1.34e-3, dense/sparse boundary 3.71e-4, non-finite queries finite
+with zeroed heads, existing f16 control deterministic/finite, repeats
+bit-identical on every shape; INT8 kernel properties `local_mem=4096 B,
+private=0, spill=0` and V2 `private=0, spill=0` (device: B580, 160 EUs,
+128 KiB local memory).
+
+### Same-binary production-profile A/B (2x B580 TP=2)
+
+Binary: AOT G21 build with the temporary default-off
+`B70_QSA_ATTN_XMX_INT8` flag. Profile: Qwen4-35B-A3B XeBit3 + int8 PLE,
+TP=2, ctx 262144, `q8_0`, balanced, MTP4 adaptive (`tau 0.9`, `cum 0.10`,
+`decay 0.95`), cvec layers `1 39`, same binary for both arms; env differs
+only by `B70_QSA_ATTN_XMX_INT8=0/1`. `tools/mtp-depth-audit` deterministic
+prompts (`agent`, `needle`, `verbatim`); greedy and sampled (`T=1.0, top-p
+0.95, top-k 20, seed 12345`); feed time is TTFT prefill, `tok/s` is decode.
+
+Greedy prefill and decode (first pass; reversed-order pass confirms 60K/262K):
+
+| cell | prompt tok | prefill flag 0 -> 1 ms | prefill delta | prefill tok/s 0 -> 1 | decode tok/s 0 -> 1 | md5 0 / 1 |
+|---|---:|---:|---:|---:|---:|---|
+| agent 4K | 4,028 | 849.72 -> 807.05 | +5.0% | 4,740.4 -> 4,991.0 | 179.5 -> 202.9 | `0876a73bfa` / `e6bc386883` |
+| agent 60K | 60,031 | 14,344.97 -> 11,513.26 | +19.7% | 4,184.8 -> 5,214.1 | 176.8 -> 182.0 | `711335232a` / `44c0395e61` |
+| agent 262K | 261,045 | 70,804.32 -> 54,502.07 | +23.0% | 3,686.9 -> 4,789.6 | 159.3 -> 156.6 | `bd46242b46` / `fd0d866ed4` |
+| needle 60K | 60,223 | 14,358.40 -> 11,560.65 | +19.5% | 4,194.3 -> 5,209.3 | 147.4 -> 171.8 | `8b20349478` / `8b20349478` |
+| needle 262K | 261,221 | 69,239.04 -> 54,222.98 | +21.7% | 3,772.7 -> 4,817.5 | 132.0 -> 132.7 | `8b20349478` / `8b20349478` |
+
+Reversed-order greedy agent pass: 60K 14,339.48 -> 11,491.24 ms (**+19.9%**),
+262K 70,850.89 -> 54,504.63 ms (**+23.1%**). Needle retrieval stayed
+`quality_match_pct=100.0` in both arms at 60K/262K; 4K needle was also 100%.
+Verbatim 60K: 14,371.28 -> 11,528.00 ms (+19.7%), `quality_match_pct=51.2`
+in both arms with identical md5 `780091acb3`. Sampled agent prefill: 4K
+846.36 -> 808.16 ms (+4.5%), 60K 14,358.52 -> 11,612.87 ms (+19.1%), 262K
+70,734.64 -> 54,489.84 ms (+23.0%); sampled decode tok/s 145.8 -> 159.8 /
+143.9 -> 142.2 / 127.1 -> 140.7 (mixed, acceptance-driven). Decode/ITL is not
+a kernel change: per-step decode ms/step at 262K greedy was 14.41 -> 13.63 ms
+(first) and 13.67 -> 13.27 ms (reversed); per-token ITL tracks MTP
+acceptance on the changed token stream (mixed within ±4.5%).
+
+### Quality, determinism, lossless control and vision gates
+
+- **Strict JSON** (`tools/json-schema-gate`, same binary, flag 0/1): PASS in
+  both arms; all 3 tool schemas complete with identical JSON text, unmasked
+  3/3 md5 identical (`fe6181945d…`, `82a42839ce…`, `7aeb13a129…`), constrained
+  decode ratio 1.05x/1.06x (gate <1.25x).
+- **PPL/KL** (`--ppl-file`, public `docs/qsa-decode-pipeline.md` corpus,
+  15,233 tokens, prefill 4,096 sparse positions, 512 scored rows, ctx 8192,
+  q8_0 balanced, MTP0): PPL 5.8173 -> 5.7870; NLL delta -0.005211; PPL point
+  -0.5197%, upper95 +0.3712%; mean KL 0.003649, max KL 0.214767; top-1
+  492/512 (96.094%). A 64-row sparse-position run gave point -0.945%, upper95
+  +1.765%, mean KL 0.006687, top-1 63/64.
+- **Agent-quality fixtures**: deterministic math, Go-code and tool-JSON tasks
+  pass identically in both arms; vision fixture (64x64 solid-red RGB, native
+  Qwen4 `mmproj-F16` encoder on the vision card) encoded in 0.032/0.033 s and
+  both arms answered `red`.
+- **Finite/NaN guards**: isolated GPU gate returns force-finite/zero output
+  for Inf/NaN query heads; production A/B produced only finite outputs. CPU
+  reference covers masked/future rows, negative `v_sc` and 40x outlier scales.
+- **Determinism**: repeated same-binary flag=1 process on 4K agent greedy
+  reproduced md5 `e6bc386883`, steps=18, accept 18/26 (identical). Lossless
+  f16 control (`--mode lossless --kv f16 --mtp 0`, ctx 8192, 4K agent):
+  token md5 `c40c5b66ef` identical for flag 0 and flag 1; lossless/path is
+  excluded by mode, KV codec, tree/wide checks and fallback.
+
+**Verdict: keep as default-off opt-in.** The opt-in lives behind
+`B70_QSA_ATTN_XMX_INT8=1` (default off; balanced flat q8_0 prefill only, V2
+remains default). It clears the isolated kernel/occupancy gates (1.92-1.97x
+shared, 5.5-13.3x random, GRF=128, 4 KiB SLM, 0 spill/private/scratch), the
+same-binary prefill/TTFT gate (+19.5-23.1% at 60K/262K, +4.5-5.5% at 4K,
+repeatable in reversed order), and the JSON/needle/PPL/agent/vision/
+determinism/lossless gates. Production configs, defaults, units and dist are
+unchanged.

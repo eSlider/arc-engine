@@ -116,6 +116,20 @@ Not guaranteed:
   q8_0 scales and q4v sinks where present, but q8_0 wide batching stays
   non-guaranteed and q4v stays opt-in/lossy; wide mode remains dense-only.
   See [docs/wide-prefix-snapshot.md](wide-prefix-snapshot.md).
+- **opt-in `B70_QSA_ATTN_XMX_INT8=1`.** Default **off**; balanced flat `q8_0`
+  prefill attention only (TP=2 local geometry `H=8/KV=1`, `kpool=4`,
+  `n_top_pool=512`). It replaces FP16-dequant QSA attention with an INT8 DPAS
+  kernel (16-bit Q hi/lo codes, chained s8/u8 PV weights with exact negative
+  `v_sc`, 128 GRF, 4 KiB SLM, 0 spill/private/scratch). Lossless/f16, speed,
+  tree, wide, q4v, decode, MTP layer/verify and unsupported shapes fall back to
+  the unchanged paths. Validated evidence: isolated 1.92-1.97x shared /
+  5.5-13.3x random kernel; same-binary production A/B 60K/262K prefill
+  +19.5-23.1% (reversed-order repeat +19.9/+23.1%), 4K +4.5-5.5%; strict JSON
+  PASS with identical md5; needle 60K/262K 100% recall; sparse PPL 512 rows
+  5.8173 -> 5.7870 (point -0.52%, upper95 +0.37%, mean KL 0.00365, top-1
+  96.1%); lossless f16 md5 `c40c5b66ef` identical; vision fixture answers
+  `red` in both arms. See
+  [qsa-decode-pipeline.md](qsa-decode-pipeline.md#int8-xmx-sparse-prefill-attention-for-balanced-q8_0-183-opt-in).
 - **opt-in `--kv q4v`.** The V cache is block-32 4-bit with revision 1 (K stays
   q8_0; V is rotated with orthonormal FWHT-256 before quantisation and the
   attention output is un-rotated; exact BF16 attention sinks are kept for

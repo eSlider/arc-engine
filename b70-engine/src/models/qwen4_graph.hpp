@@ -7479,13 +7479,15 @@ private:
                                                                    pos0, h_loc, kv_loc, attn_scale, rk.tree,
                                                                    lw.k_sink, lw.v_sink);
                     } else if (do_sparse) {
+                        const bool allow_qsa_int8 = quality_mode == QualityMode::Balanced &&
+                                                    prof_override == nullptr && !wide && !kv_only;
                         attn_unrotated = launch_qsa_sparse_attn_256<KVK, KVV>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
                                                              rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
                                                              h_loc, kv_loc, attn_scale, DdTreePlan{},
                                                              rk.d_qsa_union_g, rk.d_qsa_union_mask, rk.d_qsa_union_cnt,
                                                              qsa_tile8_union_cap(n_top_pool),
                                                              rk.d_qfull, rk.qfull_scratch_floats,
-                                                             lw.k_sink, lw.v_sink);
+                                                             lw.k_sink, lw.v_sink, allow_qsa_int8);
                     } else {
                         attn_unrotated = launch_gqa_attn_impl<MODE>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
                                                    rk.d_attn, M, pos0, h_loc, kv_loc, cfg.head_dim, attn_scale, 0,

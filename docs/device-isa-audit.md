@@ -56,7 +56,9 @@ instantiations (35 520 + 26 816 = 62 336 B). Every MoE/GEMV/W8G/decode-attention
 kernel has `spill_size = 0`. The third pre-existing spill, the unused 128-GRF
 `QsaSparseAttn256XmxQ8Kernel<128,false,1>` template (1 152 B), was removed in
 #174: the AOT gate is 19 images / 2 018 kernels / 2 spilling / 62 336 B, down
-from 19 / 2 019 / 3 / 63 488 B.
+from 19 / 2 019 / 3 / 63 488 B. The opt-in #183 INT8 QSA prefill kernel adds
+one 128-GRF / 4,096 B SLM / 0 spill image: the gate is 19 images / 2 019
+kernels / 2 spilling / 62 336 B with 0 new spills.
 
 Occupancy from the repo's own statement (`shared/xe2_ops.hpp:1020`): the Xmx
 attention kernel is 25.7 KB SLM/WG → 4 WG per Xe-core, 100 % at GRF < 256, 0 B
