@@ -298,3 +298,75 @@ about 1.0 % of the 13.11/13.43 ms unprofiled 4K/60K steps and below the 2 %
 gate; the peer wait itself is correctness. No engine change or flag was shipped;
 the profile and bound are in
 [benches.md](benches.md#fused-tp-peer-barrier-with-hc-reducenorm-profile-172-clean-negative-2026-12-22).
+
+## Exact sketch-screened output head — memory audit, clean negative (#185, 2026-12-24)
+
+Part of epic #101 (H2), inspired by public `gufo-org/gufo` PR #2366. The
+upstream design builds a dithered 2-bit sketch of every output-head row and
+screens vocabulary rows with a provable upper bound; only candidate rows are
+recomputed from the full head and the host falls back to the full row when the
+kept list cannot decide. It targets the `lm_head` and `mtp_lm_head` buckets
+(0.658 + 0.541 ms/step in the continuation profile above).
+
+Exact sketch size (Qwen4-35B-A3B: vocab 248,320, hidden 2048, TP=2 row shards;
+128-byte header + `2 x cols` dither + `rows x (cols/4 + cols/32)` codes/scales):
+
+| head | rows/rank | bytes/rank | MiB/rank | both ranks | vs 58 MiB/card free |
+|---|---:|---:|---:|---:|---|
+| full target `lm_head` (2-bit) | 124,160 | 71,520,384 | **68.207** | 136.414 MiB (143.04 MB) | **over by 10.21 MiB** |
+| 80K MTP draft shortlist (2-bit) | 40,960 | 23,597,184 | **22.504** | 45.008 MiB (47.19 MB) | fits (35.5 MiB margin) |
+
+- Target head storage is `GGML_Q8_0_P` planar (`B70_XEBIT4_BF16_LMH=0`): 34 B
+  per 32-value block = 2,176 B/row, so 124,160 rows/rank is 270,172,160 B
+  (257.66 MiB/rank). The 2-bit sketch is 26.5 % of that storage but **68.21
+  MiB/rank exceeds the 58 MiB/card free at 262144** (and the 50 MiB/rank probe
+  budget by 18.21 MiB); it cannot be allocated without freeing or removing at
+  least ~10.3 MiB/card, which this probe does not assume.
+- The 80K draft shortlist fits at 22.50 MiB/rank (draft shortlist head storage
+  is 42.81 MiB/rank in the XeBit3 memory audit), but it only screens the draft
+  projection: even if the full 42.81 MiB draft head read were bandwidth-bound,
+  the sketch removes only 20.31/42.81 = 47.4 % of that read. The whole
+  `mtp_lm_head` bucket is 0.541 ms/step (~3.5 % of the 15.5 ms/step
+  continuation profile), so an optimistic upper bound before sketch-scan,
+  candidate recompute and merge costs is `0.541 x 0.474 / 15.5 = 1.7 %` decode,
+  below the 2 % keep gate. The target `lm_head` (0.658 ms/step) is the only
+  bucket that could clear 2 %, and its 2-bit sketch does not fit.
+- Concrete memory tradeoff (not shipped): a 1-bit full-target sketch would be
+  `cols/8 + cols/32 = 320 B/row`, i.e. 39,735,424 B = 37.90 MiB/rank, which
+  fits under 58 MiB/card with ~20 MiB margin, but its quantization error is
+  uniform over `[-s, s]` instead of `[-s/3, s/3]` (9x variance, 3x larger slack
+  bound) and it is a new quantizer/bound rather than the upstream 2-bit
+  format; it would need its own candidate-fraction and exactness qualification.
+
+Attach points (audited, unchanged): target `ranks[r].lm_head` is uploaded by
+`upload_sf_2d_bf16_or_q8p` and consumed by `run_lm_head_argmax_rank_overlap`
+(greedy verify, JSON mask applied in place via `d_json_mask`, per-rank
+`launch_argmax_val_batched` packed ids/vals over `argmax_pair_host` then
+host TP merge) and by `run_lm_head_logits_rank`/`run_lm_head_argmax_prob_rank_overlap`
+for sampled/MTP-probability paths. The draft shortlist `mtp_lm_head_short` is
+uploaded from `lm_head_draft` XeBit4 row indices (or `lm_head.weight` BF16/
+Q8_0_P rows) into `mtp_v_start`/`mtp_v_count` with `d_shortlist_map`, and is
+consumed in `run_mtp_layers_inline_rank0` and `run_mtp_layers_rank_impl` before
+argmax/argmax_prob. A screened path would attach there, merging per-rank kept
+rows/ids with the existing deterministic tie order and failing closed to the
+full-head launch on kept-list overflow (>2047 entries), unsupported width,
+uncached constraint mask, repetition penalty, sampled top-p/logprob cases
+without an exact cut proof, NaN/Inf input, or non-finite weights. No engine,
+flag, default, config, unit, snapshot or protocol change was made.
+
+Host reference and test: `shared/lm_head_screen.hpp` plus
+`b70-engine/tests/lm_head_screen_cpu_test.cpp` (CI static job). It ports the
+dithered 2-bit build/bound and the nomination/threshold/kept-row selector and
+checks exact greedy/top-k selection against the full row on random, skewed and
+lognormal inputs, duplicate and near-tie rows, JSON/tool-style masks, cached vs
+uncached masks, frequency/presence penalties, repetition-penalty fallback,
+TP=2 shard merge, kept-row overflow, zero/NaN/Inf inputs, refused sketches and
+Q8_0_P planar storage. Result: 384 screens, 235 screen decisions, 149
+fail-closed fallbacks, 48,305 kept rows, all selected ids and logits bit-exact
+with the full row; the bound covered every finite row logit. The host scalar
+reference microbench on a 4096-row x 2048-wide synthetic shard measured
+~15.5 ms screen vs ~0.11 ms full-row argmax (scalar CPU only, not a GPU
+timing claim) with 1/4096 kept rows on peaked and flat inputs. Because the
+target memory gate closes before the isolated B580 stage, no GPU window,
+production A/B or CI GPU job was attempted; the probe is a clean negative on
+the ported 2-bit target sketch.

@@ -3069,3 +3069,37 @@ clears the isolated kernel/occupancy gates, repeatable +19.5-23.1%
 prefill/TTFT at 60K/262K and +4.5-5.5% at 4K, and JSON/needle/PPL/agent/
 vision/determinism/lossless gates. No production default, config, unit,
 snapshot, protocol or dist change.
+
+## Exact sketch-screened output head — memory-bounded probe (#185, clean negative, 2026-12-24)
+
+Part of epic #101 (H2). Full audit, attach points and tradeoff:
+[launch-overhead.md](launch-overhead.md#exact-sketch-screened-output-head--memory-audit-clean-negative-185-2026-12-24).
+Host reference and exactness suite: `shared/lm_head_screen.hpp` and
+`b70-engine/tests/lm_head_screen_cpu_test.cpp` (static CI).
+
+| 2-bit sketch (Qwen4 vocab 248,320, hidden 2048, TP=2) | rows/rank | bytes/rank | MiB/rank | fits 58 MiB/card? |
+|---|---:|---:|---:|---|
+| full target `lm_head` | 124,160 | 71,520,384 | **68.207** | no: over by 10.21 MiB |
+| 80K MTP draft shortlist | 40,960 | 23,597,184 | **22.504** | yes: 35.5 MiB margin |
+
+- Target `lm_head` is Q8_0_P planar, 2,176 B/row = 257.66 MiB/rank; the 2-bit
+  sketch (68.21 MiB/rank) is below head storage but above the 58 MiB/card
+  production headroom at 262144. The fitting 80K shortlist-only sketch can save
+  at most 47.4% of the draft-head read, and the entire `mtp_lm_head` bucket is
+  0.541 ms/step (~3.5% of the 15.5 ms continuation step), so its optimistic
+  ceiling is ~1.7% decode before screen overhead, below the 2% keep gate.
+- A 1-bit full-target sketch (320 B/row, 37.90 MiB/rank) is the concrete memory
+  tradeoff, but widens the error bound from `[-s/3, s/3]` to `[-s, s]` (9x
+  variance, 3x larger slack) and is not the upstream 2-bit format.
+- CPU suite: 384 screens / 235 exact screen decisions / 149 fail-closed
+  fallbacks / 48,305 kept rows; bound covered every finite logit; greedy and
+  top-k ids and logits bit-exact on random/near-tie/masked/penalized/TP-merge/
+  overflow/NaN/Inf cases. Host scalar microbench (4096 rows x 2048): ~15.5 ms
+  screen vs ~0.11 ms full-row argmax, 1/4096 kept on peaked/flat inputs (CPU
+  only, not a GPU timing claim).
+
+**Verdict: clean negative; no engine variant, flag, default, config, unit,
+snapshot, protocol or dist change shipped. No GPU window was opened because
+the target-head memory gate failed before the isolated B580 stage. Host CPU
+suite, Go `tools` tests `-race` + `vet` and `git diff --check` pass; production
+remains untouched and healthy.**
