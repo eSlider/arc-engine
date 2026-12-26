@@ -26,6 +26,7 @@
 #include "../../../shared/xe2_iq3_moe_dpas_m8.hpp"
 #include "../../../shared/xe2_q8p_dpas_m8.hpp"
 #include "../../../shared/xe2_ops.hpp"
+#include "../../../shared/gdn_prefill_fast.hpp"
 #include "../../../shared/xe2_gdn_fused.hpp"
 #include "../../../shared/xe2_qsa_decode.hpp"
 #include "../../../shared/qsa_wide_plan.hpp"
@@ -7803,11 +7804,25 @@ private:
                     {
                         ScopedProfSink _(pr, "gdn_step", gdn_step_bytes);
                         if (S == 128) {
-                            launch_gdn_step_qwen4_impl<128>(
-                                q, q_buf, k_buf, v_buf, g_buf, beta_buf,
-                                ssm_in_ptr, rk.d_gdn_out, M, hk_local, hv_local, hv_off,
-                                nullptr, ssm_snap_stride,
-                                ssm_ring ? n_ssm_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k);
+                            bool bt32_launched = false;
+                            if (quality_mode == QualityMode::Balanced && !save_snaps && !use_dc &&
+                                !rk.tree_active && M >= 32 && !::b70::verify_mode_on() &&
+                                env_flag("B70_GDN_CHUNK", true)) {
+                                qwen4_gdn_fast::Args ga;
+                                ga.Q = q_buf; ga.K = k_buf; ga.V = v_buf;
+                                ga.g = g_buf; ga.beta = beta_buf;
+                                ga.state = ssm_in_ptr; ga.dst = ssm_in_ptr; ga.out = rk.d_gdn_out;
+                                ga.M = M; ga.H_k = hk_local; ga.H_v = hv_local;
+                                ga.hv_off = hv_off; ga.hf_v_per_k = hf_v_per_k;
+                                bt32_launched = qwen4_gdn_fast::try_launch(q, ga);
+                            }
+                            if (!bt32_launched) {
+                                launch_gdn_step_qwen4_impl<128>(
+                                    q, q_buf, k_buf, v_buf, g_buf, beta_buf,
+                                    ssm_in_ptr, rk.d_gdn_out, M, hk_local, hv_local, hv_off,
+                                    nullptr, ssm_snap_stride,
+                                    ssm_ring ? n_ssm_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k);
+                            }
                         } else {
                             launch_gdn_step_qwen4_impl<64>(
                                 q, q_buf, k_buf, v_buf, g_buf, beta_buf,

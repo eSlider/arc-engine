@@ -7,6 +7,8 @@ Two independent GDN flags:
   decode/verify step below.
 - `B70_GDN_FUSED` (default off, single-launch decode/verify/wide GDN step;
   described in "Single-launch decode/verify step" at the end).
+- `B70_GDN_PREFILL_BT32` (default off, single-launch BT=32 balanced flat
+  prefill; probe and A/B evidence in [docs/benches.md](benches.md#single-launch-bt32-gdn-prefill-b70_gdn_prefill_bt32-189-opt-in)).
 
 ## Prefill beta/alpha fusion (`B70_GDN_FUSION`)
 

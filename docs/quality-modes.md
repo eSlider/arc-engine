@@ -101,6 +101,21 @@ Not guaranteed:
 - **opt-in WY GDN recurrence (`B70_GDN_WY_XMX=1`).** It is a different BF16
   chunked recurrence rather than the exact sequential order; it is not part of
   the lossless exactness guarantee. Cover it with `-env B70_GDN_WY_XMX=1`.
+- **opt-in `B70_GDN_PREFILL_BT32=1`.** Default **off**; balanced flat `q8_0`
+  prefill GDN only (`M=32..4096`, no snapshots, ring/DC, tree, wide or MTP
+  verify). It replaces the balanced WY XMX prep+recur pair with one
+  single-launch BT=32 FP16 XMX kernel per v-head (`shared/gdn_prefill_fast.hpp`,
+  128 GRF, 121,856 B SLM, zero global scratch, 0 spill/private/scratch).
+  Lossless/f16, speed, tree, wide, snapshots, decode and MTP verify fall back
+  to the unchanged paths. Isolated B580 M=512/1024/1839/2048: 2.74-3.10x
+  faster than production WY XMX; rel-L2 3.5-4.6e-4 vs FP32 sequential (WY
+  reference 4.6-4.8e-3); exact GDN control unchanged and deterministic.
+  Same-binary production A/B (2x B580 TP=2, XeBit3 + int8 PLE, ctx 262144,
+  q8_0 balanced, MTP4 adaptive): greedy prefill/TTFT +4.4-5.1% at 4K/60K/260K,
+  reversed order +3.1-4.5%, sampled +3.6-5.6%; strict JSON PASS with identical
+  md5, needle 100% both arms, PPL point -0.46% (upper95 +0.55%, mean KL
+  0.0049), lossless f16 md5 identical. See
+  [benches.md](benches.md#single-launch-bt32-gdn-prefill-b70_gdn_prefill_bt32-189-opt-in).
 - **opt-in `--wide-chunk-prefill`.** Dense wide multi-token chunked prefill
   (#127) keeps the short-fixture wide parity gate exact in lossless f16 (both
   slots, identical token stream) and leaves one-token `W`/single-slot off paths
