@@ -1,4 +1,4 @@
-# arc-engine — Intel Arc B580 inference (GGUF & XeBit)
+# arc-engine — Intel Arc B580 inference
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![C++20 / SYCL](https://img.shields.io/badge/C%2B%2B20-SYCL%20%2F%20ESIMD-00599C.svg)](https://www.intel.com/content/www/us/en/developer/tools/oneapi/dpc-compiler.html)
@@ -10,67 +10,116 @@
 Native inference for Intel Arc B580. **Kernels are compiled ahead of time
 for Battlemage (`intel_gpu_bmg_g21`), not handed to OpenCL or Vulkan.**
 
-`arc-engine` is one C++20 / SYCL binary. It loads a normal GGUF (IQ1–IQ3,
-Q4–Q6, Q8_0) **or a Hugging Face safetensors directory in the XeBit
-(`xebit_qwen4/1`) layout, including the native 3-bit tier**, and runs it on
-Level Zero with ESIMD and XMX. It does not wrap llama.cpp. On a pair of B580s
-that is enough for Qwen4-35B: fast speculative decode, long context with dense
-IQ or XeBit weights, and a native `--serve` that resumes sessions from warm
-state instead of prefilling them again.
+`arc-engine` is one C++20 / SYCL binary. It loads a normal GGUF, including the
+IQ1–IQ3 family, **or a Hugging Face safetensors directory in the XeBit
+(`xebit_qwen4/1`) layout, including the native 3-bit tier**, and runs it on Level
+Zero with ESIMD and XMX. It does not wrap llama.cpp. On a pair of B580s it runs
+Qwen4-35B-A3B with MTP4 adaptive decoding, 262,144-token context, TP=2 and
+optional vision input, and resumes long sessions from host checkpoints without
+prefilling the shared prefix again.
 
-Latest release: **[v0.45.2](https://github.com/eSlider/arc-engine/releases/tag/v0.45.2)**
-(AOT G21).
+Latest release: **[v0.45.26](https://github.com/eSlider/arc-engine/releases/tag/v0.45.26)**
+(AOT G21 · Linux x86-64).
 
-## Best results (2× Arc B580)
+## What's new in v0.45.26
 
-Production profile: **Qwen4-35B-A3B XeBit3 · TP=2 · `262144` context · `q8_0`
-KV · `balanced` · MTP4 adaptive · vision on card3**, with all shipped opt-in
-accelerations enabled (see [`docker-compose.yml`](docker-compose.yml) and
-[`docs/performance.md`](docs/performance.md)).
+Two opt-in prefill optimizations were added and validated on the 2× B580
+production profile (`XeBit3 + int8 PLE`, `ctx 262144`, `q8_0` balanced KV,
+`MTP4 adaptive`, TP=2, vision):
 
-**Best verified:** **216.5 tok/s** peak decode on the current all-flags
-configuration at 4K (median 213.3 over 5 runs), **4,622 / 4,115 tok/s** prefill
-peaks at 4K / 60K, **228.2 tok/s** peak live-session decode, **14–19 ms** live
-base-snapshot restore, and **262,144** context in **21.99 GiB**.
+| Change | Flag (default off) | Isolated B580 | Production-profile prefill A/B |
+|---|---|---|---|
+| INT8 XMX sparse prefill attention (#183) | `B70_QSA_ATTN_XMX_INT8=1` | 1.92–1.97× shared, 5.5–13.3× random | +4.5–5.5% @4K, **+19.5–23.1% @60K/262K** |
+| Single-launch BT=32 GDN prefill (#189) | `B70_GDN_PREFILL_BT32=1` | 2.74–3.10× `gdn_step` | **+4.5–5.1% @4K/60K/260K** on top of INT8 QSA |
 
-| Metric | Best verified result | Conditions |
-|---|---:|---|
-| Current-config decode, 4K (all flags) | **216.5 tok/s peak** (median 213.3) | live production HTTP, 2026-12-21: 4,229-token prompt, 192 generated, 5 greedy runs; prefill 0.918 s median (**4,607 tok/s**) |
-| Current-config prefill, 4K / 60K / 184K | **4,622 / 4,115 / 3,312 tok/s peak** | 4,229 / 60,452 / 184,533-token docs-corpus prompts; medians 4,607 / 4,092 / 3,312 tok/s; live HTTP, greedy |
-| Current-config decode, 60K / 184K | **168.6 / 128.8 tok/s peak** | 60K: 128-token median 166.0 (4 cold runs), 512-token run 177.4; 184K: 256-token 128.8 (64-token short interval 63.6) |
-| Prior deployed A/B decode, 4K / 60K | **200.6 / 199.6 tok/s** | earlier production-profile A/B: 188.25 → 200.60 (+6.6%) / 189.56 → 199.60 (+5.3%), md5 parity; historical baseline |
-| Peak live `--serve` decode | **228.2 tok/s** | 22K prompt; **194.1** @ 89K, **181.1** @ 163K, **154.5** @ 212K, **142.3** @ 227K cold |
-| Peak ≥100K client-session decode | **190.2 tok/s** | 102,476-token prompt (136 generated); 165.5 tok/s @ 106,245 (3,537 generated) |
-| Context / VRAM | **262,144 / 21.99 GiB** | production default; longer contexts are opt-in below |
-| Warm prefix restore | **57.4 ms TTFT** | live current config: 4,224 / 4,241 tokens reused, 8 ms restore, 49 ms prefill (68 ms total); A→B→A switch **82.3 / 103.8 ms** @ 5.9K / 11.3K |
-| Base snapshot restore | **14–19 ms live** (119 / 286 / 589 ms warm TTFT bench) | live 6,082 / 6,715-token bases with `B70_BASE_COALESCE=1`; 4K / 60K `q8_0` / 190K `q4v` snapshot bench vs 3.2 / 48.5 / 158.4 s cold |
-| Checkpoint restore | **~8 ms** | live 68,213-token repeat: 65,536 tokens reused, 8 ms restore, 0.723 s suffix prefill; ~151 MiB/checkpoint |
-| Live prefix-cache reuse | **75.8% of prompt tokens** | 2026-12-20 `--serve` traffic (14.70M / 19.40M); 64.3% over 2026-12-18..21 (407 requests) |
+Combined cold-prefill TTFT on the production profile (greedy agent):
+**4K 0.85 → 0.76 s (−10.9%)**, **60K 14.3 → 10.9 s (−24.0%)**,
+**260K 70.8 → 51.6 s (−27.2%)**.
 
-Full tables, enabled-flag list, methodology, live-session peaks and caveats:
-**[docs/performance.md](docs/performance.md)**.
+Both paths keep exact lossless f16 controls unchanged, fixed-width `q8_0`
+determinism, strict JSON/tool-call parity, needle recall, and the AOT spill gate
+at 19 images / 2,020 kernels / 2 pre-existing Fa2 spills / 62,336 B (0 new).
+Details and clean-negative probes are in
+[docs/benches.md](docs/benches.md),
+[docs/qsa-decode-pipeline.md](docs/qsa-decode-pipeline.md) and
+[docs/gdn-fusion.md](docs/gdn-fusion.md).
 
-## Context capacity and VRAM (2× Arc B580 12 GB)
+## Model formats
 
-Qwen4-35B-A3B supports `max_position_embeddings = 1,048,576` natively, but
-VRAM is the practical ceiling: the measured engine slope is **~14.0 KiB/token**
-and the production profile fits in **21.99 GiB** at 262,144 tokens with
-`B70_MEM_RESERVE_MB=64` (58 MiB/card free). The vision encoder runs on a third
-card (`--vision-card 2` / host DRM node `card3`) and does not reduce the
-main-graph budget.
+| input | flag | notes |
+|---|---|---|
+| GGUF (IQ1–IQ3, Q4–Q6, Q8_0) | `--model file.gguf` | `UD-IQ4_XS` and `GSQ IQ3_S` are the reference Qwen4-35B checkpoints |
+| safetensors, XeBit `xebit_qwen4/1` | `--model <dir>` | 4-bit tier works as-is; 3-bit tier via `B70_XEBIT3=1` (native DPAS kernels), `B70_XEBIT3_EXPAND=1` keeps the old 4-bit expansion |
+| Qwen4 vision encoder | `--vision <mmproj.gguf>` | image input / image understanding (text output only; no image generation) |
 
-| Context | KV + speculation | VRAM / fit on 2×12 GB | Status |
-|---:|---|---|---|
-| **262,144** | `q8_0`, MTP4 adaptive | **~21.99 GiB — 58 MiB/card free** | **production default** |
-| **393,216** | `q8_0`, MTP0 | ~21.8 GiB; 296,923-token needle 3/3, prefill **3,621 tok/s**, decode **106.1 tok/s** with fast flags | supported opt-in (#80/#88) |
-| **524,288** | `q4v` rev1, MTP0 | 21.76 GiB static / 18.01 GiB paged; 412,485-token needle 3/3, prefill **3,426 tok/s** (~118 s), decode **97.3 tok/s** with fast flags | opt-in experimental — lossy V, long-tier gate open |
-| **1,048,576** | exact `q8_0` does not fit | — | stretch / not supported today |
+XeBit3 on 2× B580 with `q8_0` KV, MTP4 adaptive, TP=2 and int8 PLE:
+**262,144 context fits at 21.99 GiB**. Cold prefill is **0.76 s @4K,
+10.9 s @60K, 51.6 s @260K**; prefill throughput stays ~5,000–5,500 tok/s
+across that range. Decode speed does not depend on context length — a
+controlled same-prompt sweep measured **180.5 / 180.3 / 180.7 / 180.3 tok/s**
+at 4K / 32K / 128K / 262K (81% acceptance); natural, agent and code turns vary
+with MTP acceptance (roughly 110–200+ tok/s).
 
-`--kv` accepts `f16`, `q8_0`, and opt-in `q4v` (Qwen4 only); `q4` / `q4_0`
-(4-bit K) are rejected. MTP4 max static context is 294,912 tokens (`q8_0`) /
-401,408 (`q4v`) with only ~5 MiB/card free, so 262,144 remains the production
-profile. Budget math, indexer pool/chunked-score options, 512K flags and quality
-gates: **[docs/ctx-memory.md](docs/ctx-memory.md)**.
+Lossless f16 paths are bit-exact. Balanced `q8_0` is deterministic per
+configuration but not batch-invariant across verify widths; see
+[docs/quality-modes.md](docs/quality-modes.md).
+
+## What you get
+
+| You want | You get |
+|---|---|
+| Qwen4-35B-A3B on 2× B580, XeBit3 production profile | 262,144 ctx at 21.99 GiB; **0.76 / 10.9 / 51.6 s** cold prefill at 4K / 60K / 260K; context-independent decode (~180 tok/s at 81% acceptance) |
+| Long context for agents | QSA sparse attention reads a fixed top-k, so decode speed stays flat; only cold prefill grows linearly with new tokens |
+| Compaction without paying prefill again | checkpoint restore **8 ms** vs **65 s** cold in a measured session; `--serve` keeps running-state checkpoints in host RAM |
+| GGUF Qwen4 on 2× B580, natural English | **147.3 tok/s** decode with `--mtp 1` (`UD-IQ4_XS`, 4K) |
+| The same GGUF prompt with DFlash2 | 110.3 tok/s, bit-exact vs no speculation; wins on repetitive text |
+| Code or prose on a smaller `IQ3_S` | 84.5 / 101.9 tok/s (DFlash2, accept 51% / 68%) |
+| 128K–262K on 2×12 GB | fits `GSQ IQ3_S` / XeBit3 with `q8_0` KV; 64K fits `UD-IQ4_XS` |
+
+All numbers are measured on 2× Intel Arc B580 with AOT G21 builds; repeat-prompt
+peaks are called out in the tables, not used as headline claims. Full tables
+and methods live in [docs/benches.md](docs/benches.md).
+
+Arc A770M (DG2) is a different GPU. These Xe2 kernels do not run there. The
+working path is llama.cpp Vulkan: **26–31 tok/s** decode, **400–435 tok/s**
+prefill on Qwen4 `IQ2_S` at 128K. See
+[docs/llama-sycl-dg2.md](docs/llama-sycl-dg2.md).
+
+## How it works
+
+- **AOT for G21.** Releases ship kernels already compiled for
+  `intel_gpu_bmg_g21`. No oneAPI is required to run the binary or the container.
+- **GGUF and XeBit.** Tokenizer in-process. KV is `f16` or `q8_0`. IQ1 through
+  IQ4, with a grouped MoE prefill that reads each expert's weights once per
+  batch, an `IQ4_XS` dense path on the same XMX GEMM family as `Q4_K`, and
+  native XeBit3 DPAS kernels for Qwen4.
+- **Two cards.** `--cards 0,1` splits the model with tensor-parallel collectives
+  and P2P exchange. Four cards work the same way.
+- **Speculation when it pays.** MTP adaptive (`--mtp`, `--mtp-adaptive`) picks
+  draft depth from confidence and yield. DFlash2 (`--dflash`, `--spec`) is
+  optional; it wins on repetitive text and stays bit-exact against no
+  speculation in its gated cells.
+- **Vision input.** Qwen4 image understanding through `--vision <mmproj.gguf>`;
+  output is text.
+- **Serve with memory.** `--serve` keeps Qwen4 running state in host RAM
+  (`--ckpt-slots`, `--ckpt-budget-mb`) and supports system-prefix base snapshots
+  (`--base-slots`, `--base-budget-mb`, optional `--base-dir` preload). A session
+  switch restores state instead of replaying the prompt.
+
+```mermaid
+graph LR
+    GGUF["GGUF<br/>Qwen4 · IQ1–4 · Gemma · Llama"] --> ENG["b70_engine<br/>C++20 / SYCL"]
+    XEBIT["XeBit safetensors<br/>Qwen4 native 3-bit"] --> ENG
+    ENG --> AOT["AOT kernels<br/>intel_gpu_bmg_g21"]
+    AOT --> GPU["Arc B580<br/>Xe2 · ESIMD · XMX"]
+    ENG --> SPEC["MTP adaptive · DFlash2"]
+    ENG --> SERVE["--serve<br/>checkpoints · base snapshots"]
+    ENG --> VIS["--vision<br/>mmproj"]
+```
+
+Vendored from Steve Seguin’s
+[`b70_engine`](https://github.com/steveseguin/b70-optimization-lab)
+(upstream targets Arc Pro B70 / G31; this tree defaults to B580 / G21).
 
 ## Quick start
 
@@ -80,26 +129,11 @@ Linux x86-64, an Arc B580 visible as `/dev/dri`, glibc ≥ 2.43.
 docker run --rm -it --device /dev/dri \
   -v "$PWD/models:/models" \
   -e ARC_ENGINE_CARDS=0 \
-  ghcr.io/eslider/arc-engine:v0.45.2
+  ghcr.io/eslider/arc-engine:v0.45.26
 ```
 
-No model in `/models` downloads Qwen2.5-3B Q4_K_M (GGUF). Point
-`ARC_ENGINE_MODEL` at your own GGUF or XeBit safetensors directory.
-
-### Docker Compose and automatic model download
-
-`docker compose up` starts the **optimal 2× Arc B580 Qwen4 profile** from the
-annotated [`docker-compose.yml`](docker-compose.yml): XeBit3, 262144 context,
-`q8_0`, balanced, MTP4 adaptive, checkpoints/base snapshots and opt-in fast
-runtime flags. On first run it downloads `SergiioB/Qwen4-35B-A3B-XeBit3`
-(Apache-2.0; ~39 GB including `ngram_int8_row128.bin` PLE) into
-`./models/Qwen4-35B-A3B-XeBit3` via the generic Hugging Face repo download path
-(`ARC_ENGINE_HF_REPO`, atomic `.part` resume, existing files skipped). Needs
-network access and ~40 GB free disk; set `ARC_ENGINE_HF_REPO=` to disable and
-provide the model manually. Every key is annotated in `docker-compose.yml`.
-
-The public image runs `b70_engine --serve` (the stdio engine protocol); an
-OpenAI-compatible HTTP front such as `arc-engine-serve` is separate.
+No model in `/models` downloads Qwen2.5-3B Q4_K_M. Point
+`ARC_ENGINE_MODEL` at your own GGUF. `docker compose up` does the same thing.
 
 Or install the release binary and serve:
 
@@ -107,16 +141,7 @@ Or install the release binary and serve:
 curl -fsSL https://raw.githubusercontent.com/eSlider/arc-engine/main/scripts/install-run.sh | bash
 ```
 
-Two-card Qwen4 on the production profile:
-
-```bash
-B70_XEBIT3=1 b70_engine \
-  --model /path/Qwen4-35B-A3B-XeBit3 \
-  --cards 0,1 --ctx 262144 --mode balanced --mtp 4 --mtp-adaptive \
-  --prompt "Explain what a GPU is in one paragraph."
-```
-
-Two-card Qwen4 from GGUF (4K):
+Two-card Qwen4, the measured default for natural text (GGUF):
 
 ```bash
 b70_engine \
@@ -126,129 +151,76 @@ b70_engine \
   --prompt "Explain what a GPU is in one paragraph."
 ```
 
-| Env | Default | Meaning |
-|---|---|---|
-| `ARC_ENGINE_MODEL` | auto-download GGUF | path to `.gguf` or XeBit safetensors directory |
-| `ARC_ENGINE_MODEL_URL` | Qwen2.5-3B Q4_K_M | GGUF URL used only when a single-file model is missing |
-| `ARC_ENGINE_HF_REPO` | empty | Hugging Face repo id auto-downloaded into `ARC_ENGINE_MODEL` when missing |
-| `ARC_ENGINE_CARDS` | `0` | `0` or `0,1` (or `0,1,2,3`) |
-| `ARC_ENGINE_CTX` | `4096` | context |
-| `ARC_ENGINE_KV` | `q8_0` | `f16`, `q8_0`, or opt-in `q4v` (Qwen4 only) |
-| `ARC_ENGINE_EXTRA` | empty | extra args, e.g. `--mtp 4 --mtp-adaptive --ckpt-slots 4` |
-| `ARC_ENGINE_PLE` / `ARC_ENGINE_PLE_URL` | empty | optional PLE sidecar path and download URL |
+Qwen4 production profile (XeBit3 + int8 PLE, 262K context, MTP4 adaptive,
+TP=2, vision; opt-in INT8 QSA and BT=32 GDN prefill enabled):
 
-Building from source needs oneAPI 2026.2 and the pinned `ocloc` / `libigc2`:
-see [CONTRIBUTING.md](CONTRIBUTING.md). `--spirv` is a dev JIT path and not
-what releases ship.
-
-## Capabilities
-
-- **AOT G21, two inputs.** Release kernels are precompiled for
-  `intel_gpu_bmg_g21` (no oneAPI needed at runtime). Inputs are standard GGUF
-  with in-process tokenizer or native XeBit safetensors (4-bit and native
-  3-bit). Quality modes (`lossless`, `balanced`, `speed`) and arithmetic
-  guarantees: [docs/quality-modes.md](docs/quality-modes.md).
-- **Speculation.** Production uses MTP4 adaptive; DFlash2 (`--dflash`) is
-  opt-in and mutually exclusive with MTP; `--mtp-head <donor.gguf>` loads a
-  refreshed MTP layer without touching the target GGUF. Adaptive depth, DFlash2
-  and donor-head measurements: [docs/mtp-depth-audit.md](docs/mtp-depth-audit.md),
-  [docs/mtp-head.md](docs/mtp-head.md), [docs/benches.md](docs/benches.md).
-- **Serving and warm sessions.** `--serve` keeps running state in host RAM
-  (`--ckpt-slots`/`--ckpt-budget-mb`) and supports opt-in system-prefix base
-  snapshots (`--base-slots`, AEB1 NVMe tier, `--base-pin`, `--base-dir`
-  background preload). Opt-in cooperative cancellation/progress and
-  deterministic sampling/penalties are documented in
-  [docs/serve-cancel-progress.md](docs/serve-cancel-progress.md),
-  [docs/warm-state-determinism.md](docs/warm-state-determinism.md) and
-  [docs/sampling-penalties.md](docs/sampling-penalties.md).
-- **Vision.** `--vision <mmproj.gguf>` attaches the native Qwen4 ViT with 3D
-  M-RoPE; `--vision-card` moves encoder, scratch, slab and ViT ops to a third
-  card. Picture cache and cold-encode notes:
-  [docs/vision-picture-cache.md](docs/vision-picture-cache.md),
-  [docs/vision-vit-prepack.md](docs/vision-vit-prepack.md).
-- **Long context (opt-in).** Bit-exact prefill/QSA fast paths, indexer pool
-  options and `q4v` KV: [docs/ctx-memory.md](docs/ctx-memory.md),
-  [docs/qsa-decode-pipeline.md](docs/qsa-decode-pipeline.md),
-  [docs/performance.md](docs/performance.md#long-context-opt-in).
-- **Arc A770M (DG2) is a different GPU.** These Xe2 kernels do not run there;
-  the working path is llama.cpp Vulkan (26–31 tok/s decode, 400–435 tok/s
-  prefill on Qwen4 `IQ2_S` at 128K): [docs/llama-sycl-dg2.md](docs/llama-sycl-dg2.md).
-
-```mermaid
-graph LR
-    GGUF["GGUF<br/>Qwen4 · IQ1–4 · Gemma · Llama"] --> ENG["b70_engine<br/>C++20 / SYCL"]
-    XEBIT["XeBit safetensors<br/>xebit_qwen4/1 · 4-bit / 3-bit"] --> ENG
-    ENG --> AOT["AOT kernels<br/>intel_gpu_bmg_g21"]
-    AOT --> GPU["Arc B580<br/>Xe2"]
-    ENG --> SPEC["MTP · DFlash2"]
-    ENG --> SERVE["--serve<br/>checkpoints · base snapshots"]
+```bash
+B70_XEBIT3=1 \
+B70_QSA_ATTN_XMX_INT8=1 \
+B70_GDN_PREFILL_BT32=1 \
+b70_engine \
+  --model /path/Qwen4-35B-A3B-XeBit3 \
+  --ple   /path/ngram_int8_row128.bin \
+  --vision /path/mmproj-F16.gguf \
+  --cards 0,1 --ctx 262144 --kv q8_0 --mode balanced \
+  --mtp 4 --mtp-adaptive \
+  --prompt "Summarize this long document."
 ```
 
-Vendored from Steve Seguin’s
-[`b70_engine`](https://github.com/steveseguin/b70-optimization-lab)
-(upstream targets Arc Pro B70 / G31; this tree defaults to B580 / G21).
+| Env | Default | Meaning |
+|---|---|---|
+| `ARC_ENGINE_MODEL` | auto-download | path to `.gguf` |
+| `ARC_ENGINE_CARDS` | `0` | `0` or `0,1` |
+| `ARC_ENGINE_CTX` | `4096` | context |
+| `ARC_ENGINE_KV` | `q8_0` | `f16` or `q8_0` |
+| `ARC_ENGINE_EXTRA` | empty | extra args, e.g. `--ckpt-slots 4` |
+
+Build from source needs oneAPI 2026.2 and the pinned `ocloc` / `libigc2`.
+That is [CONTRIBUTING.md](CONTRIBUTING.md). `--spirv` is a dev JIT path and is
+not what the releases ship.
 
 ## Models
 
-Model files (`*.gguf`, `*.safetensors`) are gitignored.
+GGUF or XeBit safetensors. `*.gguf` is gitignored.
 
-- **Qwen4-35B-A3B GGUF** plus a PLE ngram (`--ple`). `UD-IQ4_XS` wants two
-  cards; `GSQ IQ3_S` is the long-context quant; `IQ2_XXS` can sit on one card.
-- **Qwen4-35B-A3B XeBit safetensors** (`xebit_qwen4/1`, 4-bit as-is, 3-bit
-  with `B70_XEBIT3=1`). PLE sidecar (`ngram_int8_row128.bin` /
-  `ngram_lm4_row128.bin`) lives in the directory or is passed with `--ple`.
-- Optional MTP/DFlash2 drafter files (`--dflash`, `--mtp-head`); smaller
-  models (Qwen, Gemma, Llama, Phi) fit a single B580.
+- **Qwen4-35B-A3B** plus a PLE ngram (`--ple`). `UD-IQ4_XS` (~20.5 GB) wants
+  two cards. `GSQ IQ3_S` is the long-context GGUF quant (64K–262K). XeBit3
+  safetensors with int8 PLE is the native 262K production path. `IQ2_XXS` can
+  sit on one card.
+- Optional MTP draft or a DFlash2 drafter directory; optional vision projector
+  (`--vision <mmproj.gguf>`).
+- Smaller models (Qwen, Gemma, Llama, Phi) fit a single B580.
 
 ## What's inside
 
 | Path | Role |
 |---|---|
 | `b70-engine/` | the engine, CLI, Qwen4 graph, DFlash2 |
-| `shared/` | SYCL kernels, GGUF, safetensors/XeBit loader, IQ, checkpoints, control vectors |
+| `shared/` | SYCL/ESIMD/XMX kernels, GGUF/XeBit, IQ, checkpoints, control vectors |
 | `scripts/` | build, package, install, AOT check |
 | `docker/` | GHCR image, compose, DG2 helper images |
-| `gateway/` | Go OpenAI-compatible front door (loopback) |
-| `tools/` | Go spill gate, invariance matrix, serve determinism, JSON-schema gate, Zebin extractor |
-| `docs/` | performance scorecard, benches, context/VRAM, quality, serve, vision, DG2 |
+| `docs/` | benches, QSA/GDN/HC pipelines, quality modes, ISA audit |
 
-## Documentation
-
-**Full index: [docs/README.md](docs/README.md)** — key entry points:
+## Docs
 
 [performance scorecard](docs/performance.md) ·
 [benches](docs/benches.md) ·
-[context & VRAM](docs/ctx-memory.md) ·
 [quality modes](docs/quality-modes.md) ·
 [QSA decode pipeline](docs/qsa-decode-pipeline.md) ·
-[serve cancel/progress](docs/serve-cancel-progress.md) ·
-[sampling penalties](docs/sampling-penalties.md) ·
-[vision picture cache](docs/vision-picture-cache.md) ·
-[warm-state determinism](docs/warm-state-determinism.md) ·
-[MTP donor head](docs/mtp-head.md) ·
+[GDN fusion](docs/gdn-fusion.md) ·
+[HC chain](docs/hc-chain.md) ·
+[context memory](docs/ctx-memory.md) ·
+[launch overhead](docs/launch-overhead.md) ·
+[device ISA audit](docs/device-isa-audit.md) ·
 [DG2 / A770M](docs/llama-sycl-dg2.md) ·
+[perf summary](docs/llama-perf-summary.md) ·
+[control vectors](docs/control-vector.md) ·
 [contributing](CONTRIBUTING.md) ·
 [upstream](UPSTREAM.md)
-
-## Acknowledgements
-
-`arc-engine` builds on work from Steve Seguin's
-[`b70_engine`](https://github.com/steveseguin/b70-optimization-lab) (vendored,
-Unlicense), [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT; IQ tables
-and format/reference behavior), [Strata](https://github.com/alesha-pro/Strata)
-(MIT; control-vector design) and
-[`xe-serve`](https://github.com/SergiioB/xe-serve) (Apache-2.0; adapted XeBit
-and kernel code). Benchmarks use Qwen4-35B-A3B (Qwen Team, Alibaba Group) and
-public community checkpoints from ISTA-DASLab, Unsloth, SergiioB, RadixArk and
-omkardamame; model weights are not distributed here.
-
-See [NOTICE](NOTICE) for third-party notices, license links and the list of
-model checkpoints evaluated in benchmarks.
 
 ## License
 
 [MIT](LICENSE). Copyright (c) 2026 Andriy Oblivantsev.
 
-`LICENSE` covers this project's own code and documentation. Vendored and
-adapted third-party code remains under its upstream licenses; see
-[NOTICE](NOTICE).
+Upstream `b70_engine` is public domain (Unlicense). IQ tables in
+`shared/iq_tables.hpp` keep the llama.cpp MIT notice.
