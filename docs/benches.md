@@ -3348,3 +3348,108 @@ rel-L2 3.5-4.6e-4 vs FP32 sequential), repeatable production prefill/TTFT gate
 (+4.19-5.26% both modes, reversed +3.64-4.29%, all >=2%), and JSON/needle/PPL/
 agent/determinism/lossless gates with no decode kernel regression. No
 production default, config, unit, snapshot, protocol or dist change.
+
+## INT8 Xn / FP32-residual HC prefill chain probe — clean negative (#191)
+
+Part of epic #101 (H5). Public main `d76f023`, AOT G21 (`intel_gpu_bmg_g21`),
+2x Arc B580 TP=2. Probe of a public b70-optimization-lab Wave-26O-style HC
+prefill chain that keeps the FP32 residual `res_hc` and quantizes normalized
+`Xn` and `SiLU(lo)` to signed int8 with per-group scales, consuming exact
+Q8_0_P weights in INT8 XMX DPAS. A temporary default-off
+`B70_HC_INT8_PREFILL` balanced flat-prefill switch (over production
+`B70_HC_TRAFFIC=1`) was evaluated and removed; no flag, kernel or production
+default/config/unit/dist/snapshot/protocol change ships. Probe artifacts:
+`shared/hc_int8_prefill.hpp` and
+`b70-engine/tests/hc_int8_prefill_probe_gpu_test.cpp`.
+
+### CPU quality risk and headroom
+
+Host synthetic rows (`hc=4`, `E=2048`, `hc_lr=256`, Q8_0_P-style weights,
+rel-L2 vs current FP32 Xn):
+
+| rows | FP16 Xn cur / lo | INT8 Xn cur (worst row) / lo | NaN/Inf presence |
+|---|---:|---:|---|
+| normal | 0.0275 % / 0.0203 % | 1.0247 % (1.1067 %) / 0.7397 % | matched |
+| lognormal | 0.0216 % / 0.0205 % | 1.3030 % (1.9404 %) / 1.4058 % | matched |
+| 40x outliers | 0.0293 % / 0.0215 % | 1.1690 % (1.7411 %) / 0.9949 % | matched |
+| zero / +-Inf / NaN | worst finite row 0.0331 % | worst finite row 1.2154 % | matched row-for-row |
+
+INT8 Xn error is ~30-60x the existing FP16 P-plane error and ~20-45x the
+near-lossless rel-L2 of accepted opt-ins (GDN BT=32 3.5-4.6e-4; QSA INT8
+sparse prefill 1.8e-4-4.8e-4); the previous public FP16-residual HC variant
+failed agent quality (greedy agreement 3 %, needle 60K 0/3).
+
+Headroom audit on current `B70_HC_TRAFFIC=1`: HC is 98.75 / 386.95 ms/step =
+25.5 % of `gpu_busy` at 4K and 99.76 / 436.06 = 22.9 % at 60K. The #133 byte
+ledger at 60K pays `hc_combine_p_write` 2,573 MB/step, `hc_down_act_read`
+2,639 MB/step, `hc_up_residual_read` 5,146 MB/step, and
+`hc_up_p_lo_read`/`hc_down_p_lo_write` 82 MB/step each; INT8 layouts cut
+~6.5 GB of ~28.6 GB activation/residual logical HC bytes (~23 %), a ~5-6 %
+prefill ceiling with weight read/unpack (~42.6 GB/step) unchanged.
+
+### AOT G21 occupancy
+
+Prototype kernels compiled AOT for `intel_gpu_bmg_g21`: `HcNormInt8Base`
+GRF=128 SIMD=16 DPAS=no SLM=0; `HcDownInjectInt8Kernel` (4 instantiations)
+GRF=128 SIMD=1 DPAS=yes SLM=13,312 / 33,792 / 51,200 / 101,376 B;
+`HcUpPreMeanInt8Kernel<true>` GRF=128 SIMD=1 DPAS=yes SLM=4,096 B; all
+spill/private/scratch 0 B. Standalone probe spill-gate: 18 images, 1,751
+kernels, 0 spilling, 0 B. Temporary full-engine wiring: 19 images, 2,027
+kernels (+7 prototype kernels), same 2 pre-existing Fa2 spills, 62,336 B,
+0 new spills; reverted tree baseline unchanged (19 / 2,020 / 2 / 62,336 B).
+
+### Isolated B580 gate (M=2,048)
+
+Probe: current `B70_HC_TRAFFIC=1` chain (combine + FP16 P down + FP32-recompute
+FWHT up) vs INT8 chain, Q8_0_P weights, 3 warmups + 20 reps, median
+(min..max):
+
+| arm | ms/mix | accuracy vs current |
+|---|---:|---|
+| current `B70_HC_TRAFFIC=1` | 1.0327 (1.0213..1.0790) | reference |
+| INT8 Xn / INT8 SiLU(lo) | **0.7805** (0.7768..0.7895) | cur rel-L2 1.0723 % (worst row 1.4348 %), inject 0.8338 %, P_rot 2.2539 % |
+
+Isolated gain **+24.42 %** (1.323x; repeat probe 1.0349 -> 0.7772 ms,
+**+24.90 %**), finite outputs, repeat bit-identical; accuracy fails the
+<= 5e-4 near-lossless gate by ~21-45x.
+
+### Same-binary production-profile A/B
+
+2x B580 TP=2, XeBit3 + int8 PLE, ctx 262144, q8_0 balanced, MTP4 adaptive,
+cvec layers 1 39, greedy; env differs only by the temporary switch
+(`B70_HC_TRAFFIC=1` and the rest of production flags unchanged).
+
+| cell | prompt tok | feed ms 0 -> 1 | prefill delta | token md5 0 / 1 | needle match |
+|---|---:|---:|---:|---|---:|
+| agent 4K | 4,028 | 797.03 -> 760.02 | **+4.64 %** | `e6bc386883` / `61951759ae` | — |
+| needle 4K | 4,055 | 794.34 -> 755.55 | **+4.88 %** | `8b20349478` both | 100 % both |
+| agent 60K | 60,031 | 11,480.77 -> 10,877.36 | **+5.26 %** | `44c0395e61` / `9673d4650d` | — |
+| needle 60K | 60,223 | 11,504.86 -> 10,924.50 | **+5.04 %** | `8b20349478` both | 100 % both |
+| agent 260K | 260,046 | 54,027.59 -> 51,523.38 | **+4.64 %** | `bd46242b46` / `230f893752` | — |
+| needle 260K | 260,206 | 53,846.99 -> 51,239.05 | **+4.84 %** | `8b20349478` both | 100 % both |
+
+Decode kernels are untouched; needle token streams are identical; agent
+decode differences follow changed token streams/adaptive MTP acceptance.
+
+Quality gates:
+
+- **PPL/KL** (`--ppl-file docs/qsa-decode-pipeline.md --ppl-prefill 4096
+  --ppl-tokens 512`, ctx 8192, q8_0 balanced, MTP0): NLL 1.755620 -> 1.762731,
+  PPL 5.7870 -> 5.8283, **point +0.7137 %, upper95 +2.0098 %**, mean KL
+  0.008339, max KL 0.133545, top-1 474/512 (92.578 %). Fails the near-lossless
+  gate used by #183/#189 (upper95 +0.37/+0.55 %, mean KL 0.00365/0.00492,
+  top-1 96.1/95.1 %).
+- **Agent / needle / JSON**: 2,751-2,764-token context prompts answer math
+  `**391**` and the same valid JSON object in both arms; the Go-code answer is
+  semantically equivalent but token-divergent (`len(key) == 0` vs `key == ""`).
+  Needle 4K/60K/260K is 100 % with identical md5. Short-prompt strict JSON
+  gate passes both arms but is below the 192-row switch threshold, so it does
+  not exercise the INT8 path; long-prompt unconstrained JSON is identical and
+  valid.
+
+**Verdict: clean negative; temporary wiring removed.** The chain clears
+finite/determinism, AOT occupancy (0 new spills), and isolated speed
+(+24.42 % chain) plus production prefill feed (+4.64-5.26 %), but its ~1 % HC
+activation error fails the near-lossless PPL/KL and greedy-parity/
+agent-quality gate. Wave-26S/26X were not attempted; no production defaults,
+config, unit, container, dist, snapshot or protocol changed.

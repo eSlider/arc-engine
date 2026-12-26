@@ -200,6 +200,123 @@ No bounded bit-exact opt-in variant beat the current chain, so no new
 existing production defaults/configs are unchanged.
 
 
+## INT8 Xn / FP32-residual HC prefill probe (#191) — clean negative
+
+An opt-in prototype kept the FP32 residual `res_hc` unchanged while
+quantizing the normalized `Xn` (s8, scale per 128 columns) and the `SiLU(lo)`
+down output (s8, scale per 64 columns), using exact Q8_0_P weights in INT8 XMX
+DPAS (public source: `steveseguin/b70-optimization-lab` Wave-26O). A temporary
+`B70_HC_INT8_PREFILL` balanced flat-prefill switch was wired to measure it on
+top of production `B70_HC_TRAFFIC=1`, then removed after the quality gate
+failed. No flag, kernel or production default/config/unit/dist/snapshot
+change ships from this probe; `shared/hc_int8_prefill.hpp` and
+`b70-engine/tests/hc_int8_prefill_probe_gpu_test.cpp` are the standalone probe
+artifacts.
+
+### CPU quality risk and headroom audit
+
+Host simulation of `hc = 4`, `E = 2048`, `hc_lr = 256` with Q8_0_P-style
+weights (rel-L2 vs the current FP32 Xn path; FP16 Xn is the existing P-plane
+precision, INT8 Xn the candidate):
+
+| synthetic rows | FP16 Xn cur / lo | INT8 Xn cur (worst row) / lo | NaN/Inf presence |
+|---|---:|---:|---|
+| normal | 0.0275 % / 0.0203 % | 1.0247 % (1.1067 %) / 0.7397 % | matched |
+| lognormal | 0.0216 % / 0.0205 % | 1.3030 % (1.9404 %) / 1.4058 % | matched |
+| 40x outliers | 0.0293 % / 0.0215 % | 1.1690 % (1.7411 %) / 0.9949 % | matched |
+| zero / ±Inf / NaN rows | worst finite row 0.0331 % | worst finite row 1.2154 % | matched row-for-row |
+
+The INT8 error is ~30–60x the existing FP16 P-plane error and ~20–45x the
+near-lossless rel-L2 of accepted opt-ins (GDN BT=32 prefill is 3.5–4.6e-4;
+QSA INT8 sparse-prefill kernel is 1.8e-4–4.8e-4). Public also previously
+rejected an FP16 P-plane-as-Xn residual variant on agent quality (greedy
+agreement 3 %, needle 60K 0/3), so the INT8 bound is a high risk.
+
+Current `B70_HC_TRAFFIC=1` prefill HC share is 25.5 % of `gpu_busy` at 4K
+(98.75 / 386.95 ms/step) and 22.9 % at 60K (99.76 / 436.06 ms/step). The #133
+logical byte ledger at 60K pays `hc_combine_p_write` 2,573 MB/step,
+`hc_down_act_read` 2,639 MB/step, `hc_up_residual_read` 5,146 MB/step and
+`hc_up_p_lo_read`/`hc_down_p_lo_write` 82 MB/step each for Xn/lo traffic.
+Replacing those with the INT8 layouts (~0.52x Xn bytes incl. scales, ~0.27x
+lo bytes vs FP32) removes roughly 6.5 GB of ~28.6 GB activation/residual
+logical HC bytes (~23 %), a ~5–6 % prefill wall ceiling if weights stay
+L2-resident; the ~42.6 GB/step weight-read/unpack ledger is unchanged.
+
+### AOT G21 occupancy (standalone prototype)
+
+`shared/hc_int8_prefill.hpp` compiled AOT for `intel_gpu_bmg_g21`:
+
+| kernel | GRF | SIMD | DPAS | SLM | spill/private/scratch |
+|---|---:|---:|---|---:|---:|
+| `HcNormInt8Base<true/false>` | 128 | 16 | no | 0 B | 0 / 0 / 0 B |
+| `HcDownInjectInt8Kernel<1,1,3,256>` | 128 | 1 | yes | 13,312 B | 0 / 0 / 0 B |
+| `HcDownInjectInt8Kernel<2,2,4,256>` | 128 | 1 | yes | 33,792 B | 0 / 0 / 0 B |
+| `HcDownInjectInt8Kernel<4,1,3,256>` | 128 | 1 | yes | 51,200 B | 0 / 0 / 0 B |
+| `HcDownInjectInt8Kernel<8,1,3,256>` | 128 | 1 | yes | 101,376 B | 0 / 0 / 0 B |
+| `HcUpPreMeanInt8Kernel<true>` | 128 | 1 | yes | 4,096 B | 0 / 0 / 0 B |
+
+The standalone probe binary spill-gate reports 18 images / 1,751 kernels /
+0 spilling / 0 B spill. With the temporary switch wired into the full engine,
+the G21 spill gate was 19 images / 2,027 kernels (+7 prototype kernels) / the
+same 2 pre-existing Fa2 spills / 62,336 B, i.e. 0 new spills; the reverted
+tree is back to the baseline inventory (19 images / 2,020 kernels / 2 spills /
+62,336 B).
+
+### Isolated B580 chain gate and production-profile A/B
+
+Probe `b70-engine/tests/hc_int8_prefill_probe_gpu_test.cpp`: M=2,048,
+E=2,048, hc=4, hc_lr=256, Q8_0_P weights, the current `B70_HC_TRAFFIC=1` path
+(combine `skip_fp32_xn` + FP16 P-plane down ESIMD + FP32-recompute FWHT up)
+vs the INT8 chain, 3 warmups + 20 reps, median (min..max):
+
+| arm | ms/mix | accuracy vs current |
+|---|---:|---|
+| current `B70_HC_TRAFFIC=1` | 1.0327 (1.0213..1.0790) | reference |
+| INT8 Xn / INT8 SiLU(lo) | **0.7805** (0.7768..0.7895) | cur rel-L2 1.0723 % (worst row 1.4348 %), inject 0.8338 %, P_rot 2.2539 % |
+
+Isolated gain is **+24.42 %** (1.323x); a second independent probe run measured
+1.0349 -> 0.7772 ms (**+24.90 %**). Outputs are finite and INT8 repeat is
+bit-identical, but the accuracy gate (near-lossless <= 5e-4 rel-L2) fails by
+~21–45x.
+
+The same binary was then run on 2x Arc B580 TP=2 (XeBit3 + int8 PLE, ctx
+262144, q8_0 balanced, MTP4 adaptive, cvec layers 1 39, greedy, environment
+differs only by the temporary switch) using `tools/mtp-depth-audit`
+(agent/needle prompts; feed/TTFT time):
+
+| cell | prompt tok | feed ms 0 -> 1 | prefill delta | token md5 0 / 1 | needle match |
+|---|---:|---:|---:|---|---:|
+| agent 4K | 4,028 | 797.03 -> 760.02 | **+4.64 %** | `e6bc386883` / `61951759ae` | — |
+| needle 4K | 4,055 | 794.34 -> 755.55 | **+4.88 %** | `8b20349478` both | 100 % both |
+| agent 60K | 60,031 | 11,480.77 -> 10,877.36 | **+5.26 %** | `44c0395e61` / `9673d4650d` | — |
+| needle 60K | 60,223 | 11,504.86 -> 10,924.50 | **+5.04 %** | `8b20349478` both | 100 % both |
+| agent 260K | 260,046 | 54,027.59 -> 51,523.38 | **+4.64 %** | `bd46242b46` / `230f893752` | — |
+| needle 260K | 260,206 | 53,846.99 -> 51,239.05 | **+4.84 %** | `8b20349478` both | 100 % both |
+
+Quality gates failed:
+
+- **PPL/KL** (`--ppl-file docs/qsa-decode-pipeline.md --ppl-prefill 4096
+  --ppl-tokens 512`, ctx 8192, q8_0 balanced, MTP0): NLL 1.755620 -> 1.762731,
+  PPL 5.7870 -> 5.8283, **PPL point +0.7137 %, upper95 +2.0098 %**, mean KL
+  0.008339, max KL 0.133545, top-1 474/512 (92.578 %). That is outside the
+  near-lossless gate used by #183/#189 (upper95 +0.37/+0.55 %, mean KL
+  0.00365/0.00492, top-1 96.1/95.1 %).
+- **Agent quality / parity**: greedy agent token streams diverge at 4K/60K/
+  260K (table above). On 2,751–2,764-token context prompts both arms answer
+  math `**391**` and return the same valid JSON object, but the Go-code answer
+  has a different token stream (`len(key) == 0` vs `key == ""`); needle
+  4K/60K/260K stays 100 % with identical md5. The short-prompt strict JSON
+  gate passes in both arms; its prompts are below the 192-row prototype
+  threshold, so it is not counted as INT8-path evidence (the long-prompt
+  unconstrained JSON output is identical and valid).
+
+**Verdict: clean negative.** The chain is finite/deterministic, clears the
+AOT occupancy gate and the isolated speed gate (+24.4 % chain, +4.6–5.3 %
+production prefill feed), but its ~1 % HC activation error fails the
+near-lossless PPL/KL and greedy-parity/agent-quality gate; Wave-26S/26X were
+not attempted. The temporary opt-in wiring was removed; no new flag or
+production change is kept.
+
 ## Measuring
 
 ```sh

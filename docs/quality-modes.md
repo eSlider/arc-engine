@@ -145,6 +145,17 @@ Not guaranteed:
   96.1%); lossless f16 md5 `c40c5b66ef` identical; vision fixture answers
   `red` in both arms. See
   [qsa-decode-pipeline.md](qsa-decode-pipeline.md#int8-xmx-sparse-prefill-attention-for-balanced-q8_0-183-opt-in).
+- **rejected probe: INT8 Xn / FP32-residual HC prefill (`#191`).** A
+  Wave-26O-style chain that keeps the FP32 residual but quantizes normalized
+  `Xn` (s8, 128-col groups) and `SiLU(lo)` (s8, 64-col groups) to INT8 XMX
+  DPAS was evaluated behind a temporary balanced flat-prefill opt-in over
+  `B70_HC_TRAFFIC=1`, then removed. It was finite/deterministic, 0-spill
+  (GRF 128, SLM <= 101,376 B), +24.42 % in the isolated B580 chain and
+  +4.64-5.26 % production prefill feed at 4K/60K/260K, but ~1 % HC activation
+  rel-L2 (30-60x the FP16 P-plane error) failed the near-lossless PPL/KL gate
+  (point +0.71 %, upper95 +2.01 %, mean KL 0.00834, top-1 92.6 %) and changed
+  greedy agent token streams; needle stayed 100 %. No flag or kernel change
+  ships; see [hc-chain.md](hc-chain.md).
 - **opt-in `--kv q4v`.** The V cache is block-32 4-bit with revision 1 (K stays
   q8_0; V is rotated with orthonormal FWHT-256 before quantisation and the
   attention output is un-rotated; exact BF16 attention sinks are kept for
