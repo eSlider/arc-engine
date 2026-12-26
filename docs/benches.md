@@ -3103,3 +3103,114 @@ snapshot, protocol or dist change shipped. No GPU window was opened because
 the target-head memory gate failed before the isolated B580 stage. Host CPU
 suite, Go `tools` tests `-race` + `vet` and `git diff --check` pass; production
 remains untouched and healthy.**
+
+## Tiled multi-row GDN conv1d prefill probe (#187, clean negative, 2026-12-26)
+
+Part of epic #101 (H3). Baseline public main `14adeaa`, AOT G21
+(`intel_gpu_bmg_g21`), 2x Arc B580 TP=2, Qwen4-35B-A3B XeBit3 + int8 PLE,
+production profile (`ctx 262144`, `q8_0`, `balanced`, MTP4 adaptive, cvec
+layers 1 39), production `B70_*` environment. No production kernel, flag,
+default, config, unit, snapshot, protocol or dist change; no flag shipped.
+Full probe harness:
+`b70-engine/tests/gdn_conv1d_tiled_probe_gpu_test.cpp`.
+
+### Inventory: Wave-26I components against public production TP=2
+
+| Wave-26I component | public production TP=2 weights / rank-local geometry | public prefill path | existing public fusion? | one-component headroom bound |
+|---|---|---|---|---|
+| `gdn_conv1d` tiled multi-row | FP32 `ssm_conv1d` `[4096, 4]`; `d_qkvz` `[M, 6144]`; `S=128`, `H_k=8`, `H_v=16` (heads `8+8+16=32`, `qk=1024`, `v=2048`, `conv=4096`) | `Conv1dSiluL2NormSplitPrefillKernel<128>` + separate conv-state tail at `M>=16`, non-ring, non-snapshot | no: `B70_GDN_FUSED` is decode/verify only (`try_gdn_fused_rank` rejects `M>=16`); no prefill tiling | public 4K profile `gdn_conv1d` `8.37 ms/step`; a 1.33x kernel saves `~2.1 ms/step` = `0.4-0.5%` of prefill wall at 4K/60K |
+| `moe_router` + `shexp_sig` | BF16 `w_router` `[256, 2048]` | `launch_gemm_normed_xmx` (M>=33) + `launch_moe_route` | `launch_fused_moe_router_topk_bf16_256` exists but is `B70_FUSED_ROUTER` default off and `M<=4`/verify only | lab delta `2.8 ms/step` = `~0.6%` wall |
+| `shexp_down` + gate-add | XeBit4 `w_down_shexp` `[2048, sff]` (`E=2048`, `sff` 128/256/512), `w_gate_inp_shexp` `[2048]` | `launch_gemm_normed_xmx` (XeBit4) + `launch_add_sigmoid_gated_shexp` | `launch_xebit4_shexp_down_gate_add_esimd` exists but only `Md<=6` decode/verify (W8G `sff=512`) | lab delta `4.2 ms/step` = `~1.0%` wall |
+| `gdn_beta_alpha` | Q8_0_P `w_ba` `[32, 2048]` (`2*hv_local` rows), `ssm_dt_bias`, `ssm_a` | `try_launch_gdn_beta_alpha_xmx_esimd` projection + `launch_gdn_beta_g_merged` | `B70_GDN_FUSION` exists default off after the agent-quality rollback (`docs/gdn-fusion.md`) | lab delta `1.5 ms/step` = `~0.3%` wall |
+
+The lab's `+5.1-5.5%` at 4K/8K came from all four components together
+(`-13.74 ms/step`, `-260 launches/step`); no single component has a >=2%
+ceiling on public production TP=2. `gdn_conv1d` is format/weight-agnostic and
+has the largest single bucket delta (`-3.75 ms/step` in the lab), so it was
+the one component probed.
+
+### Isolated one-B580 gate and microbenchmark
+
+The candidate keeps the public per-channel arithmetic, expression order,
+subgroup L2 reductions and separate conv-state tail, but tiles `R` consecutive
+rows per 128-thread workgroup: `conv_w` is loaded once per tile and the three
+causal taps stay in registers across rows (double-buffered `ssum` keeps one
+barrier per Q/K row).
+
+Gate: bit-identical (`0` mismatches, `0` ULP) for q/k/v and conv-state at
+`M=64/2001/2039/2048/2051/4096`, plus zero/negative/saturated values;
+candidate repeat bit-identical; all outputs finite; `R=2/4/8` all exact.
+AOT G21 probe `.ze_info`: `11 images, 127 kernels, 0 spilling, 0 B` total
+spill; tiled kernels are GRF=128, SIMD=16, SLM=0 B, private/spill/scratch 0 B
+(tail helper SIMD=32, 0 B).
+
+Full launcher (conv kernel + state tail), median of 5 interleaved runs,
+`old_us -> new_us` (speedup):
+
+| M | R=2 | R=4 | R=8 | R=16 |
+|---:|---:|---:|---:|---:|
+| 2048 | 288.2 -> 239.0 (1.206x) | 288.1 -> 218.2 (**1.320x**) | 288.3 -> 228.3 (1.263x) | 288.3 -> 233.3 (1.235x) |
+| 4096 | 565.6 -> 463.7 (1.220x) | 565.4 -> 424.1 (**1.333x**) | 565.5 -> 454.0 (1.246x) | 565.6 -> 459.6 (1.231x) |
+
+`R=4` clears the isolated `>=1.3x` gate with 0 spills/private/scratch and
+exact parity at both required M values.
+
+### Temporary opt-in and production-profile A/B (2x B580 TP=2)
+
+A temporary default-off `B70_GDN_CONV1D_TILED=1` (balanced flat prefill only;
+exact geometry, `M>=16`, not wide/tree/snapshot/DC/verify/decode, lossless
+excluded) was wired for same-binary A/B. AOT G21 spill gate with the flag:
+`19 images, 2,021 kernels (+2: tiled main + tail), 2 pre-existing Fa2
+spills, 62,336 B, 0 new spills`; baseline `14adeaa` is `19 / 2,019 / 2 /
+62,336 B` (includes the #183 INT8 QSA kernel).
+
+Same binary, production profile, flag 0 -> 1; prefill ms (4K is mean of two
+reps, rest one rep), `tools/mtp-depth-audit` deterministic agent/needle
+prompts:
+
+| cell | flag 0 prefill ms | flag 1 prefill ms | prefill delta | token md5 |
+|---|---:|---:|---:|---|
+| agent 4K greedy (4028 tok) | 796.61 | 789.88 | +0.84% | `62dd5ac8f0` both |
+| agent 60K greedy (60031 tok) | 11,459.11 | 11,407.00 | +0.45% | `9b70fa92a8` both |
+| agent 262K greedy (262056 tok) | 54,450.32 | 54,248.71 | +0.37% | `1922c19701` both |
+| agent 4K sampled (T=1.0/top-p 0.95/top-k 20/seed 12345) | 797.10 | 794.64 | +0.31% | `b5e19eace6` both |
+| agent 60K sampled | 11,465.03 | 11,413.77 | +0.45% | `04269fdc08` both |
+| agent 262K sampled | 54,427.17 | 54,244.79 | +0.34% | `153946f246` both |
+| needle 60K greedy (60223 tok) | 11,498.80 | 11,467.69 | +0.27% | `8b20349478` both |
+| needle 261K greedy (261221 tok) | 54,056.63 | 53,933.00 | +0.23% | `8b20349478` both |
+
+Every greedy and sampled arm produced identical token md5, generation length,
+MTP step count and acceptance; decode kernels are outside the guard and the
+decode wall/ITL spread is run-order noise (e.g. agent 4K greedy decode
+`162.9/153.6` vs `154.1/153.6 ms` with identical md5 and steps). The
+repeatable prefill/TTFT gain is only `+0.23-0.84%`, below the 2% keep gate.
+
+### Quality / determinism / lossless gates
+
+- Strict JSON (`tools/json-schema-gate`, flag 0/1): PASS both arms; 3/3 tool
+  schemas complete with identical JSON text, unmasked md5 identical
+  (`fe6181945d…`, `82a42839ce…`, `7aeb13a129…`), constrained ratio
+  1.05x/1.06x.
+- PPL (`--ppl-file docs/qsa-decode-pipeline.md --ppl-prefill 4096
+  --ppl-tokens 128`, ctx 8192, q8_0 balanced, MTP0): both arms NLL
+  `2.182362`, PPL `8.8672` (identical; prefill path included the candidate in
+  flag 1).
+- Needle 60K/261K `quality_match_pct=100.0` both arms with identical md5
+  `8b20349478`; deterministic agent cells above are bit-identical, so
+  agent-quality output is unchanged.
+- Lossless f16 control (`--mode lossless --kv f16`, ctx 262144, 4K agent):
+  token md5 `b43e7252f9` identical for flag 0 and flag 1 (guard excludes
+  lossless).
+- Isolated gate covers finite outputs, zero/negative/saturated values,
+  deterministic repeat and exact conv-state; all production A/B outputs
+  finite.
+
+**Verdict: clean negative; the tiled multi-row `gdn_conv1d` kernel is
+bit-exact (0-ULP) and 1.32-1.33x faster in isolation on B580, with identical
+JSON/PPL/needle/agent/lossless outputs, but it covers only `0.23-0.84%` of the
+full TP=2 prefill/TTFT and the other Wave-26I components individually have
+`<1%` ceiling. No flag, engine variant, default, config, unit, snapshot,
+protocol or dist change shipped; the temporary integration was removed. Only
+the probe harness and this evidence are kept. Host CPU suite, Go `tools` tests
+`-race` + `vet` and `git diff --check` pass; all GPU windows were off-peak and
+production was restored healthy.**
