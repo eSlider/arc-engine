@@ -3214,3 +3214,137 @@ protocol or dist change shipped; the temporary integration was removed. Only
 the probe harness and this evidence are kept. Host CPU suite, Go `tools` tests
 `-race` + `vet` and `git diff --check` pass; all GPU windows were off-peak and
 production was restored healthy.**
+
+## Single-launch BT=32 GDN prefill (`B70_GDN_PREFILL_BT32`, #189, opt-in)
+
+Part of epic #101 (H4). Baseline public main `dcaf4e5`, AOT G21
+(`intel_gpu_bmg_g21`), 2x Arc B580 TP=2. New opt-in
+`B70_GDN_PREFILL_BT32=1` (default off) replaces the balanced flat-prefill GDN
+recurrence with `b70::qwen4_gdn_fast::Kernel<32>`
+(`shared/gdn_prefill_fast.hpp`): one work-group per v-head (32 XMX threads x
+4 rows + 16 tile builders + 8 prep = 56 threads), BT=32 chunk, single-pass
+FP16 XMX DPAS with FP32 state/accumulation/decay/beta/triangular inversion,
+zero global scratch. Balanced flat prefill only: `M=32..4096`, no snapshots,
+ring/DC-GDN, tree, wide, speed mode or MTP verify; lossless/f16, decode and
+small/unsupported shapes stay on the unchanged paths. No production default,
+config, unit, snapshot, protocol or dist change.
+
+### Dispatch and geometry
+
+Production balanced prefill with `B70_GDN_WY_XMX=1` runs the two-launch
+`GdnWyPrepC64XmxKernel` + `GdnWyRecurC64XmxKernel` pair per layer (BF16 XMX,
+256 GRF, global/L2 scratch); `B70_GDN_WY_XMX=0` runs the exact
+`GdnPrefill128EsimdKernel` chunkwise kernel. TP=2 rank-local GDN geometry is
+`S=128`, `H_k=8`, `H_v=16`, `hv_offset=0`, `hv_per_k=2` (HF grouped layout).
+
+### CPU / AOT occupancy gate
+
+- Probe AOT G21 `.ze_info`: candidate `Kernel<32>` GRF=128, SIMD=1, DPAS yes,
+  SLM **121,856 B** (<=128 KiB), spill/private/scratch **0 B**. Production WY
+  prep/recur are 256 GRF, SIMD=16, DPAS yes, 0 spills; exact ESIMD prefill is
+  128 GRF, SIMD=1, SLM 19,456 B, 0 spills.
+- Full-engine AOT spill gate (G21): baseline `dcaf4e5` is **19 images / 2,019
+  kernels / 2 pre-existing Fa2 spills / 62,336 B**; with the default-off
+  opt-in wired it is **19 images / 2,020 kernels (+1 candidate) / the same 2
+  pre-existing Fa2 spills / 62,336 B**, 0 new spills. `scripts/verify-aot.sh`
+  PASS.
+
+### Isolated one-B580 gate and microbenchmark
+
+Harness: `b70-engine/tests/gdn_prefill_bt32_probe_gpu_test.cpp` (AOT G21).
+Accuracy vs the FP32 sequential GDN reference, deterministic repeats, finite
+outputs and exact GDN control unchanged before/after candidate (all 4 M
+values PASS):
+
+| M | cand-vs-seq out / state rel-L2 | prod WY vs seq out / state | exact-vs-seq out / state | repeat | exact control |
+|---:|---|---|---|---|---|
+| 512 | 4.486e-4 / 3.534e-4 | 4.846e-3 / 4.606e-3 | 2.499e-6 / 2.812e-6 | bit-identical | bit-identical |
+| 1024 | 4.551e-4 / 3.523e-4 | 4.950e-3 / 4.614e-3 | 2.738e-6 / 2.938e-6 | bit-identical | bit-identical |
+| 1839 | 4.589e-4 / 3.492e-4 | 5.004e-3 / 4.576e-3 | 2.805e-6 / 2.859e-6 | bit-identical | bit-identical |
+| 2048 | 4.586e-4 / 3.531e-4 | 5.004e-3 / 4.603e-3 | 2.828e-6 / 2.879e-6 | bit-identical | bit-identical |
+
+Isolated median us/call (7 interleaved reps, 4 calls each; production WY XMX
+prep+recur vs one-launch candidate, exact ESIMD for reference):
+
+| M | WY us | candidate us | gain | speedup | exact us |
+|---:|---:|---:|---:|---:|---:|
+| 512 | 160.3 | 56.0 | +65.08% | 2.864x | 200.3 |
+| 1024 | 336.5 | 108.4 | +67.78% | 3.103x | 395.9 |
+| 1839 | 569.3 | 201.9 | +64.53% | 2.819x | 706.6 |
+| 2048 | 646.7 | 236.4 | +63.44% | 2.736x | 784.3 |
+
+All isolated gates PASS (>=10% gain vs production WY, 0 spills, accuracy
+bound, finite/deterministic repeat, exact lossless control unchanged).
+
+### Same-binary production-profile A/B (2x B580 TP=2)
+
+AOT G21 same binary; production profile XeBit3 + int8 PLE, TP=2, ctx 262144,
+q8_0 balanced, MTP4 adaptive (tau 0.9, cum 0.10, decay 0.95), cvec layers
+1 39; env differs only by `B70_GDN_PREFILL_BT32=0/1`. Prompt classes from
+`tools/mtp-depth-audit` (agent/needle); prefill is feed/TTFT time, 4K mean of
+two reps, 60K/260K (262K tier, ctx 262144) one rep.
+
+Greedy:
+
+| cell | prompt tok | prefill 0 -> 1 ms | prefill delta | prefill tok/s 0 -> 1 | decode tok/s 0 -> 1 | token md5 0 / 1 |
+|---|---:|---:|---:|---:|---:|---|
+| agent 4K | 4,028 | 794.96 -> 757.16 | +4.76% | 5,066.9 -> 5,320.0 | 212.67/212.92 -> 208.19/217.53 | `e6bc386883` / `7b6c451228` |
+| agent 60K | 60,031 | 11,460.57 -> 10,899.71 | +4.89% | 5,238.1 -> 5,507.6 | 198.69 -> 200.44 | `9ea21b1bf7` / `4b6773568e` |
+| agent 260K | 260,046 | 54,015.92 -> 51,561.75 | +4.54% | 4,814.3 -> 5,043.4 | 164.06 -> 157.23 | `bd46242b46` / `0e5dcab044` |
+| needle 4K | 4,055 | 792.57 -> 754.32 | +4.83% | 5,117.0 -> 5,376.0 | 183.49/183.44 -> 183.40/183.99 | `8b20349478` both |
+| needle 60K | 60,223 | 11,488.82 -> 10,907.77 | +5.06% | 5,241.9 -> 5,521.1 | 172.60 -> 172.60 | `8b20349478` both |
+| needle 260K | 260,206 | 53,783.02 -> 51,348.36 | +4.53% | 4,838.1 -> 5,067.5 | 132.45 -> 132.38 | `8b20349478` both |
+
+Reversed-order greedy agent (arm 1 first, then arm 0): 4K 793.64 -> 764.76 ms
+(**+3.64%**), 60K 11,446.75 -> 10,961.70 ms (**+4.24%**), 260K 53,931.34 ->
+51,618.46 ms (**+4.29%**). Candidate flag 1 greedy agent md5 is identical
+across independent processes/orders (`7b6c451228`, `4b6773568e`, `0e5dcab044`);
+flag 0 likewise. Decode kernels are untouched; needle cells have identical
+token streams, steps and ITL (`5.45/5.794/7.55 ms` both arms). Agent decode
+tok/s differences follow changed token streams/adaptive MTP depth; per-step
+decode wall at 260K is 13.50 vs 13.57 ms (+0.5%), no kernel regression.
+
+Sampled (T=1.0, top_p=0.95, top_k=20, seed 12345):
+
+| cell | prefill 0 -> 1 ms | prefill delta | prefill tok/s 0 -> 1 | decode tok/s 0 -> 1 | token md5 0 / 1 |
+|---|---:|---:|---:|---:|---|
+| agent 4K | 796.82 -> 763.41 | +4.19% | 5,055.1 -> 5,276.3 | 173.55/174.91 -> 156.02/164.27 | `a618db0661` / `eedfaca833` |
+| agent 60K | 11,449.71 -> 10,873.44 | +5.03% | 5,243.0 -> 5,520.9 | 160.14 -> 158.24 | `8bff423092` / `432313bd09` |
+| agent 260K | 53,897.34 -> 51,573.25 | +4.31% | 4,824.8 -> 5,042.3 | 135.44 -> 115.29 | `2752fb3a79` / `c2f862bee1` |
+| needle 4K | 795.73 -> 753.85 | +5.26% | 5,096.0 -> 5,379.0 | 161.84/162.15 -> 169.10/169.35 | `0d18927c85` / `8b20349478` |
+| needle 60K | 11,485.71 -> 10,923.72 | +4.89% | 5,243.3 -> 5,513.1 | 159.01 -> 159.49 | `8b20349478` both |
+| needle 260K | 53,716.81 -> 51,402.19 | +4.31% | 4,844.0 -> 5,062.2 | 124.80 -> 124.46 | `8b20349478` both |
+
+Needle `quality_match_pct=100.0` in both arms at 4K/60K/260K; sampled flag 1
+4K repeat md5 identical (`eedfaca833`). Sampled agent decode tok/s is
+acceptance-driven on different token streams; needle 60K/260K ITL is
+unchanged (`6.289 -> 6.270`, `8.012 -> 8.035 ms`).
+
+### Quality / determinism / lossless gates
+
+- **Strict JSON** (`tools/json-schema-gate`, same binary, flag 0/1): PASS both
+  arms; 3/3 tool schemas complete with identical JSON text, unmasked 3/3 md5
+  identical (`fe6181945d…`, `82a42839ce…`, `7aeb13a129…`), constrained ratio
+  1.06x in both arms.
+- **PPL/KL** (`--ppl-file docs/qsa-decode-pipeline.md --ppl-prefill 4096
+  --ppl-tokens 512`, ctx 8192, q8_0 balanced, MTP0): NLL 1.756892 -> 1.752325,
+  PPL 5.7944 -> 5.7680; PPL point **-0.4556%**, upper95 +0.5478%; mean KL
+  0.004917, max KL 0.081983, top-1 487/512 (95.117%).
+- **Agent-quality fixtures** (deterministic math, Go-code, tool-JSON prompts,
+  greedy): math returned `391` in both arms; Go-code and tool-JSON prompts
+  produced identical token streams and valid code/JSON in both arms.
+- **Lossless f16 control** (`--mode lossless --kv f16`, ctx 262144, 4K agent,
+  MTP4 adaptive): token md5 `0a4abfc69e` identical for flag 0 and flag 1 (guard
+  excludes lossless/f16); finite outputs.
+- **Determinism**: repeated flag 1 greedy agent cells are bit-identical across
+  independent processes/orders (`7b6c451228`, `4b6773568e`, `0e5dcab044`);
+  sampled 4K flag 1 repeat is identical; isolated candidate repeat is
+  bit-identical.
+
+**Verdict: retained as default-off opt-in `B70_GDN_PREFILL_BT32=1`.** It clears
+the CPU/AOT occupancy gate (128 GRF, 121,856 B SLM, 0 spill/private/scratch,
+0 new spills), isolated B580 gain gate (2.74-3.10x vs production WY XMX,
+rel-L2 3.5-4.6e-4 vs FP32 sequential), repeatable production prefill/TTFT gate
+(+4.19-5.26% both modes, reversed +3.64-4.29%, all >=2%), and JSON/needle/PPL/
+agent/determinism/lossless gates with no decode kernel regression. No
+production default, config, unit, snapshot, protocol or dist change.
