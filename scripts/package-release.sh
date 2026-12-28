@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# package-release.sh — pack build/b70_engine + redistributable .so into a tarball.
+# package-release.sh — pack build/arc-engine + redistributable .so into a tarball.
 #
 # Usage:
 #   scripts/package-release.sh v0.3.0
-#   scripts/package-release.sh v0.3.0 --bin build/b70_engine
+#   scripts/package-release.sh v0.3.0 --bin build/arc-engine
 #
 # Output: dist/arc-engine-<ver>-linux-x86_64.tar.gz + .sha256
 set -euo pipefail
@@ -13,7 +13,7 @@ cd "$ROOT"
 
 VERSION="${1:?usage: package-release.sh vX.Y.Z [--bin PATH]}"
 shift || true
-BIN="$ROOT/build/b70_engine"
+BIN="$ROOT/build/arc-engine"
 while [ $# -gt 0 ]; do
   case "$1" in
     --bin) BIN="${2:?}"; shift 2 ;;
@@ -33,10 +33,10 @@ OUT_TGZ="$ROOT/dist/${NAME}.tar.gz"
 OUT_SUM="$OUT_TGZ.sha256"
 
 rm -rf "$STAGE"
-mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/share"
+mkdir -p "$STAGE/bin" "$STAGE/libexec" "$STAGE/lib" "$STAGE/share"
 
-cp -a "$BIN" "$STAGE/bin/b70_engine"
-chmod 755 "$STAGE/bin/b70_engine"
+cp -a "$BIN" "$STAGE/libexec/arc-engine"
+chmod 755 "$STAGE/libexec/arc-engine"
 
 mapfile -t LIBS < <(ldd "$BIN" | awk '/=>/ && $3 ~ /^\// {print $3}' | LC_ALL=C sort -u)
 for lib in "${LIBS[@]}"; do
@@ -51,7 +51,7 @@ cat >"$STAGE/bin/arc-engine" <<'EOF'
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export LD_LIBRARY_PATH="${HERE}/../lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-exec "${HERE}/b70_engine" "$@"
+exec "${HERE}/../libexec/arc-engine" "$@"
 EOF
 chmod 755 "$STAGE/bin/arc-engine"
 

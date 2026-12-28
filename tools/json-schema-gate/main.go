@@ -1,5 +1,5 @@
 // Command json-schema-gate is the GPU gate for E32 structured JSON output.
-// It drives a live `b70_engine --serve` process over stdin/stdout:
+// It drives a live `arc-engine --serve` process over stdin/stdout:
 //
 //  1. J schema_hex (JSON-envelope tool call) -> valid JSON by schema, parsed
 //     as a tool call, with json_complete=1.
@@ -525,8 +525,8 @@ func runConstrained(p *engineProc, t toolSpec, maxTokens int) (time.Duration, ge
 
 func main() {
 	o := options{}
-	flag.StringVar(&o.engine, "engine", "", "path to b70_engine")
-	flag.StringVar(&o.baselineEngine, "baseline-engine", "", "optional baseline b70_engine for unmasked md5 comparison")
+	flag.StringVar(&o.engine, "engine", "", "path to arc-engine")
+	flag.StringVar(&o.baselineEngine, "baseline-engine", "", "optional baseline arc-engine for unmasked md5 comparison")
 	flag.StringVar(&o.model, "model", "", "path to GGUF model or safetensors directory")
 	flag.StringVar(&o.ple, "ple", "", "optional PLE/n-gram file (--ple)")
 	flag.StringVar(&o.cards, "cards", "0,1", "Arc card index or csv")

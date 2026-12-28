@@ -1070,7 +1070,7 @@ public:
         std::vector<uint8_t>().swap(stage);
         if (xedraft_) {
             std::fprintf(stderr,
-                         "[b70_engine] XeDraft drafter %s: %zu tensors, %llu params, weights=%s, AR32 host=%s (%zu/%zu bytes), "
+                         "[arc-engine] XeDraft drafter %s: %zu tensors, %llu params, weights=%s, AR32 host=%s (%zu/%zu bytes), "
                          "taps=[%d,%d,%d,%d,%d]+1, tap rows cap=%d, VRAM=%.2f GiB over %d rank(s)\n",
                          model_dir.c_str(), cfg.n_tensors, static_cast<unsigned long long>(cfg.n_params),
                          weight_mode == WeightMode::Q4 ? "q4_0_p" : (weight_mode == WeightMode::Q8 ? "q8_0_p" : "bf16"),
@@ -1080,7 +1080,7 @@ public:
                          static_cast<double>(vram_bytes) / (1024.0 * 1024.0 * 1024.0), tp);
         } else {
             std::fprintf(stderr,
-                         "[b70_engine] DFlash-2 drafter %s: %zu tensors, %llu params, weights=%s, codebooks=q8_0 (rank 0), "
+                         "[arc-engine] DFlash-2 drafter %s: %zu tensors, %llu params, weights=%s, codebooks=q8_0 (rank 0), "
                          "taps=[%d,%d,%d,%d,%d]+1, tap rows cap=%d, VRAM=%.2f GiB over %d rank(s)\n",
                          model_dir.c_str(), cfg.n_tensors, static_cast<unsigned long long>(cfg.n_params),
                          weight_mode == WeightMode::Q4 ? "q4_0_p" : (weight_mode == WeightMode::Q8 ? "q8_0_p" : "bf16"),
@@ -1106,7 +1106,7 @@ public:
         }
         for (size_t r = 0; r < rb.size(); ++r) devs[r].q.memset(rb[r].fcat, 0, sizeof(float) * static_cast<size_t>(rows) * FCAT);
         fcat_rows = rows;
-        std::fprintf(stderr, "[b70_engine] DFlash-2 tap staging: %d rows x (fcat %d + hfc %d + kvc %d) floats/rank\n",
+        std::fprintf(stderr, "[arc-engine] DFlash-2 tap staging: %d rows x (fcat %d + hfc %d + kvc %d) floats/rank\n",
                      rows, FCAT, E, KVS);
         return rows;
     }

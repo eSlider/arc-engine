@@ -12,7 +12,7 @@ import (
 )
 
 // TestToyServeProtocol builds the CPU-only C++ toy engine using the same
-// json_schema_mask.hpp / EngineJson / J-command code as b70_engine and checks
+// json_schema_mask.hpp / EngineJson / J-command code as arc-engine and checks
 // the J schema_hex -> F -> G protocol end to end in Go. No GPU involved.
 func TestToyServeProtocol(t *testing.T) {
 	src, err := filepath.Abs("../../b70-engine/tests/json_schema_mask_cpu_test.cpp")

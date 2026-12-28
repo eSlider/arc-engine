@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OpenAI-compatible HTTP server in front of b70_engine --serve.
+"""OpenAI-compatible HTTP server in front of arc-engine --serve.
 
 The native engine serve mode is a stdin/stdout protocol, not HTTP:
 

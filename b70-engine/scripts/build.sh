@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh [out_path] — Compile ONE single universal Xe2 SYCL/ESIMD b70_engine binary for Intel Arc Pro B70
+# build.sh [out_path] — Compile ONE single universal Xe2 SYCL/ESIMD arc-engine binary for Intel Arc Pro B70
 # combining:
 #   - b70_engine_main   : Qwen4 (qwen4exp), Gemma4, Qwen3.5/3.6/3.8, Llama/Qwen2/Qwen3/Phi3 + unified CLI/tokenizer
 #   - inkling2_single_tu: Mega-Win #62 Inkling-2-Mini (1x/TP2/TP4, DFlash2, DSpark, Vision, Cache, Split)
@@ -9,7 +9,7 @@
 # (B70_SPILL_GATE=report|fail|off, default report).
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUT="${1:-/tmp/b70-engine-build/b70_engine}"
+OUT="${1:-/tmp/b70-engine-build/arc-engine}"
 OBJ_DIR="${B70_OBJ_DIR:-$(dirname "$OUT")/obj}"
 mkdir -p "$(dirname "$OUT")" "$OBJ_DIR"
 
@@ -106,7 +106,7 @@ if [ "$NO_INKLING" != "1" ]; then
   LINK_OBJS+=("$OBJ_INK_SINGLE" "$OBJ_INK_WIDE")
 fi
 
-echo "==> Linking unified b70_engine -> $OUT (per_source AOT split, jobs=$LINK_JOBS, no_inkling=$NO_INKLING)..."
+echo "==> Linking unified arc-engine -> $OUT (per_source AOT split, jobs=$LINK_JOBS, no_inkling=$NO_INKLING)..."
 set +e
 icpx "${COMMON_FLAGS[@]}" \
   -fsycl-device-code-split=per_source \

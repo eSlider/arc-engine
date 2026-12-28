@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# parity-cvec.sh — control-vector (--cvec) parity and determinism harness for b70_engine.
+# parity-cvec.sh — control-vector (--cvec) parity and determinism harness for arc-engine.
 #
 # E19 #601. For every fixture prompt this checks:
 #   1. cvec OFF is deterministic: two runs of the binary without --cvec agree on TOKENS.
@@ -9,7 +9,7 @@
 # It never stops a running engine and never kills a process; run it inside the operator's GPU window.
 #
 # usage: b70-engine/scripts/parity-cvec.sh --model <gguf> --cvec <cvec.gguf> [options]
-#   --bin PATH       b70_engine binary            (default: <repo>/build/b70_engine)
+#   --bin PATH       arc-engine binary            (default: <repo>/build/arc-engine)
 #   --ref-bin PATH   previous binary for off parity (default: none, off determinism only)
 #   --model PATH     target GGUF                  (default: $B70_MODEL)
 #   --cvec PATH      control-vector GGUF          (default: $B70_CVEC)
@@ -24,7 +24,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
-BIN="$ROOT/build/b70_engine"
+BIN="$ROOT/build/arc-engine"
 REF_BIN=""
 MODEL="${B70_MODEL:-}"
 CVEC="${B70_CVEC:-}"
@@ -54,7 +54,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-[ -x "$BIN" ]   || { echo "parity-cvec: no b70_engine at $BIN" >&2; exit 2; }
+[ -x "$BIN" ]   || { echo "parity-cvec: no arc-engine at $BIN" >&2; exit 2; }
 [ -n "$MODEL" ] || { echo "parity-cvec: pass --model or set B70_MODEL" >&2; exit 2; }
 [ -n "$CVEC" ]  || { echo "parity-cvec: pass --cvec or set B70_CVEC" >&2; exit 2; }
 if [ -n "$REF_BIN" ] && [ ! -x "$REF_BIN" ]; then

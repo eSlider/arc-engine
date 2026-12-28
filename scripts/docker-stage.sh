@@ -27,5 +27,6 @@ else
   exit 2
 fi
 
-[ -x "$DEST/bin/b70_engine" ] || { echo "docker-stage: missing bin/b70_engine" >&2; exit 1; }
+[ -x "$DEST/bin/arc-engine" ] || { echo "docker-stage: missing bin/arc-engine" >&2; exit 1; }
+[ -x "$DEST/libexec/arc-engine" ] || { echo "docker-stage: missing libexec/arc-engine" >&2; exit 1; }
 echo "docker-stage: ready at $DEST"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# docker-build.sh — build b70_engine (SPIR-V/JIT) entirely inside Docker.
+# docker-build.sh — build arc-engine (SPIR-V/JIT) entirely inside Docker.
 #
 # The host is only used for the git checkout and as the build output directory
 # (build-spirv/, gitignored). Toolchain, oneAPI 2026.2 and the GPU userspace all
@@ -33,7 +33,7 @@ if [ -d /dev/dri ]; then
   [ -n "$gid" ] && DEV+=(--group-add "$gid")
 fi
 
-echo "==> compiling build-spirv/b70_engine (jobs=$JOBS, image=$IMAGE)"
+echo "==> compiling build-spirv/arc-engine (jobs=$JOBS, image=$IMAGE)"
 exec docker run --rm \
   "${DEV[@]}" \
   -v "$ROOT":/src \
@@ -42,4 +42,4 @@ exec docker run --rm \
   -e B70_DEVICE_NAME=A770M \
   -e ONEAPI_DEVICE_SELECTOR=level_zero:gpu \
   "$IMAGE" \
-  bash -lc 'source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1 && exec scripts/build.sh --spirv --out build-spirv/b70_engine'
+  bash -lc 'source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1 && exec scripts/build.sh --spirv --out build-spirv/arc-engine'

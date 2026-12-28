@@ -4,7 +4,7 @@ Measured 2026-12-09 on 2× Arc B580, Qwen4-35B-A3B `GSQ IQ3_XXS`, AOT
 `intel_gpu_bmg_g21`, prod flags:
 
 ```sh
-b70_engine --model Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --cards 0,1 \
+arc-engine --model Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --cards 0,1 \
   --ctx 262144 --kv q8_0 --mode balanced --mtp 7 --mtp-adaptive \
   --mtp-depth-decay 0.95 --mtp-tau-cum 0.10 --mtp-tau 0.8 \
   --cvec qwen4-35b-a3b-cvec-nht.gguf:1.0 --cvec-layers 1 39 --gen 256
@@ -278,9 +278,9 @@ prod draft depth, `--gen` 128/256, md5 of the `TOKENS` line:
 
 ```sh
 # launches + per-bucket time (host-starved run: counts and kernel durations only)
-B70_PROF=1 b70_engine … --gen 256 --prompt "$(cat prompt.txt)"
+B70_PROF=1 arc-engine … --gen 256 --prompt "$(cat prompt.txt)"
 # the honest step time (no profiler)
-b70_engine … --gen 256 --prompt "$(cat prompt.txt)"
+arc-engine … --gen 256 --prompt "$(cat prompt.txt)"
 ```
 
 Per-launch floor: 2 000 dependent trivial kernels on one in-order queue with

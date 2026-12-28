@@ -239,7 +239,7 @@ scripts/build.sh
 #    B70_MTP_STATS=1; points paths at your own model/PLE.
 cd tools
 go run ./mtp-depth-audit \
-  -bin ../build/b70_engine \
+  -bin ../build/arc-engine \
   -model /path/Qwen4-35B-A3B-XeBit3 -ple /path/ngram_int8_row128.bin \
   -env-file /path/production-engine.env \
   -cards 0,1 -ctx 262144 -kv q8_0 -mode balanced \
@@ -776,7 +776,7 @@ only), production adaptive MTP4 unchanged.**
 
 ```sh
 # profile one verify width at 60K (production env; B70_PROF=1 prints buckets)
-B70_PROF=1 go run ./mtp-depth-audit -bin <b70_engine> -model <XeBit3 dir> \
+B70_PROF=1 go run ./mtp-depth-audit -bin <arc-engine> -model <XeBit3 dir> \
   -ple <ngram_int8_row128.bin> -cvec <cvec.gguf>:1.0 -cvec-layers "1 39" \
   -cards 0,1 -ctx 262144 -kv q8_0 -mode balanced -mtp 4 -mtp-adaptive \
   -policies fixed1 -classes agent -sizes 4k,60k -gen 128 -reps 1 -long-reps 1 \
@@ -981,7 +981,7 @@ remains unchanged.
 
 ```sh
 # Trace + A/B matrix (production env; greedy shown, repeat with sampling flags)
-go run ./mtp-depth-audit -bin <b70_engine> -model <XeBit3 dir> \
+go run ./mtp-depth-audit -bin <arc-engine> -model <XeBit3 dir> \
   -ple <ngram_int8_row128.bin> -cvec <cvec.gguf>:1.0 -cvec-layers "1 39" \
   -cards 0,1 -ctx 262144 -kv q8_0 -mode balanced -mtp 4 -mtp-adaptive \
   -policies adaptive4,cost4,fixed1,fixed2 \

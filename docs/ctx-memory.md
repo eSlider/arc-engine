@@ -326,7 +326,7 @@ quality gate and keeps `q4v` opt-in/experimental:
 
 ```sh
 B70_MEM_RESERVE_MB=64 B70_QSA_SCORE_CHUNK=65536 B70_IDX_POOL_FP8=1 B70_QSA_IDX_XMX=1 \
-  b70_engine ... --ctx 524288 --kv q4v --mode balanced --mtp 0
+  arc-engine ... --ctx 524288 --kv q4v --mode balanced --mtp 0
 ```
 
 Keep `B70_QSA_IDX_XMX=1` with `B70_IDX_POOL_FP8=1`: the E4M3 pool falls back to the scalar score kernel
@@ -452,6 +452,20 @@ the #66 session; 118 tok/s q4v in this A/B) whereas production MTP4 at 262K is ~
 The `q8_0` MTP0 profile at 393,216 with chunked scores and the F16 indexer pool still fits at ~21.8 GiB
 (vision works on the third card; issue #49); with `B70_IDX_POOL_FP8=1` it measures 21.60 GiB total / 275 MiB
 free per card above.
+
+## Host memory: oneAPI multi-device SYCL context leak (2026-12-28)
+
+OneAPI 2026.2/2026.3 `KernelProgramCache::saveKernel` drops fast-kernel-cache entries
+for the other device when several devices share one SYCL context
+([intel/llvm#24149](https://github.com/intel/llvm/issues/24149)). On a TP=2 P2P
+engine that alternates kernel launches between two cards this misses the fast cache
+on every launch and grows `MProgramToFastKernelCacheKeyMap` by ~103 bytes per
+launch. `B70_TP_P2P` needs one native Level Zero context for peer allocations, so
+`make_shared_l0_device_context()` in `shared/device.hpp` wraps that native context in
+a separate SYCL context per device: kernel caches stay isolated while peer
+allocations remain in the shared Level Zero context. The fix is upstreamed in
+PRs [#23083](https://github.com/intel/llvm/pull/23083) /
+[#24267](https://github.com/intel/llvm/pull/24267).
 
 ## 1M stretch (not implemented)
 

@@ -157,7 +157,7 @@ do not trade alignment or MTP KV state for a sub-percent prefill change.
 
 ```sh
 # profile (4K/60K prompts; B70_PROF=1 prints per-bucket kernel time and launches)
-B70_PROF=1 build/b70_engine --model /path/Qwen4-35B-A3B-XeBit3 \
+B70_PROF=1 build/arc-engine --model /path/Qwen4-35B-A3B-XeBit3 \
   --ple /path/ngram_int8_row128.bin --cards 0,1 --ctx 262144 --kv q8_0 \
   --mode balanced --mtp 4 --mtp-adaptive --mtp-depth-decay 0.95 \
   --mtp-tau-cum 0.10 --mtp-tau 0.9 --serve

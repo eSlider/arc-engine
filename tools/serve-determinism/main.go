@@ -1,4 +1,4 @@
-// Command serve-determinism drives b70_engine --serve through its text protocol
+// Command serve-determinism drives arc-engine --serve through its text protocol
 // and compares greedy token streams across cold and warm request states:
 // repeated identical requests, A->B->A reset parity, checkpoint and prefix-base
 // restore boundaries, wide-slot reuse, and adaptive MTP vs non-speculative
@@ -7,7 +7,7 @@
 //
 // Usage (from the tools module):
 //
-//	go run ./serve-determinism -bin ../build/b70_engine \
+//	go run ./serve-determinism -bin ../build/arc-engine \
 //	    -model /path/model.gguf -ple /path/ple.bin -cards 0,1 \
 //	    -ctx 4096 --mode lossless --kv f16 --mtp 4 --mtp-adaptive
 package main
@@ -999,7 +999,7 @@ func run(ctx context.Context) error {
 	var s spec
 	var envFlags multiFlag
 	fs := flag.NewFlagSet("serve-determinism", flag.ContinueOnError)
-	fs.StringVar(&s.bin, "bin", "../build/b70_engine", "b70_engine binary")
+	fs.StringVar(&s.bin, "bin", "../build/arc-engine", "arc-engine binary")
 	fs.StringVar(&s.model, "model", os.Getenv("B70_MODEL"), "model GGUF or XeBit directory")
 	fs.StringVar(&s.ple, "ple", os.Getenv("B70_PLE"), "optional PLE shuffle file")
 	fs.StringVar(&s.cards, "cards", "0,1", "visible cards")

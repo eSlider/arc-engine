@@ -6,7 +6,7 @@ subject: engine
 
 # Opt-in sampling penalties
 
-`b70_engine` can penalize recently used tokens during sampling to reduce
+`arc-engine` can penalize recently used tokens during sampling to reduce
 repetition and drift in long sampled outputs. The feature is **off by
 default**: neutral defaults leave greedy decoding and the existing
 temperature/top-k/top-p sampler bit-identical.
@@ -24,11 +24,11 @@ Examples:
 
 ```sh
 # Multiplicative repetition penalty over the last 64 committed tokens
-b70_engine --model model.gguf --temperature 0.8 --top-p 0.95 --top-k 20 \
+arc-engine --model model.gguf --temperature 0.8 --top-p 0.95 --top-k 20 \
   --seed 42 --repetition-penalty 1.08 --penalty-last-n 64 --prompt "..."
 
 # OpenAI-style additive penalties
-b70_engine --model model.gguf --temperature 0.8 --seed 42 \
+arc-engine --model model.gguf --temperature 0.8 --seed 42 \
   --frequency-penalty 0.15 --presence-penalty 0.10 --penalty-last-n 64 --gen 512
 ```
 

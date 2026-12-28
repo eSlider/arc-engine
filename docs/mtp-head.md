@@ -19,7 +19,7 @@ identical; the refreshed head changes draft acceptance, not model quality.
 2. Pass the donor with `--mtp-head` when loading the target GGUF:
 
 ```bash
-b70_engine \
+arc-engine \
   --model /path/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --ple   /path/Qwen4-35B-A3B-ngram-IQ4_NL.gguf \
   --mtp-head /path/Qwen4-35B-A3B-mtp-head-2026-12-07.gguf \

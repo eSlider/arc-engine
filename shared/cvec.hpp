@@ -79,7 +79,7 @@ inline bool load_cvec_gguf(const CvecOptions& opt, int n_embd, int n_layers,
         }
         const auto hint = f.meta_s.find("controlvector.model_hint");
         if (hint != f.meta_s.end() && hint->second != arch) {
-            std::fprintf(stderr, "[b70_engine] WARN: control vector %s was made for '%s', not %s\n",
+            std::fprintf(stderr, "[arc-engine] WARN: control vector %s was made for '%s', not %s\n",
                          opt.path.c_str(), hint->second.c_str(), arch.c_str());
         }
         std::vector<float> data(static_cast<size_t>(n_layers) * static_cast<size_t>(n_embd), 0.0f);

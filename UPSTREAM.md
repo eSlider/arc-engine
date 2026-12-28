@@ -112,3 +112,12 @@ rsync -a --delete /tmp/b70-lab/experiments/own-xpu-runtime/shared/ \
 
 Keep the delta small: if a change is useful upstream, send it upstream and
 drop it from this list when it lands.
+
+## Upstream status (checked 2026-12-28)
+
+Upstream `main` is `0f5948b910699013acfd8d45950cc5f05eb2030e` and has moved the
+engine under `arcane/`; the legacy `experiments/own-xpu-runtime/` paths above are
+symlinks into it. This fork keeps its pinned snapshot plus the B580/XeBit3 local
+changes rather than replacing them with a wholesale re-vendor. Per-device SYCL
+context isolation in `shared/device.hpp` follows upstream's per-card-context
+direction for `intel/llvm#24149`.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# docker-serve.sh — run b70_engine + the OpenAI-compatible server in Docker,
+# docker-serve.sh — run arc-engine + the OpenAI-compatible server in Docker,
 # pinned to the Arc A770M, with models mounted read-only.
 set -euo pipefail
 
@@ -18,7 +18,7 @@ EFFORT="${ARC_EFFORT:-off}"
 RESERVE="${B70_MEM_RESERVE_MB:-256}"
 PREFIX_CACHE="${ARC_PREFIX_CACHE:-0}"
 
-[ -x "$ROOT/build-spirv/b70_engine" ] || { echo "missing $ROOT/build-spirv/b70_engine (run scripts/docker-build.sh)" >&2; exit 2; }
+[ -x "$ROOT/build-spirv/arc-engine" ] || { echo "missing $ROOT/build-spirv/arc-engine (run scripts/docker-build.sh)" >&2; exit 2; }
 [ -f "$MODEL_HOST" ] || { echo "missing model: $MODEL_HOST" >&2; exit 2; }
 [ -f "$PLE_HOST" ]   || { echo "missing PLE table: $PLE_HOST" >&2; exit 2; }
 
@@ -45,7 +45,7 @@ if [ -n "${ARC_MTP_SHORTLIST:-}" ]; then
 fi
 
 echo "==> serving $MODEL_C ctx=$CTX kv=$KV mtp=$MTP on 127.0.0.1:$PORT"
-CMD="python3 /src/scripts/serve_openai.py --engine /src/build-spirv/b70_engine"
+CMD="python3 /src/scripts/serve_openai.py --engine /src/build-spirv/arc-engine"
 CMD+=" --model $MODEL_C --ple $PLE_C --port $PORT --ctx $CTX --kv $KV --mtp $MTP --effort $EFFORT"
 for a in "${EXTRA[@]}"; do CMD+=" $a"; done
 for a in "$@"; do CMD+=" $a"; done

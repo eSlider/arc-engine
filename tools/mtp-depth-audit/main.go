@@ -1,6 +1,6 @@
 // Command mtp-depth-audit measures adaptive MTP draft-depth behaviour against
 // fixed draft depths on the same engine process and prompts, using the
-// b70_engine --serve protocol plus the opt-in B70_MTP_STATS diagnostics.
+// arc-engine --serve protocol plus the opt-in B70_MTP_STATS diagnostics.
 //
 // It is public-safe and dependency-free (Go stdlib only, no Python). Prompts are
 // deterministic synthetic code/tool-call, prose, and long-context agent-history
@@ -8,7 +8,7 @@
 //
 // Usage (from the tools module):
 //
-//	go run ./mtp-depth-audit -bin ../build/b70_engine \
+//	go run ./mtp-depth-audit -bin ../build/arc-engine \
 //	  -model /path/model --ple /path/ngram.bin -cards 0,1 \
 //	  -ctx 262144 -kv q8_0 -mode balanced \
 //	  -mtp 4 -mtp-adaptive -mtp-tau 0.9 -mtp-tau-cum 0.10 -mtp-depth-decay 0.95 \
@@ -513,7 +513,7 @@ func makeEnv(base []string, overrides map[string]string) []string {
 }
 
 func main() {
-	bin := flag.String("bin", "../build/b70_engine", "b70_engine binary")
+	bin := flag.String("bin", "../build/arc-engine", "arc-engine binary")
 	model := flag.String("model", "", "model path/dir")
 	ple := flag.String("ple", "", "PLE file")
 	cards := flag.String("cards", "0,1", "visible cards")

@@ -385,7 +385,7 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
             try {
                 ok = eng.checkpoint_save(cid, &pos, &bytes, &evicted);
             } catch (const std::exception& e) {
-                std::fprintf(stderr, "[b70_engine] checkpoint save %d failed: %s\n", cid, e.what());
+                std::fprintf(stderr, "[arc-engine] checkpoint save %d failed: %s\n", cid, e.what());
                 ok = false;
             }
             auto t1 = std::chrono::steady_clock::now();
@@ -416,7 +416,7 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
             try {
                 ok = eng.checkpoint_restore(cid, &pos, &bytes);
             } catch (const std::exception& e) {
-                std::fprintf(stderr, "[b70_engine] checkpoint restore %d failed: %s\n", cid, e.what());
+                std::fprintf(stderr, "[arc-engine] checkpoint restore %d failed: %s\n", cid, e.what());
                 ok = false;
             }
             auto t1 = std::chrono::steady_clock::now();
@@ -465,14 +465,14 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                 try {
                     ok = eng.base_snapshot_save(bid, &pos, &bytes, &evicted);
                 } catch (const std::exception& e) {
-                    std::fprintf(stderr, "[b70_engine] base save %d failed: %s\n", bid, e.what());
+                    std::fprintf(stderr, "[arc-engine] base save %d failed: %s\n", bid, e.what());
                     ok = false;
                 }
             } else {
                 try {
                     ok = eng.base_snapshot_restore(bid, &pos, &bytes);
                 } catch (const std::exception& e) {
-                    std::fprintf(stderr, "[b70_engine] base restore %d failed: %s\n", bid, e.what());
+                    std::fprintf(stderr, "[arc-engine] base restore %d failed: %s\n", bid, e.what());
                     ok = false;
                 }
             }
@@ -560,7 +560,7 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                     ok = eng.base_snapshot_load_file(bid, path, &pos, &bytes, &evicted, &err);
                 }
             } catch (const std::exception& e) {
-                std::fprintf(stderr, "[b70_engine] base %s %d failed: %s\n", cmd.c_str(), bid, e.what());
+                std::fprintf(stderr, "[arc-engine] base %s %d failed: %s\n", cmd.c_str(), bid, e.what());
                 ok = false;
                 if (err.empty()) err = cmd == "BP" ? "base_write_failed" : "base_bad_file";
             }
@@ -825,13 +825,13 @@ static int run_wide_prefix_bench(
     b70::UniversalEngine& eng, int B, const std::vector<std::vector<int32_t>>& slot_prompts, int gen_n
 ) {
     if (!eng.supports_wide_prefix_snapshots()) {
-        std::fprintf(stderr, "[b70_engine] ERROR: B70_WIDE_PREFIX_BENCH requires --wide-prefix-snapshots "
+        std::fprintf(stderr, "[arc-engine] ERROR: B70_WIDE_PREFIX_BENCH requires --wide-prefix-snapshots "
                              "(B70_WIDE_PREFIX_SNAPSHOTS=1)\n");
         return 1;
     }
     const int P = static_cast<int>(slot_prompts[0].size());
     if (P < 2) {
-        std::fprintf(stderr, "[b70_engine] ERROR: wide prefix bench needs a prompt of at least 2 tokens\n");
+        std::fprintf(stderr, "[arc-engine] ERROR: wide prefix bench needs a prompt of at least 2 tokens\n");
         return 1;
     }
     const int split_req = b70::env_int("B70_WIDE_PREFIX_SPLIT", std::max(1, P / 2));
@@ -907,7 +907,7 @@ static int run_wide_prefix_bench(
         const bool ok = eng.wide_prefix_snapshot_save(b, b, &pos, &bytes, &evicted);
         auto t1 = std::chrono::steady_clock::now();
         if (!ok || pos != prefix_len) {
-            std::fprintf(stderr, "[b70_engine] ERROR: wide prefix save slot=%d failed (pos=%d want=%d)\n",
+            std::fprintf(stderr, "[arc-engine] ERROR: wide prefix save slot=%d failed (pos=%d want=%d)\n",
                          b, pos, prefix_len);
             return 1;
         }
@@ -948,7 +948,7 @@ static int run_wide_prefix_bench(
         const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         restore_total_ms += ms;
         if (!ok || pos != prefix_len) {
-            std::fprintf(stderr, "[b70_engine] ERROR: wide prefix restore slot=%d failed (pos=%d want=%d)\n",
+            std::fprintf(stderr, "[arc-engine] ERROR: wide prefix restore slot=%d failed (pos=%d want=%d)\n",
                          b, pos, prefix_len);
             return 1;
         }
@@ -1053,12 +1053,12 @@ static int run_wide_bench(
     b70::UniversalEngine& eng, int B, const std::vector<int32_t>& user_prompt, int gen_n
 ) {
     if (!eng.graph || !eng.graph->supports_wide_batch()) {
-        std::fprintf(stderr, "[b70_engine] ERROR: architecture '%s' does not support wide-batch mode\n",
+        std::fprintf(stderr, "[arc-engine] ERROR: architecture '%s' does not support wide-batch mode\n",
                      eng.cfg.arch.c_str());
         return 1;
     }
     if (B <= 0 || B > eng.wide_slots) {
-        std::fprintf(stderr, "[b70_engine] ERROR: --wide-bench %d exceeds allocated slots=%d\n", B, eng.wide_slots);
+        std::fprintf(stderr, "[arc-engine] ERROR: --wide-bench %d exceeds allocated slots=%d\n", B, eng.wide_slots);
         return 1;
     }
 
@@ -1092,7 +1092,7 @@ static int run_wide_bench(
 
     const int P = static_cast<int>(slot_prompts[0].size());
     if (P + gen_n > eng.max_ctx) {
-        std::fprintf(stderr, "[b70_engine] ERROR: prompt(%d) + gen(%d) exceeds max_ctx(%d)\n",
+        std::fprintf(stderr, "[arc-engine] ERROR: prompt(%d) + gen(%d) exceeds max_ctx(%d)\n",
                      P, gen_n, eng.max_ctx);
         return 1;
     }
@@ -1133,7 +1133,7 @@ static int run_wide_bench(
             }
             if (ct.empty()) break;
             if (ct.size() > static_cast<size_t>(max_rows)) {
-                std::fprintf(stderr, "[b70_engine] ERROR: wide chunk prefill exceeded max rows\n");
+                std::fprintf(stderr, "[arc-engine] ERROR: wide chunk prefill exceeded max rows\n");
                 return 1;
             }
             eng.prefill_wide_chunk(ct, cs, cp, out_by_slot);
@@ -1952,10 +1952,10 @@ int main(int argc, char** argv) {
         else if (a == "--gen" && i + 1 < argc) gen_n = std::atoi(argv[++i]);
         else if (a == "-h" || a == "--help") {
             std::printf(
-                "b70_engine — Single-Binary Unified Xe2 SYCL/ESIMD GGUF Engine\n"
+                "arc-engine — Single-Binary Unified Xe2 SYCL/ESIMD GGUF Engine\n"
                 "  Architectures: inkling2 / inkling2_loop (Mega-Win #62 single/TP/DFlash2 & wide),\n"
                 "                 qwen4exp, gemma4, qwen35, qwen35moe, qwen3, qwen3moe, qwen2, llama, phi3\n"
-                "Usage: b70_engine --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
+                "Usage: arc-engine --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
                 "                  --vision <mmproj.gguf> [--vision-card <card>]: Qwen4 (qwen4exp) image encoder\n"
                 "                    (qwen3vl_merger mmproj). --vision-card selects the encoder card: engine index\n"
                 "                    (0,1,2), host DRM node (card3 / renderD131) or PCI BDF (0d:00.0); default is\n"
@@ -2012,8 +2012,8 @@ int main(int argc, char** argv) {
                 "                  [--ppl-logits <f32>] [--ppl-ref-logits <f32>] [--ppl-items <tsv>]\n"
                 "                    teacher-forced PPL/NLL over a text corpus on the running checkpoint\n"
                 "                    (quality gate: same corpus and chunk for every tier)\n"
-                "       b70_engine [--inkling2-single | --inkling2-wide] <inkling2.gguf> <card> <tokens.txt|/dev/null> [n_gen] [ctx]\n"
-                "       b70_engine -multi-bench <n_seqs> <n_gen> <ctx> <inkling2.gguf> <card> <tokens.txt|/dev/null>\n"
+                "       arc-engine [--inkling2-single | --inkling2-wide] <inkling2.gguf> <card> <tokens.txt|/dev/null> [n_gen] [ctx]\n"
+                "       arc-engine -multi-bench <n_seqs> <n_gen> <ctx> <inkling2.gguf> <card> <tokens.txt|/dev/null>\n"
             );
             return 0;
         }
@@ -2033,7 +2033,7 @@ int main(int argc, char** argv) {
     if (kv_explicit) {
         if (kv_mode != 0 && !mode_explicit) quality = b70::QualityMode::Balanced;
         if (kv_mode != 0 && quality == b70::QualityMode::Lossless) {
-            std::fprintf(stderr, "[b70_engine] WARN: --kv %s compresses the KV cache, so the output is not lossless; "
+            std::fprintf(stderr, "[arc-engine] WARN: --kv %s compresses the KV cache, so the output is not lossless; "
                                  "running --mode balanced\n", b70::b70_kv_mode_name(kv_mode));
             quality = b70::QualityMode::Balanced;
         }
@@ -2045,7 +2045,7 @@ int main(int argc, char** argv) {
     const int speed_topk_cfg = speed_topk_cli;
     const float speed_delta_cfg = speed_delta_set ? speed_delta_cli : b70::kSpeedDeltaDefault;
     if (quality != b70::QualityMode::Speed && (speed_topk_cli >= 0 || speed_delta_set)) {
-        std::fprintf(stderr, "[b70_engine] WARN: --speed-topk/--speed-delta take effect only with --mode speed "
+        std::fprintf(stderr, "[arc-engine] WARN: --speed-topk/--speed-delta take effect only with --mode speed "
                              "(stored for `O mode 2`)\n");
     }
     if (!xedraft_dir.empty()) {
@@ -2116,7 +2116,7 @@ int main(int argc, char** argv) {
             std::printf("\n");
             return 0;
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "[b70_engine] FATAL (tokenize-only): %s\n", e.what());
+            std::fprintf(stderr, "[arc-engine] FATAL (tokenize-only): %s\n", e.what());
             return 1;
         }
     }
@@ -2233,7 +2233,7 @@ int main(int argc, char** argv) {
             } else if (cards.size() == 4) {
                 setenv("INK_TP4", cards_joined.c_str(), 1);
             } else if (cards.size() != 1) {
-                std::fprintf(stderr, "[b70_engine] ERROR: Inkling-2-Mini supports 1, 2 (TP=2), or 4 (TP=4) cards (got %zu)\n", cards.size());
+                std::fprintf(stderr, "[arc-engine] ERROR: Inkling-2-Mini supports 1, 2 (TP=2), or 4 (TP=4) cards (got %zu)\n", cards.size());
                 return 2;
             }
         }
@@ -2255,7 +2255,7 @@ int main(int argc, char** argv) {
                         prompt_ids = tok.encode(prompt_text, false, true);
                     }
                 } catch (const std::exception& e) {
-                    std::fprintf(stderr, "[b70_engine] FATAL (inkling2 tokenize): %s\n", e.what());
+                    std::fprintf(stderr, "[arc-engine] FATAL (inkling2 tokenize): %s\n", e.what());
                     return 1;
                 }
             } else if (!tokens_csv.empty()) {
@@ -2268,14 +2268,14 @@ int main(int argc, char** argv) {
             char tmpl[] = "/tmp/b70_ink_tok_XXXXXX";
             int fd = mkstemp(tmpl);
             if (fd < 0) {
-                std::fprintf(stderr, "[b70_engine] FATAL: mkstemp failed for Inkling-2-Mini prompt tokens\n");
+                std::fprintf(stderr, "[arc-engine] FATAL: mkstemp failed for Inkling-2-Mini prompt tokens\n");
                 return 1;
             }
             tmp_toks.path = tmpl;
             FILE* fp = fdopen(fd, "w");
             if (!fp) {
                 close(fd);
-                std::fprintf(stderr, "[b70_engine] FATAL: fdopen failed for Inkling-2-Mini prompt tokens\n");
+                std::fprintf(stderr, "[arc-engine] FATAL: fdopen failed for Inkling-2-Mini prompt tokens\n");
                 return 1;
             }
             for (size_t i = 0; i < prompt_ids.size(); ++i) {
@@ -2405,7 +2405,7 @@ int main(int argc, char** argv) {
                 tok = std::make_unique<b70::GGUFTokenizer>(b70::GGUFTokenizer::from_gguf(model_path));
             } catch (const std::exception& e) {
                 if (has_prompt || has_chat) throw;
-                std::fprintf(stderr, "[b70_engine] WARN: native tokenizer unavailable (%s)\n", e.what());
+                std::fprintf(stderr, "[arc-engine] WARN: native tokenizer unavailable (%s)\n", e.what());
             }
         }
 
@@ -2685,7 +2685,7 @@ int main(int argc, char** argv) {
         }
         return 0;
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "[b70_engine] FATAL: %s\n", e.what());
+        std::fprintf(stderr, "[arc-engine] FATAL: %s\n", e.what());
         return 1;
     }
 }

@@ -10,7 +10,7 @@
 //
 // Usage:
 //
-//	zebin-extract [-o dir] [-list] build/b70_engine
+//	zebin-extract [-o dir] [-list] build/arc-engine
 //	ocloc disasm -file dir/img-015-*.zebin -dump dir/asm-015
 //
 // Without -o the images go to <binary>.zebin/; a manifest.txt in that

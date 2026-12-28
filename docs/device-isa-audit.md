@@ -1,6 +1,6 @@
 # Device ISA audit — what the AOT binary actually contains
 
-Static audit of `build/b70_engine` (AOT `intel_gpu_bmg_g21`, ocloc 26.05,
+Static audit of `build/arc-engine` (AOT `intel_gpu_bmg_g21`, ocloc 26.05,
 IGC 2.28.4): embedded device images, `.ze_info` metadata, and IGA
 disassembly of the hot kernels. No counters were available (the cards were
 busy); every number below is static metadata or instruction counts, and the
@@ -9,7 +9,7 @@ busy); every number below is static metadata or instruction counts, and the
 
 Reproduce with `tools/zebin-extract` + `ocloc disasm -device bmg-g21`; the
 exact commands are in the tool's package comment. The CPU-only spill audit is
-`cd tools && go run ./spill-gate [-only-spills] [-fail-on-spill] build/b70_engine`
+`cd tools && go run ./spill-gate [-only-spills] [-fail-on-spill] build/arc-engine`
 and runs automatically after every AOT link (`B70_SPILL_GATE=report|fail|off`).
 
 ## Why this exists
@@ -22,7 +22,7 @@ counters — it narrows what to measure.
 
 ## Method
 
-1. `zebin-extract build/b70_engine -o build/zebin` — 19 Zebin images (one per
+1. `zebin-extract build/arc-engine -o build/zebin` — 19 Zebin images (one per
    translation unit, `e_machine = EM_INTELGT`), `manifest.txt` lists kernels.
 2. `.ze_info` (Zebin metadata version 1.62) parsed per kernel: `grf_count`,
    `simd_size`, `slm_size`, `barrier_count`, `has_dpas`, `eu_thread_count`,

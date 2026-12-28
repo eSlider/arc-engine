@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # build.sh — reproducible arc-engine build.
 #
-# Default: AOT for Intel Arc B580 (Xe2, intel_gpu_bmg_g21), output build/b70_engine.
+# Default: AOT for Intel Arc B580 (Xe2, intel_gpu_bmg_g21), output build/arc-engine.
 # --spirv: JIT SPIR-V, dev-only (no AOT/ocloc, best for a quick syntax/runtime
 #          check). Never use it for a release: scripts/verify-aot.sh rejects it.
 #
@@ -13,7 +13,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGET="${B70_SYCL_TARGETS:-intel_gpu_bmg_g21}"
-OUT="$ROOT/build/b70_engine"
+OUT="$ROOT/build/arc-engine"
 JOBS="${B70_LINK_JOBS:-2}"
 NO_INKLING="${B70_NO_INKLING:-}"
 
@@ -22,7 +22,7 @@ usage() {
   cat <<'EOF'
 
 Usage: scripts/build.sh [options]
-  --out PATH        output binary (default: build/b70_engine)
+  --out PATH        output binary (default: build/arc-engine)
   --spirv           JIT SPIR-V instead of AOT (dev only; not releasable)
   --target TARGET   explicit -fsycl-targets value
   --jobs N          parallel AOT link jobs (default: 2)

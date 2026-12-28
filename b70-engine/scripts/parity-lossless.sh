@@ -14,7 +14,7 @@
 # can diverge on low-order arithmetic; --strict-flat turns those diffs into failure.
 #
 # usage: b70-engine/scripts/parity-lossless.sh [options]
-#   --bin PATH      b70_engine binary          (default: <repo>/build/b70_engine)
+#   --bin PATH      arc-engine binary          (default: <repo>/build/arc-engine)
 #   --model PATH    target GGUF or XeBit dir   (default: $B70_MODEL)
 #   --ple PATH      PLE shard / ngram file     (default: $B70_PLE, optional)
 #   --drafter DIR   DFlash-2 drafter dir       (default: $B70_DF2_DIR, optional)
@@ -31,7 +31,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
-BIN="$ROOT/build/b70_engine"
+BIN="$ROOT/build/arc-engine"
 MODEL="${B70_MODEL:-}"
 PLE="${B70_PLE:-}"
 DRAFTER="${B70_DF2_DIR:-}"
@@ -75,7 +75,7 @@ if [ -n "$ENV_LIST" ]; then
     esac
   done
 fi
-[ -x "$BIN" ]   || { echo "parity-lossless: no b70_engine at $BIN (build first, or pass --bin)" >&2; exit 2; }
+[ -x "$BIN" ]   || { echo "parity-lossless: no arc-engine at $BIN (build first, or pass --bin)" >&2; exit 2; }
 [ -n "$MODEL" ] || { echo "parity-lossless: pass --model or set B70_MODEL" >&2; exit 2; }
 
 mkdir -p "$OUT"

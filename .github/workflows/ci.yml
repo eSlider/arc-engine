@@ -166,9 +166,9 @@ jobs:
           command -v icpx
           chmod +x scripts/*.sh b70-engine/scripts/*.sh
           scripts/build.sh
-          file build/b70_engine
-          ldd build/b70_engine | tee /tmp/ldd.txt
+          file build/arc-engine
+          ldd build/arc-engine | tee /tmp/ldd.txt
           ! grep -q 'not found' /tmp/ldd.txt
 
       - name: AOT target embedded
-        run: scripts/verify-aot.sh build/b70_engine
+        run: scripts/verify-aot.sh build/arc-engine

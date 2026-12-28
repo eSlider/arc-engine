@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # gate-json-schema.sh — E32 GPU gate (run only when the GPU queue is free).
 #
-# Drives a live `b70_engine --serve`:
+# Drives a live `arc-engine --serve`:
 #   - J schema_hex for JSON-envelope tool calls (grep/read/run_shell): output
 #     must be valid JSON for the schema, parse as a tool call, and report
 #     json_complete=1.
@@ -12,7 +12,7 @@
 #
 # Required: B70_GATE_MODEL=/path/to/model.gguf-or-safetensors-dir
 # Optional: B70_GATE_PLE (--ple PLE/n-gram file),
-#           B70_GATE_ENGINE (default build/b70_engine),
+#           B70_GATE_ENGINE (default build/arc-engine),
 #           B70_GATE_BASELINE (baseline engine for md5 parity),
 #           B70_GATE_CARDS (default 0,1), B70_GATE_CTX (8192),
 #           B70_GATE_KV (q8_0), B70_GATE_MODE (balanced), B70_GATE_MTP (0),
@@ -21,7 +21,7 @@
 #           B70_GATE_TIMEOUT (300s).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ENGINE="${B70_GATE_ENGINE:-$ROOT/build/b70_engine}"
+ENGINE="${B70_GATE_ENGINE:-$ROOT/build/arc-engine}"
 BASELINE="${B70_GATE_BASELINE:-}"
 MODEL="${B70_GATE_MODEL:?set B70_GATE_MODEL to the model path}"
 PLE="${B70_GATE_PLE:-}"

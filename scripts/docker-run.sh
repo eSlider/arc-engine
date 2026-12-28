@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# docker-run.sh — run build-spirv/b70_engine inside the image with the A770M
+# docker-run.sh — run build-spirv/arc-engine inside the image with the A770M
 # exposed and the models mounted read-only.
 #
 #   scripts/docker-run.sh --print-dispatch          # uses the default model
@@ -18,7 +18,7 @@ KV="${ARC_KV:-q8_0}"
 MTP="${ARC_MTP:-1}"
 RESERVE="${B70_MEM_RESERVE_MB:-256}"
 
-[ -x "$ROOT/build-spirv/b70_engine" ] || { echo "missing build-spirv/b70_engine" >&2; exit 2; }
+[ -x "$ROOT/build-spirv/arc-engine" ] || { echo "missing build-spirv/arc-engine" >&2; exit 2; }
 [ -f "$MODEL_HOST" ] || { echo "missing model: $MODEL_HOST" >&2; exit 2; }
 
 MODEL_C="/models/${MODEL_HOST#"$MODELS_HOST"/}"
@@ -33,7 +33,7 @@ if [ -d /dev/dri ]; then
   [ -n "$gid" ] && DEV+=(--group-add "$gid")
 fi
 
-CMD="/src/build-spirv/b70_engine --model $MODEL_C --ple $PLE_C --ctx $CTX --kv $KV --mtp $MTP"
+CMD="/src/build-spirv/arc-engine --model $MODEL_C --ple $PLE_C --ctx $CTX --kv $KV --mtp $MTP"
 for a in "$@"; do CMD+=" $a"; done
 
 # Forward engine knobs (B70_*) and SYCL/oneAPI diagnostics from the caller's env.

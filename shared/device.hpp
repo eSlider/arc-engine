@@ -534,6 +534,24 @@ inline DeviceCaps detect_device_caps(const sycl::device& d) {
 inline DeviceCaps& mutable_caps() { static DeviceCaps caps; return caps; }
 inline const DeviceCaps& caps() { return mutable_caps(); }
 
+// Wrap one shared native Level Zero context in a separate SYCL context per device.
+// oneAPI 2026.2/2026.3 KernelProgramCache::saveKernel drops fast-cache entries for the
+// other device when several devices share one SYCL context (intel/llvm#24149), leaking
+// one kernel-name record per launch.  Separate SYCL context wrappers over the same
+// native Level Zero context keep per-device kernel caches isolated while TP P2P still
+// uses one native Level Zero context and peer allocations.
+inline sycl::context make_shared_l0_device_context(const sycl::context& shared_l0_ctx,
+                                                   const sycl::device& dev) {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+    return sycl::make_context<sycl::backend::ext_oneapi_level_zero>(
+        {sycl::get_native<sycl::backend::ext_oneapi_level_zero>(shared_l0_ctx),
+         {dev}, sycl::ext::oneapi::level_zero::ownership::keep});
+#else
+    (void)shared_l0_ctx;
+    return sycl::context(dev);
+#endif
+}
+
 struct DeviceContext {
     int card_idx = 0;
     bool prof_enabled = false;
@@ -586,9 +604,9 @@ struct DeviceContext {
         size_t mem = 0;
         try { name = d.get_info<sycl::info::device::name>(); } catch (...) {}
         try { mem = d.get_info<sycl::info::device::global_mem_size>(); } catch (...) {}
-        std::fprintf(stderr, "[b70] card %d: %s (%.1f GiB)\n", idx, name.c_str(),
+        std::fprintf(stderr, "[arc-engine] card %d: %s (%.1f GiB)\n", idx, name.c_str(),
                      static_cast<double>(mem) / 1073741824.0);
-        std::fprintf(stderr, "[b70] caps: arch=%s xmx_sg=%d grf_max=%d slm=%dK load_2d=%d\n",
+        std::fprintf(stderr, "[arc-engine] caps: arch=%s xmx_sg=%d grf_max=%d slm=%dK load_2d=%d\n",
                      caps.arch.c_str(), caps.xmx_sg, caps.grf_max, caps.slm_kb,
                      caps.load_2d ? 1 : 0);
         if (idx == 0) mutable_caps() = caps;

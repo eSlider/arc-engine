@@ -6,7 +6,7 @@ subject: engine
 
 # Serve cooperative cancellation and committed-prefill progress
 
-`b70_engine --serve` is synchronous inside `F` (prefill) and `G` (decode):
+`arc-engine --serve` is synchronous inside `F` (prefill) and `G` (decode):
 without opt-in, a client waits for the whole prefill or generation and can
 only stop it by killing the engine process. The protocol extension below adds
 cooperative cancellation and rate-limited committed-prefill progress. It is
