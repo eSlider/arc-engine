@@ -1336,6 +1336,9 @@ public:
     // Sampling requests overwrite the next token with the sampler, so a greedy argmax row in forward_chunk is dead
     // when B70_SKIP_DEAD_ARGMAX=1. Set by UniversalEngine::set_sampling (rank-uniform configuration).
     bool sampling_overwrites_next_id_ = false;
+    // Owns the shared native Level Zero context used by TP P2P; per-device SYCL
+    // context wrappers keep it alive (declared before allreduce/devs for teardown order).
+    std::optional<sycl::context> tp_l0_owner_ctx;
     TPAllReduce allreduce;
     PLEUringReader ple_uring;
     PLEAsyncPool ple_pool;
@@ -1699,7 +1702,6 @@ public:
         // sycl::event alloc/free + UR mutex contentions/step on 4x decode = -0.5..1.0 ms/step, 100% bit-exact!).
         const bool want_discard_ev = !prof_on && env_flag("B70_DISCARD_EVENTS", true) &&
                                      (tp == 1 || (env_flag("B70_TP_RAW_L0", true) && env_flag("B70_TP_RAW_BCS", true)));
-        std::optional<sycl::context> tp_shared_ctx;
         if (tp == 2 && env_flag("B70_TP_P2P", false)) {
             std::vector<sycl::device> sel;
             bool cards_ok = true;
@@ -1709,13 +1711,13 @@ public:
             }
             if (cards_ok && l0_devices_can_access_peer(sel)) {
                 try {
-                    tp_shared_ctx.emplace(sel);
+                    tp_l0_owner_ctx.emplace(sel);
                 } catch (const std::exception& e) {
-                    std::fprintf(stderr, "[b70_engine] WARN: B70_TP_P2P shared context failed (%s); using host wire\n",
+                    std::fprintf(stderr, "[arc-engine] WARN: B70_TP_P2P shared context failed (%s); using host wire\n",
                                  e.what());
                 }
             } else if (cards_ok) {
-                std::fprintf(stderr, "[b70_engine] WARN: B70_TP_P2P: cards lack peer access; using host wire\n");
+                std::fprintf(stderr, "[arc-engine] WARN: B70_TP_P2P: cards lack peer access; using host wire\n");
             }
         }
         devs.reserve(tp);
@@ -1723,7 +1725,12 @@ public:
             if (c < 0 || c >= static_cast<int>(gpus.size())) {
                 throw std::runtime_error("Invalid GPU card index " + std::to_string(c));
             }
-            devs.emplace_back(gpus[c], c, want_discard_ev, tp_shared_ctx ? &*tp_shared_ctx : nullptr);
+            if (tp_l0_owner_ctx) {
+                const sycl::context dev_ctx = make_shared_l0_device_context(*tp_l0_owner_ctx, gpus[c]);
+                devs.emplace_back(gpus[c], c, want_discard_ev, &dev_ctx);
+            } else {
+                devs.emplace_back(gpus[c], c, want_discard_ev, nullptr);
+            }
         }
         if (tp > 1) {
             // Bind secondary copy queues directly to each card's hardware Blitter Copy Engine (BCS)
@@ -2781,7 +2788,6 @@ public:
         auto gpus = enumerate_intel_gpus();
         const bool want_discard_ev = !prof_on && env_flag("B70_DISCARD_EVENTS", true) &&
                                      (tp == 1 || (env_flag("B70_TP_RAW_L0", true) && env_flag("B70_TP_RAW_BCS", true)));
-        std::optional<sycl::context> tp_shared_ctx;
         if (tp == 2 && env_flag("B70_TP_P2P", false)) {
             std::vector<sycl::device> sel;
             bool cards_ok = true;
@@ -2791,13 +2797,13 @@ public:
             }
             if (cards_ok && l0_devices_can_access_peer(sel)) {
                 try {
-                    tp_shared_ctx.emplace(sel);
+                    tp_l0_owner_ctx.emplace(sel);
                 } catch (const std::exception& e) {
-                    std::fprintf(stderr, "[b70_engine] WARN: B70_TP_P2P shared context failed (%s); using host wire\n",
+                    std::fprintf(stderr, "[arc-engine] WARN: B70_TP_P2P shared context failed (%s); using host wire\n",
                                  e.what());
                 }
             } else if (cards_ok) {
-                std::fprintf(stderr, "[b70_engine] WARN: B70_TP_P2P: cards lack peer access; using host wire\n");
+                std::fprintf(stderr, "[arc-engine] WARN: B70_TP_P2P: cards lack peer access; using host wire\n");
             }
         }
         devs.reserve(tp);
@@ -2805,7 +2811,12 @@ public:
             if (c < 0 || c >= static_cast<int>(gpus.size())) {
                 throw std::runtime_error("Invalid GPU card index " + std::to_string(c));
             }
-            devs.emplace_back(gpus[c], c, want_discard_ev, tp_shared_ctx ? &*tp_shared_ctx : nullptr);
+            if (tp_l0_owner_ctx) {
+                const sycl::context dev_ctx = make_shared_l0_device_context(*tp_l0_owner_ctx, gpus[c]);
+                devs.emplace_back(gpus[c], c, want_discard_ev, &dev_ctx);
+            } else {
+                devs.emplace_back(gpus[c], c, want_discard_ev, nullptr);
+            }
         }
         if (tp > 1) {
             q_copy.reserve(tp);
@@ -3665,7 +3676,7 @@ private:
         const RunningStateLayout& L = state_layout_;
         ckpts = std::make_unique<CheckpointStore>(ckpt_slots_req, ckpt_budget_bytes, L);
         std::fprintf(stderr,
-                     "[b70_engine] checkpoints: slots=%d budget=%.0f MiB state=%.1f MiB/ckpt "
+                     "[arc-engine] checkpoints: slots=%d budget=%.0f MiB state=%.1f MiB/ckpt "
                      "(%.1f MiB host when full) conv=%.1f ssm=%.1f ple=%.1f idx=%d layers\n",
                      ckpt_slots_req, static_cast<double>(ckpt_budget_bytes) / 1048576.0,
                      static_cast<double>(L.total()) / 1048576.0,
@@ -3963,7 +3974,7 @@ private:
         if (df2_depth.marginal_active())
             std::snprintf(marg_desc, sizeof(marg_desc), " marginal=on(min=%.2f)", static_cast<double>(df2_depth.marginal_min()));
         std::fprintf(stderr,
-                     "[b70_engine] %s attached: spec=%d dcgdn=%d ssm_slabs=%d state_slabs=%d lm_head=%s(%d/rank0) "
+                     "[arc-engine] %s attached: spec=%d dcgdn=%d ssm_slabs=%d state_slabs=%d lm_head=%s(%d/rank0) "
                      "verify_chunk=%d p_min=%.3f adaptive=%d depth_window=%d depth_hyst=%.2f lookup_n=%d shortlist=%s "
                      "ddtree=%s%s\n",
                      xedraft_mode ? "XeDraft" : "DFlash-2",
@@ -3992,7 +4003,7 @@ private:
             std::string cvec_err;
             if (!load_cvec_gguf(cvec_req, cfg.n_embd, n_trunk, cfg.arch, cvec, cvec_err))
                 throw std::runtime_error("--cvec: " + cvec_err);
-            std::fprintf(stderr, "[b70_engine] control vector %s -> %s (coef %.3f, E=%d)\n",
+            std::fprintf(stderr, "[arc-engine] control vector %s -> %s (coef %.3f, E=%d)\n",
                          cvec_req.path.c_str(), cvec.summary().c_str(), cvec_req.coef, cfg.n_embd);
         }
         // Allocate contiguous zero-copy GDN recurrent state ring pools per rank [n_state_slabs, n_rec_layers, ...]
@@ -4978,7 +4989,7 @@ public:
         if (bases) return;
         bases = std::make_unique<BaseSnapshotStore>(base_slots_req, base_budget_bytes, base_pin_slots_req);
         std::fprintf(stderr,
-                     "[b70_engine] base snapshots: slots=%d budget=%.0f MiB pin_slots=%d running=%.1f MiB/base\n",
+                     "[arc-engine] base snapshots: slots=%d budget=%.0f MiB pin_slots=%d running=%.1f MiB/base\n",
                      base_slots_req, static_cast<double>(base_budget_bytes) / 1048576.0,
                      base_pin_slots_req, static_cast<double>(state_layout_.total()) / 1048576.0);
     }
@@ -5017,7 +5028,7 @@ public:
         const auto t1 = std::chrono::steady_clock::now();
         const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         std::fprintf(stderr,
-                     "[b70_engine] base preload: planned=%zu scanned=%zu loaded=%zu rejected=%zu skipped=%zu "
+                     "[arc-engine] base preload: planned=%zu scanned=%zu loaded=%zu rejected=%zu skipped=%zu "
                      "bytes=%zu pinned=%d adopt_ms=%.2f\n",
                      planned, scanned, ok, rejected + pre_rejected, skipped,
                      bases ? bases->bytes() : 0, bases ? bases->pinned_count() : 0, ms);
@@ -5558,7 +5569,7 @@ public:
         Aeb1Header ah;
         std::string why;
         if (!read_base_snapshot_aeb1(path, &snap, &ah, &why)) {
-            std::fprintf(stderr, "[b70_engine] base load %d rejected: %s\n", id, why.c_str());
+            std::fprintf(stderr, "[arc-engine] base load %d rejected: %s\n", id, why.c_str());
             if (err) *err = "base_bad_file";
             return false;
         }
@@ -5568,7 +5579,7 @@ public:
             return false;
         }
         if (!base_snapshot_geometry_ok(h)) {
-            std::fprintf(stderr, "[b70_engine] base load %d rejected: incompatible geometry\n", id);
+            std::fprintf(stderr, "[arc-engine] base load %d rejected: incompatible geometry\n", id);
             if (err) *err = "base_bad_file";
             return false;
         }
@@ -5638,7 +5649,7 @@ public:
         const int max_entries = std::max(4, wide_slots * 4);
         wide_prefixes = std::make_unique<wide_prefix::WidePrefixSnapshotStore>(max_entries, budget);
         std::fprintf(stderr,
-                     "[b70_engine] wide prefix snapshots: entries=%d budget=%.0f MiB (ordinary host RAM)\n",
+                     "[arc-engine] wide prefix snapshots: entries=%d budget=%.0f MiB (ordinary host RAM)\n",
                      max_entries, static_cast<double>(budget) / 1048576.0);
     }
 
@@ -6165,7 +6176,7 @@ private:
         const size_t need_floor = static_cast<size_t>(floor_rows) * per_row + margin;
         const int rows = (free_min >= need_full) ? want : floor_rows;
         if (free_min < need_floor)
-            std::fprintf(stderr, "[b70_engine] WARN: DFlash-2 tap staging needs %.0f MiB per rank, %.0f MiB free\n",
+            std::fprintf(stderr, "[arc-engine] WARN: DFlash-2 tap staging needs %.0f MiB per rank, %.0f MiB free\n",
                          static_cast<double>(need_floor) / (1024.0 * 1024.0),
                          static_cast<double>(free_min) / (1024.0 * 1024.0));
         df2->allocate_tap_staging(rows, devs);
@@ -8838,13 +8849,13 @@ private:
                 else lock_errno = errno;
             }
             if (locked < warmed)
-                std::fprintf(stderr, "[b70_engine] WARN: PLE mlock %.1f of %.1f GiB (%s); continuing unlocked\n",
+                std::fprintf(stderr, "[arc-engine] WARN: PLE mlock %.1f of %.1f GiB (%s); continuing unlocked\n",
                              static_cast<double>(locked) / 1073741824.0,
                              static_cast<double>(warmed) / 1073741824.0,
                              std::strerror(lock_errno ? lock_errno : EPERM));
         }
         std::fprintf(stderr,
-                     "[b70_engine] PLE prewarm: %.1f GiB resident (pread), %.1f GiB weight page cache dropped, "
+                     "[arc-engine] PLE prewarm: %.1f GiB resident (pread), %.1f GiB weight page cache dropped, "
                      "%.1f GiB locked, %.2f s%s\n",
                      static_cast<double>(warmed) / 1073741824.0,
                      static_cast<double>(dropped) / 1073741824.0,
@@ -11364,7 +11375,7 @@ private:
                               static_cast<double>(df2_depth.slot_prob(6)));
             }
             std::fprintf(stderr,
-                         "[b70_engine] DFlash-2 request: steps=%lld drafted=%lld accepted=%lld emitted=%lld AL=%.3f "
+                         "[arc-engine] DFlash-2 request: steps=%lld drafted=%lld accepted=%lld emitted=%lld AL=%.3f "
                          "accept=%.3f avg_drafted=%.3f slot_accept=[%s] | session steps=%lld AL=%.3f%s%s%s%s%s\n",
                          df2_steps, df2_drafted, df2_accepted, df2_emitted,
                          static_cast<double>(df2_emitted) / static_cast<double>(df2_steps),

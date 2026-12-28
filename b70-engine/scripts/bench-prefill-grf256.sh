@@ -11,7 +11,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
-BIN="$ROOT/build/b70_engine"
+BIN="$ROOT/build/arc-engine"
 MODEL="${B70_MODEL:-}"
 PLE="${B70_PLE:-}"
 CARDS="0,1"

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Container entrypoint: ensure the model exists (auto-downloading when configured),
-# then exec b70_engine --serve.
+# then exec arc-engine --serve.
 set -euo pipefail
 
 ROOT="${ARC_ENGINE_ROOT:-/opt/arc-engine}"
 MODELS="${ARC_ENGINE_MODELS_DIR:-/models}"
 ENGINE="${ROOT}/bin/arc-engine"
-[ -x "$ENGINE" ] || ENGINE="${ROOT}/bin/b70_engine"
+[ -x "$ENGINE" ] || { echo "arc-engine: missing $ENGINE" >&2; exit 2; }
 
 export LD_LIBRARY_PATH="${ROOT}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 

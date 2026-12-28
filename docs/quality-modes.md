@@ -6,7 +6,7 @@ subject: engine
 
 # Quality modes (`--mode lossless|balanced|speed`)
 
-`b70_engine` trades arithmetic for speed through one mode switch. `lossless`
+`arc-engine` trades arithmetic for speed through one mode switch. `lossless`
 never quantizes TP partial sums: on TP > 1 it runs the exact FP32 allreduce on
 both decode and prefill, rather than the Q16_64/Q12_64 D2H transports used by
 the faster modes.
@@ -55,7 +55,7 @@ those axes in both quality profiles:
 
 ```sh
 cd tools
-go run ./invariance-matrix -bin ../build/b70_engine \
+go run ./invariance-matrix -bin ../build/arc-engine \
   -model /path/Qwen4-35B-A3B.gguf -out ../build/invariance-matrix
 ```
 

@@ -108,7 +108,7 @@ prefill on Qwen4 `IQ2_S` at 128K. See
 
 ```mermaid
 graph LR
-    GGUF["GGUF<br/>Qwen4 · IQ1–4 · Gemma · Llama"] --> ENG["b70_engine<br/>C++20 / SYCL"]
+    GGUF["GGUF<br/>Qwen4 · IQ1–4 · Gemma · Llama"] --> ENG["arc-engine<br/>C++20 / SYCL"]
     XEBIT["XeBit safetensors<br/>Qwen4 native 3-bit"] --> ENG
     ENG --> AOT["AOT kernels<br/>intel_gpu_bmg_g21"]
     AOT --> GPU["Arc B580<br/>Xe2 · ESIMD · XMX"]
@@ -144,7 +144,7 @@ curl -fsSL https://raw.githubusercontent.com/eSlider/arc-engine/main/scripts/ins
 Two-card Qwen4, the measured default for natural text (GGUF):
 
 ```bash
-b70_engine \
+arc-engine \
   --model /path/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --ple   /path/Qwen4-35B-A3B-ngram-IQ4_NL.gguf \
   --cards 0,1 --ctx 4096 --mtp 1 \
@@ -158,7 +158,7 @@ TP=2, vision; opt-in INT8 QSA and BT=32 GDN prefill enabled):
 B70_XEBIT3=1 \
 B70_QSA_ATTN_XMX_INT8=1 \
 B70_GDN_PREFILL_BT32=1 \
-b70_engine \
+arc-engine \
   --model /path/Qwen4-35B-A3B-XeBit3 \
   --ple   /path/ngram_int8_row128.bin \
   --vision /path/mmproj-F16.gguf \

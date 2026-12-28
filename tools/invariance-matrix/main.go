@@ -1,5 +1,5 @@
 // Command invariance-matrix runs the deterministic arithmetic-invariance matrix
-// for b70_engine and compares greedy token streams across the axes the public
+// for arc-engine and compares greedy token streams across the axes the public
 // contract in docs/quality-modes.md describes:
 //
 //   - repeat:      the same configuration run twice (determinism)
@@ -16,7 +16,7 @@
 //
 // Usage (run from the tools module):
 //
-//	go run ./invariance-matrix -bin ../build/b70_engine \
+//	go run ./invariance-matrix -bin ../build/arc-engine \
 //	    -model /path/Qwen4-35B-A3B.gguf -out ../build/invariance-matrix
 //
 // The engine process receives a sanitized environment: inherited B70_* variables
@@ -494,7 +494,7 @@ func run(ctx context.Context) error {
 	var envFlags multiFlag
 	var onlyFlags multiFlag
 	fs := flag.NewFlagSet("invariance-matrix", flag.ContinueOnError)
-	fs.StringVar(&spec.bin, "bin", "../build/b70_engine", "b70_engine binary")
+	fs.StringVar(&spec.bin, "bin", "../build/arc-engine", "arc-engine binary")
 	fs.StringVar(&spec.model, "model", os.Getenv("B70_MODEL"), "model GGUF or XeBit directory")
 	fs.StringVar(&spec.ple, "ple", os.Getenv("B70_PLE"), "optional PLE shuffle file")
 	fs.StringVar(&spec.cards, "cards", "0,1", "visible cards")
@@ -522,8 +522,8 @@ func run(ctx context.Context) error {
 	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 	if !setFlags["bin"] {
 		if _, err := os.Stat(spec.bin); err != nil {
-			if _, err2 := os.Stat("build/b70_engine"); err2 == nil {
-				spec.bin = "build/b70_engine"
+			if _, err2 := os.Stat("build/arc-engine"); err2 == nil {
+				spec.bin = "build/arc-engine"
 			}
 		}
 	}

@@ -5,9 +5,9 @@
 //
 // Usage:
 //
-//	spill-gate build/b70_engine
-//	spill-gate -only-spills build/b70_engine
-//	spill-gate -fail-on-spill build/b70_engine
+//	spill-gate build/arc-engine
+//	spill-gate -only-spills build/arc-engine
+//	spill-gate -fail-on-spill build/arc-engine
 //	spill-gate build/zebin
 //
 // Exit status is 1 with -fail-on-spill when any kernel has spill_size > 0.

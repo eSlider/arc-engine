@@ -15,7 +15,7 @@
 #   docker compose up
 # (the generic single-file GGUF auto-download URL is ARC_ENGINE_MODEL_URL).
 #
-# The public image runs b70_engine --serve (stdio protocol); use arc-engine-serve
+# The public image runs arc-engine --serve (stdio protocol); use arc-engine-serve
 # or your own OpenAI-compatible front in front of the container for HTTP /v1.
 #
 # Every value below can be overridden from the shell or a local `.env` file.

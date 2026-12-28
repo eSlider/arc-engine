@@ -144,7 +144,7 @@ public:
                 }
                 graph = std::move(g);
             } else {
-                throw std::runtime_error("Unsupported safetensors architecture for b70_engine: " + cfg.arch);
+                throw std::runtime_error("Unsupported safetensors architecture for arc-engine: " + cfg.arch);
             }
         } else {
             GGUFFile gguf(gguf_path, ple_path);
@@ -163,7 +163,7 @@ public:
                 std::string mtp_err;
                 if (!gguf.merge_mtp_head_donor(mtp_head_path, n_trunk, mtp_err))
                     throw std::runtime_error("--mtp-head: " + mtp_err);
-                std::fprintf(stderr, "[b70_engine] --mtp-head: donor %s supplies blk.%d.* MTP tensors\n",
+                std::fprintf(stderr, "[arc-engine] --mtp-head: donor %s supplies blk.%d.* MTP tensors\n",
                              mtp_head_path.c_str(), n_trunk);
             }
             // Qwen4 configures its own TP kernels in both standalone loaders.
@@ -199,7 +199,7 @@ public:
                 }
                 graph = std::move(g);
             } else {
-                throw std::runtime_error("Unsupported architecture for b70_engine: " + cfg.arch);
+                throw std::runtime_error("Unsupported architecture for arc-engine: " + cfg.arch);
             }
         }
         if (cvec.enabled() && cfg.arch != "qwen4exp") {
@@ -217,7 +217,7 @@ public:
         if (kv_mode != 0 && quality == QualityMode::Lossless) quality = QualityMode::Balanced;
         if (!apply_quality_mode(quality, speed_topk_cfg, speed_delta_cfg)) {
             std::fprintf(stderr,
-                         "[b70_engine] WARN: --mode %s: arch=%s has no MoE pruning / relaxed speculative decoding; "
+                         "[arc-engine] WARN: --mode %s: arch=%s has no MoE pruning / relaxed speculative decoding; "
                          "running as balanced\n", quality_mode_name(quality), cfg.arch.c_str());
             apply_quality_mode(QualityMode::Balanced, speed_topk_cfg, speed_delta_cfg);
         }
@@ -227,7 +227,7 @@ public:
             const char* q16 = std::getenv("B70_TP_PREFILL_Q16");
             if (q16 && *q16 && std::atoi(q16) > 0) {
                 std::fprintf(stderr,
-                             "[b70_engine] WARN: B70_TP_PREFILL_Q16=%s ignored in --mode lossless "
+                             "[arc-engine] WARN: B70_TP_PREFILL_Q16=%s ignored in --mode lossless "
                              "(exact FP32 prefill allreduce; use --mode balanced/speed to quantize)\n", q16);
             }
         }
@@ -239,7 +239,7 @@ public:
                                          "(use --mode balanced or speed)");
             }
             if (decode_wire == DecodeWire::BF16 && cards.size() > 1) {
-                std::fprintf(stderr, "[b70_engine] WARN: --decode-wire bf16: arch=%s has no BF16 decode wire; using f32\n",
+                std::fprintf(stderr, "[arc-engine] WARN: --decode-wire bf16: arch=%s has no BF16 decode wire; using f32\n",
                              cfg.arch.c_str());
             }
         }
@@ -264,7 +264,7 @@ public:
         }
         std::fprintf(
             stderr,
-            "[b70_engine] Loaded %s (arch=%s%s, L=%d, E=%d, FF=%d, H=%d/%d, HD=%d, V=%d) on card(s) %s (TP=%zu) | "
+            "[arc-engine] Loaded %s (arch=%s%s, L=%d, E=%d, FF=%d, H=%d/%d, HD=%d, V=%d) on card(s) %s (TP=%zu) | "
             "ctx=%d slots=%d kv=%s %s%s mtp=%s | VRAM=%.2f GiB | %.2fs\n",
             cfg.name.c_str(), cfg.arch.c_str(),
             cfg.expert_count > 0 ? (" MoE " + std::to_string(cfg.expert_count) + "x" + std::to_string(cfg.expert_used_count)).c_str() : "",

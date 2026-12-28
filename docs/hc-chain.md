@@ -320,7 +320,7 @@ production change is kept.
 ## Measuring
 
 ```sh
-B70_PROF=1 b70_engine --model <gguf> --cards 0,1 --ctx 32768 \
+B70_PROF=1 arc-engine --model <gguf> --cards 0,1 --ctx 32768 \
   --mtp 7 --mtp-adaptive --mtp-depth-decay 0.95 --mtp-tau-cum 0.10 --mtp-tau 0.8 \
   --cvec <cvec.gguf>:1.0 --cvec-layers 1 39 --gen 256 --prompt "$(cat prompt_prose.txt)"
 ```

@@ -10,7 +10,7 @@
 # The less specific "bmg_g21" check is not enough: it also appears in JIT
 # builds as the device selector.
 #
-# Usage: scripts/verify-aot.sh build/b70_engine
+# Usage: scripts/verify-aot.sh build/arc-engine
 set -euo pipefail
 
 BIN="${1:?usage: verify-aot.sh <binary>}"

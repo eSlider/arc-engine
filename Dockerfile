@@ -1,6 +1,6 @@
 # Runtime image for ghcr.io/eslider/arc-engine
 #
-# Expects a packed tree at /opt/arc-engine (bin/, lib/) produced by
+# Expects a packed tree at /opt/arc-engine (bin/, libexec/, lib/) produced by
 # scripts/package-release.sh and staged into docker/rootfs/ by CI
 # (or locally: scripts/docker-stage.sh).
 #
@@ -18,8 +18,8 @@ RUN apt-get update \
 COPY docker/rootfs/opt/arc-engine /opt/arc-engine
 COPY docker/entrypoint.sh /usr/local/bin/arc-engine-entry
 RUN chmod 755 /usr/local/bin/arc-engine-entry \
-  && chmod 755 /opt/arc-engine/bin/b70_engine \
-  && if [ -f /opt/arc-engine/bin/arc-engine ]; then chmod 755 /opt/arc-engine/bin/arc-engine; fi \
+  && chmod 755 /opt/arc-engine/bin/arc-engine \
+  && chmod 755 /opt/arc-engine/libexec/arc-engine \
   && mkdir -p /models
 
 ENV ARC_ENGINE_ROOT=/opt/arc-engine \

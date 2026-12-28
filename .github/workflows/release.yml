@@ -111,12 +111,12 @@ jobs:
           # links AOT intel_gpu_bmg_g21 and runs scripts/verify-aot.sh on the
           # output. A failure here must fail the release.
           scripts/build.sh
-          file build/b70_engine
-          ldd build/b70_engine | tee /tmp/ldd.txt
+          file build/arc-engine
+          ldd build/arc-engine | tee /tmp/ldd.txt
           ! grep -q 'not found' /tmp/ldd.txt
 
       - name: Verify AOT G21 (no JIT fallback)
-        run: scripts/verify-aot.sh build/b70_engine
+        run: scripts/verify-aot.sh build/arc-engine
 
       - name: Package
         run: |
@@ -192,7 +192,7 @@ jobs:
           chmod +x scripts/docker-stage.sh
           tgz=$(ls dist/arc-engine-*-linux-x86_64.tar.gz | head -n1)
           scripts/docker-stage.sh "$tgz"
-          test -x docker/rootfs/opt/arc-engine/bin/b70_engine
+          test -x docker/rootfs/opt/arc-engine/bin/arc-engine
           # Guard against regressing .dockerignore (must NOT exclude staged rootfs).
           if grep -E '(^|/)docker/rootfs/opt' .dockerignore >/dev/null 2>&1; then
             echo "ERROR: .dockerignore excludes docker/rootfs/opt — docker build would be empty" >&2

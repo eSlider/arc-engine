@@ -53,7 +53,7 @@ jobs:
           chmod +x scripts/docker-stage.sh docker/entrypoint.sh
           tgz=$(ls dist/arc-engine-*-linux-x86_64.tar.gz | head -n1)
           scripts/docker-stage.sh "$tgz"
-          test -x docker/rootfs/opt/arc-engine/bin/b70_engine
+          test -x docker/rootfs/opt/arc-engine/bin/arc-engine
           ls -la docker/rootfs/opt/arc-engine/bin/
 
       - name: Log in to GHCR

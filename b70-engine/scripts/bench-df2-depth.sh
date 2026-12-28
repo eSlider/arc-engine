@@ -13,7 +13,7 @@
 # determinism is checked there.
 #
 # usage: b70-engine/scripts/bench-df2-depth.sh [options]
-#   --bin PATH       b70_engine binary           (default: <repo>/build/b70_engine)
+#   --bin PATH       arc-engine binary           (default: <repo>/build/arc-engine)
 #   --model PATH     target GGUF                 (default: $B70_MODEL)
 #   --drafter DIR    DFlash-2 drafter directory  (default: $B70_DF2_DIR)
 #   --prompts LIST   prompt files, comma-separated (required)
@@ -31,7 +31,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
-BIN="$ROOT/build/b70_engine"
+BIN="$ROOT/build/arc-engine"
 MODEL="${B70_MODEL:-}"
 DRAFTER="${B70_DF2_DIR:-}"
 PROMPTS=""
@@ -65,7 +65,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-[ -x "$BIN" ]     || { echo "bench-df2-depth: no b70_engine at $BIN (build first, or pass --bin)" >&2; exit 2; }
+[ -x "$BIN" ]     || { echo "bench-df2-depth: no arc-engine at $BIN (build first, or pass --bin)" >&2; exit 2; }
 [ -n "$MODEL" ]   || { echo "bench-df2-depth: pass --model or set B70_MODEL" >&2; exit 2; }
 [ -n "$DRAFTER" ] || { echo "bench-df2-depth: pass --drafter or set B70_DF2_DIR" >&2; exit 2; }
 [ -n "$PROMPTS" ] || { echo "bench-df2-depth: pass --prompts (comma-separated prompt files)" >&2; exit 2; }
@@ -76,8 +76,8 @@ if [ "${SETVARS_COMPLETED:-0}" != "1" ] && [ -f /opt/intel/oneapi/setvars.sh ]; 
 fi
 
 # The cards are exclusive: another --serve / bench on the same cards invalidates the numbers.
-if pgrep -f 'b70_engine .*--serve' >/dev/null 2>&1; then
-  echo "bench-df2-depth: WARNING a b70_engine --serve is running; the cards must be free for valid numbers" >&2
+if pgrep -f 'arc-engine .*--serve' >/dev/null 2>&1; then
+  echo "bench-df2-depth: WARNING a arc-engine --serve is running; the cards must be free for valid numbers" >&2
 fi
 
 # B70_DF2_STATS=1: the request stats line carries avg_drafted (the depth actually used) — the table's avg_nd.

@@ -2,14 +2,14 @@
 # parity-df2.sh — greedy token parity of DFlash-2 speculative decode against plain prefill+decode.
 #
 # The drafter may only change speed, never the sampled tokens: for every fixture prompt this runs
-#   b70_engine ... --mtp 0                        (plain single-sequence trunk)
-#   b70_engine ... --dflash <dir> --spec <k>      (same trunk + DFlash-2 verify)
+#   arc-engine ... --mtp 0                        (plain single-sequence trunk)
+#   arc-engine ... --dflash <dir> --spec <k>      (same trunk + DFlash-2 verify)
 # and fails when the TOKENS (or TEXT) lines differ. Both sides must additionally stick to their own
 # token stream across --runs and across every --specs depth, so a nondeterministic path or a depth-
 # dependent verify is caught too.
 #
 # usage: b70-engine/scripts/parity-df2.sh [options]
-#   --bin PATH      b70_engine binary          (default: <repo>/build/b70_engine)
+#   --bin PATH      arc-engine binary          (default: <repo>/build/arc-engine)
 #   --model PATH    target GGUF                (default: $B70_MODEL)
 #   --drafter DIR   DFlash-2 drafter directory (default: $B70_DF2_DIR)
 #   --cards 0,1     visible cards              (default: 0,1)
@@ -25,7 +25,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
-BIN="$ROOT/build/b70_engine"
+BIN="$ROOT/build/arc-engine"
 MODEL="${B70_MODEL:-}"
 DRAFTER="${B70_DF2_DIR:-}"
 CARDS="0,1"
@@ -69,7 +69,7 @@ if [ -n "$ENV_LIST" ]; then
 fi
 [ -n "${SPECS//,/}" ] || { echo "parity-df2: empty --specs" >&2; exit 2; }
 
-[ -x "$BIN" ]      || { echo "parity-df2: no b70_engine at $BIN (build first, or pass --bin)" >&2; exit 2; }
+[ -x "$BIN" ]      || { echo "parity-df2: no arc-engine at $BIN (build first, or pass --bin)" >&2; exit 2; }
 [ -n "$MODEL" ]    || { echo "parity-df2: pass --model or set B70_MODEL" >&2; exit 2; }
 [ -n "$DRAFTER" ]  || { echo "parity-df2: pass --drafter or set B70_DF2_DIR" >&2; exit 2; }
 

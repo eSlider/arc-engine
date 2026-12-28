@@ -1613,7 +1613,7 @@ struct TPAllReduce {
         if (cap_elems == 0) return false;
         const auto& api = L0FastApi::get();
         if (!api.can_access_peer || !api.make_resident || !api.mem_alloc_device || !api.mem_free) {
-            std::fprintf(stderr, "[b70_engine] WARN: B70_TP_P2P: Level Zero peer symbols unavailable; "
+            std::fprintf(stderr, "[arc-engine] WARN: B70_TP_P2P: Level Zero peer symbols unavailable; "
                                  "keeping the host BF16 wire\n");
             return false;
         }
@@ -1623,7 +1623,7 @@ struct TPAllReduce {
             for (int r = 0; r < 2; ++r) {
                 auto zc = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(devs[static_cast<size_t>(r)].ctx);
                 if (zc != ze_ctx) {
-                    std::fprintf(stderr, "[b70_engine] WARN: B70_TP_P2P needs one shared Level Zero context; "
+                    std::fprintf(stderr, "[arc-engine] WARN: B70_TP_P2P needs one shared Level Zero context; "
                                          "keeping the host BF16 wire\n");
                     return false;
                 }
@@ -1633,7 +1633,7 @@ struct TPAllReduce {
             const ze_bool_t ok01 = [&] { ze_bool_t c = 0; return api.can_access_peer(zdev[0], zdev[1], &c) == ZE_RESULT_SUCCESS && c; }();
             const ze_bool_t ok10 = [&] { ze_bool_t c = 0; return api.can_access_peer(zdev[1], zdev[0], &c) == ZE_RESULT_SUCCESS && c; }();
             if (!ok01 || !ok10) {
-                std::fprintf(stderr, "[b70_engine] WARN: B70_TP_P2P: cards lack peer access; keeping the host BF16 wire\n");
+                std::fprintf(stderr, "[arc-engine] WARN: B70_TP_P2P: cards lack peer access; keeping the host BF16 wire\n");
                 return false;
             }
             p2p_cap_elems = cap_elems;
@@ -1670,7 +1670,7 @@ struct TPAllReduce {
                     rc = api.mem_alloc_device(ze_ctx, &ddesc, flag_bytes, 64, zdev[r], &pf);
                 if (rc == ZE_RESULT_SUCCESS && pf) p2p_flags[r] = static_cast<uint32_t*>(pf);
                 if (rc != ZE_RESULT_SUCCESS || !p2p_recv[r] || !p2p_flags[r]) {
-                    std::fprintf(stderr, "[b70_engine] WARN: B70_TP_P2P: uncompressed peer allocation failed "
+                    std::fprintf(stderr, "[arc-engine] WARN: B70_TP_P2P: uncompressed peer allocation failed "
                                          "(Level Zero %d); keeping the host BF16 wire\n", (int)rc);
                     release_p2p();
                     return false;
@@ -1688,7 +1688,7 @@ struct TPAllReduce {
                     const ze_result_t r2 = api.make_resident(ze_ctx, zdev[static_cast<size_t>(dst)],
                                                              p2p_flags[r], flag_bytes);
                     if (r1 != ZE_RESULT_SUCCESS || r2 != ZE_RESULT_SUCCESS) {
-                        std::fprintf(stderr, "[b70_engine] WARN: B70_TP_P2P: zeContextMakeMemoryResident failed "
+                        std::fprintf(stderr, "[arc-engine] WARN: B70_TP_P2P: zeContextMakeMemoryResident failed "
                                              "(%d/%d); keeping the host BF16 wire\n",
                                      (int)r1, (int)r2);
                         release_p2p();
@@ -1699,11 +1699,11 @@ struct TPAllReduce {
             p2p_epoch.fill(0u);
             p2p_posted = env_flag("B70_TP_P2P_POSTED", false);
             p2p_ready = true;
-            std::fprintf(stderr, "[b70_engine] TP P2P decode allreduce ready (TP=2, direct peer VRAM, %zu KiB/slot, posted=%d)\n",
+            std::fprintf(stderr, "[arc-engine] TP P2P decode allreduce ready (TP=2, direct peer VRAM, %zu KiB/slot, posted=%d)\n",
                          (2u * 2u * p2p_slot_stride * sizeof(uint16_t)) >> 10, p2p_posted ? 1 : 0);
             return true;
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "[b70_engine] WARN: B70_TP_P2P init failed (%s); keeping the host BF16 wire\n",
+            std::fprintf(stderr, "[arc-engine] WARN: B70_TP_P2P init failed (%s); keeping the host BF16 wire\n",
                          e.what());
             release_p2p();
             return false;
@@ -1766,7 +1766,7 @@ struct TPAllReduce {
             void* ptr = nullptr;
             const ze_result_t rc = api.mem_alloc_device(p2p_ze_ctx, &ddesc, stage_bytes, 64, zdev[static_cast<size_t>(r)], &ptr);
             if (rc != ZE_RESULT_SUCCESS || !ptr) {
-                std::fprintf(stderr, "[b70_engine] WARN: TP P2P QSA exchange allocation failed (Level Zero %d); "
+                std::fprintf(stderr, "[arc-engine] WARN: TP P2P QSA exchange allocation failed (Level Zero %d); "
                                      "using host staging\n", (int)rc);
                 for (int k = 0; k < 2; ++k) {
                     if (p2p_qsa_stage[static_cast<size_t>(k)]) api.mem_free(p2p_ze_ctx, p2p_qsa_stage[static_cast<size_t>(k)]);
@@ -1781,7 +1781,7 @@ struct TPAllReduce {
                 const ze_result_t rc = api.make_resident(p2p_ze_ctx, zdev[static_cast<size_t>(dst)],
                                                          p2p_qsa_stage[static_cast<size_t>(r)], stage_bytes);
                 if (rc != ZE_RESULT_SUCCESS) {
-                    std::fprintf(stderr, "[b70_engine] WARN: TP P2P QSA exchange residency failed (Level Zero %d); "
+                    std::fprintf(stderr, "[arc-engine] WARN: TP P2P QSA exchange residency failed (Level Zero %d); "
                                          "using host staging\n", (int)rc);
                     for (int k = 0; k < 2; ++k) {
                         if (p2p_qsa_stage[static_cast<size_t>(k)]) api.mem_free(p2p_ze_ctx, p2p_qsa_stage[static_cast<size_t>(k)]);
@@ -1796,7 +1796,7 @@ struct TPAllReduce {
         p2p_qsa_slot_elems = slot_elems;
         p2p_qsa_epoch.fill(0u);
         p2p_qsa_ready = true;
-        std::fprintf(stderr, "[b70_engine] TP P2P QSA index split exchange ready (TP=2, %zu KiB, posted=%d)\n",
+        std::fprintf(stderr, "[arc-engine] TP P2P QSA index split exchange ready (TP=2, %zu KiB, posted=%d)\n",
                      (2u * stage_bytes) >> 10, p2p_posted ? 1 : 0);
         return true;
 #else
@@ -1880,7 +1880,7 @@ struct TPAllReduce {
                     if (!pin_wire[r]) throw std::bad_alloc();
                 }
             } catch (...) {
-                std::fprintf(stderr, "[b70_engine] WARN: B70_TP_PINNED: host pinning failed, keeping the pageable wire\n");
+                std::fprintf(stderr, "[arc-engine] WARN: B70_TP_PINNED: host pinning failed, keeping the pageable wire\n");
                 release_wire();
                 pinned_wire = false;
             }

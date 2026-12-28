@@ -1,6 +1,6 @@
 # Control vector (`--cvec`) — residual-stream steering
 
-`b70_engine` can add a GGUF control vector on the Qwen4 residual stream. The
+`arc-engine` can add a GGUF control vector on the Qwen4 residual stream. The
 published `alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored` package is the same
 weights as ours plus such a vector; the vector is applied at runtime and the
 weights and tokenizer are not modified.
@@ -23,7 +23,7 @@ current `s_l` linearly. Without `--cvec` the option is accepted as a no-op.
 Example (the published package’s vector on our model):
 
 ```sh
-b70_engine \
+arc-engine \
   --model /path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
   --cards 0,1 --ctx 32768 \
   --cvec /path/to/qwen4-35b-a3b-cvec-nht.gguf:1.0 \
@@ -92,7 +92,7 @@ GPU window (does not stop or kill a running engine):
 
 ```sh
 b70-engine/scripts/parity-cvec.sh \
-  --bin build/b70_engine --ref-bin <previous build> \
+  --bin build/arc-engine --ref-bin <previous build> \
   --model <Qwen4 shard1> --cvec <cvec-nht.gguf> \
   --cards 0,1 --gen 128
 ```

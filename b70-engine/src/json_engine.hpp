@@ -74,7 +74,7 @@ public:
         } catch (const std::exception& e) {
             // A tokenizer with missing byte fallbacks can still serve text.
             base_.reset();
-            std::fprintf(stderr, "[b70_engine] JSON output unavailable: %s\n", e.what());
+            std::fprintf(stderr, "[arc-engine] JSON output unavailable: %s\n", e.what());
         }
     }
     bool supported() const { return bool(base_); }

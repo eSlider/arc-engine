@@ -397,7 +397,7 @@ Live `--serve` protocol gate in `tools/serve-determinism` (Go, no Python):
 
 ```sh
 cd tools
-go run ./serve-determinism -bin ../build/b70_engine \
+go run ./serve-determinism -bin ../build/arc-engine \
   -model /path/Qwen4-35B-A3B.gguf -ple /path/ple.bin \
   -cards 0,1 -ctx 4096 -mode lossless -kv f16 \
   -mtp 4 -mtp-adaptive
@@ -405,7 +405,7 @@ go run ./serve-determinism -bin ../build/b70_engine \
 
 Run it with `--mode lossless --kv f16` for the strict guaranteed gate (default)
 and pass `-strict=false` to record differences without failing. It drives one
-`b70_engine --serve` process through `E`/`R`/`F`/`G`/`S`/`L`/`BS`/`BL`/`W`/`O`
+`arc-engine --serve` process through `E`/`R`/`F`/`G`/`S`/`L`/`BS`/`BL`/`W`/`O`
 and compares greedy tokens for: repeat, `A -> B -> A`, checkpoint prefix
 restore (the intervening request shares the saved prefix, because checkpoints
 keep positional KV cells in place), base-snapshot prefix restore (the

@@ -77,10 +77,11 @@ top="$(find releases/extract -mindepth 1 -maxdepth 1 -type d | head -n1)"
 cp -a "$top/bin/." bin/
 cp -a "$top/lib/." lib/ 2>/dev/null || true
 cp -a "$top/share" . 2>/dev/null || true
-chmod 755 bin/b70_engine bin/arc-engine 2>/dev/null || chmod 755 bin/b70_engine
+cp -a "$top/libexec" . 2>/dev/null || true
+chmod 755 bin/arc-engine libexec/arc-engine 2>/dev/null || chmod 755 bin/arc-engine
 
 ENGINE=bin/arc-engine
-[ -x "$ENGINE" ] || ENGINE=bin/b70_engine
+[ -x "$ENGINE" ] || { echo "install-run: missing bin/arc-engine" >&2; exit 1; }
 export LD_LIBRARY_PATH="${HOME_DIR}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 # --- model ---

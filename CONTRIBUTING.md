@@ -11,7 +11,7 @@ cd arc-engine
 
 # Intel oneAPI 2026.2 (icpx) at /opt/intel/oneapi — the pinned ocloc + IGC
 # (libigc2) packages are bootstrapped into .ocloc/ and SHA-256 verified.
-scripts/build.sh                 # AOT → build/b70_engine  (Arc B580 / G21)
+scripts/build.sh                 # AOT → build/arc-engine  (Arc B580 / G21)
 scripts/build.sh --spirv         # JIT SPIR-V, DEV ONLY (not releasable)
 ```
 
@@ -27,14 +27,14 @@ token; it exists for quick local checks and is never packaged.
 
 ```bash
 # Two-card Qwen4 — --mtp 1 is the sweet spot
-build/b70_engine \
+build/arc-engine \
   --model /path/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --ple   /path/Qwen4-35B-A3B-ngram-IQ4_NL.gguf \
   --cards 0,1 --ctx 4096 --mtp 1 \
   --prompt "Explain what a GPU is in one paragraph."
 ```
 
-`build/b70_engine --help` lists all flags.
+`build/arc-engine --help` lists all flags.
 
 ## Layout
 
