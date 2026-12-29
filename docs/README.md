@@ -39,6 +39,8 @@ Reference material for `arc-engine`. Start with
   cache keying, eviction and refresh invariants.
 - [vision-vit-prepack.md](vision-vit-prepack.md) — vision encoder audit and
   negative ViT prepack result.
+- [vision-residency.md](vision-residency.md) — opt-in `--vision-residency ram`:
+  ViT weights in host RAM, group-staged VRAM arena, planner and A/B results.
 
 ## Kernels and optimization notes
 
