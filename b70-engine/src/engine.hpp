@@ -53,6 +53,17 @@ inline std::string take_qwen4_vision_card() {
     return card;
 }
 
+// b70_engine sets B70_QWEN4_VISION_RESIDENCY from --vision-residency / the environment.
+inline q35_vision::VisionResidency take_qwen4_vision_residency(bool vision_attached = true) {
+    const char* env = std::getenv("B70_QWEN4_VISION_RESIDENCY");
+    std::string text = (env && *env) ? std::string(env) : std::string();
+#if defined(__linux__)
+    unsetenv("B70_QWEN4_VISION_RESIDENCY");
+#endif
+    if (!vision_attached || text.empty()) return q35_vision::VisionResidency::Device;
+    return q35_vision::parse_vision_residency(text, "B70_QWEN4_VISION_RESIDENCY");
+}
+
 inline int32_t resolve_qwen4_image_token(const GGUFFile* gguf, const std::string& model_path,
                                          const ModelConfig& cfg, int current) {
     if (current > 0 && current < cfg.vocab_size) return current;
@@ -121,6 +132,7 @@ public:
         const int df2_spec = dflash_dir.empty() ? -1 : spec_k;
         const std::string vis_path = take_qwen4_vision_path();
         const std::string vis_card = take_qwen4_vision_card();
+        const q35_vision::VisionResidency vis_residency = take_qwen4_vision_residency(!vis_path.empty());
         auto reject_dflash = [&](const std::string& arch) {
             if (!dflash_dir.empty())
                 throw std::runtime_error("--dflash supports only qwen4exp targets (got arch=" + arch + ")");
@@ -140,7 +152,7 @@ public:
                 if (!vis_path.empty()) {
                     g->cfg.ple_image_token_id = resolve_qwen4_image_token(nullptr, gguf_path, g->cfg,
                                                                            g->cfg.ple_image_token_id);
-                    g->attach_vision(vis_path, vis_card);
+                    g->attach_vision(vis_path, vis_card, vis_residency);
                 }
                 graph = std::move(g);
             } else {
@@ -195,7 +207,7 @@ public:
                 if (!vis_path.empty()) {
                     g->cfg.ple_image_token_id = resolve_qwen4_image_token(&gguf, gguf_path, g->cfg,
                                                                            g->cfg.ple_image_token_id);
-                    g->attach_vision(vis_path, vis_card);
+                    g->attach_vision(vis_path, vis_card, vis_residency);
                 }
                 graph = std::move(g);
             } else {

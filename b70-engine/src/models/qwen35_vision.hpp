@@ -24,6 +24,7 @@
 #include "../../../shared/gguf.hpp"
 #include "../../../shared/xe2_vit_ops.hpp"
 #include "../../../shared/xe2_vit_preproc.hpp"
+#include "qwen35_vision_residency.hpp"
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <sycl/sycl.hpp>
@@ -56,7 +57,6 @@ inline constexpr int ALIGN = PS * MERGE;        // 32 pixels per merged row side
 inline constexpr int HALF = HD / 2;             // 36 rotary pairs per head
 inline constexpr int SG = 16, NORM_WG = 256;
 inline constexpr float EPS = 1.0e-6f;
-inline constexpr int max_tokens_limit = 4096;   // merged rows per picture at most
 
 // A picture's geometry after the smart resize: rw x rh pixels (multiples of 32), gw x gh patches, rows merged rows.
 struct Geometry {
@@ -397,6 +397,132 @@ struct Attention : Props {
 
 }  // namespace detail
 
+// Metadata/shape of a qwen3vl_merger mmproj, shared by the encoder and the GPU-free VRAM planner.
+struct VisionShape {
+    int C = 0, NH = 0, HD = 0, HALF = 0, FF = 0, NL = 0, PS = 0, MERGE = 0, GRID = 0, KP = 0, MC = 0;
+    int proj = 0, max_tokens = 0, min_tokens = 1;
+};
+
+inline int vision_env_tokens(const char* name, int def) {
+    const char* s = std::getenv(name);
+    if (!s || !*s) return def;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (!end || *end != '\0' || v < 1 || v > max_tokens_limit)
+        throw std::invalid_argument(std::string(name) + " must be 1.." + std::to_string(max_tokens_limit));
+    return int(v);
+}
+
+inline VisionShape read_vision_shape(const GGUFFile& g, const std::string& path, int target_embd) {
+    auto si = [&](const char* k) -> int64_t {
+        const auto it = g.meta_i.find(k);
+        if (it == g.meta_i.end()) throw std::runtime_error(std::string("qwen35 vision: ") + path + " lacks " + k);
+        return it->second;
+    };
+    auto pt = g.meta_s.find("clip.vision.projector_type");
+    if (pt == g.meta_s.end()) pt = g.meta_s.find("clip.projector_type");
+    if (pt == g.meta_s.end() || pt->second != "qwen3vl_merger")
+        throw std::runtime_error("qwen35 vision: " + path + " is not a Qwen3-VL image encoder (clip.projector_type "
+                                 "qwen3vl_merger)");
+    if (si("clip.has_vision_encoder") != 1)
+        throw std::runtime_error("qwen35 vision: " + path + " has no vision encoder (clip.has_vision_encoder)");
+    auto dim = [&](const char* key, int fallback) {
+        const auto it = g.meta_i.find(key);
+        const int64_t v = it == g.meta_i.end() ? fallback : it->second;
+        if (v < 1 || v > std::numeric_limits<int>::max())
+            throw std::runtime_error(std::string("qwen35 vision: invalid dimension ") + key);
+        return int(v);
+    };
+    VisionShape s;
+    s.C = dim("clip.vision.embedding_length", q35_vision::C);
+    s.NH = dim("clip.vision.attention.head_count", q35_vision::NH);
+    s.FF = dim("clip.vision.feed_forward_length", q35_vision::FF);
+    s.NL = dim("clip.vision.block_count", q35_vision::NL);
+    s.PS = dim("clip.vision.patch_size", q35_vision::PS);
+    s.MERGE = dim("clip.vision.spatial_merge_size", q35_vision::MERGE);
+    if (s.C % s.NH || (s.C / s.NH) % 4)
+        throw std::runtime_error("qwen35 vision: each head needs two equal sets of rotary pairs");
+    s.HD = s.C / s.NH;
+    s.HALF = s.HD / 2;
+    auto product = [](int a, int b) {
+        if (a > std::numeric_limits<int>::max() / b)
+            throw std::runtime_error("qwen35 vision: dimension product exceeds supported range");
+        return a * b;
+    };
+    const int align = product(s.PS, s.MERGE);
+    s.KP = product(product(3, s.PS), s.PS);
+    s.MC = product(product(s.C, s.MERGE), s.MERGE);
+    product(2, s.KP);   // temporal pair patch width
+    product(s.KP, s.C); // patch dequantization count
+    product(3, s.C);    // packed QKV width
+    const int image_size = dim("clip.vision.image_size", product(q35_vision::GRID, s.PS));
+    if (image_size < align || image_size % align) throw std::runtime_error("qwen35 vision: bad image_size");
+    s.GRID = image_size / s.PS;
+    const int64_t projection_dim = si("clip.vision.projection_dim");
+    if (projection_dim != target_embd || target_embd < 1)
+        throw std::runtime_error("qwen35 vision: projection_dim " + std::to_string(projection_dim) +
+                                 " does not match the text model's n_embd " + std::to_string(target_embd));
+    s.proj = target_embd;
+    if (const auto it = g.meta_i.find("clip.use_gelu"); it != g.meta_i.end() && it->second != 1)
+        throw std::runtime_error("qwen35 vision: only clip.use_gelu = true is implemented");
+    if (const auto it = g.meta_f.find("clip.vision.attention.layer_norm_epsilon");
+        it != g.meta_f.end() && float(it->second) != EPS)
+        throw std::runtime_error("qwen35 vision: layer_norm_epsilon is not 1e-6");
+    if (const auto it = g.meta_ia.find("clip.vision.is_deepstack_layers"); it != g.meta_ia.end())
+        for (int64_t v : it->second)
+            if (v != 0) throw std::runtime_error("qwen35 vision: deepstack layers are not implemented");
+    for (const auto& [name, ti] : g.tensors)
+        if (name.rfind("v.deepstack", 0) == 0) throw std::runtime_error("qwen35 vision: deepstack tensors present");
+    const int64_t gside = image_size / align;
+    const int def_max = gside > 64 ? max_tokens_limit : int(std::min<int64_t>(max_tokens_limit, gside * gside));
+    s.max_tokens = vision_env_tokens("B70_QWEN35_VISION_MAX_TOKENS", def_max);
+    s.min_tokens = std::min(s.max_tokens, vision_env_tokens("B70_QWEN35_VISION_MIN_TOKENS", 1));
+    product(product(s.max_tokens, s.MERGE), s.MERGE);  // Geometry::patches is an int
+    return s;
+}
+
+inline VisionWeightType vision_weight_type(uint32_t type) {
+    if (type == GGML_F32) return VisionWeightType::F32;
+    if (type == GGML_F16) return VisionWeightType::F16;
+    if (type == GGML_BF16) return VisionWeightType::BF16;
+    throw std::runtime_error("qwen35 vision: unsupported weight dtype " + std::to_string(type));
+}
+
+// Builds the planner config from the mmproj metadata and the real dtypes of the weight matrices.
+inline VisionResidencyConfig residency_config_from_gguf(const GGUFFile& g, const VisionShape& s, bool gpu_preproc) {
+    VisionResidencyConfig cfg;
+    cfg.depth = s.NL;
+    cfg.hidden = s.C;
+    cfg.heads = s.NH;
+    cfg.intermediate = s.FF;
+    cfg.projection = s.proj;
+    cfg.patch = s.PS;
+    cfg.merge = s.MERGE;
+    cfg.grid = s.GRID;
+    cfg.max_tokens = s.max_tokens;
+    cfg.gpu_preproc = gpu_preproc;
+    auto dtype = [&](const std::string& name) {
+        const TensorInfo* t = g.find(name);
+        if (!t) throw std::runtime_error("qwen35 vision: missing " + name);
+        return vision_weight_type(t->type);
+    };
+    cfg.block_matrix.qkv = dtype("v.blk.0.attn_qkv.weight");
+    cfg.block_matrix.o = dtype("v.blk.0.attn_out.weight");
+    cfg.block_matrix.up = dtype("v.blk.0.ffn_up.weight");
+    cfg.block_matrix.down = dtype("v.blk.0.ffn_down.weight");
+    cfg.merger_matrix.mm0 = dtype("mm.0.weight");
+    cfg.merger_matrix.mm2 = dtype("mm.2.weight");
+    return cfg;
+}
+
+// Peak VRAM of an attached encoder planned without a GPU: used by the graph's busy-check and slab sizing.
+inline size_t plan_encoder_peak_vram(const std::string& path, int target_embd, VisionResidency residency) {
+    GGUFFile g(path, GGUFFile::SingleFileOnly{});
+    const VisionShape shape = read_vision_shape(g, path, target_embd);
+    const VisionResidencyConfig cfg = residency_config_from_gguf(g, shape, vit_preproc::enabled());
+    return vision_peak_vram_bytes(cfg, residency);
+}
+
 class Encoder {
 public:
     struct Matrix {
@@ -412,8 +538,11 @@ public:
 
     // Loads and validates the mmproj; all weights and the largest picture's buffers go on dc's card (dc.alloc_dev:
     // freed with the card context). target_embd: the text model's n_embd (must equal clip.vision.projection_dim).
-    Encoder(const std::string& path, DeviceContext& dc, int target_embd, DeviceContext* scratch_owner = nullptr)
-        : device(scratch_owner ? *scratch_owner : dc), q(dc.q) {
+    // HostRam keeps the weights in one host buffer and streams one group at a time through a transient VRAM arena;
+    // Device uploads them once (default, unchanged).
+    Encoder(const std::string& path, DeviceContext& dc, int target_embd, DeviceContext* scratch_owner = nullptr,
+            VisionResidency residency = VisionResidency::Device)
+        : device(scratch_owner ? *scratch_owner : dc), q(dc.q), residency_(residency) {
         if (!dc.q.is_in_order()) throw std::invalid_argument("qwen35 vision: queue must be in-order");
         if (use_prepack && !use_xmx)
             throw std::invalid_argument("qwen35 vision: B70_VIT_PREPACK requires B70_VIT_XMX");
@@ -422,70 +551,15 @@ public:
         if (want_prof && !prof_on)
             std::fprintf(stderr, "[B70_VIT_PROF] disabled: requires B70_PROF=1 (profiling queue)\n");
         GGUFFile g(path, GGUFFile::SingleFileOnly{});
-        auto si = [&](const char* k) -> int64_t {
-            const auto it = g.meta_i.find(k);
-            if (it == g.meta_i.end()) throw std::runtime_error(std::string("qwen35 vision: ") + path + " lacks " + k);
-            return it->second;
-        };
-        auto pt = g.meta_s.find("clip.vision.projector_type");
-        if (pt == g.meta_s.end()) pt = g.meta_s.find("clip.projector_type");
-        if (pt == g.meta_s.end() || pt->second != "qwen3vl_merger")
-            throw std::runtime_error("qwen35 vision: " + path + " is not a Qwen3-VL image encoder (clip.projector_type "
-                                     "qwen3vl_merger)");
-        if (si("clip.has_vision_encoder") != 1)
-            throw std::runtime_error("qwen35 vision: " + path + " has no vision encoder (clip.has_vision_encoder)");
-        auto dim = [&](const char* key, int fallback) {
-            const auto it = g.meta_i.find(key);
-            const int64_t v = it == g.meta_i.end() ? fallback : it->second;
-            if (v < 1 || v > std::numeric_limits<int>::max())
-                throw std::runtime_error(std::string("qwen35 vision: invalid dimension ") + key);
-            return int(v);
-        };
-        C = dim("clip.vision.embedding_length", q35_vision::C);
-        NH = dim("clip.vision.attention.head_count", q35_vision::NH);
-        FF = dim("clip.vision.feed_forward_length", q35_vision::FF);
-        NL = dim("clip.vision.block_count", q35_vision::NL);
-        PS = dim("clip.vision.patch_size", q35_vision::PS);
-        MERGE = dim("clip.vision.spatial_merge_size", q35_vision::MERGE);
-        if (C % NH || (C / NH) % 4)
-            throw std::runtime_error("qwen35 vision: each head needs two equal sets of rotary pairs");
-        HD = C / NH;
-        HALF = HD / 2;
+        const VisionShape shape = read_vision_shape(g, path, target_embd);
+        C = shape.C; NH = shape.NH; HD = shape.HD; HALF = shape.HALF; FF = shape.FF; NL = shape.NL;
+        PS = shape.PS; MERGE = shape.MERGE; GRID = shape.GRID; KP = shape.KP; MC = shape.MC;
+        proj = shape.proj; max_tokens = shape.max_tokens; min_tokens = shape.min_tokens;
         auto product = [](int a, int b) {
             if (a > std::numeric_limits<int>::max() / b)
                 throw std::runtime_error("qwen35 vision: dimension product exceeds supported range");
             return a * b;
         };
-        const int align = product(PS, MERGE);
-        KP = product(product(3, PS), PS);
-        MC = product(product(C, MERGE), MERGE);
-        product(2, KP);   // temporal pair patch width
-        product(KP, C);  // patch dequantization count
-        product(3, C);   // packed QKV width
-        const int image_size = dim("clip.vision.image_size", product(q35_vision::GRID, PS));
-        if (image_size < align || image_size % align) throw std::runtime_error("qwen35 vision: bad image_size");
-        GRID = image_size / PS;
-        const int64_t projection_dim = si("clip.vision.projection_dim");
-        if (projection_dim != target_embd || target_embd < 1)
-            throw std::runtime_error("qwen35 vision: projection_dim " + std::to_string(projection_dim) +
-                                     " does not match the text model's n_embd " + std::to_string(target_embd));
-        proj = target_embd;
-        if (const auto it = g.meta_i.find("clip.use_gelu"); it != g.meta_i.end() && it->second != 1)
-            throw std::runtime_error("qwen35 vision: only clip.use_gelu = true is implemented");
-        if (const auto it = g.meta_f.find("clip.vision.attention.layer_norm_epsilon");
-            it != g.meta_f.end() && float(it->second) != EPS)
-            throw std::runtime_error("qwen35 vision: layer_norm_epsilon is not 1e-6");
-        if (const auto it = g.meta_ia.find("clip.vision.is_deepstack_layers"); it != g.meta_ia.end())
-            for (int64_t v : it->second)
-                if (v != 0) throw std::runtime_error("qwen35 vision: deepstack layers are not implemented");
-        for (const auto& [name, ti] : g.tensors)
-            if (name.rfind("v.deepstack", 0) == 0) throw std::runtime_error("qwen35 vision: deepstack tensors present");
-        const int64_t gside = image_size / align;
-        const int def_max = gside > 64 ? max_tokens_limit : int(std::min<int64_t>(max_tokens_limit, gside * gside));
-        max_tokens = env_tokens("B70_QWEN35_VISION_MAX_TOKENS", def_max);
-        min_tokens = std::min(max_tokens, env_tokens("B70_QWEN35_VISION_MIN_TOKENS", 1));
-
-        product(product(max_tokens, MERGE), MERGE);  // Geometry::patches is an int
 
         std::vector<uint8_t> stage(size_t(8) << 20);
         const std::initializer_list<uint32_t> weight_types{GGML_F32, GGML_F16, GGML_BF16};
@@ -505,7 +579,24 @@ public:
                 throw std::runtime_error("qwen35 vision: " + name + " has an unexpected size");
             return *t;
         };
+        if (residency_ == VisionResidency::HostRam) {
+            const VisionResidencyConfig rcfg = residency_config_from_gguf(g, shape, use_gpu_preproc);
+            weight_layout_ = plan_host_weights(rcfg);
+            check_host_ram_available(weight_layout_, read_mem_available_bytes());
+            host_weights_.allocate(device.ctx, weight_layout_.total_bytes);
+            std::fprintf(stderr,
+                         "[qwen35 vision] residency=ram: %.1f MiB of weights in host RAM and none in VRAM; "
+                         "one group at a time goes through a %.1f MiB arena per encode (%s)\n",
+                         double(weight_layout_.total_bytes) / 1048576.0,
+                         double(weight_layout_.arena_bytes) / 1048576.0,
+                         host_weights_.pinned ? "pinned host memory" : "pageable host memory");
+        }
         auto put = [&](const void* src, size_t bytes) -> void* {
+            if (residency_ == VisionResidency::HostRam) {
+                uint8_t* dst = host_tensor_dst(bytes);
+                if (bytes) std::memcpy(dst, src, bytes);
+                return nullptr;
+            }
             auto* dst = dc.alloc_dev<uint8_t>(bytes);
             for (size_t off = 0; off < bytes; off += stage.size()) {
                 const size_t nb = std::min(stage.size(), bytes - off);
@@ -532,6 +623,7 @@ public:
             return Matrix{put(t.host_ptr, t.nbytes), t.type, false};
         };
         // Keep separate temporal kernels for video and the original pre-summed kernel for still pictures.
+        begin_host_group(HostGroup::Stem);
         {
             const auto& t0 = check("v.patch_embd.weight", weight_types, {uint64_t(PS), uint64_t(PS), 3, uint64_t(C)});
             std::vector<float> a(size_t(C) * KP), b(size_t(C) * KP);
@@ -578,15 +670,19 @@ public:
                 d_axis_trig = static_cast<const float*>(put(trig.data(), trig.size() * sizeof(float)));
             }
         }
+        end_host_group();
+        begin_host_group(HostGroup::Merger);
         post_w = vec("v.post_ln.weight", C);
         post_b = vec("v.post_ln.bias", C);
         mm0 = mat("mm.0.weight", MC, MC);
         mm0b = vec("mm.0.bias", MC);
         mm2 = mat("mm.2.weight", MC, uint64_t(proj));
         mm2b = vec("mm.2.bias", uint64_t(proj));
+        end_host_group();
         if (size_t(NL) > g.tensors.size() / 12) throw std::runtime_error("qwen35 vision: incomplete block weights");
         blocks.resize(NL);
         for (int l = 0; l < NL; ++l) {
+            begin_host_group(HostGroup::Block, size_t(l));
             const std::string p = "v.blk." + std::to_string(l) + ".";
             Blk& b = blocks[size_t(l)];
             b.ln1w = vec(p + "ln1.weight", C);
@@ -601,6 +697,7 @@ public:
             b.upb = vec(p + "ffn_up.bias", FF);
             b.down = mat(p + "ffn_down.weight", FF, C);
             b.downb = vec(p + "ffn_down.bias", C);
+            end_host_group();
         }
         // Buffers for the largest picture allowed.
         const size_t np = size_t(max_tokens) * MERGE * MERGE;
@@ -632,11 +729,26 @@ public:
         identity = hsh;
     }
 
+    ~Encoder() {
+        if (d_arena_) release_arena();
+        try { q.wait(); } catch (...) {}
+    }
+
     int max_picture_rows() const { return max_tokens; }
     int merge_size() const { return MERGE; }
     float* device_output_scratch() const { return d_out; }
     int projection_dim() const { return proj; }
     size_t device_bytes() const { return dev_bytes + d_preproc_extra.capacity_bytes() + taps.capacity_bytes(); }
+    // VRAM the ram residency requests only while one encode runs (the weight arena); 0 for vram.
+    size_t transient_vram_bytes() const {
+        return residency_ == VisionResidency::HostRam ? weight_layout_.arena_bytes : 0;
+    }
+    size_t host_weight_bytes() const {
+        return residency_ == VisionResidency::HostRam ? weight_layout_.total_bytes : 0;
+    }
+    size_t arena_bytes() const {
+        return residency_ == VisionResidency::HostRam ? weight_layout_.arena_bytes : 0;
+    }
     double last_seconds() const { return last_s; }
     // Wave-16U: tagged while the XMX GEMMs run 1-pass (balanced / speed), so a mode switch never reuses rows.
     uint64_t projector_identity() const {
@@ -653,6 +765,12 @@ public:
         profile_mark(P_START);
         const Geometry geo = geometry(w, h);
         if (!rgb || rgb_len != geo.rgb_bytes) throw std::invalid_argument("qwen35 vision: RGB data of the wrong size");
+        ArenaGuard arena_guard{this};
+        if (residency_ == VisionResidency::HostRam) {
+            ensure_arena();
+            arena_guard.armed = true;
+            stage_stem();
+        }
         if (use_gpu_preproc) prepare_gpu_geometry(geo);
         profile_mark(P_GEOM);
         project_pair(geo, rgb, nullptr, device_out ? device_out : d_out);
@@ -713,10 +831,17 @@ public:
         const size_t elements = size_t(geo.rows) * proj;
         if (device_out) out.clear();
         else out.resize(size_t(grid_t) * elements);
+        ArenaGuard arena_guard{this};
+        if (residency_ == VisionResidency::HostRam) {
+            ensure_arena();
+            arena_guard.armed = true;
+            stage_stem();
+        }
         if (use_gpu_preproc) prepare_gpu_geometry(geo);
         for (int ti = 0; ti < grid_t; ++ti) {
             const int f0 = 2 * ti, f1 = std::min(f0 + 1, n_frames - 1);
             const size_t offset = size_t(ti) * elements;
+            if (residency_ == VisionResidency::HostRam && ti > 0) stage_stem();
             project_pair(geo, rgb + size_t(f0) * geo.rgb_bytes, rgb + size_t(f1) * geo.rgb_bytes,
                          device_out ? device_out + offset : d_out);
             if (!device_out) q.memcpy(out.data() + offset, d_out, elements * sizeof(float));
@@ -729,8 +854,51 @@ public:
     }
 
 private:
+    struct HostWeightBuffer {
+        sycl::context ctx;
+        uint8_t* data = nullptr;
+        bool pinned = false;
+        std::vector<uint8_t> fallback;
+        HostWeightBuffer() = default;
+        HostWeightBuffer(const HostWeightBuffer&) = delete;
+        HostWeightBuffer& operator=(const HostWeightBuffer&) = delete;
+        void allocate(const sycl::context& c, size_t bytes) {
+            ctx = c;
+            void* p = nullptr;
+            try { p = sycl::malloc_host(bytes ? bytes : 1, ctx); } catch (...) { p = nullptr; }
+            if (p) {
+                pinned = true;
+                data = static_cast<uint8_t*>(p);
+                std::memset(data, 0, bytes ? bytes : 1);
+            } else {
+                fallback.assign(bytes, 0);
+                data = fallback.data();
+            }
+        }
+        ~HostWeightBuffer() {
+            if (pinned && data) {
+                try { sycl::free(data, ctx); } catch (...) {}
+            }
+        }
+    };
+    enum class HostGroup { None, Stem, Block, Merger };
+    struct ArenaGuard {
+        Encoder* self;
+        bool armed = false;
+        ~ArenaGuard() {
+            if (armed) self->release_arena();
+        }
+    };
     DeviceContext& device;
     sycl::queue& q;
+    VisionResidency residency_ = VisionResidency::Device;
+    HostWeightBuffer host_weights_;
+    HostWeightLayout weight_layout_;
+    HostGroup host_group_ = HostGroup::None;
+    size_t host_group_layer_ = 0;
+    size_t host_group_index_ = 0;
+    uint8_t* d_arena_ = nullptr;
+    size_t arena_alloc_bytes_ = 0;
     int C, NH, HD, HALF, FF, NL, PS, MERGE, GRID, KP, MC;
     int cached_gh_ = 0, cached_gw_ = 0;
     float* d_pos_cache = nullptr;
@@ -870,6 +1038,164 @@ private:
         }
     }
 
+    static const char* host_group_label(HostGroup g) {
+        switch (g) {
+            case HostGroup::Stem: return "stem";
+            case HostGroup::Block: return "block";
+            case HostGroup::Merger: return "merger";
+            case HostGroup::None: break;
+        }
+        return "none";
+    }
+
+    void begin_host_group(HostGroup g, size_t layer = 0) {
+        if (residency_ != VisionResidency::HostRam) return;
+        host_group_ = g;
+        host_group_layer_ = layer;
+        host_group_index_ = 0;
+    }
+
+    uint8_t* host_tensor_dst(size_t bytes) {
+        if (!host_weights_.data) throw std::logic_error("qwen35 vision: host weight buffer is not allocated");
+        const GroupLayout* group = nullptr;
+        size_t base = 0;
+        switch (host_group_) {
+            case HostGroup::Stem:
+                group = &weight_layout_.stem;
+                base = weight_layout_.stem_offset;
+                break;
+            case HostGroup::Block:
+                group = &weight_layout_.block;
+                base = weight_layout_.blocks_offset + weight_layout_.block.bytes * host_group_layer_;
+                break;
+            case HostGroup::Merger:
+                group = &weight_layout_.merger;
+                base = weight_layout_.merger_offset;
+                break;
+            case HostGroup::None:
+                throw std::logic_error("qwen35 vision: host weight write outside a residency group");
+        }
+        if (host_group_index_ >= group->count())
+            throw std::logic_error(std::string("qwen35 vision: too many tensors in the ") +
+                                   host_group_label(host_group_) + " residency group");
+        const size_t planned = group->size[host_group_index_];
+        if (bytes != planned)
+            throw std::runtime_error("qwen35 vision: residency ram tensor " + std::to_string(host_group_index_) +
+                                     " of the " + host_group_label(host_group_) + " group holds " +
+                                     std::to_string(bytes) + " B but the plan reserved " +
+                                     std::to_string(planned) + " B");
+        return host_weights_.data + base + group->offset[host_group_index_++];
+    }
+
+    void end_host_group() {
+        if (residency_ != VisionResidency::HostRam) return;
+        const GroupLayout* group = nullptr;
+        switch (host_group_) {
+            case HostGroup::Stem: group = &weight_layout_.stem; break;
+            case HostGroup::Block: group = &weight_layout_.block; break;
+            case HostGroup::Merger: group = &weight_layout_.merger; break;
+            case HostGroup::None: throw std::logic_error("qwen35 vision: no residency group is open");
+        }
+        if (host_group_index_ != group->count())
+            throw std::runtime_error("qwen35 vision: residency ram " + std::string(host_group_label(host_group_)) +
+                                     " group wrote " + std::to_string(host_group_index_) + " of " +
+                                     std::to_string(group->count()) + " planned tensors");
+        host_group_ = HostGroup::None;
+        host_group_index_ = 0;
+    }
+
+    void ensure_arena() {
+        if (d_arena_) return;
+        if (weight_layout_.arena_bytes == 0) throw std::logic_error("qwen35 vision: empty residency arena plan");
+        d_arena_ = device.alloc_dev<uint8_t>(weight_layout_.arena_bytes);
+        arena_alloc_bytes_ = weight_layout_.arena_bytes;
+    }
+
+    void release_arena() noexcept {
+        if (!d_arena_) return;
+        try {
+            q.wait_and_throw();
+        } catch (...) {
+            return;  // leave the allocation to the device context teardown after a fault
+        }
+        try {
+            auto& allocs = device.allocs;
+            const auto it = std::find(allocs.begin(), allocs.end(), static_cast<void*>(d_arena_));
+            if (it != allocs.end()) allocs.erase(it);
+            device.total_vram_bytes -= std::min(device.total_vram_bytes, arena_alloc_bytes_);
+            sycl::free(d_arena_, device.ctx);
+        } catch (...) {
+        }
+        d_arena_ = nullptr;
+        arena_alloc_bytes_ = 0;
+    }
+
+    void stage_group(size_t group_offset, size_t group_bytes) {
+        if (!d_arena_ || !host_weights_.data) throw std::logic_error("qwen35 vision: residency arena or host buffer missing");
+        if (group_bytes > arena_alloc_bytes_) throw std::logic_error("qwen35 vision: residency group exceeds arena");
+        if (group_bytes) q.memcpy(d_arena_, host_weights_.data + group_offset, group_bytes);
+    }
+
+    void bind_stem() {
+        const auto& offset = weight_layout_.stem.offset;
+        uint8_t* arena = d_arena_;
+        size_t i = 0;
+        patch_w2 = reinterpret_cast<const float*>(arena + offset.at(i++));
+        patch_w = reinterpret_cast<const float*>(arena + offset.at(i++));
+        patch_b = reinterpret_cast<const float*>(arena + offset.at(i++));
+        if (use_gpu_preproc) {
+            d_pos_table = reinterpret_cast<const float*>(arena + offset.at(i++));
+            d_axis_trig = reinterpret_cast<const float*>(arena + offset.at(i++));
+        }
+        if (i != offset.size()) throw std::logic_error("qwen35 vision: stem residency plan mismatch");
+    }
+
+    void bind_block(size_t l) {
+        const auto& offset = weight_layout_.block.offset;
+        if (offset.size() != 12) throw std::logic_error("qwen35 vision: block residency plan mismatch");
+        uint8_t* arena = d_arena_;
+        Blk& b = blocks[l];
+        b.ln1w = reinterpret_cast<const float*>(arena + offset[0]);
+        b.ln1b = reinterpret_cast<const float*>(arena + offset[1]);
+        b.qkv.data = arena + offset[2];
+        b.qkvb = reinterpret_cast<const float*>(arena + offset[3]);
+        b.o.data = arena + offset[4];
+        b.ob = reinterpret_cast<const float*>(arena + offset[5]);
+        b.ln2w = reinterpret_cast<const float*>(arena + offset[6]);
+        b.ln2b = reinterpret_cast<const float*>(arena + offset[7]);
+        b.up.data = arena + offset[8];
+        b.upb = reinterpret_cast<const float*>(arena + offset[9]);
+        b.down.data = arena + offset[10];
+        b.downb = reinterpret_cast<const float*>(arena + offset[11]);
+    }
+
+    void bind_merger() {
+        const auto& offset = weight_layout_.merger.offset;
+        if (offset.size() != 6) throw std::logic_error("qwen35 vision: merger residency plan mismatch");
+        uint8_t* arena = d_arena_;
+        post_w = reinterpret_cast<const float*>(arena + offset[0]);
+        post_b = reinterpret_cast<const float*>(arena + offset[1]);
+        mm0.data = arena + offset[2];
+        mm0b = reinterpret_cast<const float*>(arena + offset[3]);
+        mm2.data = arena + offset[4];
+        mm2b = reinterpret_cast<const float*>(arena + offset[5]);
+    }
+
+    void stage_stem() {
+        stage_group(weight_layout_.stem_offset, weight_layout_.stem.bytes);
+        bind_stem();
+    }
+
+    void stage_block(size_t l) {
+        stage_group(weight_layout_.blocks_offset + weight_layout_.block.bytes * l, weight_layout_.block.bytes);
+        bind_block(l);
+    }
+
+    void stage_merger() {
+        stage_group(weight_layout_.merger_offset, weight_layout_.merger.bytes);
+        bind_merger();
+    }
+
     // One temporal patch projection followed by the spatial ViT and merger. Every pair uses the same 2D RoPE grid.
     void project_pair(const Geometry& geo, const uint8_t* frame0, const uint8_t* frame1, float* output) {
         const int n = geo.patches, cols = frame1 ? 2 * KP : KP;
@@ -884,7 +1210,9 @@ private:
         profile_mark(P_PATCH);
         const float scale = 1.0f / std::sqrt(float(HD));
         const int qgroups = (n + detail::Attention::NQ - 1) / detail::Attention::NQ;
-        for (const Blk& b : blocks) {
+        for (int l = 0; l < NL; ++l) {
+            if (residency_ == VisionResidency::HostRam) stage_block(size_t(l));
+            const Blk& b = blocks[size_t(l)];
             layer_norm(d_x, b.ln1w, b.ln1b, d_xn, n, C);
             profile_mark(P_LN);
             matmul<detail::EPI_BIAS>(b.qkv, d_xn, d_qkv, b.qkvb, 3 * C, C, n);
@@ -912,6 +1240,7 @@ private:
             profile_mark(P_DOWN);
         }
         // Merger: normalize patches, group adjacent MERGE x MERGE patches, then project.
+        if (residency_ == VisionResidency::HostRam) stage_merger();
         layer_norm(d_x, post_w, post_b, d_xn, n, C);
         profile_mark(P_LN);
         const int rows = geo.rows;
@@ -984,16 +1313,6 @@ private:
         }
         cached_gh_ = geo.gh;
         cached_gw_ = geo.gw;
-    }
-
-    static int env_tokens(const char* name, int def) {
-        const char* s = std::getenv(name);
-        if (!s || !*s) return def;
-        char* end = nullptr;
-        const long v = std::strtol(s, &end, 10);
-        if (!end || *end != '\0' || v < 1 || v > max_tokens_limit)
-            throw std::invalid_argument(std::string(name) + " must be 1.." + std::to_string(max_tokens_limit));
-        return int(v);
     }
 
     // PIL RGB BICUBIC uses a separable Keys filter (a = -0.5), widening its support for downsampling.

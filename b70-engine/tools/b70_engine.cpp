@@ -1491,10 +1491,13 @@ int main(int argc, char** argv) {
     ::setenv("ZES_ENABLE_SYSMAN", "1", /*overwrite=*/0);
     std::string vision_card_env;
     if (const char* vc = std::getenv("B70_QWEN4_VISION_CARD"); vc && *vc) vision_card_env = vc;
+    std::string vision_residency_env;
+    if (const char* vr = std::getenv("B70_QWEN4_VISION_RESIDENCY"); vr && *vr) vision_residency_env = vr;
 #if defined(__linux__)
     // Private CLI-to-factory handoff: an inherited path must never attach an encoder.
     unsetenv("B70_QWEN4_VISION_PATH");
     unsetenv("B70_QWEN4_VISION_CARD");
+    unsetenv("B70_QWEN4_VISION_RESIDENCY");
 #endif
     // 1) Drop-in compatibility dispatch when invoked via ink_run / ink_run_multi symlink
     const std::string prog_name = path_basename(argc > 0 ? argv[0] : nullptr);
@@ -1534,6 +1537,8 @@ int main(int argc, char** argv) {
     std::string vision_path;
     std::string vision_card = vision_card_env;
     bool vision_card_cli = false;
+    std::string vision_residency = vision_residency_env;
+    bool vision_residency_cli = false;
     std::string dflash_dir;   // Wave-8B: native Qwen4 DFlash-2 drafter (safetensors dir); --spec = max drafts
     std::string xedraft_dir;  // #754: opt-in XeDraft v2/Glimpse drafter (mutually exclusive with --dflash)
     int spec_k = -1;
@@ -1660,6 +1665,14 @@ int main(int argc, char** argv) {
         else if (a == "--vision-card" && i + 1 < argc) { vision_card = argv[++i]; vision_card_cli = true; }
         else if (a == "--vision-card") {
             std::fprintf(stderr, "ERROR: --vision-card requires a value (index, cardN, renderD node or PCI BDF)\n");
+            return 2;
+        }
+        else if (a == "--vision-residency" && i + 1 < argc) {
+            vision_residency = argv[++i];
+            vision_residency_cli = true;
+        }
+        else if (a == "--vision-residency") {
+            std::fprintf(stderr, "ERROR: --vision-residency requires a value (vram or ram)\n");
             return 2;
         }
         else if (a == "--dflash" && i + 1 < argc) dflash_dir = argv[++i];
@@ -1956,11 +1969,14 @@ int main(int argc, char** argv) {
                 "  Architectures: inkling2 / inkling2_loop (Mega-Win #62 single/TP/DFlash2 & wide),\n"
                 "                 qwen4exp, gemma4, qwen35, qwen35moe, qwen3, qwen3moe, qwen2, llama, phi3\n"
                 "Usage: arc-engine --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
-                "                  --vision <mmproj.gguf> [--vision-card <card>]: Qwen4 (qwen4exp) image encoder\n"
-                "                    (qwen3vl_merger mmproj). --vision-card selects the encoder card: engine index\n"
-                "                    (0,1,2), host DRM node (card3 / renderD131) or PCI BDF (0d:00.0); default is\n"
-                "                    the first main card. In serve mode, I <key> <w> <h> <rgb file> registers a\n"
-                "                    picture and F prompts take its ids.\n"
+                "                  --vision <mmproj.gguf> [--vision-card <card>] [--vision-residency vram|ram]: Qwen4\n"
+                "                    (qwen4exp) image encoder (qwen3vl_merger mmproj). --vision-card selects the encoder\n"
+                "                    card: engine index (0,1,2), host DRM node (card3 / renderD131) or PCI BDF (0d:00.0);\n"
+                "                    default is the first main card. --vision-residency (B70_QWEN4_VISION_RESIDENCY,\n"
+                "                    default vram): vram keeps the ViT weights in VRAM; ram keeps them in one host-RAM\n"
+                "                    buffer and stages one group at a time through a small VRAM arena while an image\n"
+                "                    encodes. In serve mode, I <key> <w> <h> <rgb file> registers a picture and F\n"
+                "                    prompts take its ids.\n"
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1, no --mtp > 0)\n"
                 "                  [--xedraft <Qwen4-XeDraft dir> [--spec 1..7]]  (qwen4exp only; --slots 1, no --mtp > 0, exclusive with --dflash)\n"
                 "                  [--mtp 0..7] [--mtp-adaptive] [--mtp-min-nd <n>] [--mtp-tau <f>] [--mtp-tau-cum <f>]\n"
@@ -2322,11 +2338,38 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
+        const std::string residency_source = vision_residency_cli ? "--vision-residency" : "B70_QWEN4_VISION_RESIDENCY";
+        const std::string residency_text = vision_residency.empty() ? std::string("vram") : vision_residency;
+        try {
+            vision_residency = b70::q35_vision::vision_residency_name(
+                b70::q35_vision::parse_vision_residency(residency_text, residency_source));
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "ERROR: %s\n", e.what());
+            return 2;
+        }
     } else if (vision_card_cli) {
         std::fprintf(stderr, "ERROR: --vision-card requires --vision <mmproj.gguf>\n");
         return 2;
+    } else if (vision_residency_cli) {
+        const std::string residency_text = vision_residency.empty() ? std::string("vram") : vision_residency;
+        try {
+            (void)b70::q35_vision::parse_vision_residency(residency_text, "--vision-residency");
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "ERROR: %s\n", e.what());
+            return 2;
+        }
+        const bool qwen4_target = detected_arch == "qwen4exp" ||
+            (detected_arch.empty() && b70::is_safetensors_dir(model_path));
+        if (!qwen4_target) {
+            std::fprintf(stderr, "ERROR: --vision-residency supports only qwen4exp targets (got %s)\n",
+                         detected_arch.empty() ? "unknown" : detected_arch.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "ERROR: --vision-residency requires --vision <mmproj.gguf>\n");
+        return 2;
     } else {
         vision_card.clear();   // an inherited B70_QWEN4_VISION_CARD must not affect text-only runs
+        vision_residency.clear(); // an inherited B70_QWEN4_VISION_RESIDENCY must not affect text-only runs
     }
 
     // Wave-8G: the BF16 decode wire rounds the TP partial sums; it never runs lossless (fail closed, no relabel).
@@ -2338,12 +2381,13 @@ int main(int argc, char** argv) {
     }
 
     if (print_dispatch) {
-        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s\n",
+        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s vision_residency=%s\n",
                     detected_arch.empty() ? "unknown" : detected_arch.c_str(),
                     model_path.c_str(), cards_joined.c_str(),
                     max_ctx, slots, b70::b70_kv_mode_name(kv_mode), serve ? 1 : 0,
                     dflash_dir.empty() ? "none" : dflash_dir.c_str(), dflash_dir.empty() ? 0 : spec_k,
-                    b70::quality_mode_name(quality), b70::decode_wire_name(decode_wire));
+                    b70::quality_mode_name(quality), b70::decode_wire_name(decode_wire),
+                    vision_path.empty() ? "none" : vision_residency.c_str());
         return 0;
     }
 #if defined(__linux__)
@@ -2388,6 +2432,7 @@ int main(int argc, char** argv) {
                 if (!armed) return;
                 ::unsetenv("B70_QWEN4_VISION_PATH");
                 ::unsetenv("B70_QWEN4_VISION_CARD");
+                ::unsetenv("B70_QWEN4_VISION_RESIDENCY");
             }
         } vision_handoff;
         if (!vision_path.empty()) {
@@ -2397,6 +2442,8 @@ int main(int argc, char** argv) {
             if (!vision_card.empty() &&
                 ::setenv("B70_QWEN4_VISION_CARD", vision_card.c_str(), 1) != 0)
                 throw std::runtime_error("failed to pass --vision-card to model factory");
+            if (::setenv("B70_QWEN4_VISION_RESIDENCY", vision_residency.c_str(), 1) != 0)
+                throw std::runtime_error("failed to pass --vision-residency to model factory");
         }
 #endif
         std::unique_ptr<b70::GGUFTokenizer> tok;

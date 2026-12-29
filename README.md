@@ -100,7 +100,10 @@ prefill on Qwen4 `IQ2_S` at 128K. See
   optional; it wins on repetitive text and stays bit-exact against no
   speculation in its gated cells.
 - **Vision input.** Qwen4 image understanding through `--vision <mmproj.gguf>`;
-  output is text.
+  output is text. Opt-in `--vision-residency ram` (or
+  `B70_QWEN4_VISION_RESIDENCY=ram`) keeps the ViT weights in host RAM and stages
+  one group at a time through a small VRAM arena; see
+  [docs/vision-residency.md](docs/vision-residency.md).
 - **Serve with memory.** `--serve` keeps Qwen4 running state in host RAM
   (`--ckpt-slots`, `--ckpt-budget-mb`) and supports system-prefix base snapshots
   (`--base-slots`, `--base-budget-mb`, optional `--base-dir` preload). A session
