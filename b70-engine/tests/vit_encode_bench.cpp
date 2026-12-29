@@ -58,13 +58,29 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "need Intel GPU %d, found %zu\n", card, gpus.size());
         return 2;
     }
+    b70::q35_vision::VisionResidency residency = b70::q35_vision::VisionResidency::Device;
+    try {
+        if (const char* r = std::getenv("B70_QWEN4_VISION_RESIDENCY"); r && *r)
+            residency = b70::q35_vision::parse_vision_residency(r, "B70_QWEN4_VISION_RESIDENCY");
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "vit_encode_bench: %s\n", e.what());
+        return 2;
+    }
     b70::DeviceContext dc(gpus[size_t(card)], card, false, nullptr);
+    auto free_vram_mib = [&]() -> long {
+        if (!dc.dev.has(sycl::aspect::ext_intel_free_memory)) return -1;
+        return long(dc.dev.get_info<sycl::ext::intel::info::device::free_memory>() >> 20);
+    };
     const auto t0 = std::chrono::steady_clock::now();
-    b70::q35_vision::Encoder enc(mmproj, dc, 2048);
+    b70::q35_vision::Encoder enc(mmproj, dc, 2048, nullptr, residency);
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     const char* prepack_env = std::getenv("B70_VIT_PREPACK");
-    std::printf("LOAD_S=%.3f DEVICE_BYTES=%zu PREPACK=%d FAST_FP16=%d\n", load_s, enc.device_bytes(),
-                (prepack_env && std::atoi(prepack_env) != 0) ? 1 : 0, b70::vit_fast_fp16_enabled() ? 1 : 0);
+    std::printf("LOAD_S=%.3f DEVICE_BYTES=%zu PREPACK=%d FAST_FP16=%d RESIDENCY=%s HOST_WEIGHT_BYTES=%zu "
+                "ARENA_BYTES=%zu FREE_VRAM_MIB=%ld\n",
+                load_s, enc.device_bytes(),
+                (prepack_env && std::atoi(prepack_env) != 0) ? 1 : 0, b70::vit_fast_fp16_enabled() ? 1 : 0,
+                b70::q35_vision::vision_residency_name(residency), enc.host_weight_bytes(), enc.arena_bytes(),
+                free_vram_mib());
     std::ofstream out;
     if (!out_path.empty()) {
         out.open(out_path, std::ios::binary | std::ios::trunc);
@@ -97,8 +113,9 @@ int main(int argc, char** argv) {
         std::sort(wall.begin(), wall.end());
         std::sort(gpu.begin(), gpu.end());
         const std::string warm_digest = b70::sha256_hex(rows.data(), rows.size() * sizeof(float));
-        std::printf("SIZE=%dx%d WARM_WALL_MEDIAN_S=%.6f WARM_WALL_MIN_S=%.6f WARM_LAST_MEDIAN_S=%.6f DIGEST=%s\n",
-                    w, h, median(wall), wall.front(), median(gpu), warm_digest.c_str());
+        std::printf("SIZE=%dx%d WARM_WALL_MEDIAN_S=%.6f WARM_WALL_MIN_S=%.6f WARM_LAST_MEDIAN_S=%.6f DIGEST=%s "
+                    "FREE_VRAM_MIB=%ld\n",
+                    w, h, median(wall), wall.front(), median(gpu), warm_digest.c_str(), free_vram_mib());
     }
     return 0;
 }

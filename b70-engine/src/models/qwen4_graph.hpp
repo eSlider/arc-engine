@@ -4326,7 +4326,8 @@ public:
     static constexpr int32_t picture_id0 = int32_t(1) << 30;
     static constexpr uint32_t picture_span = (uint32_t(1) << 30) - 1;
 
-    void attach_vision(const std::string& mmproj, const std::string& vision_card_selector = "") {
+    void attach_vision(const std::string& mmproj, const std::string& vision_card_selector = "",
+                       q35_vision::VisionResidency residency = q35_vision::VisionResidency::Device) {
         if (vision_) throw std::logic_error("Qwen4Graph: an image encoder is already attached");
         if (wide_slots != 1) throw std::invalid_argument("Qwen4Graph: --vision requires one slot");
         if (cfg.rope_dim != 64 || cfg.head_dim < cfg.rope_dim)
@@ -4448,10 +4449,22 @@ public:
                 vision_card_dev_ = std::make_unique<DeviceContext>(gpus[vision_card], vision_card, false, nullptr);
                 if (!vision_card_dev_->q.is_in_order())
                     throw std::invalid_argument("Qwen4Graph vision requires in-order queues");
+                const size_t ram_need = residency == q35_vision::VisionResidency::HostRam
+                    ? q35_vision::plan_encoder_peak_vram(mmproj, cfg.n_embd, residency) : 0;
                 if (vision_card_dev_->dev.has(sycl::aspect::ext_intel_free_memory)) {
                     const size_t total = vision_card_dev_->total_mem();
                     const size_t free = vision_card_dev_->dev.get_info<sycl::ext::intel::info::device::free_memory>();
                     const size_t margin = std::min(total, size_t(512) << 20);
+                    if (residency == q35_vision::VisionResidency::HostRam) {
+                        if (free < margin || free - margin < ram_need)
+                            throw std::runtime_error("Qwen4Graph: vision card " + std::to_string(vision_card) +
+                                                     " ('" + vision_card_selector + "') is busy: ram residency needs " +
+                                                     std::to_string(ram_need >> 20) + " MiB transient VRAM plus " +
+                                                     std::to_string(margin >> 20) + " MiB reserve, " +
+                                                     std::to_string(free >> 20) + " MiB free of " +
+                                                     std::to_string(total >> 20) +
+                                                     " MiB; stop the process using it or choose another --vision-card");
+                    }
                     if (free < total - margin)
                         throw std::runtime_error("Qwen4Graph: vision card " + std::to_string(vision_card) +
                                                  " ('" + vision_card_selector + "') is busy: " +
@@ -4460,15 +4473,20 @@ public:
                                                  " MiB; stop the process using it or choose another --vision-card");
                 }
                 vision_ = std::make_unique<q35_vision::Encoder>(mmproj, *vision_card_dev_, cfg.n_embd,
-                                                                vision_card_dev_.get());
-                const size_t slab_count =
-                    std::min(size_t(device_mb) << 20, available(*vision_card_dev_)) / sizeof(float);
+                                                                vision_card_dev_.get(), residency);
+                size_t slab_avail = available(*vision_card_dev_);
+                if (residency == q35_vision::VisionResidency::HostRam) {
+                    const size_t transient = vision_->transient_vram_bytes();
+                    slab_avail = slab_avail > transient ? slab_avail - transient : 0;
+                }
+                const size_t slab_count = std::min(size_t(device_mb) << 20, slab_avail) / sizeof(float);
                 if (slab_count) {
                     picture_slab_ = vision_card_dev_->alloc_dev<float>(slab_count);
                     picture_slab_count_ = slab_count;
                 }
-                std::fprintf(stderr, "[Qwen4Graph] vision encoder on card %d ('%s')\n", vision_card,
-                             vision_card_selector.c_str());
+                std::fprintf(stderr, "[Qwen4Graph] vision encoder on card %d ('%s')%s\n", vision_card,
+                             vision_card_selector.c_str(),
+                             residency == q35_vision::VisionResidency::HostRam ? " residency=ram" : "");
             } else {
                 // The projector waits on individual uploads and keeps a reference to its queue for encoding.
                 // Use an event-producing queue in the very same rank-zero context when compute discards events.
@@ -4477,14 +4495,19 @@ public:
                 auto& encoder_dev = vision_device_ ? *vision_device_ : d0;
                 const size_t original = d0.total_vram_bytes;
                 encoder_dev.total_vram_bytes = d0.vram_limit() - available(d0);
-                vision_ = std::make_unique<q35_vision::Encoder>(mmproj, encoder_dev, cfg.n_embd, &d0);
+                vision_ = std::make_unique<q35_vision::Encoder>(mmproj, encoder_dev, cfg.n_embd, &d0, residency);
                 if (vision_device_) {
                     d0.allocs.insert(d0.allocs.end(), encoder_dev.allocs.begin(), encoder_dev.allocs.end());
                     encoder_dev.allocs.clear();
                     encoder_dev.total_vram_bytes = 0;
                 }
                 d0.total_vram_bytes = original + vision_->device_bytes();
-                const size_t slab_count = std::min(size_t(device_mb) << 20, available(d0)) / sizeof(float);
+                size_t slab_avail = available(d0);
+                if (residency == q35_vision::VisionResidency::HostRam) {
+                    const size_t transient = vision_->transient_vram_bytes();
+                    slab_avail = slab_avail > transient ? slab_avail - transient : 0;
+                }
+                const size_t slab_count = std::min(size_t(device_mb) << 20, slab_avail) / sizeof(float);
                 if (slab_count) {
                     try {
                         picture_slab_ = sycl::malloc_device<float>(slab_count, d0.q);
