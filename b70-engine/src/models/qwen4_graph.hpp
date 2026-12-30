@@ -6178,6 +6178,32 @@ public:
 
     bool delta_snapshot_drop(int id) override { return bases && bases->drop(id); }
 
+    bool delta_snapshot_acquire(int id, std::shared_ptr<const DeltaSnapshot>* out,
+                                std::string* err) override {
+        if (out) out->reset();
+        if (!supports_delta_snapshots()) {
+            if (err) *err = "base_unsupported";
+            return false;
+        }
+        if (id < 0) {
+            if (err) *err = "bad_edge_request";
+            return false;
+        }
+        auto snap = bases ? bases->acquire_delta(id) : nullptr;
+        if (!snap) {
+            if (err) *err = "edge_unknown";
+            return false;
+        }
+        DeltaSnapshotHeader h;
+        std::string why;
+        if (!validate_delta_snapshot_structure(*snap, &h, &why)) {
+            if (err) *err = "edge_bad_payload";
+            return false;
+        }
+        if (out) *out = std::move(snap);
+        return true;
+    }
+
     bool delta_snapshot_write_file(int id, const std::string& path,
                                    const std::array<uint8_t, 32>& key,
                                    const std::array<uint8_t, 32>& fp,

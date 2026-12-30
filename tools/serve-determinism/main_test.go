@@ -96,9 +96,42 @@ func TestParseEvictedAndDeltaCapability(t *testing.T) {
 	if got := parseEvicted([]string{"evicted=3,7"}); !reflect.DeepEqual(got, []int{3, 7}) {
 		t.Fatalf("evicted=3,7 parsed as %v", got)
 	}
-	caps := parseCap("@@CAP ckpt=4 cancel=1 progress=1 base_edges=1")
-	if caps["base_edges"] != "1" {
-		t.Fatalf("base_edges capability missing: %v", caps)
+	caps := parseCap("@@CAP ckpt=4 cancel=1 progress=1 base_edges=1 edge_persist_async=1")
+	if caps["base_edges"] != "1" || caps["edge_persist_async"] != "1" {
+		t.Fatalf("delta capabilities missing: %v", caps)
+	}
+}
+
+func TestParseAsyncPersistEvents(t *testing.T) {
+	written, err := parseAsyncEvent("@@DWRITTEN 7 66525704 26.98")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if written.Kind != "@@DWRITTEN" || written.ID != 7 || written.Bytes != 66525704 || written.MS != 26.98 {
+		t.Fatalf("written = %+v", written)
+	}
+	writeErr, err := parseAsyncEvent("@@DWRITEERR 8 edge_write_failed 0.12")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if writeErr.Kind != "@@DWRITEERR" || writeErr.ID != 8 || writeErr.Code != "edge_write_failed" ||
+		writeErr.MS != 0.12 {
+		t.Fatalf("writeErr = %+v", writeErr)
+	}
+	for _, bad := range []string{
+		"@@DWRITTEN 7",
+		"@@DWRITTEN x 1 2.0",
+		"@@DWRITEERR 8",
+		"@@DWRITEERR 8 code nope",
+		"@@OK",
+	} {
+		if _, err := parseAsyncEvent(bad); err == nil {
+			t.Fatalf("parseAsyncEvent(%q) succeeded", bad)
+		}
+	}
+	if !isAsyncEventLine("@@DWRITTEN 1 2 3.0") || !isAsyncEventLine("@@DWRITEERR 1 code 3.0") ||
+		isAsyncEventLine("@@DQUEUED 1") {
+		t.Fatal("async event line classifier mismatch")
 	}
 }
 

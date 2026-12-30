@@ -21,6 +21,8 @@
 
 namespace b70 {
 
+struct DeltaSnapshot;
+
 // E32: greedy selection hit a state with no allowed finite logit token.
 struct JsonDeadEnd : std::runtime_error {
     JsonDeadEnd() : std::runtime_error("json_mask: no allowed token") {}
@@ -238,6 +240,10 @@ public:
     virtual bool delta_snapshot_restore(int /*id*/, int* /*from_pos*/, int* /*to_pos*/,
                                         size_t* /*bytes*/, std::string* /*err*/) { return false; }
     virtual bool delta_snapshot_drop(int /*id*/) { return false; }
+    // #822: acquire shared ownership of an immutable delta payload for async persistence.
+    virtual bool delta_snapshot_acquire(int /*id*/,
+                                        std::shared_ptr<const DeltaSnapshot>* /*out*/,
+                                        std::string* /*err*/) { return false; }
     virtual bool delta_snapshot_write_file(int /*id*/, const std::string& /*path*/,
                                            const std::array<uint8_t, 32>& /*key*/,
                                            const std::array<uint8_t, 32>& /*fp*/,

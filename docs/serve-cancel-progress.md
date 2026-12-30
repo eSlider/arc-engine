@@ -144,6 +144,12 @@ are host-only and do not touch model arithmetic, sampling or KV formats.
 - `A` is the only command interpreted while a request is active; all other
   lines are queued for the main command loop and processed in order after the
   active request finishes.
+- Async delta-edge persistence (`DPA`, #822, see
+  `docs/serve-delta-snapshots.md`) is independent of request cancellation:
+  `A` does not cancel or roll back background writes, and `Q`/EOF drains the
+  bounded queue before replying `@@BYE`/exiting. `@@DWRITTEN`/`@@DWRITEERR`
+  lines are complete standalone events and may appear between complete
+  `@@PROG`/`@@TOK` lines; clients must drain them asynchronously.
 - No `SIGINT`/`SIGTERM` handler is installed: process signals keep normal OS
   semantics so service managers can still stop/restart the engine. A facade
   may keep its process-kill fallback for clients that do not opt in.

@@ -8,6 +8,7 @@
 #include "../src/engine.hpp"
 #include "../src/inkling2_backend.hpp"
 #include "../src/serve_control.hpp"
+#include "../src/serve_async_persist.hpp"
 #include "../../shared/tokenizer.hpp"
 #include "../../shared/vision_card.hpp"
 
@@ -149,6 +150,7 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
     b70::EngineJson json(*eng.graph, eng.cfg, tok);
     b70::serve::ServeControl ctrl;
     b70::serve::LineReader input(STDIN_FILENO);
+    b70::serve::AsyncDeltaPersister async_persist;
     struct PrefillSession {
         b70::serve::ServeControl* ctrl = nullptr;
         b70::serve::LineReader* input = nullptr;
@@ -176,11 +178,11 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
     } pfs;
     pfs.ctrl = &ctrl;
     pfs.input = &input;
-    std::printf("@@CAP g2=1 sampling=1 penalties=1 host_cache=0 vision=%d wide_mask=0 slot_chunk=0 lookup=0 video=0 json_schema=%d ckpt=%d cancel=1 progress=1 base_edges=1\n",
+    std::printf("@@CAP g2=1 sampling=1 penalties=1 host_cache=0 vision=%d wide_mask=0 slot_chunk=0 lookup=0 video=0 json_schema=%d ckpt=%d cancel=1 progress=1 base_edges=1 edge_persist_async=1\n",
                 eng.graph->supports_vision() ? 1 : 0, json.supported() ? 1 : 0, eng.checkpoint_slots());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
-    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s json_schema=%d ckpt=%d ckpt_bytes=%zu base=%d base_edges=1 %s%s\n",
+    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s json_schema=%d ckpt=%d ckpt_bytes=%zu base=%d base_edges=1 edge_persist_async=1 %s%s\n",
                 eng.cfg.arch.c_str(), eng.max_ctx, eng.kv_name(),
                 eng.cfg.vocab_size, eng.cfg.eos_id, eng.cards.size(), eng.wide_slots,
                 eng.mtp_draft_count(), eng.mtp_is_adaptive() ? 1 : 0, tok ? 1 : 0, eng.spec_kind(),
@@ -197,6 +199,7 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
         std::string cmd;
         iss >> cmd;
         if (cmd == "Q") {
+            async_persist.close();   // drain pending DPA writes (events before BYE)
             std::printf("@@BYE\n");
             std::fflush(stdout);
             break;
@@ -224,9 +227,13 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                 } else {
                     const bool parse_special = (cmd == "E");
                     auto ids = tok->encode(raw, false, parse_special);
-                    std::printf("@@IDS");
-                    for (int32_t id : ids) std::printf(" %d", id);
-                    std::printf("\n");
+                    std::string line = "@@IDS";
+                    for (int32_t id : ids) {
+                        line.push_back(' ');
+                        line += std::to_string(id);
+                    }
+                    line.push_back('\n');
+                    b70::serve::write_line_locked(stdout, line);
                 }
             }
             std::fflush(stdout);
@@ -582,12 +589,15 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                     std::printf("@@BRLOADED %d %d %zu %.2f evicted=%s\n", bid, pos, bytes, ms, ev.c_str());
             }
             std::fflush(stdout);
-        } else if (cmd == "DS" || cmd == "DL" || cmd == "DU" || cmd == "DP" || cmd == "DR") {
-            // #813 delta-edge snapshots share the base slot namespace/budget:
+        } else if (cmd == "DS" || cmd == "DL" || cmd == "DU" || cmd == "DP" || cmd == "DPA" ||
+                   cmd == "DR") {
+            // #813/#822 delta-edge snapshots share the base slot namespace/budget:
             //   DS <id> <parent_id>                    save edge [parent.pos..cur_pos)
             //   DL <id>                                restore edge over exactly restored parent
             //   DU <id>                                drop base/edge slot id (idempotent)
-            //   DP <id> <keyhex> <fphex> <path>        persist edge as AEB1 v2 (kind=delta)
+            //   DP <id> <keyhex> <fphex> <path>        persist edge as AEB1 v2 (kind=delta), sync
+            //   DPA <id> <keyhex> <fphex> <path>       enqueue async AEB1 v2 write -> @@DQUEUED,
+            //                                          later @@DWRITTEN/@@DWRITEERR event
             //   DR <id> <path>                         load AEB1 v2 delta into a slot (parent must be stored)
             auto hexval = [](char c) -> int {
                 if (c >= '0' && c <= '9') return c - '0';
@@ -613,7 +623,7 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                 parsed = static_cast<bool>(iss >> bid >> parent) && !(iss >> extra);
             } else if (cmd == "DL" || cmd == "DU") {
                 parsed = static_cast<bool>(iss >> bid) && !(iss >> extra);
-            } else if (cmd == "DP") {
+            } else if (cmd == "DP" || cmd == "DPA") {
                 parsed = static_cast<bool>(iss >> bid >> keyhex >> fphex);
                 std::getline(iss, path);
             } else {
@@ -626,7 +636,7 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                 path.pop_back();
             if (!parsed || bid < 0 ||
                 ((cmd == "DS") && parent < 0) ||
-                ((cmd == "DP" || cmd == "DR") && path.empty())) {
+                ((cmd == "DP" || cmd == "DPA" || cmd == "DR") && path.empty())) {
                 std::printf("@@ERR bad_edge_request\n");
                 std::fflush(stdout);
                 continue;
@@ -643,8 +653,33 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                 continue;
             }
             std::array<uint8_t, 32> key{}, fp{};
-            if (cmd == "DP" && (!parse_hex32(keyhex, &key) || !parse_hex32(fphex, &fp))) {
+            if ((cmd == "DP" || cmd == "DPA") &&
+                (!parse_hex32(keyhex, &key) || !parse_hex32(fphex, &fp))) {
                 std::printf("@@ERR bad_edge_key\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if (cmd == "DPA") {
+                std::shared_ptr<const b70::DeltaSnapshot> snap;
+                std::string aerr;
+                if (!eng.delta_snapshot_acquire(bid, &snap, &aerr)) {
+                    std::printf("@@ERR %s\n", aerr.empty() ? "edge_unknown" : aerr.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                b70::serve::AsyncDeltaTask task;
+                task.id = bid;
+                task.snapshot = std::move(snap);
+                task.key = key;
+                task.fp = fp;
+                task.path = std::move(path);
+                std::string qerr;
+                if (!async_persist.enqueue(std::move(task), &qerr)) {
+                    std::printf("@@ERR %s\n", qerr.empty() ? "edge_queue_full" : qerr.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                std::printf("@@DQUEUED %d\n", bid);
                 std::fflush(stdout);
                 continue;
             }
@@ -763,9 +798,15 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                 eng.decode_wide(toks, slots, pos_arr, out_next);
                 auto t1 = std::chrono::steady_clock::now();
                 double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-                std::printf("@@WTOK");
-                for (int32_t nt : out_next) std::printf(" %d", nt);
-                std::printf(" %.2f\n", ms);
+                std::string line = "@@WTOK";
+                for (int32_t nt : out_next) {
+                    line.push_back(' ');
+                    line += std::to_string(nt);
+                }
+                char msbuf[32];
+                std::snprintf(msbuf, sizeof(msbuf), " %.2f\n", ms);
+                line += msbuf;
+                b70::serve::write_line_locked(stdout, line);
             }
             std::fflush(stdout);
         } else if (cmd == "G") {
