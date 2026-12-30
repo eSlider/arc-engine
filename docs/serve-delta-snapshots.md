@@ -1,0 +1,360 @@
+---
+type: reference
+status: current
+subject: engine
+---
+
+# Serve delta-edge snapshots (#813)
+
+`arc-engine --serve` stores system-prefix snapshots as full host-RAM bases
+(`BS`/`BL`/`BU`) or AEB1 v1 files (`BP`/`BR`). A full base always copies the
+entire `[0..cur_pos)` KV, pooled indexer and running state, so a session tree
+with a shared base would duplicate the shared prefix on every branch.
+
+This extension adds **delta edges**: a snapshot from a stored/restored parent
+at `from_pos` to the current position `to_pos` stores only the state after the
+parent. A session tree is a full base snapshot plus a chain of edges
+(`base -> edge1 -> edge2 ...`); forks are several children of the same parent.
+The feature is **opt-in through the existing base-slot flags**: it requires
+`--base-slots N` (`N > 0`) on Qwen4 single-sequence serve (`--slots 1`).
+Without a capability-aware client the old protocol and defaults are unchanged.
+
+## Capability announcement
+
+The capability line and ready banner now advertise `base_edges=1`:
+
+```text
+@@CAP g2=1 sampling=1 penalties=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 lookup=0 video=0 json_schema=1 ckpt=4 cancel=1 progress=1 base_edges=1
+@@READY arch=qwen4exp ctx=262144 kv=q8_0 ... base=4 base_edges=1 mode=balanced ...
+```
+
+- `base_edges=1` means the engine implements the delta-edge commands below.
+- `base=N` (already present) is the number of shared base/edge slots; `N=0`
+  means the feature is disabled and `DS`/`DL`/`DU`/`DP`/`DR` answer
+  `@@ERR base_unsupported`.
+- Older clients that only parse known `@@CAP`/`@@READY` fields keep working:
+  `BS`/`BL`/`BU`/`BP`/`BR` keep their existing syntax and replies.
+
+## Commands and replies
+
+All ids in `BS`/`BL`/`BU`/`BP`/`BR` and `DS`/`DL`/`DU`/`DP`/`DR` share one
+namespace and one `BaseSnapshotStore` (same `--base-slots` count, same
+`--base-budget-mb` byte budget and the same LRU). A slot id is either a full
+base or a delta edge. `BU <id>` and `DU <id>` both drop whatever entry owns
+`<id>` (idempotent). `--base-pin` pins full bases as before; delta edges are
+not pinned (they rotate by LRU unless retained by the caller's slot/budget).
+
+### Save an edge
+
+```text
+DS <id> <parent_id>
+```
+
+Requires `0 <= id`, `0 <= parent_id`, `id != parent_id`, an existing parent
+entry (full base or edge) or the exact active restored parent with that id,
+and `from_pos = parent.to_pos < cur_pos = to_pos`. The engine verifies the
+parent geometry and exact full-token-history prefix against the current
+sequence, and requires that the current sequence is the exact active snapshot
+lineage of that parent (restored or saved earlier in this engine). On success
+the slot `<id>` holds a delta edge and the engine becomes active on the new
+edge at `to_pos`.
+
+Reply:
+
+```text
+@@ESAVED <id> <parent_id> <from_pos> <to_pos> <bytes> <ms> evicted=<ids|->
+```
+
+`bytes` is the reserved host-RAM accounting (delta payload plus the full
+history copy used for identity/prefix checks). `evicted` lists caller ids
+dropped from the shared slot/byte budget to make room (`-` = none); evicted
+ids may be full bases or edges. The new edge is **not** pinned.
+
+### Restore/apply an edge
+
+```text
+DL <id>
+```
+
+An edge may be applied only on top of its **exact restored parent**:
+
+- the active restored snapshot identity key equals the edge's stored parent
+  identity and active position equals `from_pos`;
+- live `cur_pos == mtp_pos == from_pos` and the engine token history length is
+  `from_pos`;
+- the edge's AEB1/DSN1 header CRC, geometry, payload CRC32C and stored chain
+  history validate.
+
+Any mismatch (wrong parent, wrong position, geometry/codec/ctx/tp/kpool,
+corrupt entry, edge id pointing to a full base or missing id) fails closed
+with `@@ERR ...` **before any device write**. A failed validation leaves the
+active parent state untouched, so the caller can retry or fall back.
+`DL` clears the pending token (the next `F` produces the next prediction) and
+makes the edge active at `to_pos`.
+
+Reply:
+
+```text
+@@DLOADED <id> <from_pos> <to_pos> <bytes> <ms>
+```
+
+Typical chain restore:
+
+```text
+BL 0          # full base at P0 (or BR 0 <base.aeb1> then BL 0)
+DL 1          # edge 0 -> P1
+DL 2          # edge 1 -> P2
+F <suffix...> # prefill only the remaining suffix, or G for next token
+```
+
+For a fork from the same parent, restore the ancestor chain again (for
+example `BL 0`, `DL 1`, `DL 3`) and generate/prefill the other branch.
+
+### Drop an edge or base
+
+```text
+DU <id>
+```
+
+Idempotent; returns `@@OK`. `BU <id>` has the same shared-slot effect.
+
+### Persist/load an edge (AEB1 v2, kind=delta)
+
+The server owns paths, keys, fingerprint, directory permissions, quota, TTL
+and LRU. The engine only reads/writes the path it is given.
+
+```text
+DP <id> <keyhex> <fphex> <path>
+DR <id> <path>
+```
+
+- `DP` writes the delta edge in slot `<id>` as an AEB1 v2 file (`version=2`,
+  `kind=delta`) at `<path>` with the server's 32-byte `key`/`fp` (`keyhex` and
+  `fphex` are 64 lowercase/uppercase hex chars). Reply:
+
+  ```text
+  @@DWRITTEN <id> <bytes> <ms>
+  ```
+
+  `<bytes>` is the delta payload RAM size
+  (`80 + (to_pos-from_pos)*4 + running + kv_delta + pooled_delta`).
+- `DR` reads and validates an AEB1 v2 delta file into slot `<id>`. The parent
+  must already be stored in a shared slot with the exact header `parent_key`
+  identity and terminal position `from_pos`; otherwise `@@ERR edge_parent_unknown`.
+  Reply:
+
+  ```text
+  @@DRLOADED <id> <from_pos> <to_pos> <bytes> <ms> evicted=<ids|->
+  ```
+
+  `<bytes>` is the shared-store reservation (payload plus full-history
+  metadata). A parent evicted before `DR` must be reloaded first (`BR`/`DR`
+  recursively); the caller owns the tree and should keep ancestors resident.
+- A v1 full AEB1 file is still read by `BR` / `read_base_snapshot_aeb1`
+  exactly as before; `DR` rejects it. `DP` writes only delta entries and
+  `BP` writes only full bases (`BP` on an edge or `DP` on a base fails
+  closed).
+
+## Error replies
+
+Command/argument errors are `@@ERR bad_edge_request` (missing/extra/invalid
+id or empty path) and `@@ERR bad_edge_key` (bad `keyhex`/`fphex`). Feature
+errors are:
+
+| code | meaning |
+|---|---|
+| `base_unsupported` | Qwen4 single-slot serve with `--base-slots > 0` is not active |
+| `edge_id_conflict` | `DS` used the same id for child and parent |
+| `edge_parent_unknown` | `DS` parent id is not stored/active, or `DR` parent is not in a slot |
+| `edge_parent_mismatch` | `DS`/`DL` parent identity, position, geometry or history mismatch |
+| `edge_unknown` | `DL`/`DP` id is missing or is a full base |
+| `edge_geometry` | live model geometry/codec/ctx/tp/kpool/size mismatch |
+| `edge_bad_payload` | delta header/CRC/structure/history mismatch |
+| `edge_bad_file` | `DR` AEB1 v2 file is missing/corrupt/truncated/wrong kind |
+| `base_budget` | the new entry does not fit the shared slot/byte budget (non-fatal) |
+| `edge_write_failed` | atomic AEB1 write failed (path/permission/IO) |
+| `edge_failed` | other host OOM/device copy error (non-fatal, caller falls back) |
+
+`@@ERR base_unknown` is returned by `BL` for a delta id and `@@ERR
+edge_unknown` by `DL` for a base id; both are fail-closed.
+
+## Delta payload and geometry
+
+For an edge `from_pos -> to_pos` (`0 < from_pos < to_pos <= max_ctx`):
+
+- **Token ids**: `int32_t[to_pos - from_pos]` (little-endian), the tokens
+  added by this edge. The full history is reconstructed as
+  `parent.full_history + delta.tokens`.
+- **Running state**: full running-state bytes at `to_pos` in the canonical
+  layout used by `BS`/`S` (conv/SSM/PLE slabs, QSA raw-key tail of
+  `max(kpool-1,1)` rows at `to_pos-...`, MTP pending hidden state).
+- **KV delta**: for every KV layer and every rank, only rows
+  `[from_pos, to_pos)` of K data, V data, K scales and V scales where
+  applicable. `f16`: K/V f16 rows; `q8_0`: K/V int8 rows + f16 scales;
+  `q4v` (tag 3): K q8_0/V 4-bit rows + scales + the exact q4v sink blocks
+  (positions 0..3) copied so an edge spanning the sink boundary restores the
+  same bits.
+- **Pooled QSA/indexer**: for every indexer layer and rank, only completed
+  blocks with index `b` in `[floor(from_pos/kpool), floor(to_pos/kpool))`
+  in the active pool codec (`F16`, `E4M3+scale`, `C-RHT-2b` codes+RMS).
+  Blocks before `from_pos/kpool` come from the parent; a partial block at
+  `from_pos` is completed during the edge prefill and its raw rows before
+  `from_pos` are in the parent's raw-key tail. This covers unaligned
+  `from_pos`/`to_pos` and block trimming exactly.
+- **Header**: embedded 80-byte `DSN1` v1 header
+  (`magic/version/from_pos/to_pos/max_ctx/tp/kv_q8/kv_layers/idx_layers/idx_pool_fp8/kpool/reserved/running_bytes/kv_bytes/pooled_bytes/payload_crc32c/header_crc32c`).
+  `kv_bytes`/`pooled_bytes` are the delta sizes above, not the full-prefix
+  sizes.
+- **Identity**: `parent_key` is the 32-byte identity digest of the parent
+  state (full base key = `b70-base-system-key-v1` over geometry+full history;
+  edge key = `b70-delta-edge-key-v1` over parent key+geometry+from/to+delta
+  tokens). `DS`/`DL` compare the exact digest, position, geometry and token
+  history. The edge's own key is stored in the shared slot for its children.
+
+## AEB1 v2 container layout
+
+The old v1 full AEB1 format is unchanged byte-for-byte. Delta files reuse the
+same 512-byte container with `version=2`, `kind=1` (delta) and:
+
+```text
+0   u32 magic "AEB1" (0x31424541)      16  [32] server key (base_key)
+4   u32 version = 2                    48  [32] engine fingerprint (server)
+8   u32 header_bytes = 512             80  u32 token_count = to_pos
+12  u32 flags = 0                      84  u32 kind = 1 (delta)
+                                       88  u64 created_unix
+                                       96  u64 payload_bytes
+                                       104 u32 payload_crc32c
+                                       108 u32 header_crc32c (over 512 B, field zero)
+                                       112 u32 inner_header_bytes = 80
+                                       120 u64 reserved
+                                       128 [80] embedded DSN1 header
+                                       208 [32] parent_key identity digest
+                                       240 u32 from_pos
+                                       244 u32 to_pos
+                                       248..511 zero padding
+512..  payload: delta tokens int32 LE | running | kv_delta | pooled_delta
+```
+
+Validation checks header CRC32C, version/kind, embedded `DSN1` header CRC32C,
+`token_count`/from/to agreement, exact payload size, payload CRC32C and exact
+file length. Writes are atomic (`path.tmp.<pid>.<seq>` with `0600`, fsync,
+rename, parent-directory fsync); reads prefer `O_DIRECT` with a buffered
+fallback. No prompt text is written to the header or logs; the payload still
+contains token ids and KV/state, so the server must keep delta files in an
+opt-in private directory (`0700` directory, `0600` files, TTL/LRU/quota owned
+by the server). `--base-dir` preloading scans v1 full bases only; v2 delta
+files are loaded explicitly with `DR`.
+
+## Bit-exact/chunk-shape contract
+
+The edge stores the exact device bytes captured after the parent-boundary
+prefill/decode: KV rows/scales, completed pooled blocks, raw-key tail and the
+full running state. Restore writes exactly those bytes back at the exact
+positions (with VMM page commit for paged KV), validates geometry/positions/
+trimming before touching the device, and resets derived request state
+(`cur_pos`, `mtp_pos`, token history, lookup/DFlash/MTP transient state)
+exactly like a base restore. Continuing from a restored edge therefore sees
+the same positional cells and running state as the uninterrupted sequence,
+for arbitrary `from_pos`/`to_pos` and both aligned and unaligned `kpool`
+boundaries.
+
+As documented in [warm-state-determinism.md](warm-state-determinism.md),
+strict bit-identical greedy parity with a cold request is guaranteed in
+lossless mode for the **same prefill schedule** (same chunk segmentation).
+Changing prefill chunking/segmentation can change low-order arithmetic in
+`balanced`/`speed` modes; the edge itself never changes arithmetic or KV
+format. `tools/serve-determinism` compares the restored chain/fork with a
+cold request built from the same segment boundaries.
+
+## Tests and gate
+
+Host CPU tests (`shared/test_shared_cpu.cpp`, no GPU/SYCL):
+
+```bash
+g++ -std=c++20 -O2 -DB70_SHARED_HOST_ONLY shared/test_shared_cpu.cpp -o /tmp/test_shared_cpu
+/tmp/test_shared_cpu
+g++ -std=c++20 -O2 -Wall -Wextra -Werror b70-engine/tests/serve_control_cpu_test.cpp -o /tmp/serve_control_cpu_test
+/tmp/serve_control_cpu_test
+```
+
+The delta test covers `DSN1` header encode/decode and CRC rejection, payload
+CRC, geometry/from-to/kpool layer sizes for f16/q8_0/q4v and all pool codecs,
+parent identity/position fail-closed checks, key domain separation, AEB1 v2
+write/read round-trip with `0600`, corruption/truncation/wrong-kind
+rejection, old v1 full AEB1 backward compatibility, and shared base/delta
+slot, byte-budget, LRU/evicted and kind-replacement accounting.
+
+Live protocol gate (`tools/serve-determinism`, Go; requires `base_edges=1`
+and `--base-slots >= 6`; use `-delta-gate=false` to skip):
+
+```bash
+cd tools
+go run ./serve-determinism -bin ../build/arc-engine \
+  -model /mnt/2TB/xe-serve/Qwen4-35B-A3B-XeBit3 \
+  -ple /mnt/2TB/xe-serve/Qwen4-35B-A3B-XeBit4/ngram_int8_row128.bin \
+  -cards 0,1 -ctx 4096 -mode lossless -kv f16 -mtp 0 \
+  -slots 1 -base-slots 8 -cancel-long-tokens 3900 -delta-gate
+```
+
+The gate saves base `0`, edge `1` (`base -> P1`), edge `2` (`1 -> P2A`), forks
+edge `3` from edge `1` (`1 -> P2B`), checks parent-mismatch fail-closed, cold
+vs restored chain A/fork B/A-after-B parity, AEB1 v2 `DP`/`DR` round-trip and
+corrupt-file rejection, cold fallback, shared-slot eviction reporting and
+prints save/restore/prefill timings and sizes.
+
+## Measured gate and limits
+
+GPU window `arc-window.sh --tag delta-edges-813` on Qwen4-35B-A3B XeBit3,
+2x Arc B580 (TP=2), AOT G21 binary, lossless f16, ctx 4096, MTP 0, slots 1,
+base slots 8, short prompts (`The quick brown fox ...` / `A tall ship ...`),
+16 greedy tokens per case:
+
+| item | bytes | MiB | ms |
+|---|---:|---:|---:|
+| base id 0 (pos 2) save / restore | 66,525,272 | 63.4 | 37.41 / 5.88 |
+| edge id 1 (2→5) save / restore | 66,550,896 | 63.5 | 36.70 / 12.80 |
+| edge id 2 (5→7) save / restore | 66,525,300 | 63.4 | 35.96 / 13.32 |
+| fork edge id 3 (5→10) save / restore | 66,591,884 | 63.5 | 39.32 / 12.44 |
+| AEB1 v2 disk write / read (edge 2) | 66,525,704 file | 63.4 | 26.98 / 39.95 |
+| cold segmented prefill A / B / fallback | — | — | 35.91 / 40.37 / 36.42 |
+| restored chain A final suffix prefill | — | — | 9.69 |
+
+The short-prompt numbers are dominated by the 63 MiB full running state that
+every delta carries (`running state` is copied in full; KV/pooled deltas are
+only the rows/blocks after the parent). On the gate's short prompts the delta
+save (`~36 ms`) is comparable to the short prefill, while restore of the two
+edges (`~26 ms`) plus the final suffix prefill gave identical greedy tokens
+to cold for chain A, fork B, A-after-B, disk-loaded chain A and fallback. For
+longer shared bases/tails the full base is much larger and the delta KV rows
+are only the tail; the raw gate output prints the per-case bytes/ms.
+
+`serve-determinism` cases in that window: `delta chain A`, `delta fork B`,
+`delta branch A after B`, `delta disk chain A`, `delta fallback cold` all OK
+(16/16 greedy tokens), plus existing repeat/A→B→A/B→A→B/checkpoint/base/
+cancel cases OK. Parent mismatch (`DL 2` over base) and corrupt AEB1 v2 file
+(`DR 9`) were rejected fail-closed; shared-slot eviction reported
+`evicted=[3]` on saving id 93 and the evicted id failed restore.
+
+AOT G21 `scripts/build.sh` + `scripts/verify-aot.sh build/arc-engine` pass;
+spill-gate is identical to the pre-change baseline: 19 images, 2020 kernels,
+2 spilling, 62,336 B total (the only spilling kernels are the same
+`GqaFlashAttn256Fa2Kernel` variants, 0 new spills). Production unit/config
+were not changed; after the window `/health` is `ok`, `vision:true`,
+`restarts:0`. The engine side adds no new flags or defaults and keeps the
+feature off unless `--base-slots > 0` is configured by the server.
+
+Known limits / caller-owned behavior:
+
+- No automatic tree scheduler or chain resolution in the engine: the client
+  chooses the ancestor chain, calls `BL`/`DL` in order, and keeps ancestors
+  resident (pin full bases with `--base-pin`, or size slots/budget/disk).
+  If an ancestor is evicted, the engine reports its id in `evicted`; restore
+  fails closed and the caller reloads the ancestor or falls back to base/cold.
+- Delta edges are Qwen4 single-sequence only (same `supports_base_snapshots`
+  conditions as full bases); wide-batch/Qwen35/dense paths reject them.
+- A device copy exception during `DL` clears the active lineage so later
+  edges fail closed; validation failures never touch device state. The
+  caller resets/restores the base or falls back to cold prefill on any
+  `@@ERR`.
+- No prompt text in headers/logs; token ids and KV remain in memory/disk
+  payload under the server's private directory/TTL/LRU policy.

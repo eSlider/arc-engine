@@ -230,6 +230,22 @@ public:
     virtual bool base_snapshot_load_file(int /*id*/, const std::string& /*path*/, int* /*pos*/,
                                          size_t* /*bytes*/, std::vector<int>* /*evicted*/,
                                          std::string* /*err*/) { return false; }
+    // #813: delta-edge snapshots on top of the shared base-slot store (Qwen4 only, opt-in via --base-slots).
+    virtual bool supports_delta_snapshots() const { return false; }
+    virtual bool delta_snapshot_save(int /*id*/, int /*parent_id*/, int* /*from_pos*/, int* /*to_pos*/,
+                                     size_t* /*bytes*/, std::vector<int>* /*evicted*/,
+                                     std::string* /*err*/) { return false; }
+    virtual bool delta_snapshot_restore(int /*id*/, int* /*from_pos*/, int* /*to_pos*/,
+                                        size_t* /*bytes*/, std::string* /*err*/) { return false; }
+    virtual bool delta_snapshot_drop(int /*id*/) { return false; }
+    virtual bool delta_snapshot_write_file(int /*id*/, const std::string& /*path*/,
+                                           const std::array<uint8_t, 32>& /*key*/,
+                                           const std::array<uint8_t, 32>& /*fp*/,
+                                           size_t* /*bytes*/, std::string* /*err*/) { return false; }
+    virtual bool delta_snapshot_load_file(int /*id*/, const std::string& /*path*/,
+                                          int* /*from_pos*/, int* /*to_pos*/,
+                                          size_t* /*bytes*/, std::vector<int>* /*evicted*/,
+                                          std::string* /*err*/) { return false; }
     // #129: opt-in per-slot wide prefix snapshots (dense wide Qwen4 only). 0 = off/unsupported.
     virtual bool supports_wide_prefix_snapshots() const { return false; }
     virtual bool wide_prefix_snapshot_save(int /*slot*/, int /*id*/, int* /*pos*/, size_t* /*bytes*/,

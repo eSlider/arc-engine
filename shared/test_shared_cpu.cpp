@@ -13921,6 +13921,253 @@ static void test_host_buffer_concurrent_preload() {
     std::printf("[PASS] #143 concurrent preloader + store eviction/promotion with THP payloads (3 files)\n");
 }
 
+// #813 delta-edge snapshot format: header/CRC/geometry/parent matching, AEB1 v2 roundtrip,
+// v1 full backward compatibility, and shared slot/budget/LRU store accounting.
+static void test_delta_snapshot_edge_format_store_aeb1() {
+    using namespace b70;
+    // Per-layer geometry for unaligned rows and kpool blocks.
+    assert(delta_kv_layer_bytes(0, 128, 5, 11) == 3072);   // 6 rows * 2 * 128 * 2B
+    assert(delta_kv_layer_bytes(1, 128, 5, 11) == 1632);   // 6*(128+128) + 2*6*4*2
+    assert(delta_kv_layer_bytes(2, 128, 5, 11) == 3296);   // 6*(128+64) + 96 + 2*4*128*2
+    assert(delta_kv_layer_bytes(1, 128, 5, 5) == 0);
+    assert(delta_pooled_layer_bytes(0, 128, 4, 5, 11) == 256);   // 1 new block F16
+    assert(delta_pooled_layer_bytes(1, 128, 4, 5, 11) == 130);   // E4M3 + scale
+    assert(delta_pooled_layer_bytes(2, 128, 4, 5, 11) == 34);    // C-RHT-2b codes+rms
+    assert(delta_pooled_layer_bytes(0, 128, 4, 4, 7) == 0);      // no completed block
+
+    auto make_delta = [&](int from, int to, uint8_t seed) {
+        DeltaSnapshot d;
+        d.tokens.resize(static_cast<size_t>(to - from));
+        for (int i = from; i < to; ++i)
+            d.tokens[static_cast<size_t>(i - from)] = 100 + i;
+        d.running.assign(37, static_cast<uint8_t>(seed + 1));
+        d.kv.assign(91, seed);
+        d.pooled.assign(17, static_cast<uint8_t>(seed + 2));
+        for (int i = 0; i < 32; ++i) d.parent_key[static_cast<size_t>(i)] = static_cast<uint8_t>(0x40 + i);
+        DeltaSnapshotHeader h;
+        h.from_pos = from;
+        h.to_pos = to;
+        h.max_ctx = 4096;
+        h.tp = 2;
+        h.kv_q8 = 1;
+        h.kv_layers = 11;
+        h.idx_layers = 11;
+        h.idx_pool_fp8 = 0;
+        h.kpool = 4;
+        h.running_bytes = d.running.size();
+        h.kv_bytes = d.kv.size();
+        h.pooled_bytes = d.pooled.size();
+        h.payload_crc32c = delta_snapshot_payload_crc(d);
+        const auto enc = encode_delta_snapshot_header(h);
+        d.header.assign(enc.begin(), enc.end());
+        return d;
+    };
+    {
+        DeltaSnapshot d = make_delta(7, 19, 0x5a);
+        DeltaSnapshotHeader h;
+        std::string why;
+        assert(validate_delta_snapshot(d, &h, &why));
+        assert(h.from_pos == 7 && h.to_pos == 19 && h.running_bytes == 37 &&
+               h.kv_bytes == 91 && h.pooled_bytes == 17);
+        DeltaSnapshotHeader dec;
+        assert(decode_delta_snapshot_header(d.header.data(), d.header.size(), &dec));
+        assert(dec.from_pos == 7 && dec.to_pos == 19 && dec.payload_crc32c == h.payload_crc32c);
+        auto bad_header = d.header;
+        bad_header[20] ^= 0x01;
+        assert(!decode_delta_snapshot_header(bad_header.data(), bad_header.size(), &dec));
+        DeltaSnapshot corrupt = d;
+        corrupt.kv[0] ^= 0x80;
+        assert(!validate_delta_snapshot(corrupt, nullptr, &why));
+        DeltaSnapshot short_tok = d;
+        short_tok.tokens.pop_back();
+        assert(!validate_delta_snapshot_structure(short_tok, nullptr, &why));
+        DeltaSnapshot bad_geom = d;
+        auto enc = encode_delta_snapshot_header(h);
+        b70::base_detail::put_u32(enc.data() + 8, 19);   // from >= to
+        b70::base_detail::put_u32(enc.data() + 76, 0);
+        const auto re = [&]() {
+            auto copy = enc;
+            const uint32_t hc = b70::base_detail::crc32c_update(0, copy.data(), 76);
+            b70::base_detail::put_u32(copy.data() + 76, hc);
+            return copy;
+        }();
+        bad_geom.header.assign(re.begin(), re.end());
+        assert(!validate_delta_snapshot(bad_geom, nullptr, &why));
+        DeltaSnapshot bad_tag = d;
+        auto enc_tag = encode_delta_snapshot_header(h);
+        b70::base_detail::put_u32(enc_tag.data() + 36, 7);   // bad pool codec tag
+        b70::base_detail::put_u32(enc_tag.data() + 76, 0);
+        const uint32_t hc = b70::base_detail::crc32c_update(0, enc_tag.data(), 76);
+        b70::base_detail::put_u32(enc_tag.data() + 76, hc);
+        bad_tag.header.assign(enc_tag.begin(), enc_tag.end());
+        assert(!validate_delta_snapshot(bad_tag, nullptr, &why));
+    }
+    {
+        DeltaSnapshot d = make_delta(7, 19, 0x33);
+        DeltaSnapshotHeader h;
+        assert(validate_delta_snapshot(d, &h));
+        const std::string k0 = delta_snapshot_key_hex(d.parent_key, h, d.tokens);
+        assert(k0.size() == 64 && k0 == delta_snapshot_key_hex(d.parent_key, h, d.tokens));
+        auto d2 = d;
+        d2.parent_key[0] ^= 1;
+        assert(k0 != delta_snapshot_key_hex(d2.parent_key, h, d.tokens));
+        auto h2 = h;
+        h2.from_pos = 6;
+        assert(k0 != delta_snapshot_key_hex(d.parent_key, h2, d.tokens));
+        auto toks2 = d.tokens;
+        toks2[0] += 1;
+        assert(k0 != delta_snapshot_key_hex(d.parent_key, h, toks2));
+        DeltaParentState p{true, d.parent_key, h.from_pos};
+        assert(delta_restore_parent_ok(p, h, d.parent_key));
+        p.pos = h.from_pos - 1;
+        assert(!delta_restore_parent_ok(p, h, d.parent_key));
+        p.pos = h.from_pos;
+        p.key[0] ^= 1;
+        assert(!delta_restore_parent_ok(p, h, d.parent_key));
+        DeltaParentState inv{};
+        assert(!delta_restore_parent_ok(inv, h, d.parent_key));
+    }
+    {
+        const std::string path =
+            "/tmp/b70_delta_aeb1_test_" + std::to_string(static_cast<long long>(::getpid())) + ".aeb1";
+        ::unlink(path.c_str());
+        DeltaSnapshot d = make_delta(7, 19, 0x66);
+        std::array<uint8_t, 32> key{}, fp{};
+        for (size_t i = 0; i < 32; ++i) {
+            key[i] = static_cast<uint8_t>(0x20 + i);
+            fp[i] = static_cast<uint8_t>(0x70 + i);
+        }
+        std::string why;
+        assert(write_delta_snapshot_aeb1(path, d, key, fp, &why));
+        struct stat st{};
+        assert(::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode));
+        assert((st.st_mode & 0777) == 0600);
+        DeltaSnapshot loaded;
+        Aeb1Header ah;
+        assert(read_delta_snapshot_aeb1(path, &loaded, &ah, &why));
+        assert(ah.version == Aeb1Header::kVersionDelta && ah.kind == Aeb1Header::kKindDelta);
+        assert(ah.parent_key == d.parent_key && ah.from_pos == 7 && ah.to_pos == 19 &&
+               ah.token_count == 19 && ah.base_key == key && ah.fingerprint == fp);
+        assert(loaded.tokens == d.tokens && loaded.running == d.running &&
+               loaded.kv == d.kv && loaded.pooled == d.pooled &&
+               loaded.parent_key == d.parent_key);
+        auto read_file = [](const std::string& p) {
+            std::ifstream in(p, std::ios::binary);
+            return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)),
+                                        std::istreambuf_iterator<char>());
+        };
+        auto write_file = [](const std::string& p, const std::vector<uint8_t>& b) {
+            std::ofstream out(p, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(b.data()),
+                      static_cast<std::streamsize>(b.size()));
+        };
+        const auto good = read_file(path);
+        const std::string pbad = path + ".bad";
+        auto corrupt_payload = good;
+        corrupt_payload[corrupt_payload.size() - 2] ^= 0x10;
+        write_file(pbad, corrupt_payload);
+        assert(!read_delta_snapshot_aeb1(pbad, &loaded, nullptr, &why));
+        auto corrupt_parent = good;
+        corrupt_parent[208] ^= 0x01;   // parent_key byte in header (header CRC)
+        write_file(pbad, corrupt_parent);
+        assert(!read_delta_snapshot_aeb1(pbad, &loaded, nullptr, &why));
+        auto corrupt_inner = good;
+        corrupt_inner[130] ^= 0x01;
+        write_file(pbad, corrupt_inner);
+        assert(!read_delta_snapshot_aeb1(pbad, &loaded, nullptr, &why));
+        auto truncated = good;
+        truncated.pop_back();
+        write_file(pbad, truncated);
+        assert(!read_delta_snapshot_aeb1(pbad, &loaded, nullptr, &why));
+        ::unlink(pbad.c_str());
+        // Old v1 full AEB1 remains readable by the full reader and is rejected by the delta reader.
+        BaseSnapshot b;
+        b.history = {1, 2, 3, 4};
+        b.running.assign(8, 0x11);
+        b.kv.assign(12, 0x22);
+        b.pooled.assign(6, 0x33);
+        BaseSnapshotHeader bh;
+        bh.pos = 4;
+        bh.max_ctx = 16;
+        bh.tp = 2;
+        bh.kv_q8 = 1;
+        bh.kv_layers = 3;
+        bh.idx_layers = 2;
+        bh.idx_pool_fp8 = 1;
+        bh.kpool = 4;
+        bh.running_bytes = b.running.size();
+        bh.kv_bytes = b.kv.size();
+        bh.pooled_bytes = b.pooled.size();
+        bh.payload_crc32c = base_snapshot_payload_crc(b);
+        const auto benc = encode_base_snapshot_header(bh);
+        b.header.assign(benc.begin(), benc.end());
+        const std::string pfull = path + ".full";
+        assert(write_base_snapshot_aeb1(pfull, b, key, fp, &why));
+        BaseSnapshot bload;
+        Aeb1Header fah;
+        assert(read_base_snapshot_aeb1(pfull, &bload, &fah, &why));
+        assert(fah.version == Aeb1Header::kVersion && fah.kind == Aeb1Header::kKindFull);
+        assert(bload.history == b.history && bload.running == b.running);
+        assert(!read_delta_snapshot_aeb1(pfull, &loaded, nullptr, &why));
+        assert(!read_base_snapshot_aeb1(path, &bload, nullptr, &why));
+        ::unlink(pfull.c_str());
+        ::unlink(path.c_str());
+        assert(!write_delta_snapshot_aeb1("/tmp/b70_no_such_dir_813/x.aeb1", d, key, fp, &why));
+    }
+    {
+        // Shared slot/byte budget, mixed base/delta LRU eviction and id replacement.
+        BaseSnapshotStore st(2, 0);
+        std::vector<int> ev;
+        BaseSnapshot* b0 = st.put(1, 100, &ev);
+        assert(b0 && !st.entry_is_delta(1));
+        DeltaSnapshot* e0 = st.put_delta(2, 80, &ev);
+        assert(e0 && st.entry_is_delta(2) && st.find(2) == nullptr && st.find(1) != nullptr);
+        assert(st.find_delta(2) != nullptr && st.find_delta(1) == nullptr);
+        DeltaSnapshot d = make_delta(4, 8, 0x44);
+        DeltaSnapshotHeader dh;
+        assert(validate_delta_snapshot(d, &dh));
+        *st.find_delta(2) = d;
+        std::vector<int32_t> parent_hist = {1, 2, 3, 4};
+        std::vector<int32_t> full_hist = parent_hist;
+        full_hist.insert(full_hist.end(), d.tokens.begin(), d.tokens.end());
+        const std::string dkey = delta_snapshot_key_hex(d.parent_key, dh, d.tokens);
+        assert(st.bind_delta_key(2, d.parent_key, dkey, full_hist));
+        assert(st.entry_is_delta(2));
+        int tp = 0;
+        assert(st.entry_terminal_pos(2, &tp) && tp == 8);
+        std::string kh;
+        assert(st.entry_key_hex(2, &kh) && kh == dkey);
+        std::vector<int32_t> eh;
+        assert(st.entry_full_history(2, &eh) && eh == full_hist);
+        assert(st.find_id_by_key(dkey, 8) == 2 && st.find_id_by_key(dkey, 7) < 0);
+        // Third entry evicts the LRU entry (base id 1), reporting it.
+        ev.clear();
+        DeltaSnapshot* e3 = st.put_delta(3, 70, &ev);
+        assert(e3 != nullptr && st.size() == 2);
+        assert(!st.entry_exists(1) && st.entry_exists(2) && st.entry_exists(3));
+        assert(ev.size() == 1 && ev[0] == 1);
+        // Replacing id 2 with a full base changes kind and clears delta metadata.
+        ev.clear();
+        BaseSnapshot* b2 = st.put(2, 90, &ev);
+        assert(b2 && !st.entry_is_delta(2) && st.find_delta(2) == nullptr);
+        // Byte budget is shared across kinds.
+        BaseSnapshotStore sb(4, 200);
+        ev.clear();
+        assert(sb.put(1, 120, &ev) != nullptr);
+        assert(sb.put_delta(2, 120, &ev) != nullptr);
+        assert(ev.size() == 1 && ev[0] == 1 && sb.size() == 1 && sb.bytes() == 120);
+        assert(!sb.entry_exists(1) && sb.entry_is_delta(2));
+        ev.clear();
+        assert(sb.put_delta(3, 250, &ev) == nullptr);   // single entry over budget refused
+        // put_delta replaces delta in place and drop releases shared id.
+        sb.clear();
+        assert(sb.put_delta(5, 40) && sb.entry_is_delta(5));
+        assert(sb.put(5, 30) && !sb.entry_is_delta(5));
+        assert(sb.drop(5) && sb.size() == 0);
+    }
+    std::printf("[PASS] delta-edge snapshot header/CRC/geometry/parent validation, AEB1 v2 roundtrip + v1 compat, shared LRU/budget\n");
+}
+
 int main() {
     test_kv_q4_codec_and_roundtrip();
     test_kv_q4_rotation_sinks_snapshot();
@@ -13952,6 +14199,7 @@ int main() {
     test_base_snapshot_second_chance_trace();
     test_base_snapshot_aeb1_file();
     test_base_snapshot_pinned_map_and_preload();
+    test_delta_snapshot_edge_format_store_aeb1();
     test_host_buffer_thp();
     test_host_buffer_snapshot_roundtrip();
     test_host_buffer_concurrent_preload();

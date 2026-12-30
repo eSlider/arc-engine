@@ -22,8 +22,10 @@ prefilled continuously.
   `b70-engine/tools/b70_engine.cpp` (`R`, `F`, `G`, `S`/`L`/`U`,
   `BS`/`BL`/`BU`, `O`, `W`).
 - Request reset and restore: `Qwen4Graph::reset`, `checkpoint_save/restore`,
-  `base_snapshot_save/restore` in `b70-engine/src/models/qwen4_graph.hpp` and
+  `base_snapshot_save/restore`, `delta_snapshot_save/restore` in
+  `b70-engine/src/models/qwen4_graph.hpp` and
   `UniversalEngine::reset/checkpoint_restore` in `b70-engine/src/engine.hpp`.
+  Delta-edge contract and fail-closed parent/CRCs: `docs/serve-delta-snapshots.md`.
 - Host state helpers: `shared/checkpoint.hpp`, `shared/base_snapshot.hpp`
   (`BaseSnapshotStore` pinned map / preload/promotion and
   `BaseSnapshotPreloader`), `PromptLookup`/`LookupShadow`/`Df2DepthPolicy` in
@@ -85,6 +87,16 @@ prefilled continuously.
    request reloads from disk or falls back to cold prefill. Promotion does not
    copy or reinterpret snapshot bytes, so restored continuity is identical to
    `BS`/`BL`.
+   **Delta edges (#813, opt-in `base_edges=1`, `--base-slots > 0`).** A delta
+   edge stores only KV rows/scales, completed pooled blocks, raw-key tail,
+   running state and delta token ids in `[from_pos, to_pos)` of its parent.
+   `DL` applies an edge only over the exactly restored parent active lineage
+   (identity key + `from_pos` + history) and validates header/payload CRC and
+   geometry before any device copy, so it restores exactly the bits captured
+   at `to_pos` and fails closed otherwise; `base -> edge1 -> edge2` chains and
+   forks restore identically to the uninterrupted (same-schedule) sequence.
+   Edges share base slots/id namespace/budget and LRU; full `BS`/`BL`/`BP`/`BR`
+   behavior is unchanged.
 6. **Wide-slot reuse.** In the wide-batch path a slot started at `pos == 0`
    ignores the previous sequence's conv/SSM state (the kernels initialize at
    `pos == 0`) and `ple_compute_ngram_rows_wide` treats `pos == 0` as an empty

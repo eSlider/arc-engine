@@ -176,11 +176,11 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
     } pfs;
     pfs.ctrl = &ctrl;
     pfs.input = &input;
-    std::printf("@@CAP g2=1 sampling=1 penalties=1 host_cache=0 vision=%d wide_mask=0 slot_chunk=0 lookup=0 video=0 json_schema=%d ckpt=%d cancel=1 progress=1\n",
+    std::printf("@@CAP g2=1 sampling=1 penalties=1 host_cache=0 vision=%d wide_mask=0 slot_chunk=0 lookup=0 video=0 json_schema=%d ckpt=%d cancel=1 progress=1 base_edges=1\n",
                 eng.graph->supports_vision() ? 1 : 0, json.supported() ? 1 : 0, eng.checkpoint_slots());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
-    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s json_schema=%d ckpt=%d ckpt_bytes=%zu base=%d %s%s\n",
+    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s json_schema=%d ckpt=%d ckpt_bytes=%zu base=%d base_edges=1 %s%s\n",
                 eng.cfg.arch.c_str(), eng.max_ctx, eng.kv_name(),
                 eng.cfg.vocab_size, eng.cfg.eos_id, eng.cards.size(), eng.wide_slots,
                 eng.mtp_draft_count(), eng.mtp_is_adaptive() ? 1 : 0, tok ? 1 : 0, eng.spec_kind(),
@@ -580,6 +580,122 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                     std::printf("@@BRLOADED %d %d %zu %.2f evicted=-\n", bid, pos, bytes, ms);
                 else
                     std::printf("@@BRLOADED %d %d %zu %.2f evicted=%s\n", bid, pos, bytes, ms, ev.c_str());
+            }
+            std::fflush(stdout);
+        } else if (cmd == "DS" || cmd == "DL" || cmd == "DU" || cmd == "DP" || cmd == "DR") {
+            // #813 delta-edge snapshots share the base slot namespace/budget:
+            //   DS <id> <parent_id>                    save edge [parent.pos..cur_pos)
+            //   DL <id>                                restore edge over exactly restored parent
+            //   DU <id>                                drop base/edge slot id (idempotent)
+            //   DP <id> <keyhex> <fphex> <path>        persist edge as AEB1 v2 (kind=delta)
+            //   DR <id> <path>                         load AEB1 v2 delta into a slot (parent must be stored)
+            auto hexval = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                return -1;
+            };
+            auto parse_hex32 = [&](const std::string& s, std::array<uint8_t, 32>* out) -> bool {
+                if (s.size() != 64 || !out) return false;
+                for (size_t i = 0; i < 32; ++i) {
+                    const int hi = hexval(s[i * 2]);
+                    const int lo = hexval(s[i * 2 + 1]);
+                    if (hi < 0 || lo < 0) return false;
+                    (*out)[i] = static_cast<uint8_t>((hi << 4) | lo);
+                }
+                return true;
+            };
+            int32_t bid = -1;
+            int32_t parent = -1;
+            std::string keyhex, fphex, path, extra;
+            bool parsed = false;
+            if (cmd == "DS") {
+                parsed = static_cast<bool>(iss >> bid >> parent) && !(iss >> extra);
+            } else if (cmd == "DL" || cmd == "DU") {
+                parsed = static_cast<bool>(iss >> bid) && !(iss >> extra);
+            } else if (cmd == "DP") {
+                parsed = static_cast<bool>(iss >> bid >> keyhex >> fphex);
+                std::getline(iss, path);
+            } else {
+                parsed = static_cast<bool>(iss >> bid);
+                std::getline(iss, path);
+            }
+            while (!path.empty() && (path.front() == ' ' || path.front() == '\t'))
+                path.erase(path.begin());
+            while (!path.empty() && (path.back() == '\r' || path.back() == '\n'))
+                path.pop_back();
+            if (!parsed || bid < 0 ||
+                ((cmd == "DS") && parent < 0) ||
+                ((cmd == "DP" || cmd == "DR") && path.empty())) {
+                std::printf("@@ERR bad_edge_request\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if (cmd == "DU") {
+                eng.delta_snapshot_drop(bid);   // idempotent; drops base or edge under the shared id
+                std::printf("@@OK\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if (eng.base_snapshot_slots() <= 0) {
+                std::printf("@@ERR base_unsupported\n");
+                std::fflush(stdout);
+                continue;
+            }
+            std::array<uint8_t, 32> key{}, fp{};
+            if (cmd == "DP" && (!parse_hex32(keyhex, &key) || !parse_hex32(fphex, &fp))) {
+                std::printf("@@ERR bad_edge_key\n");
+                std::fflush(stdout);
+                continue;
+            }
+            auto t0 = std::chrono::steady_clock::now();
+            int32_t from = 0, to = 0;
+            size_t bytes = 0;
+            bool ok = false;
+            std::string err;
+            std::vector<int> evicted;
+            try {
+                if (cmd == "DS") {
+                    ok = eng.delta_snapshot_save(bid, parent, &from, &to, &bytes, &evicted, &err);
+                } else if (cmd == "DL") {
+                    ok = eng.delta_snapshot_restore(bid, &from, &to, &bytes, &err);
+                } else if (cmd == "DP") {
+                    ok = eng.delta_snapshot_write_file(bid, path, key, fp, &bytes, &err);
+                } else {
+                    ok = eng.delta_snapshot_load_file(bid, path, &from, &to, &bytes, &evicted, &err);
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[arc-engine] delta %s %d failed: %s\n", cmd.c_str(), bid, e.what());
+                ok = false;
+                if (err.empty()) err = cmd == "DP" ? "edge_write_failed" : "edge_failed";
+            }
+            auto t1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            std::string ev;
+            for (size_t i = 0; i < evicted.size(); ++i) {
+                if (i) ev += ",";
+                ev += std::to_string(evicted[i]);
+            }
+            if (!ok) {
+                std::printf("@@ERR %s\n", err.empty() ? "edge_failed" : err.c_str());
+            } else if (cmd == "DS") {
+                if (ev.empty())
+                    std::printf("@@ESAVED %d %d %d %d %zu %.2f evicted=-\n", bid, parent, from, to,
+                                bytes, ms);
+                else
+                    std::printf("@@ESAVED %d %d %d %d %zu %.2f evicted=%s\n", bid, parent, from, to,
+                                bytes, ms, ev.c_str());
+            } else if (cmd == "DL") {
+                pending_tok = -1;   // restored point has no pending token: the next F produces one
+                std::printf("@@DLOADED %d %d %d %zu %.2f\n", bid, from, to, bytes, ms);
+            } else if (cmd == "DP") {
+                std::printf("@@DWRITTEN %d %zu %.2f\n", bid, bytes, ms);
+            } else {
+                if (ev.empty())
+                    std::printf("@@DRLOADED %d %d %d %zu %.2f evicted=-\n", bid, from, to, bytes, ms);
+                else
+                    std::printf("@@DRLOADED %d %d %d %zu %.2f evicted=%s\n", bid, from, to, bytes,
+                                ms, ev.c_str());
             }
             std::fflush(stdout);
         } else if (cmd == "F") {

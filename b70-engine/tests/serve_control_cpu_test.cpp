@@ -35,8 +35,11 @@ void test_capabilities() {
     check(!legacy.cancel && !legacy.progress, "legacy CAP has no cancel/progress");
     const auto ext = b70::serve::parse_cap_line(
         "@@CAP g2=1 sampling=1 penalties=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 "
-        "lookup=0 video=0 json_schema=1 ckpt=4 cancel=1 progress=1");
-    check(ext.cancel && ext.progress, "extended CAP advertises cancel=1 progress=1");
+        "lookup=0 video=0 json_schema=1 ckpt=4 cancel=1 progress=1 base_edges=1");
+    check(ext.cancel && ext.progress && ext.base_edges,
+          "extended CAP advertises cancel=1 progress=1 base_edges=1");
+    const auto no_edges = b70::serve::parse_cap_line("@@CAP cancel=1 progress=1");
+    check(!no_edges.base_edges, "legacy CAP has no base_edges");
     const auto disabled = b70::serve::parse_cap_line("@@CAP cancel=0 progress=1");
     check(!disabled.cancel && disabled.progress, "CAP flags are parsed independently");
     const auto not_cap = b70::serve::parse_cap_line("@@READY cancel=1 progress=1");

@@ -89,6 +89,19 @@ func TestSplitPrefixKeepsBothSidesNonEmpty(t *testing.T) {
 	}
 }
 
+func TestParseEvictedAndDeltaCapability(t *testing.T) {
+	if got := parseEvicted([]string{"evicted=-"}); len(got) != 0 {
+		t.Fatalf("evicted=- parsed as %v", got)
+	}
+	if got := parseEvicted([]string{"evicted=3,7"}); !reflect.DeepEqual(got, []int{3, 7}) {
+		t.Fatalf("evicted=3,7 parsed as %v", got)
+	}
+	caps := parseCap("@@CAP ckpt=4 cancel=1 progress=1 base_edges=1")
+	if caps["base_edges"] != "1" {
+		t.Fatalf("base_edges capability missing: %v", caps)
+	}
+}
+
 func TestParseCapAndControlLines(t *testing.T) {
 	caps := parseCap("@@CAP g2=1 sampling=1 penalties=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 lookup=0 video=0 json_schema=1 ckpt=4 cancel=1 progress=1")
 	if caps["cancel"] != "1" || caps["progress"] != "1" || caps["ckpt"] != "4" {
