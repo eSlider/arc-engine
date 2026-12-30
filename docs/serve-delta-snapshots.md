@@ -21,14 +21,18 @@ Without a capability-aware client the old protocol and defaults are unchanged.
 
 ## Capability announcement
 
-The capability line and ready banner now advertise `base_edges=1`:
+The capability line and ready banner now advertise `base_edges=1` and, since
+#822, `edge_persist_async=1`:
 
 ```text
-@@CAP g2=1 sampling=1 penalties=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 lookup=0 video=0 json_schema=1 ckpt=4 cancel=1 progress=1 base_edges=1
-@@READY arch=qwen4exp ctx=262144 kv=q8_0 ... base=4 base_edges=1 mode=balanced ...
+@@CAP g2=1 sampling=1 penalties=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 lookup=0 video=0 json_schema=1 ckpt=4 cancel=1 progress=1 base_edges=1 edge_persist_async=1
+@@READY arch=qwen4exp ctx=262144 kv=q8_0 ... base=4 base_edges=1 edge_persist_async=1 mode=balanced ...
 ```
 
 - `base_edges=1` means the engine implements the delta-edge commands below.
+- `edge_persist_async=1` means `DPA` and the asynchronous `@@DWRITTEN` /
+  `@@DWRITEERR` events described below are available. Clients that do not
+  advertise/learn this capability keep using synchronous `DP`.
 - `base=N` (already present) is the number of shared base/edge slots; `N=0`
   means the feature is disabled and `DS`/`DL`/`DU`/`DP`/`DR` answer
   `@@ERR base_unsupported`.
@@ -138,6 +142,44 @@ DR <id> <path>
 
   `<bytes>` is the delta payload RAM size
   (`80 + (to_pos-from_pos)*4 + running + kv_delta + pooled_delta`).
+- `DPA <id> <keyhex> <fphex> <path>` is the asynchronous form of `DP`. It
+  validates the ids/key/fingerprint/path and that slot `<id>` is a stored delta
+  edge (not a full base or missing id), takes shared ownership of the immutable
+  snapshot payload and queues one background write. It replies immediately:
+
+  ```text
+  @@DQUEUED <id>
+  ```
+
+  Validation errors use the same `@@ERR` codes as `DP` (`bad_edge_request`,
+  `bad_edge_key`, `base_unsupported`, `edge_unknown`, `edge_bad_payload`). A
+  full queue or stopped persister returns `@@ERR edge_queue_full` /
+  `@@ERR edge_queue_closed` (global allocation failure: `@@ERR edge_oom`).
+  The background worker writes the same AEB1 v2 atomically
+  (tmp+fsync+rename+fsync(dir), `0600`, CRC) and then emits exactly one
+  standalone protocol line:
+
+  ```text
+  @@DWRITTEN <id> <bytes> <ms>
+  @@DWRITEERR <id> <code> <ms>
+  ```
+
+  On success `<bytes>` is the same delta payload RAM size reported by sync
+  `DP`; `<ms>` is the background job wall time. On failure `<code>` is
+  `edge_write_failed` (write/rename/validation error); the temp file is
+  removed and the target path is never replaced by a partial file. A failed
+  write never terminates the worker or the engine. `DPA` shares one bounded
+  waiting queue (2 waiting tasks) with a single active worker; a task is
+  accepted while fewer than 2 tasks are waiting, otherwise `edge_queue_full`.
+  The queued payload is kept alive by shared ownership, so `DU`/`BU`/`DS`/
+  `DP`/`DR`/LRU eviction/slot replacement while the write is in flight cannot
+  free or mutate its bytes. The slot/budget reservation is released when the
+  slot is dropped/evicted; the in-flight payload reference (at most the active
+  plus queued tasks) is released when its write event is emitted.
+- `Q`/EOF: the engine stops accepting async tasks, waits for the active and
+  queued background writes to finish (emitting their completion events), and
+  only then replies `@@BYE` (or exits on EOF). In-flight writes finish
+  atomically; failed writes unlink their temp file.
 - `DR` reads and validates an AEB1 v2 delta file into slot `<id>`. The parent
   must already be stored in a shared slot with the exact header `parent_key`
   identity and terminal position `from_pos`; otherwise `@@ERR edge_parent_unknown`.
@@ -172,11 +214,27 @@ errors are:
 | `edge_bad_payload` | delta header/CRC/structure/history mismatch |
 | `edge_bad_file` | `DR` AEB1 v2 file is missing/corrupt/truncated/wrong kind |
 | `base_budget` | the new entry does not fit the shared slot/byte budget (non-fatal) |
-| `edge_write_failed` | atomic AEB1 write failed (path/permission/IO) |
+| `edge_write_failed` | atomic AEB1 write failed (path/permission/IO); also `@@DWRITEERR` code |
+| `edge_queue_full` | asynchronous `DPA` waiting queue is full (non-fatal) |
+| `edge_queue_closed` | asynchronous persister is shutting down; command rejected |
+| `edge_oom` | host allocation failed while queueing an async write |
 | `edge_failed` | other host OOM/device copy error (non-fatal, caller falls back) |
 
 `@@ERR base_unknown` is returned by `BL` for a delta id and `@@ERR
 edge_unknown` by `DL` for a base id; both are fail-closed.
+
+### Asynchronous events and client parsing
+
+`@@DWRITTEN`/`@@DWRITEERR` are new `@@` event kinds and may arrive at any
+time while the engine is idle or while another command (`F`, `G`, `W`, a
+snapshot command) is in progress. Every line is written as one complete,
+flushed line under the stdout stream lock: an event never splits a reply or
+another event, and `@@IDS`/`@@WTOK`/`@@TOK` lines remain whole. A line-oriented
+client must accept and drain `@@DWRITTEN <id> <bytes> <ms>` and
+`@@DWRITEERR <id> <code> <ms>` lines wherever they appear between protocol
+lines, correlate them with the pending `@@DQUEUED <id>` requests, and not
+treat them as the reply to the next command. Sync `DP` keeps its original
+synchronous `@@DWRITTEN` reply for old clients.
 
 ## Delta payload and geometry
 
@@ -282,7 +340,13 @@ CRC, geometry/from-to/kpool layer sizes for f16/q8_0/q4v and all pool codecs,
 parent identity/position fail-closed checks, key domain separation, AEB1 v2
 write/read round-trip with `0600`, corruption/truncation/wrong-kind
 rejection, old v1 full AEB1 backward compatibility, and shared base/delta
-slot, byte-budget, LRU/evicted and kind-replacement accounting.
+slot, byte-budget, LRU/evicted and kind-replacement accounting. The #822
+async test additionally covers the bounded queue (`edge_queue_full`), a
+background worker that survives errors, `@@DWRITTEN`/`@@DWRITEERR` event
+format, temp-file cleanup, shared payload lifetime across store drop/replace
+during an active gated write, multiple `DPA` tasks and `close()` draining
+pending work. `serve_control_cpu_test` checks the capability parser and
+concurrent locked line emission.
 
 Live protocol gate (`tools/serve-determinism`, Go; requires `base_edges=1`
 and `--base-slots >= 6`; use `-delta-gate=false` to skip):
@@ -293,14 +357,19 @@ go run ./serve-determinism -bin ../build/arc-engine \
   -model /mnt/2TB/xe-serve/Qwen4-35B-A3B-XeBit3 \
   -ple /mnt/2TB/xe-serve/Qwen4-35B-A3B-XeBit4/ngram_int8_row128.bin \
   -cards 0,1 -ctx 4096 -mode lossless -kv f16 -mtp 0 \
-  -slots 1 -base-slots 8 -cancel-long-tokens 3900 -delta-gate
+  -slots 1 -base-slots 8 -cancel-long-tokens 3900 -delta-gate \
+  -env B70_XEBIT3=1,B70_MEM_RESERVE_MB=64,B70_IQ_SIGN_XOR=1,B70_IQ3_MOE_DPAS=1
 ```
 
 The gate saves base `0`, edge `1` (`base -> P1`), edge `2` (`1 -> P2A`), forks
 edge `3` from edge `1` (`1 -> P2B`), checks parent-mismatch fail-closed, cold
 vs restored chain A/fork B/A-after-B parity, AEB1 v2 `DP`/`DR` round-trip and
 corrupt-file rejection, cold fallback, shared-slot eviction reporting and
-prints save/restore/prefill timings and sizes.
+prints save/restore/prefill timings and sizes. When the engine advertises
+`edge_persist_async=1`, the same gate also runs async `DPA` validation,
+`DQUEUED`/`DWRITTEN` events, multiple back-to-back `DPA`, `DU` during an
+active background write, and `DR` parity from the async file; it records
+`DPA` reply vs background write vs sync `DP` and switch TTFT timings.
 
 ## Measured gate and limits
 
@@ -342,6 +411,28 @@ spill-gate is identical to the pre-change baseline: 19 images, 2020 kernels,
 were not changed; after the window `/health` is `ok`, `vision:true`,
 `restarts:0`. The engine side adds no new flags or defaults and keeps the
 feature off unless `--base-slots > 0` is configured by the server.
+
+### Async persistence gate (#822)
+
+GPU window `arc-window.sh --tag async-edge-822` on the same Qwen4-35B-A3B
+XeBit3 TP=2 AOT G21 binary, lossless f16, ctx 4096, MTP 0, slots 1,
+base-slots 8, short prompts, 24 greedy tokens per case: all 14
+`serve-determinism` cases OK, including `delta async disk chain A`
+(`DPA` -> `@@DQUEUED` -> async `@@DWRITTEN` -> `DR` from the async file ->
+bit-exact 24/24 greedy tokens) and `delta async evict during write` (`DU`
+drops the source slot while the background write is still running; the
+payload survives shared ownership, `DR` reads the complete file, 24/24
+tokens match cold). Sync `DP` remains the fallback and wrote the same
+63.4 MiB edge in 26.73 ms; async `DPA` returned `@@DQUEUED` in 0.01 ms and
+the background write event reported 26.37 ms. Two back-to-back `DPA` tasks
+produced two `@@DWRITTEN` events. Eviction-during-write timings: `DPA`
+reply 0.03 ms, `DU` reply 0.01 ms, background write event 26.80 ms. On the
+short prompt `ram_switch_ttft_ms=48.05` vs `disk_chain_ttft_ms=47.68`;
+sync `DS` stayed synchronous at 37.2-41.3 ms per edge. After the window the
+prod compose `/health` was `ok`, `vision:true`, `restarts:0`. The long
+session-tree win (FACT-114: ~0.264 s sync save vs ~16.87 s saved prefill)
+still depends on the facade async integration (#823) and remains covered by
+the #814 measurements.
 
 Known limits / caller-owned behavior:
 

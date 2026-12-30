@@ -342,6 +342,11 @@ public:
         return true;
     }
     bool delta_snapshot_drop(int id) { return graph && graph->delta_snapshot_drop(id); }
+    bool delta_snapshot_acquire(int id, std::shared_ptr<const DeltaSnapshot>* out,
+                                std::string* err) {
+        if (out) out->reset();
+        return graph && graph->delta_snapshot_acquire(id, out, err);
+    }
     bool delta_snapshot_write_file(int id, const std::string& path,
                                    const std::array<uint8_t, 32>& key,
                                    const std::array<uint8_t, 32>& fp, size_t* bytes,

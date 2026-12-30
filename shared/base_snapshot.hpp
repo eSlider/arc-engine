@@ -1376,7 +1376,9 @@ public:
     // BaseSnapshotStore, counts its bytes against the same budget and follows the same LRU/pin rules.
     DeltaSnapshot* put_delta(int id, std::size_t need, std::vector<int>* evicted = nullptr) {
         Entry* e = reserve_entry(id, need, evicted, true);
-        return e ? &e->delta : nullptr;
+        if (!e) return nullptr;
+        e->delta = std::make_shared<DeltaSnapshot>();
+        return e->delta.get();
     }
 
     // Registers the hash-map index for a saved/loaded base snapshot and optionally pins it.
@@ -1407,7 +1409,8 @@ public:
         e->key_hex = key_hex;
         e->parent_key = parent_key;
         e->full_history = full_history;
-        e->delta.parent_key = parent_key;
+        if (!e->delta) return false;
+        e->delta->parent_key = parent_key;
         if (pin) pin_entry(*e);
         return true;
     }
@@ -1446,9 +1449,17 @@ public:
         for (Entry& e : entries_) {
             if (e.id != id) continue;
             e.used = ++clock_;
-            return e.is_delta ? &e.delta : nullptr;
+            return (e.is_delta && e.delta) ? e.delta.get() : nullptr;
         }
         return nullptr;
+    }
+
+    // Shared ownership for background persistence: the returned payload stays immutable and alive
+    // even if the slot is later dropped, evicted or replaced while the writer is still reading it.
+    std::shared_ptr<const DeltaSnapshot> acquire_delta(int id) const {
+        const Entry* e = find_entry_const(id);
+        if (!e || !e->is_delta || !e->delta) return nullptr;
+        return e->delta;
     }
 
     // Read-only slot introspection used by the delta-edge protocol and host tests.
@@ -1461,8 +1472,9 @@ public:
         const Entry* e = find_entry_const(id);
         if (!e || !pos) return false;
         if (e->is_delta) {
+            if (!e->delta) return false;
             DeltaSnapshotHeader h;
-            if (!decode_delta_snapshot_header(e->delta.header.data(), e->delta.header.size(), &h))
+            if (!decode_delta_snapshot_header(e->delta->header.data(), e->delta->header.size(), &h))
                 return false;
             *pos = h.to_pos;
             return true;
@@ -1521,7 +1533,7 @@ public:
 
     const DeltaSnapshot* peek_delta(int id) const {
         for (const Entry& e : entries_) {
-            if (e.id == id) return e.is_delta ? &e.delta : nullptr;
+            if (e.id == id) return (e.is_delta && e.delta) ? e.delta.get() : nullptr;
         }
         return nullptr;
     }
@@ -1662,7 +1674,7 @@ private:
         base_detail::BaseSnapshotFileIdentity ident;
         Aeb1Header header;
         BaseSnapshot snap;
-        DeltaSnapshot delta;
+        std::shared_ptr<DeltaSnapshot> delta;
         std::vector<int32_t> full_history;
         std::array<uint8_t, 32> parent_key{};
     };
@@ -1676,7 +1688,7 @@ private:
         e.ident = {};
         e.header = Aeb1Header{};
         e.snap = BaseSnapshot{};
-        e.delta = DeltaSnapshot{};
+        e.delta.reset();
         e.full_history.clear();
         e.parent_key = {};
         e.is_delta = delta;

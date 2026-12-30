@@ -30,7 +30,23 @@ struct Capabilities {
     bool cancel = false;
     bool progress = false;
     bool base_edges = false;
+    bool edge_persist_async = false;
 };
+
+// One complete protocol line under the stdio stream lock, so background writers cannot
+// split a reply and main-thread printf/fwrite calls cannot split an async event.
+inline void write_line_locked(FILE* stream, const std::string& line) {
+    if (!stream) return;
+#if defined(__linux__) || defined(__APPLE__)
+    ::flockfile(stream);
+#endif
+    std::fwrite(line.data(), 1, line.size(), stream);
+    if (line.empty() || line.back() != '\n') std::fputc('\n', stream);
+    std::fflush(stream);
+#if defined(__linux__) || defined(__APPLE__)
+    ::funlockfile(stream);
+#endif
+}
 
 struct CapField {
     std::string key;
@@ -63,6 +79,7 @@ inline Capabilities parse_cap_line(std::string_view line) {
         if (f.key == "cancel") caps.cancel = (f.value == "1");
         else if (f.key == "progress") caps.progress = (f.value == "1");
         else if (f.key == "base_edges") caps.base_edges = (f.value == "1");
+        else if (f.key == "edge_persist_async") caps.edge_persist_async = (f.value == "1");
     }
     return caps;
 }

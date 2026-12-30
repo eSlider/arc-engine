@@ -167,13 +167,62 @@ func parseCap(line string) map[string]string {
 	return caps
 }
 
+type asyncEvent struct {
+	Kind  string
+	ID    int
+	Bytes int64
+	Code  string
+	MS    float64
+	Raw   string
+}
+
 type client struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout *bufio.Reader
-	log    bytes.Buffer
-	ready  readyInfo
-	caps   map[string]string
+	cmd         *exec.Cmd
+	stdin       io.WriteCloser
+	stdout      *bufio.Reader
+	log         bytes.Buffer
+	ready       readyInfo
+	caps        map[string]string
+	asyncEvents []asyncEvent
+}
+
+func isAsyncEventLine(line string) bool {
+	return strings.HasPrefix(line, "@@DWRITTEN ") || strings.HasPrefix(line, "@@DWRITEERR ")
+}
+
+func parseAsyncEvent(line string) (asyncEvent, error) {
+	ev := asyncEvent{Raw: line}
+	fields := strings.Fields(line)
+	if len(fields) == 0 {
+		return ev, fmt.Errorf("empty async event")
+	}
+	ev.Kind = fields[0]
+	if ev.Kind != "@@DWRITTEN" && ev.Kind != "@@DWRITEERR" {
+		return ev, fmt.Errorf("not an async persist event: %q", line)
+	}
+	if len(fields) != 4 {
+		return ev, fmt.Errorf("bad %s: %q", ev.Kind, line)
+	}
+	id, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return ev, fmt.Errorf("bad %s id: %q", ev.Kind, line)
+	}
+	ev.ID = id
+	if ev.Kind == "@@DWRITTEN" {
+		publicBytes, err := strconv.ParseInt(fields[2], 10, 64)
+		if err != nil {
+			return ev, fmt.Errorf("bad @@DWRITTEN bytes: %q", line)
+		}
+		ev.Bytes = publicBytes
+	} else {
+		ev.Code = fields[2]
+	}
+	ms, err := parseFloat(fields[3])
+	if err != nil {
+		return ev, fmt.Errorf("bad %s ms: %q", ev.Kind, line)
+	}
+	ev.MS = ms
+	return ev, nil
 }
 
 func startEngine(ctx context.Context, s spec, extra map[string]string, outDir string) (*client, error) {
@@ -261,24 +310,92 @@ func (c *client) writeLine(line string) error {
 	return nil
 }
 
+// readRawLine returns the next complete stdout line without interpreting async events.
+func (c *client) readRawLine() (string, error) {
+	line, err := c.stdout.ReadString('\n')
+	if err != nil {
+		return "", fmt.Errorf("read reply: %w (stderr: %s)", err, tail(c.log.String(), 300))
+	}
+	return strings.TrimRight(line, "\r\n"), nil
+}
+
+// readNext returns the next command reply line, recording asynchronous DPA completion
+// events in any order. A facade parser must drain them at any point between replies.
+func (c *client) readNext() (string, error) {
+	for {
+		line, err := c.readRawLine()
+		if err != nil {
+			return "", err
+		}
+		if isAsyncEventLine(line) {
+			ev, err := parseAsyncEvent(line)
+			if err != nil {
+				return "", err
+			}
+			c.asyncEvents = append(c.asyncEvents, ev)
+			continue
+		}
+		return line, nil
+	}
+}
+
 // readUntil reads lines until a @@ line matching one of prefixes (or any @@ERR).
+// A matching prefix wins over the async-event capture so a synchronous DP reply
+// (@@DWRITTEN) is returned to its caller, while an in-flight DPA event arriving
+// before another command's reply is recorded and drained later.
 func (c *client) readUntil(prefixes ...string) (string, error) {
 	for {
-		line, err := c.stdout.ReadString('\n')
+		line, err := c.readRawLine()
 		if err != nil {
-			return "", fmt.Errorf("read reply: %w (stderr: %s)", err, tail(c.log.String(), 300))
+			return "", err
 		}
-		line = strings.TrimRight(line, "\r\n")
+		for _, p := range prefixes {
+			if strings.HasPrefix(line, p) {
+				return line, nil
+			}
+		}
+		if isAsyncEventLine(line) {
+			ev, err := parseAsyncEvent(line)
+			if err != nil {
+				return "", err
+			}
+			c.asyncEvents = append(c.asyncEvents, ev)
+			continue
+		}
 		if !strings.HasPrefix(line, "@@") {
 			continue
 		}
 		if strings.HasPrefix(line, "@@ERR") {
 			return line, fmt.Errorf("engine error: %s", line)
 		}
-		for _, p := range prefixes {
-			if strings.HasPrefix(line, p) {
-				return line, nil
+	}
+}
+
+func (c *client) waitAsyncID(id int) (asyncEvent, error) {
+	for {
+		for i, ev := range c.asyncEvents {
+			if ev.ID == id {
+				c.asyncEvents = append(c.asyncEvents[:i], c.asyncEvents[i+1:]...)
+				return ev, nil
 			}
+		}
+		line, err := c.readRawLine()
+		if err != nil {
+			return asyncEvent{}, err
+		}
+		if isAsyncEventLine(line) {
+			ev, err := parseAsyncEvent(line)
+			if err != nil {
+				return asyncEvent{}, err
+			}
+			c.asyncEvents = append(c.asyncEvents, ev)
+			continue
+		}
+		if strings.HasPrefix(line, "@@ERR") {
+			return asyncEvent{}, fmt.Errorf("engine error while waiting for async id %d: %s", id, line)
+		}
+		if strings.HasPrefix(line, "@@") {
+			return asyncEvent{}, fmt.Errorf("unexpected line while waiting for async id %d: %q", id, line)
 		}
 	}
 }
@@ -349,16 +466,26 @@ func (c *client) feedTimed(toks []int) (int, float64, error) {
 }
 
 func (c *client) generate(maxNew int) ([]int, error) {
+	out, _, err := c.generateTimedFrom(time.Time{}, maxNew)
+	return out, err
+}
+
+// generateTimedFrom reports the wall time from start (or from the G command when start is
+// zero) to the first generated token/EOS line.
+func (c *client) generateTimedFrom(start time.Time, maxNew int) ([]int, float64, error) {
+	if start.IsZero() {
+		start = time.Now()
+	}
 	if err := c.writeLine("G " + strconv.Itoa(maxNew)); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	out := []int{}
+	firstMS := -1.0
 	for {
-		line, err := c.stdout.ReadString('\n')
+		line, err := c.readNext()
 		if err != nil {
-			return nil, fmt.Errorf("read G reply: %w (stderr: %s)", err, tail(c.log.String(), 300))
+			return nil, 0, fmt.Errorf("read G reply: %w (stderr: %s)", err, tail(c.log.String(), 300))
 		}
-		line = strings.TrimRight(line, "\r\n")
 		if !strings.HasPrefix(line, "@@") {
 			continue
 		}
@@ -366,21 +493,31 @@ func (c *client) generate(maxNew int) ([]int, error) {
 		case strings.HasPrefix(line, "@@TOK "):
 			v, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "@@TOK ")))
 			if err != nil {
-				return nil, fmt.Errorf("bad @@TOK %q: %w", line, err)
+				return nil, 0, fmt.Errorf("bad @@TOK %q: %w", line, err)
+			}
+			if firstMS < 0 {
+				firstMS = elapsedMS(start)
 			}
 			out = append(out, v)
 		case strings.HasPrefix(line, "@@EOS "):
 			v, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "@@EOS ")))
 			if err != nil {
-				return nil, fmt.Errorf("bad @@EOS %q: %w", line, err)
+				return nil, 0, fmt.Errorf("bad @@EOS %q: %w", line, err)
+			}
+			if firstMS < 0 {
+				firstMS = elapsedMS(start)
 			}
 			out = append(out, v)
 		case strings.HasPrefix(line, "@@DONE "):
-			return out, nil
+			return out, firstMS, nil
 		case strings.HasPrefix(line, "@@ERR"):
-			return nil, fmt.Errorf("engine error: %s", line)
+			return nil, 0, fmt.Errorf("engine error: %s", line)
 		}
 	}
+}
+
+func elapsedMS(start time.Time) float64 {
+	return float64(time.Since(start).Microseconds()) / 1000.0
 }
 
 func (c *client) request(toks []int, maxNew int) ([]int, error) {
@@ -637,6 +774,30 @@ func (c *client) writeEdgeFile(id int, keyHex, fpHex, path string) (int64, float
 	return bytes, ms, err
 }
 
+func (c *client) queueEdgeFile(id int, keyHex, fpHex, path string) (float64, error) {
+	start := time.Now()
+	if err := c.writeLine(fmt.Sprintf("DPA %d %s %s %s", id, keyHex, fpHex, path)); err != nil {
+		return 0, err
+	}
+	line, err := c.readUntil("@@DQUEUED")
+	if err != nil {
+		return 0, err
+	}
+	replyMS := elapsedMS(start)
+	fields := strings.Fields(line)
+	if len(fields) < 2 {
+		return 0, fmt.Errorf("bad @@DQUEUED: %q", line)
+	}
+	got, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return 0, fmt.Errorf("bad @@DQUEUED id: %q", line)
+	}
+	if got != id {
+		return 0, fmt.Errorf("@@DQUEUED id=%d, want %d", got, id)
+	}
+	return replyMS, nil
+}
+
 func (c *client) loadEdgeFile(id int, path string) (loadReply, error) {
 	var r loadReply
 	if err := c.writeLine(fmt.Sprintf("DR %d %s", id, path)); err != nil {
@@ -670,11 +831,10 @@ func (c *client) expectErr(line, wantPrefix string) error {
 	if err := c.writeLine(line); err != nil {
 		return err
 	}
-	reply, err := c.stdout.ReadString('\n')
+	reply, err := c.readNext()
 	if err != nil {
 		return fmt.Errorf("command %q read reply: %w", line, err)
 	}
-	reply = strings.TrimRight(reply, "\r\n")
 	if !strings.HasPrefix(reply, "@@ERR ") {
 		return fmt.Errorf("command %q reply %q, want @@ERR %s", line, reply, wantPrefix)
 	}
@@ -769,14 +929,6 @@ type progressEvent struct {
 	committed int
 	total     int
 	elapsedMs float64
-}
-
-func (c *client) readNext() (string, error) {
-	line, err := c.stdout.ReadString('\n')
-	if err != nil {
-		return "", fmt.Errorf("read reply: %w (stderr: %s)", err, tail(c.log.String(), 300))
-	}
-	return strings.TrimRight(line, "\r\n"), nil
 }
 
 func parseProgress(line string) (progressEvent, error) {
@@ -1103,6 +1255,7 @@ func runDeltaGate(c *client, tokA, tokB []int, gen int, add func(string, []int, 
 	if err := c.expectErr("DL 2", "edge_parent_mismatch"); err != nil {
 		return fmt.Errorf("delta parent mismatch gate: %w", err)
 	}
+	ramSwitchStart := time.Now()
 	if baseLoad, err := c.loadBaseStats(0); err != nil {
 		return fmt.Errorf("delta chain A BL 0: %w", err)
 	} else {
@@ -1127,7 +1280,7 @@ func runDeltaGate(c *client, tokA, tokB []int, gen int, add func(string, []int, 
 	} else {
 		finalAMs = t
 	}
-	gotA, err := c.generate(gen)
+	gotA, ttftRAM, err := c.generateTimedFrom(ramSwitchStart, gen)
 	if err != nil {
 		return fmt.Errorf("delta chain A generate: %w", err)
 	}
@@ -1232,8 +1385,189 @@ func runDeltaGate(c *client, tokA, tokB []int, gen int, add func(string, []int, 
 		return fmt.Errorf("delta fallback cold: %w", err)
 	}
 	add("delta fallback cold", coldA, fallbackA)
-	fmt.Printf("delta timing: cold_prefill_ms=%.2f (A) %.2f (B) %.2f (fallback) | edge_save_ms=%.2f+%.2f restore_ms=%.2f+%.2f final_prefill_ms=%.2f\n",
-		prefillA, prefillB, fallbackPrefill, e1.MS, e2.MS, e1Load.MS, e2Load.MS, finalAMs)
+	fmt.Printf("delta timing: cold_prefill_ms=%.2f (A) %.2f (B) %.2f (fallback) | edge_save_ms=%.2f+%.2f restore_ms=%.2f+%.2f final_prefill_ms=%.2f ram_switch_ttft_ms=%.2f\n",
+		prefillA, prefillB, fallbackPrefill, e1.MS, e2.MS, e1Load.MS, e2Load.MS, finalAMs, ttftRAM)
+
+	// #822 async persistence: DPA returns immediately, background writes AEB1 v2 and emits
+	// @@DWRITTEN; DR from that file stays bit-exact, shared payload survives DU during the
+	// write, multiple DPA are accepted and the facade drains events between any replies.
+	if c.caps["edge_persist_async"] == "1" {
+		for _, tc := range []struct{ line, want string }{
+			{"DPA 0 " + keyHex + " " + fpHex + " " + filepath.Join(dir, "base_id.aeb1"), "edge_unknown"},
+			{"DPA 2 xyz " + fpHex + " " + filepath.Join(dir, "badkey.aeb1"), "bad_edge_key"},
+			{"DPA 2 " + keyHex + " " + fpHex, "bad_edge_request"},
+			{"DPA 99 " + keyHex + " " + fpHex + " " + filepath.Join(dir, "missing.aeb1"), "edge_unknown"},
+		} {
+			if err := c.expectErr(tc.line, tc.want); err != nil {
+				return fmt.Errorf("delta DPA validation: %w", err)
+			}
+		}
+		asyncPath := filepath.Join(dir, "edge2_async.aeb1")
+		dpaReplyMS, err := c.queueEdgeFile(2, keyHex, fpHex, asyncPath)
+		if err != nil {
+			return fmt.Errorf("delta DPA 2: %w", err)
+		}
+		ev, err := c.waitAsyncID(2)
+		if err != nil {
+			return fmt.Errorf("delta DPA 2 event: %w", err)
+		}
+		if ev.Kind != "@@DWRITTEN" || ev.ID != 2 || ev.Bytes != wBytes {
+			return fmt.Errorf("delta DPA 2 event = %+v, want DWRITTEN id=2 bytes=%d", ev, wBytes)
+		}
+		infoAsync, err := os.Stat(asyncPath)
+		if err != nil {
+			return err
+		}
+		if infoAsync.Mode().Perm() != 0o600 || infoAsync.Size() != info.Size() {
+			return fmt.Errorf("delta async file mode=%o size=%d, want 600/%d",
+				infoAsync.Mode().Perm(), infoAsync.Size(), info.Size())
+		}
+		if dpaReplyMS >= ev.MS {
+			return fmt.Errorf("delta DPA reply %.2f ms did not return before background write %.2f ms",
+				dpaReplyMS, ev.MS)
+		}
+		fmt.Printf("delta async: dpa_reply_ms=%.2f write_event_ms=%.2f sync_dp_ms=%.2f bytes=%d\n",
+			dpaReplyMS, ev.MS, wMS, ev.Bytes)
+		diskLoadAsync, err := c.loadEdgeFile(5, asyncPath)
+		if err != nil {
+			return fmt.Errorf("delta async DR 5: %w", err)
+		}
+		if diskLoadAsync.From != e2.From || diskLoadAsync.To != e2.To {
+			return fmt.Errorf("delta async DR range %d..%d, want %d..%d",
+				diskLoadAsync.From, diskLoadAsync.To, e2.From, e2.To)
+		}
+		asyncSwitchStart := time.Now()
+		if _, err := c.loadBase(0); err != nil {
+			return fmt.Errorf("delta async chain BL 0: %w", err)
+		}
+		if _, err := c.loadEdge(1); err != nil {
+			return fmt.Errorf("delta async chain DL 1: %w", err)
+		}
+		if _, err := c.loadEdge(5); err != nil {
+			return fmt.Errorf("delta async chain DL 5: %w", err)
+		}
+		if _, _, err := c.feedTimed(finalA); err != nil {
+			return fmt.Errorf("delta async chain final prefill: %w", err)
+		}
+		gotAsync, ttftAsync, err := c.generateTimedFrom(asyncSwitchStart, gen)
+		if err != nil {
+			return fmt.Errorf("delta async chain generate: %w", err)
+		}
+		add("delta async disk chain A", coldA, gotAsync)
+		fmt.Printf("delta async switch: disk_chain_ttft_ms=%.2f ram_switch_ttft_ms=%.2f\n",
+			ttftAsync, ttftRAM)
+		if err := c.writeLine("DU 5"); err != nil {
+			return err
+		}
+		if _, err := c.readUntil("@@OK"); err != nil {
+			return fmt.Errorf("delta async cleanup DU 5: %w", err)
+		}
+
+		// Multiple back-to-back DPA tasks on the same edge: both queued and both complete.
+		multiA := filepath.Join(dir, "edge4_multi_a.aeb1")
+		multiB := filepath.Join(dir, "edge4_multi_b.aeb1")
+		if _, err := c.queueEdgeFile(4, keyHex, fpHex, multiA); err != nil {
+			return fmt.Errorf("delta DPA multi A: %w", err)
+		}
+		if _, err := c.queueEdgeFile(4, keyHex, fpHex, multiB); err != nil {
+			return fmt.Errorf("delta DPA multi B: %w", err)
+		}
+		for i := 0; i < 2; i++ {
+			evMulti, err := c.waitAsyncID(4)
+			if err != nil {
+				return fmt.Errorf("delta DPA multi event %d: %w", i, err)
+			}
+			if evMulti.Kind != "@@DWRITTEN" || evMulti.Bytes != wBytes {
+				return fmt.Errorf("delta DPA multi event %d = %+v", i, evMulti)
+			}
+		}
+		for _, p := range []string{multiA, multiB} {
+			st, err := os.Stat(p)
+			if err != nil {
+				return err
+			}
+			if st.Mode().Perm() != 0o600 || st.Size() != info.Size() {
+				return fmt.Errorf("delta DPA multi file %s mode=%o size=%d", p, st.Mode().Perm(), st.Size())
+			}
+		}
+		fmt.Printf("delta async multi: tasks=2 events=2 bytes=%d\n", wBytes)
+		if err := c.writeLine("DU 4"); err != nil {
+			return err
+		}
+		if _, err := c.readUntil("@@OK"); err != nil {
+			return fmt.Errorf("delta async cleanup DU 4: %w", err)
+		}
+
+		// Drop the source slot while its background write is still in flight.
+		evictPath := filepath.Join(dir, "edge3_evict.aeb1")
+		dpaEvictReply, err := c.queueEdgeFile(3, keyHex, fpHex, evictPath)
+		if err != nil {
+			return fmt.Errorf("delta DPA evict 3: %w", err)
+		}
+		duStart := time.Now()
+		if err := c.writeLine("DU 3"); err != nil {
+			return err
+		}
+		if _, err := c.readUntil("@@OK"); err != nil {
+			return fmt.Errorf("delta DPA evict DU 3: %w", err)
+		}
+		duReplyMS := elapsedMS(duStart)
+		evEvict, err := c.waitAsyncID(3)
+		if err != nil {
+			return fmt.Errorf("delta DPA evict 3 event: %w", err)
+		}
+		if evEvict.Kind != "@@DWRITTEN" || evEvict.ID != 3 || evEvict.Bytes <= 0 {
+			return fmt.Errorf("delta DPA evict event = %+v", evEvict)
+		}
+		if dpaEvictReply+duReplyMS >= evEvict.MS {
+			return fmt.Errorf("delta DPA evict: DU %.2f ms after DPA(+%.2f ms) did not overlap write %.2f ms",
+				duReplyMS, dpaEvictReply, evEvict.MS)
+		}
+		stEvict, err := os.Stat(evictPath)
+		if err != nil {
+			return err
+		}
+		if stEvict.Mode().Perm() != 0o600 || stEvict.Size() != int64(432)+evEvict.Bytes {
+			return fmt.Errorf("delta DPA evict file mode=%o size=%d, want 600/%d",
+				stEvict.Mode().Perm(), stEvict.Size(), int64(432)+evEvict.Bytes)
+		}
+		fmt.Printf("delta async evict: dpa_reply_ms=%.2f du_reply_ms=%.2f write_event_ms=%.2f bytes=%d\n",
+			dpaEvictReply, duReplyMS, evEvict.MS, evEvict.Bytes)
+		if err := c.expectErr("DL 3", "edge_unknown"); err != nil {
+			return fmt.Errorf("delta async evict dropped slot: %w", err)
+		}
+		if _, err := c.loadBase(0); err != nil {
+			return fmt.Errorf("delta async evict chain BL 0: %w", err)
+		}
+		if _, err := c.loadEdge(1); err != nil {
+			return fmt.Errorf("delta async evict chain DL 1: %w", err)
+		}
+		evictLoad, err := c.loadEdgeFile(7, evictPath)
+		if err != nil {
+			return fmt.Errorf("delta async evict DR 7: %w", err)
+		}
+		if evictLoad.From != e3.From || evictLoad.To != e3.To {
+			return fmt.Errorf("delta async evict DR range %d..%d, want %d..%d",
+				evictLoad.From, evictLoad.To, e3.From, e3.To)
+		}
+		if _, err := c.loadEdge(7); err != nil {
+			return fmt.Errorf("delta async evict DL 7: %w", err)
+		}
+		if _, _, err := c.feedTimed(finalB); err != nil {
+			return fmt.Errorf("delta async evict final prefill: %w", err)
+		}
+		gotEvict, err := c.generate(gen)
+		if err != nil {
+			return fmt.Errorf("delta async evict generate: %w", err)
+		}
+		add("delta async evict during write", coldB, gotEvict)
+		if err := c.writeLine("DU 7"); err != nil {
+			return err
+		}
+		if _, err := c.readUntil("@@OK"); err != nil {
+			return fmt.Errorf("delta async cleanup DU 7: %w", err)
+		}
+	}
 
 	// Shared slot eviction: fill slots until an eviction is reported, then verify it is gone.
 	if _, err := c.loadBase(0); err != nil {
@@ -1558,7 +1892,7 @@ func run(ctx context.Context) error {
 	fs.StringVar(&s.promptB, "prompt-b", "A tall ship sailed past the harbour at dawn.", "second greedy prompt")
 	fs.StringVar(&s.out, "out", "", "optional engine log output directory")
 	fs.BoolVar(&s.strict, "strict", true, "fail on any greedy token difference")
-	fs.BoolVar(&s.deltaGate, "delta-gate", true, "run delta-edge gate when base_edges=1 and base slots >= 6")
+	fs.BoolVar(&s.deltaGate, "delta-gate", true, "run delta-edge/async-persist gate when base_edges=1 and base slots >= 6")
 	fs.Var(&envFlags, "env", "extra engine env KEY=VALUE (repeatable or comma-separated)")
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

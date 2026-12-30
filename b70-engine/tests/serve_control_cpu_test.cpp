@@ -8,9 +8,11 @@
 #include "../src/serve_control.hpp"
 #include "../src/models/prefill_backend.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 #if defined(__linux__) || defined(__APPLE__)
 #include <fcntl.h>
@@ -35,11 +37,13 @@ void test_capabilities() {
     check(!legacy.cancel && !legacy.progress, "legacy CAP has no cancel/progress");
     const auto ext = b70::serve::parse_cap_line(
         "@@CAP g2=1 sampling=1 penalties=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 "
-        "lookup=0 video=0 json_schema=1 ckpt=4 cancel=1 progress=1 base_edges=1");
-    check(ext.cancel && ext.progress && ext.base_edges,
-          "extended CAP advertises cancel=1 progress=1 base_edges=1");
+        "lookup=0 video=0 json_schema=1 ckpt=4 cancel=1 progress=1 base_edges=1 "
+        "edge_persist_async=1");
+    check(ext.cancel && ext.progress && ext.base_edges && ext.edge_persist_async,
+          "extended CAP advertises cancel=1 progress=1 base_edges=1 edge_persist_async=1");
     const auto no_edges = b70::serve::parse_cap_line("@@CAP cancel=1 progress=1");
-    check(!no_edges.base_edges, "legacy CAP has no base_edges");
+    check(!no_edges.base_edges && !no_edges.edge_persist_async,
+          "legacy CAP has no base_edges/edge_persist_async");
     const auto disabled = b70::serve::parse_cap_line("@@CAP cancel=0 progress=1");
     check(!disabled.cancel && disabled.progress, "CAP flags are parsed independently");
     const auto not_cap = b70::serve::parse_cap_line("@@READY cancel=1 progress=1");
@@ -268,6 +272,46 @@ struct FakeEngine {
     void reset() { ++reset_calls; }
 };
 
+void test_locked_line_writer() {
+    FILE* f = std::tmpfile();
+    check(f != nullptr, "tmpfile for locked line writer");
+    if (!f) return;
+    const int per_thread = 500;
+    auto writer = [&](int tid) {
+        for (int i = 0; i < per_thread; ++i) {
+            const std::string line =
+                "@@EV" + std::to_string(tid) + " " + std::to_string(i) + " payload";
+            b70::serve::write_line_locked(f, line);
+        }
+    };
+    std::thread a(writer, 0);
+    std::thread b(writer, 1);
+    a.join();
+    b.join();
+    std::rewind(f);
+    int got[2] = {0, 0};
+    bool bad = false;
+    char buf[256];
+    while (std::fgets(buf, sizeof(buf), f)) {
+        std::string line(buf);
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+        int tid = -1;
+        if (line.rfind("@@EV0 ", 0) == 0) tid = 0;
+        else if (line.rfind("@@EV1 ", 0) == 0) tid = 1;
+        if (tid < 0) {
+            bad = true;
+            continue;
+        }
+        const std::string rest = line.substr(6);
+        const std::string want = std::to_string(got[tid]) + " payload";
+        if (rest != want) bad = true;
+        ++got[tid];
+    }
+    check(!bad && got[0] == per_thread && got[1] == per_thread,
+          "locked line writer keeps whole lines atomic under concurrent emitters");
+    std::fclose(f);
+}
+
 void test_reset_after_abort() {
     FakeEngine eng;
     int32_t pending = 12345;
@@ -286,6 +330,7 @@ int main() {
     test_line_reader();
 #endif
     test_prefill_abort_boundaries();
+    test_locked_line_writer();
     test_reset_after_abort();
     if (failures != 0) {
         std::fprintf(stderr, "serve_control_cpu_test: %d failure(s)\n", failures);

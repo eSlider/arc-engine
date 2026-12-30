@@ -36,16 +36,21 @@
 #include "../b70-engine/src/models/qwen4_xedraft_ar32.hpp"
 #include "../b70-engine/src/models/qwen4_picture_cache_host.hpp"
 #include "../b70-engine/src/sampler.hpp"
+#include "../b70-engine/src/serve_async_persist.hpp"
 
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <iterator>
 #include <limits>
 #include <map>
+#include <mutex>
+#include <sstream>
 #include <string>
 #include <cstdio>
 #include <cstring>
@@ -53,6 +58,7 @@
 #include <fstream>
 #include <functional>
 #include <random>
+#include <sys/stat.h>
 #include <thread>
 #include <vector>
 
@@ -14168,6 +14174,235 @@ static void test_delta_snapshot_edge_format_store_aeb1() {
     std::printf("[PASS] delta-edge snapshot header/CRC/geometry/parent validation, AEB1 v2 roundtrip + v1 compat, shared LRU/budget\n");
 }
 
+static b70::DeltaSnapshot make_async_test_delta(int from, int to, uint8_t seed) {
+    using namespace b70;
+    DeltaSnapshot d;
+    d.tokens.resize(static_cast<size_t>(to - from));
+    for (int i = from; i < to; ++i)
+        d.tokens[static_cast<size_t>(i - from)] = 200 + i;
+    d.running.assign(53, static_cast<uint8_t>(seed + 3));
+    d.kv.assign(127, seed);
+    d.pooled.assign(19, static_cast<uint8_t>(seed + 1));
+    for (int i = 0; i < 32; ++i) d.parent_key[static_cast<size_t>(i)] = static_cast<uint8_t>(0x50 + i);
+    DeltaSnapshotHeader h;
+    h.from_pos = from;
+    h.to_pos = to;
+    h.max_ctx = 4096;
+    h.tp = 2;
+    h.kv_q8 = 1;
+    h.kv_layers = 11;
+    h.idx_layers = 11;
+    h.idx_pool_fp8 = 0;
+    h.kpool = 4;
+    h.running_bytes = d.running.size();
+    h.kv_bytes = d.kv.size();
+    h.pooled_bytes = d.pooled.size();
+    h.payload_crc32c = delta_snapshot_payload_crc(d);
+    const auto enc = encode_delta_snapshot_header(h);
+    d.header.assign(enc.begin(), enc.end());
+    return d;
+}
+
+// #822 async delta-edge persistence: shared payload lifetime across slot drop/replace, bounded
+// queue, background writer success/error, tmp cleanup, multiple DPA and Q/EOF drain semantics.
+static void test_delta_async_persist_queue_writer() {
+    using namespace b70;
+    using namespace b70::serve;
+    const std::string dir =
+        "/tmp/b70_delta_async_test_" + std::to_string(static_cast<long long>(::getpid()));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    assert(::mkdir(dir.c_str(), 0700) == 0);
+
+    auto event_fields = [](const std::string& line) {
+        std::istringstream iss(line);
+        std::vector<std::string> f;
+        std::string w;
+        while (iss >> w) f.push_back(w);
+        return f;
+    };
+    auto count_tmp = [&](const std::string& sub) {
+        int n = 0;
+        for (const auto& ent : std::filesystem::directory_iterator(dir)) {
+            const std::string name = ent.path().filename().string();
+            if (name.find(sub + ".tmp.") == 0) ++n;
+        }
+        return n;
+    };
+    auto read_and_check = [&](const std::string& path, const DeltaSnapshot& expect) {
+        DeltaSnapshot loaded;
+        Aeb1Header ah;
+        std::string why;
+        assert(read_delta_snapshot_aeb1(path, &loaded, &ah, &why));
+        assert(ah.version == Aeb1Header::kVersionDelta && ah.kind == Aeb1Header::kKindDelta);
+        assert(loaded.tokens == expect.tokens && loaded.running == expect.running &&
+               loaded.kv == expect.kv && loaded.pooled == expect.pooled);
+        struct stat st{};
+        assert(::stat(path.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600);
+    };
+    std::array<uint8_t, 32> key{}, fp{};
+    for (size_t i = 0; i < 32; ++i) {
+        key[i] = static_cast<uint8_t>(0x10 + i);
+        fp[i] = static_cast<uint8_t>(0x90 + i);
+    }
+
+    // Success + worker survives an error: mixed error/success tasks, multiple DPA, drain on close.
+    {
+        std::mutex ev_mu;
+        std::vector<std::string> events;
+        AsyncDeltaPersister p(
+            [&](const std::string& line) {
+                std::lock_guard<std::mutex> lk(ev_mu);
+                events.push_back(line);
+            },
+            4);
+        DeltaSnapshot d1 = make_async_test_delta(4, 9, 0x21);
+        DeltaSnapshot d2 = make_async_test_delta(9, 14, 0x22);
+        const std::string p1 = dir + "/ok1.aeb1";
+        const std::string p2 = dir + "/ok2.aeb1";
+        const std::string pbad = dir + "/no_such_dir/err.aeb1";
+        std::string err;
+        assert(p.enqueue(AsyncDeltaTask{1, std::make_shared<DeltaSnapshot>(d1), key, fp, p1}, &err));
+        assert(p.enqueue(AsyncDeltaTask{2, std::make_shared<DeltaSnapshot>(d1), key, fp, pbad}, &err));
+        assert(p.enqueue(AsyncDeltaTask{3, std::make_shared<DeltaSnapshot>(d2), key, fp, p2}, &err));
+        p.close();
+        assert(p.closing());
+        std::string after_err;
+        assert(!p.enqueue(AsyncDeltaTask{4, std::make_shared<DeltaSnapshot>(d1), key, fp,
+                                         dir + "/late.aeb1"},
+                          &after_err));
+        assert(after_err == "edge_queue_closed");
+        p.close();   // idempotent
+        assert(events.size() == 3);
+        int ok_n = 0, err_n = 0;
+        for (const std::string& line : events) {
+            auto f = event_fields(line);
+            assert(!line.empty() && line.back() == '\n');
+            if (f[0] == "@@DWRITTEN") {
+                ++ok_n;
+                assert(f.size() == 4);
+                const size_t bytes = static_cast<size_t>(std::stoull(f[2]));
+                const size_t expect_bytes = (f[1] == "1" || f[1] == "3")
+                    ? (f[1] == "1" ? d1.ram_bytes() : d2.ram_bytes())
+                    : 0;
+                assert(bytes == expect_bytes);
+            } else {
+                assert(f[0] == "@@DWRITEERR");
+                ++err_n;
+                assert(f.size() == 4 && f[1] == "2" && f[2] == "edge_write_failed");
+            }
+        }
+        assert(ok_n == 2 && err_n == 1);
+        read_and_check(p1, d1);
+        read_and_check(p2, d2);
+        assert(count_tmp("ok1.aeb1") == 0 && count_tmp("ok2.aeb1") == 0);
+        assert(!std::filesystem::exists(dir + "/late.aeb1"));
+    }
+
+    // Rename failure (path is an existing directory) cleans up the temp file and does not crash.
+    {
+        const std::string fake_dir = dir + "/fakedir";
+        assert(::mkdir(fake_dir.c_str(), 0700) == 0);
+        std::mutex ev_mu;
+        std::vector<std::string> events;
+        AsyncDeltaPersister p(
+            [&](const std::string& line) {
+                std::lock_guard<std::mutex> lk(ev_mu);
+                events.push_back(line);
+            },
+            1);
+        DeltaSnapshot d = make_async_test_delta(2, 5, 0x33);
+        std::string err;
+        assert(p.enqueue(AsyncDeltaTask{7, std::make_shared<DeltaSnapshot>(d), key, fp, fake_dir},
+                         &err));
+        p.close();
+        assert(events.size() == 1);
+        assert(events[0].rfind("@@DWRITEERR 7 edge_write_failed ", 0) == 0);
+        assert(std::filesystem::is_directory(fake_dir));
+        assert(count_tmp("fakedir") == 0);
+    }
+
+    // Shared ownership survives drop/replace while the writer is active; bounded queue; close drains.
+    {
+        BaseSnapshotStore store(1, 0);
+        DeltaSnapshot* slot = store.put_delta(5, 200);
+        assert(slot != nullptr);
+        DeltaSnapshot d5 = make_async_test_delta(6, 12, 0x44);
+        *slot = d5;
+        auto keep = store.acquire_delta(5);
+        assert(keep && keep->tokens == d5.tokens && keep->kv == d5.kv);
+        assert(store.drop(5));
+        assert(store.find_delta(5) == nullptr && store.acquire_delta(5) == nullptr);
+        assert(keep->tokens == d5.tokens && keep->kv == d5.kv && keep->running == d5.running);
+        BaseSnapshot* replaced = store.put(5, 80);
+        assert(replaced != nullptr && !store.entry_is_delta(5));
+        assert(store.acquire_delta(5) == nullptr && keep->kv == d5.kv);
+
+        std::mutex gate_mu;
+        std::condition_variable gate_cv;
+        bool started = false, release = false;
+        AsyncDeltaWriteFn gated_write = [&](const AsyncDeltaTask& task, size_t* bytes,
+                                            std::string* why) {
+            {
+                std::unique_lock<std::mutex> lk(gate_mu);
+                started = true;
+                gate_cv.notify_all();
+                gate_cv.wait(lk, [&]() { return release; });
+            }
+            return async_delta_write_default(task, bytes, why);
+        };
+        std::mutex ev_mu;
+        std::vector<std::string> events;
+        AsyncDeltaPersister p(
+            [&](const std::string& line) {
+                std::lock_guard<std::mutex> lk(ev_mu);
+                events.push_back(line);
+            },
+            1, gated_write);
+        const std::string p_evict = dir + "/evict.aeb1";
+        const std::string p_second = dir + "/second.aeb1";
+        std::string err;
+        assert(p.enqueue(AsyncDeltaTask{5, keep, key, fp, p_evict}, &err));
+        {
+            std::unique_lock<std::mutex> lk(gate_mu);
+            assert(gate_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return started; }));
+        }
+        DeltaSnapshot d6 = make_async_test_delta(12, 18, 0x55);
+        assert(p.enqueue(AsyncDeltaTask{6, std::make_shared<DeltaSnapshot>(d6), key, fp, p_second},
+                         &err));
+        assert(!p.enqueue(AsyncDeltaTask{7, std::make_shared<DeltaSnapshot>(d6), key, fp,
+                                         dir + "/overflow.aeb1"},
+                          &err));
+        assert(err == "edge_queue_full");
+        // Slot 5 was already dropped/replaced before the queued write completes.
+        std::atomic<bool> close_done{false};
+        std::thread closer([&]() {
+            p.close();
+            close_done.store(true);
+        });
+        while (!p.closing()) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        assert(!close_done.load());
+        {
+            std::lock_guard<std::mutex> lk(gate_mu);
+            release = true;
+        }
+        gate_cv.notify_all();
+        closer.join();
+        assert(close_done.load());
+        assert(events.size() == 2);
+        assert(events[0].rfind("@@DWRITTEN 5 ", 0) == 0);
+        assert(events[1].rfind("@@DWRITTEN 6 ", 0) == 0);
+        read_and_check(p_evict, d5);
+        read_and_check(p_second, d6);
+        assert(count_tmp("evict.aeb1") == 0 && count_tmp("second.aeb1") == 0);
+        assert(!std::filesystem::exists(dir + "/overflow.aeb1"));
+    }
+
+    std::filesystem::remove_all(dir, ec);
+    std::printf("[PASS] delta async persist: bounded queue, background success/error, tmp cleanup, shared payload across eviction/drop/replace, close drain\n");
+}
+
 int main() {
     test_kv_q4_codec_and_roundtrip();
     test_kv_q4_rotation_sinks_snapshot();
@@ -14200,6 +14435,7 @@ int main() {
     test_base_snapshot_aeb1_file();
     test_base_snapshot_pinned_map_and_preload();
     test_delta_snapshot_edge_format_store_aeb1();
+    test_delta_async_persist_queue_writer();
     test_host_buffer_thp();
     test_host_buffer_snapshot_roundtrip();
     test_host_buffer_concurrent_preload();
