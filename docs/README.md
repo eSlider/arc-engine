@@ -27,6 +27,9 @@ Reference material for `arc-engine`. Start with
 
 - [serve-cancel-progress.md](serve-cancel-progress.md) — opt-in cooperative
   cancellation and committed-prefill progress protocol.
+- [serve-delta-snapshots.md](serve-delta-snapshots.md) — opt-in delta-edge
+  snapshots (`DS`/`DL`/`DU`/`DP`/`DR`, `base_edges=1`): base+tail tree
+  protocol, AEB1 v2 delta container and fail-closed restore contract.
 - [warm-state-determinism.md](warm-state-determinism.md) — serve warm-state
   reset/restore invariants.
 - [spec-boundaries.md](spec-boundaries.md) — speculative stop/EOS commit and

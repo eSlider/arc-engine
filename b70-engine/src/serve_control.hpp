@@ -29,6 +29,7 @@ inline constexpr int kMaxProgressMs = 60000;
 struct Capabilities {
     bool cancel = false;
     bool progress = false;
+    bool base_edges = false;
 };
 
 struct CapField {
@@ -61,6 +62,7 @@ inline Capabilities parse_cap_line(std::string_view line) {
     for (const auto& f : fields) {
         if (f.key == "cancel") caps.cancel = (f.value == "1");
         else if (f.key == "progress") caps.progress = (f.value == "1");
+        else if (f.key == "base_edges") caps.base_edges = (f.value == "1");
     }
     return caps;
 }

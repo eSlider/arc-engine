@@ -329,6 +329,29 @@ public:
                                  std::vector<int>* evicted, std::string* err) {
         return graph && graph->base_snapshot_load_file(id, path, pos, bytes, evicted, err);
     }
+    // #813: delta-edge snapshots share the base slot namespace/budget.
+    bool supports_delta_snapshots() const { return graph && graph->supports_delta_snapshots(); }
+    bool delta_snapshot_save(int id, int parent_id, int* from_pos, int* to_pos, size_t* bytes,
+                             std::vector<int>* evicted, std::string* err) {
+        return graph && graph->delta_snapshot_save(id, parent_id, from_pos, to_pos, bytes, evicted, err);
+    }
+    bool delta_snapshot_restore(int id, int* from_pos, int* to_pos, size_t* bytes, std::string* err) {
+        if (!graph || !graph->delta_snapshot_restore(id, from_pos, to_pos, bytes, err)) return false;
+        cur_pos = graph->current_pos();
+        prefill_total_hint = -1;
+        return true;
+    }
+    bool delta_snapshot_drop(int id) { return graph && graph->delta_snapshot_drop(id); }
+    bool delta_snapshot_write_file(int id, const std::string& path,
+                                   const std::array<uint8_t, 32>& key,
+                                   const std::array<uint8_t, 32>& fp, size_t* bytes,
+                                   std::string* err) {
+        return graph && graph->delta_snapshot_write_file(id, path, key, fp, bytes, err);
+    }
+    bool delta_snapshot_load_file(int id, const std::string& path, int* from_pos, int* to_pos,
+                                  size_t* bytes, std::vector<int>* evicted, std::string* err) {
+        return graph && graph->delta_snapshot_load_file(id, path, from_pos, to_pos, bytes, evicted, err);
+    }
     // #129: opt-in per-slot wide prefix snapshots (dense wide Qwen4, ordinary host RAM).
     bool supports_wide_prefix_snapshots() const {
         return graph && graph->supports_wide_prefix_snapshots();

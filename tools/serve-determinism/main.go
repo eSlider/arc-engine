@@ -53,6 +53,7 @@ type spec struct {
 	env       []string
 	out       string
 	strict    bool
+	deltaGate bool
 }
 
 type readyInfo map[string]string
@@ -320,18 +321,31 @@ func formatTokens(cmd string, toks []int) string {
 }
 
 func (c *client) feed(toks []int) (int, error) {
+	next, _, err := c.feedTimed(toks)
+	return next, err
+}
+
+func (c *client) feedTimed(toks []int) (int, float64, error) {
 	if err := c.writeLine(formatTokens("F", toks)); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	line, err := c.readUntil("@@FED")
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	fields := strings.Fields(line)
-	if len(fields) < 3 {
-		return 0, fmt.Errorf("bad @@FED: %q", line)
+	if len(fields) < 4 {
+		return 0, 0, fmt.Errorf("bad @@FED: %q", line)
 	}
-	return strconv.Atoi(fields[2])
+	next, err := strconv.Atoi(fields[2])
+	if err != nil {
+		return 0, 0, err
+	}
+	ms, err := parseFloat(fields[3])
+	if err != nil {
+		return 0, 0, err
+	}
+	return next, ms, nil
 }
 
 func (c *client) generate(maxNew int) ([]int, error) {
@@ -442,34 +456,233 @@ func (c *client) loadCheckpoint(id int) (int, error) {
 	return strconv.Atoi(fields[2])
 }
 
-func (c *client) saveBase(id int) (int, error) {
+type saveReply struct {
+	ID      int
+	Pos     int
+	Bytes   int64
+	MS      float64
+	Evicted []int
+}
+
+func parseEvicted(fields []string) []int {
+	for _, f := range fields {
+		if !strings.HasPrefix(f, "evicted=") {
+			continue
+		}
+		raw := strings.TrimPrefix(f, "evicted=")
+		if raw == "-" || raw == "" {
+			return nil
+		}
+		var out []int
+		for _, part := range strings.Split(raw, ",") {
+			if v, err := strconv.Atoi(part); err == nil {
+				out = append(out, v)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func (c *client) saveBaseStats(id int) (saveReply, error) {
+	var r saveReply
 	if err := c.writeLine("BS " + strconv.Itoa(id)); err != nil {
-		return 0, err
+		return r, err
 	}
 	line, err := c.readUntil("@@BSAVED")
 	if err != nil {
-		return 0, err
+		return r, err
 	}
 	fields := strings.Fields(line)
-	if len(fields) < 3 {
-		return 0, fmt.Errorf("bad @@BSAVED: %q", line)
+	if len(fields) < 6 {
+		return r, fmt.Errorf("bad @@BSAVED: %q", line)
 	}
-	return strconv.Atoi(fields[2])
+	r.ID, err = strconv.Atoi(fields[1])
+	if err != nil {
+		return r, err
+	}
+	r.Pos, err = strconv.Atoi(fields[2])
+	if err != nil {
+		return r, err
+	}
+	r.Bytes, err = strconv.ParseInt(fields[3], 10, 64)
+	if err != nil {
+		return r, err
+	}
+	r.MS, err = parseFloat(fields[4])
+	if err != nil {
+		return r, err
+	}
+	r.Evicted = parseEvicted(fields[5:])
+	return r, nil
 }
 
-func (c *client) loadBase(id int) (int, error) {
+func (c *client) saveBase(id int) (int, error) {
+	r, err := c.saveBaseStats(id)
+	return r.Pos, err
+}
+
+type loadReply struct {
+	ID      int
+	Pos     int
+	From    int
+	To      int
+	Bytes   int64
+	MS      float64
+	Evicted []int
+}
+
+func (c *client) loadBaseStats(id int) (loadReply, error) {
+	var r loadReply
 	if err := c.writeLine("BL " + strconv.Itoa(id)); err != nil {
-		return 0, err
+		return r, err
 	}
 	line, err := c.readUntil("@@BLOADED")
 	if err != nil {
-		return 0, err
+		return r, err
 	}
 	fields := strings.Fields(line)
-	if len(fields) < 3 {
-		return 0, fmt.Errorf("bad @@BLOADED: %q", line)
+	if len(fields) < 5 {
+		return r, fmt.Errorf("bad @@BLOADED: %q", line)
 	}
-	return strconv.Atoi(fields[2])
+	r.ID, _ = strconv.Atoi(fields[1])
+	r.Pos, _ = strconv.Atoi(fields[2])
+	r.Bytes, _ = strconv.ParseInt(fields[3], 10, 64)
+	r.MS, err = parseFloat(fields[4])
+	if err != nil {
+		return r, err
+	}
+	return r, nil
+}
+
+func (c *client) loadBase(id int) (int, error) {
+	r, err := c.loadBaseStats(id)
+	return r.Pos, err
+}
+
+func (c *client) saveEdge(id, parent int) (loadReply, error) {
+	var r loadReply
+	if err := c.writeLine(fmt.Sprintf("DS %d %d", id, parent)); err != nil {
+		return r, err
+	}
+	line, err := c.readUntil("@@ESAVED")
+	if err != nil {
+		return r, err
+	}
+	fields := strings.Fields(line)
+	if len(fields) < 8 {
+		return r, fmt.Errorf("bad @@ESAVED: %q", line)
+	}
+	r.ID, _ = strconv.Atoi(fields[1])
+	r.From, _ = strconv.Atoi(fields[3])
+	r.To, _ = strconv.Atoi(fields[4])
+	r.Pos = r.To
+	r.Bytes, err = strconv.ParseInt(fields[5], 10, 64)
+	if err != nil {
+		return r, err
+	}
+	r.MS, err = parseFloat(fields[6])
+	if err != nil {
+		return r, err
+	}
+	r.Evicted = parseEvicted(fields[7:])
+	return r, nil
+}
+
+func (c *client) loadEdge(id int) (loadReply, error) {
+	var r loadReply
+	if err := c.writeLine("DL " + strconv.Itoa(id)); err != nil {
+		return r, err
+	}
+	line, err := c.readUntil("@@DLOADED")
+	if err != nil {
+		return r, err
+	}
+	fields := strings.Fields(line)
+	if len(fields) < 6 {
+		return r, fmt.Errorf("bad @@DLOADED: %q", line)
+	}
+	r.ID, _ = strconv.Atoi(fields[1])
+	r.From, _ = strconv.Atoi(fields[2])
+	r.To, _ = strconv.Atoi(fields[3])
+	r.Pos = r.To
+	r.Bytes, err = strconv.ParseInt(fields[4], 10, 64)
+	if err != nil {
+		return r, err
+	}
+	r.MS, err = parseFloat(fields[5])
+	if err != nil {
+		return r, err
+	}
+	return r, nil
+}
+
+func (c *client) writeEdgeFile(id int, keyHex, fpHex, path string) (int64, float64, error) {
+	if err := c.writeLine(fmt.Sprintf("DP %d %s %s %s", id, keyHex, fpHex, path)); err != nil {
+		return 0, 0, err
+	}
+	line, err := c.readUntil("@@DWRITTEN")
+	if err != nil {
+		return 0, 0, err
+	}
+	fields := strings.Fields(line)
+	if len(fields) < 4 {
+		return 0, 0, fmt.Errorf("bad @@DWRITTEN: %q", line)
+	}
+	bytes, err := strconv.ParseInt(fields[2], 10, 64)
+	if err != nil {
+		return 0, 0, err
+	}
+	ms, err := parseFloat(fields[3])
+	return bytes, ms, err
+}
+
+func (c *client) loadEdgeFile(id int, path string) (loadReply, error) {
+	var r loadReply
+	if err := c.writeLine(fmt.Sprintf("DR %d %s", id, path)); err != nil {
+		return r, err
+	}
+	line, err := c.readUntil("@@DRLOADED")
+	if err != nil {
+		return r, err
+	}
+	fields := strings.Fields(line)
+	if len(fields) < 7 {
+		return r, fmt.Errorf("bad @@DRLOADED: %q", line)
+	}
+	r.ID, _ = strconv.Atoi(fields[1])
+	r.From, _ = strconv.Atoi(fields[2])
+	r.To, _ = strconv.Atoi(fields[3])
+	r.Pos = r.To
+	r.Bytes, err = strconv.ParseInt(fields[4], 10, 64)
+	if err != nil {
+		return r, err
+	}
+	r.MS, err = parseFloat(fields[5])
+	if err != nil {
+		return r, err
+	}
+	r.Evicted = parseEvicted(fields[6:])
+	return r, nil
+}
+
+func (c *client) expectErr(line, wantPrefix string) error {
+	if err := c.writeLine(line); err != nil {
+		return err
+	}
+	reply, err := c.stdout.ReadString('\n')
+	if err != nil {
+		return fmt.Errorf("command %q read reply: %w", line, err)
+	}
+	reply = strings.TrimRight(reply, "\r\n")
+	if !strings.HasPrefix(reply, "@@ERR ") {
+		return fmt.Errorf("command %q reply %q, want @@ERR %s", line, reply, wantPrefix)
+	}
+	got := strings.TrimPrefix(reply, "@@ERR ")
+	if !strings.HasPrefix(got, wantPrefix) {
+		return fmt.Errorf("command %q error %q, want prefix %q", line, got, wantPrefix)
+	}
+	return nil
 }
 
 func (c *client) option(key string, val int) error {
@@ -736,6 +949,326 @@ func splitPrefix(tokens []int) ([]int, []int) {
 	return tokens[:n], tokens[n:]
 }
 
+func copyAndCorruptLastByte(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	info, err := out.Stat()
+	if err != nil {
+		out.Close()
+		return err
+	}
+	if info.Size() == 0 {
+		out.Close()
+		return errors.New("empty file")
+	}
+	var b [1]byte
+	if _, err := out.ReadAt(b[:], info.Size()-1); err != nil {
+		out.Close()
+		return err
+	}
+	b[0] ^= 0x5a
+	if _, err := out.WriteAt(b[:], info.Size()-1); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+// #813 delta-edge gate: base + edge1 + edge2 chain, fork from edge1, two branches,
+// broken/mismatched edge fail-closed with cold fallback, disk AEB1 v2 roundtrip,
+// shared-slot eviction and save/restore measurements.
+func runDeltaGate(c *client, tokA, tokB []int, gen int, add func(string, []int, []int)) error {
+	if len(tokA) < 4 || len(tokB) < 2 {
+		return fmt.Errorf("delta gate: prompts too short (A=%d B=%d)", len(tokA), len(tokB))
+	}
+	n := len(tokA)
+	bEnd := n / 4
+	mEnd := 2 * n / 4
+	pEnd := 3 * n / 4
+	if bEnd < 1 || mEnd <= bEnd || pEnd <= mEnd || pEnd >= n {
+		return fmt.Errorf("delta gate: cannot split prompt A (%d tokens)", n)
+	}
+	base := tokA[:bEnd]
+	mid := tokA[bEnd:mEnd]
+	tail2A := tokA[mEnd:pEnd]
+	finalA := tokA[pEnd:]
+	pB := len(tokB) / 2
+	if pB < 1 || pB >= len(tokB) {
+		pB = 1
+	}
+	tail2B := tokB[:pB]
+	finalB := tokB[pB:]
+	if len(base) == 0 || len(mid) == 0 || len(tail2A) == 0 || len(finalA) == 0 ||
+		len(tail2B) == 0 || len(finalB) == 0 {
+		return errors.New("delta gate: empty segment")
+	}
+	coldSeg := func(tail2, final []int) ([]int, float64, error) {
+		if err := c.reset(); err != nil {
+			return nil, 0, err
+		}
+		var ms float64
+		for _, seg := range [][]int{base, mid, tail2, final} {
+			if _, t, err := c.feedTimed(seg); err != nil {
+				return nil, 0, err
+			} else {
+				ms += t
+			}
+		}
+		out, err := c.generate(gen)
+		return out, ms, err
+	}
+	coldA, prefillA, err := coldSeg(tail2A, finalA)
+	if err != nil {
+		return fmt.Errorf("delta cold A: %w", err)
+	}
+	coldB, prefillB, err := coldSeg(tail2B, finalB)
+	if err != nil {
+		return fmt.Errorf("delta cold B: %w", err)
+	}
+
+	if err := c.reset(); err != nil {
+		return err
+	}
+	if _, tBase, err := c.feedTimed(base); err != nil {
+		return fmt.Errorf("delta feed base: %w", err)
+	} else {
+		fmt.Printf("delta prefill: base_tokens=%d ms=%.2f\n", len(base), tBase)
+	}
+	baseSave, err := c.saveBaseStats(0)
+	if err != nil {
+		return fmt.Errorf("delta base save: %w", err)
+	}
+	if baseSave.Pos != len(base) {
+		return fmt.Errorf("delta base pos %d, want %d", baseSave.Pos, len(base))
+	}
+	if _, tMid, err := c.feedTimed(mid); err != nil {
+		return fmt.Errorf("delta feed mid: %w", err)
+	} else {
+		fmt.Printf("delta prefill: mid_tokens=%d ms=%.2f\n", len(mid), tMid)
+	}
+	e1, err := c.saveEdge(1, 0)
+	if err != nil {
+		return fmt.Errorf("delta save edge1: %w", err)
+	}
+	if e1.From != len(base) || e1.To != len(base)+len(mid) {
+		return fmt.Errorf("delta edge1 range %d..%d, want %d..%d", e1.From, e1.To, len(base), len(base)+len(mid))
+	}
+	if _, tTailA, err := c.feedTimed(tail2A); err != nil {
+		return fmt.Errorf("delta feed tail2A: %w", err)
+	} else {
+		fmt.Printf("delta prefill: tail2A_tokens=%d ms=%.2f\n", len(tail2A), tTailA)
+	}
+	e2, err := c.saveEdge(2, 1)
+	if err != nil {
+		return fmt.Errorf("delta save edge2: %w", err)
+	}
+	if e2.From != e1.To || e2.To != e1.To+len(tail2A) {
+		return fmt.Errorf("delta edge2 range %d..%d, want %d..%d", e2.From, e2.To, e1.To, e1.To+len(tail2A))
+	}
+	// Fork from middle node edge1: restore base -> edge1, prefill B branch prefix, save edge3.
+	if _, err := c.loadBase(0); err != nil {
+		return fmt.Errorf("delta fork BL 0: %w", err)
+	}
+	if _, err := c.loadEdge(1); err != nil {
+		return fmt.Errorf("delta fork DL 1: %w", err)
+	}
+	if _, tTailB, err := c.feedTimed(tail2B); err != nil {
+		return fmt.Errorf("delta feed tail2B: %w", err)
+	} else {
+		fmt.Printf("delta prefill: tail2B_tokens=%d ms=%.2f\n", len(tail2B), tTailB)
+	}
+	e3, err := c.saveEdge(3, 1)
+	if err != nil {
+		return fmt.Errorf("delta save edge3 fork: %w", err)
+	}
+	if e3.From != e1.To || e3.To != e1.To+len(tail2B) {
+		return fmt.Errorf("delta edge3 range %d..%d, want %d..%d", e3.From, e3.To, e1.To, e1.To+len(tail2B))
+	}
+
+	// Fail-closed: edge2 cannot be applied over base (parent is edge1), without corrupting base.
+	if _, err := c.loadBase(0); err != nil {
+		return fmt.Errorf("delta mismatch BL 0: %w", err)
+	}
+	if err := c.expectErr("DL 2", "edge_parent_mismatch"); err != nil {
+		return fmt.Errorf("delta parent mismatch gate: %w", err)
+	}
+	if baseLoad, err := c.loadBaseStats(0); err != nil {
+		return fmt.Errorf("delta chain A BL 0: %w", err)
+	} else {
+		fmt.Printf("delta base: id=0 pos=%d bytes=%d (%.1f MiB) save_ms=%.2f load_ms=%.2f\n",
+			baseSave.Pos, baseSave.Bytes, float64(baseSave.Bytes)/1048576.0, baseSave.MS, baseLoad.MS)
+	}
+	e1Load, err := c.loadEdge(1)
+	if err != nil {
+		return fmt.Errorf("delta chain A DL 1: %w", err)
+	}
+	e2Load, err := c.loadEdge(2)
+	if err != nil {
+		return fmt.Errorf("delta chain A DL 2: %w", err)
+	}
+	fmt.Printf("delta edge: id=1 parent=0 from=%d to=%d bytes=%d (%.1f MiB) save_ms=%.2f load_ms=%.2f\n",
+		e1.From, e1.To, e1.Bytes, float64(e1.Bytes)/1048576.0, e1.MS, e1Load.MS)
+	fmt.Printf("delta edge: id=2 parent=1 from=%d to=%d bytes=%d (%.1f MiB) save_ms=%.2f load_ms=%.2f\n",
+		e2.From, e2.To, e2.Bytes, float64(e2.Bytes)/1048576.0, e2.MS, e2Load.MS)
+	finalAMs := 0.0
+	if _, t, err := c.feedTimed(finalA); err != nil {
+		return fmt.Errorf("delta chain A final prefill: %w", err)
+	} else {
+		finalAMs = t
+	}
+	gotA, err := c.generate(gen)
+	if err != nil {
+		return fmt.Errorf("delta chain A generate: %w", err)
+	}
+	add("delta chain A", coldA, gotA)
+
+	// Second branch B restored from base -> edge1 -> edge3.
+	if _, err := c.loadBase(0); err != nil {
+		return fmt.Errorf("delta chain B BL 0: %w", err)
+	}
+	if _, err := c.loadEdge(1); err != nil {
+		return fmt.Errorf("delta chain B DL 1: %w", err)
+	}
+	e3Load, err := c.loadEdge(3)
+	if err != nil {
+		return fmt.Errorf("delta chain B DL 3: %w", err)
+	}
+	fmt.Printf("delta edge: id=3 parent=1 fork from=%d to=%d bytes=%d (%.1f MiB) save_ms=%.2f load_ms=%.2f\n",
+		e3.From, e3.To, e3.Bytes, float64(e3.Bytes)/1048576.0, e3.MS, e3Load.MS)
+	if _, _, err := c.feedTimed(finalB); err != nil {
+		return fmt.Errorf("delta chain B final prefill: %w", err)
+	}
+	gotB, err := c.generate(gen)
+	if err != nil {
+		return fmt.Errorf("delta chain B generate: %w", err)
+	}
+	add("delta fork B", coldB, gotB)
+
+	// Branch A still restores identically after branch B (trees do not clobber each other).
+	if _, err := c.loadBase(0); err != nil {
+		return fmt.Errorf("delta A2 BL 0: %w", err)
+	}
+	if _, err := c.loadEdge(1); err != nil {
+		return fmt.Errorf("delta A2 DL 1: %w", err)
+	}
+	if _, err := c.loadEdge(2); err != nil {
+		return fmt.Errorf("delta A2 DL 2: %w", err)
+	}
+	if _, _, err := c.feedTimed(finalA); err != nil {
+		return fmt.Errorf("delta A2 final prefill: %w", err)
+	}
+	gotA2, err := c.generate(gen)
+	if err != nil {
+		return fmt.Errorf("delta A2 generate: %w", err)
+	}
+	add("delta branch A after B", coldA, gotA2)
+
+	// Persistence: AEB1 v2 delta write/read (0600), corrupt file fail-closed, cold fallback.
+	dir, err := os.MkdirTemp("", "arc-delta-gate-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "edge2.aeb1")
+	keyHex := strings.Repeat("ab", 32)
+	fpHex := strings.Repeat("cd", 32)
+	wBytes, wMS, err := c.writeEdgeFile(2, keyHex, fpHex, path)
+	if err != nil {
+		return fmt.Errorf("delta DP 2: %w", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode().Perm() != 0o600 {
+		return fmt.Errorf("delta file mode %o, want 600", info.Mode().Perm())
+	}
+	diskLoad, err := c.loadEdgeFile(4, path)
+	if err != nil {
+		return fmt.Errorf("delta DR 4: %w", err)
+	}
+	if diskLoad.From != e2.From || diskLoad.To != e2.To {
+		return fmt.Errorf("delta DR range %d..%d, want %d..%d", diskLoad.From, diskLoad.To, e2.From, e2.To)
+	}
+	fmt.Printf("delta disk: write_bytes=%d (%.1f MiB) file_bytes=%d write_ms=%.2f load_ms=%.2f\n",
+		wBytes, float64(wBytes)/1048576.0, info.Size(), wMS, diskLoad.MS)
+	badPath := filepath.Join(dir, "edge2.corrupt.aeb1")
+	if err := copyAndCorruptLastByte(path, badPath); err != nil {
+		return fmt.Errorf("delta corrupt copy: %w", err)
+	}
+	if err := c.expectErr("DR 9 "+badPath, "edge_bad_file"); err != nil {
+		return fmt.Errorf("delta corrupt file gate: %w", err)
+	}
+	if _, err := c.loadBase(0); err != nil {
+		return fmt.Errorf("delta disk chain BL 0: %w", err)
+	}
+	if _, err := c.loadEdge(1); err != nil {
+		return fmt.Errorf("delta disk chain DL 1: %w", err)
+	}
+	if _, err := c.loadEdge(4); err != nil {
+		return fmt.Errorf("delta disk chain DL 4: %w", err)
+	}
+	if _, _, err := c.feedTimed(finalA); err != nil {
+		return fmt.Errorf("delta disk chain final prefill: %w", err)
+	}
+	gotDisk, err := c.generate(gen)
+	if err != nil {
+		return fmt.Errorf("delta disk chain generate: %w", err)
+	}
+	add("delta disk chain A", coldA, gotDisk)
+	fallbackA, fallbackPrefill, err := coldSeg(tail2A, finalA)
+	if err != nil {
+		return fmt.Errorf("delta fallback cold: %w", err)
+	}
+	add("delta fallback cold", coldA, fallbackA)
+	fmt.Printf("delta timing: cold_prefill_ms=%.2f (A) %.2f (B) %.2f (fallback) | edge_save_ms=%.2f+%.2f restore_ms=%.2f+%.2f final_prefill_ms=%.2f\n",
+		prefillA, prefillB, fallbackPrefill, e1.MS, e2.MS, e1Load.MS, e2Load.MS, finalAMs)
+
+	// Shared slot eviction: fill slots until an eviction is reported, then verify it is gone.
+	if _, err := c.loadBase(0); err != nil {
+		return fmt.Errorf("delta evict BL 0: %w", err)
+	}
+	if _, err := c.loadEdge(1); err != nil {
+		return fmt.Errorf("delta evict DL 1: %w", err)
+	}
+	if _, err := c.loadEdge(2); err != nil {
+		return fmt.Errorf("delta evict DL 2: %w", err)
+	}
+	var evictedID int = -1
+	for i := 0; i < 64; i++ {
+		r, err := c.saveBaseStats(90 + i)
+		if err != nil {
+			return fmt.Errorf("delta eviction save %d: %w", 90+i, err)
+		}
+		if len(r.Evicted) > 0 {
+			evictedID = r.Evicted[0]
+			fmt.Printf("delta eviction: save id=%d evicted=%v bytes=%d\n", 90+i, r.Evicted, r.Bytes)
+			break
+		}
+	}
+	if evictedID < 0 {
+		return errors.New("delta eviction: no evicted id reported after filling shared slots")
+	}
+	if err := c.expectErr(fmt.Sprintf("DL %d", evictedID), "edge_unknown"); err != nil {
+		return fmt.Errorf("delta eviction id %d DL: %w", evictedID, err)
+	}
+	if err := c.expectErr(fmt.Sprintf("BL %d", evictedID), "base_unknown"); err != nil {
+		return fmt.Errorf("delta eviction id %d BL: %w", evictedID, err)
+	}
+	return nil
+}
+
 func runGate(ctx context.Context, s spec, extra map[string]string) ([]cmpResult, readyInfo, error) {
 	c, err := startEngine(ctx, s, extra, s.out)
 	if err != nil {
@@ -855,6 +1388,11 @@ func runGate(ctx context.Context, s spec, extra map[string]string) ([]cmpResult,
 			return results, ready, fmt.Errorf("base continue: %w", err)
 		}
 		add("base prefix restore", fullA, cont)
+		if s.deltaGate && c.caps["base_edges"] == "1" && ready.int("base") >= 6 {
+			if err := runDeltaGate(c, tokA, tokB, s.gen, add); err != nil {
+				return results, ready, err
+			}
+		}
 	}
 	if ready.int("slots") >= 2 {
 		first, err := c.wideGenerate(1, tokA, s.gen)
@@ -1020,6 +1558,7 @@ func run(ctx context.Context) error {
 	fs.StringVar(&s.promptB, "prompt-b", "A tall ship sailed past the harbour at dawn.", "second greedy prompt")
 	fs.StringVar(&s.out, "out", "", "optional engine log output directory")
 	fs.BoolVar(&s.strict, "strict", true, "fail on any greedy token difference")
+	fs.BoolVar(&s.deltaGate, "delta-gate", true, "run delta-edge gate when base_edges=1 and base slots >= 6")
 	fs.Var(&envFlags, "env", "extra engine env KEY=VALUE (repeatable or comma-separated)")
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

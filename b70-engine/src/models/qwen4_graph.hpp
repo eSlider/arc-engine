@@ -837,6 +837,12 @@ public:
     std::unique_ptr<BaseSnapshotStore> bases;
     RunningStateLayout state_layout_;
     bool state_layout_ready = false;
+    // #813: exact restored-snapshot lineage for fail-closed delta edges. Cleared by reset/checkpoint
+    // restore/wide decode; set by every successful base/delta restore or full/edge save.
+    bool active_snapshot_valid_ = false;
+    int active_snapshot_id_ = -1;
+    std::array<uint8_t, 32> active_snapshot_key_{};
+    int active_snapshot_pos_ = 0;
 
     int hc = 4;
     int hc_dim = 8192;
@@ -3646,6 +3652,25 @@ private:
     // #582/#760: size the running-state layout once, from the allocated slabs and the layer list.
     // Only the *active* slab of each ring is copied: the next speculative verify writes the others before
     // reading them, exactly as reset() relies on.
+    void clear_active_snapshot() noexcept {
+        active_snapshot_valid_ = false;
+        active_snapshot_id_ = -1;
+        active_snapshot_key_ = {};
+        active_snapshot_pos_ = 0;
+    }
+
+    void set_active_snapshot(int id, const std::string& key_hex, int pos) noexcept {
+        std::array<uint8_t, 32> key{};
+        if (!base_detail_parse_hex32(key_hex, &key)) {
+            clear_active_snapshot();
+            return;
+        }
+        active_snapshot_valid_ = true;
+        active_snapshot_id_ = id;
+        active_snapshot_key_ = key;
+        active_snapshot_pos_ = pos;
+    }
+
     void init_state_layout() {
         if (state_layout_ready) return;
         ckpt_ple_layers.clear();
@@ -3756,6 +3781,58 @@ private:
 
     size_t base_pooled_rank_off(int r, int pos) const {
         return static_cast<size_t>(r) * base_pooled_rank_bytes(pos);
+    }
+
+    // #813 delta-edge geometry helpers. An edge carries only rows/blocks in [from_pos, to_pos).
+    size_t delta_kv_layer_bytes_for(const LayerShard& lw, int from_pos, int to_pos) const {
+        const int kv_dim = lw.kv_heads * cfg.head_dim;
+        return delta_kv_layer_bytes(kv_mode, kv_dim, from_pos, to_pos, true);
+    }
+    size_t delta_kv_rank_bytes(int from_pos, int to_pos) const {
+        size_t n = 0;
+        for (const LayerShard& lw : ranks[0].layers) {
+            if (lw.k_q8 || lw.k_f16) n += delta_kv_layer_bytes_for(lw, from_pos, to_pos);
+        }
+        return n;
+    }
+    size_t delta_kv_bytes(int from_pos, int to_pos) const {
+        return delta_kv_rank_bytes(from_pos, to_pos) * static_cast<size_t>(tp);
+    }
+    size_t delta_kv_rank_off(int r, int from_pos, int to_pos) const {
+        return static_cast<size_t>(r) * delta_kv_rank_bytes(from_pos, to_pos);
+    }
+    size_t delta_pooled_layer_bytes_for(const LayerShard& lw, int from_pos, int to_pos) const {
+        if (!lw.has_qsa || !(lw.idx_k_pooled || lw.idx_k_pooled_q || lw.idx_k_pooled_codes))
+            return 0;
+        if (base_idx_pool_bytes_per_block(idx_pool_tag(), idx_dim) == 0)
+            throw std::logic_error("Qwen4Graph: invalid indexer pool tag");
+        return delta_pooled_layer_bytes(idx_pool_tag(), idx_dim, kpool, from_pos, to_pos);
+    }
+    size_t delta_pooled_rank_bytes(int from_pos, int to_pos) const {
+        size_t n = 0;
+        for (const LayerShard& lw : ranks[0].layers)
+            n += delta_pooled_layer_bytes_for(lw, from_pos, to_pos);
+        return n;
+    }
+    size_t delta_pooled_bytes(int from_pos, int to_pos) const {
+        return delta_pooled_rank_bytes(from_pos, to_pos) * static_cast<size_t>(tp);
+    }
+    size_t delta_pooled_rank_off(int r, int from_pos, int to_pos) const {
+        return static_cast<size_t>(r) * delta_pooled_rank_bytes(from_pos, to_pos);
+    }
+    bool delta_geometry_ok(const DeltaSnapshotHeader& h) const {
+        if (h.from_pos <= 0 || h.to_pos <= h.from_pos || h.to_pos > max_ctx) return false;
+        if (h.max_ctx != max_ctx || h.tp != tp ||
+            h.kv_q8 != b70_base_snapshot_kv_tag(kv_mode) || h.kpool != kpool ||
+            h.idx_pool_fp8 != idx_pool_tag() || h.kv_layers != base_kv_layers() ||
+            h.idx_layers != base_idx_layers() || h.running_bytes != state_layout_.total())
+            return false;
+        try {
+            return h.kv_bytes == delta_kv_bytes(h.from_pos, h.to_pos) &&
+                   h.pooled_bytes == delta_pooled_bytes(h.from_pos, h.to_pos);
+        } catch (const std::exception&) {
+            return false;
+        }
     }
 
     uint8_t* ensure_base_scratch(int r) {
@@ -4250,6 +4327,7 @@ public:
         ple_uring.drain_discard();
         cur_pos = 0;
         mtp_pos = 0;
+        clear_active_snapshot();
         reset_picture_sequence();
         for (auto& h : slot_token_history) h.clear();
         if (prof_on) {
@@ -4926,6 +5004,7 @@ public:
         if (st->history.size() != static_cast<size_t>(st->pos)) return false;
         const RunningStateLayout& L = ckpts->layout();
         if (st->idx_pool_tag != L.idx_pool_tag) return false;   // fail-closed pool codec tag
+        clear_active_snapshot();   // checkpoint restore is not a base/edge lineage restore
         const size_t ple_layer_bytes = static_cast<size_t>(hc_dim) * 9u * sizeof(float);
         const int tail_rows = (kpool > 1) ? (kpool - 1) : 1;
         for (int r = 0; r < tp; ++r) {
@@ -5204,6 +5283,8 @@ public:
                 bases->drop(id);
                 return false;
             }
+            std::string key_hex;
+            if (bases->entry_key_hex(id, &key_hex)) set_active_snapshot(id, key_hex, P);
         } catch (const std::exception&) {
             bases->drop(id);
             return false;
@@ -5254,6 +5335,7 @@ public:
         const RunningStateLayout& L = state_layout_;
         const int tail_rows = (kpool > 1) ? (kpool - 1) : 1;
         const size_t ple_layer_bytes = static_cast<size_t>(hc_dim) * 9u * sizeof(float);
+        clear_active_snapshot();   // a failed restore must not leave a stale lineage
         auto restore_rank = [&](int r) {
             sycl::queue& q = devs[r].q;
             RankState& rk = ranks[r];
@@ -5538,7 +5620,11 @@ public:
         wide_state_dirty = false;
         if (pos) *pos = P;
         if (bytes) *bytes = snap->ram_bytes();
-        if (bases) bases->mark_restored(id);   // opt-in #147 second chance; no-op when policy is off
+        if (bases) {
+            bases->mark_restored(id);   // opt-in #147 second chance; no-op when policy is off
+            std::string key_hex;
+            if (bases->entry_key_hex(id, &key_hex)) set_active_snapshot(id, key_hex, P);
+        }
         if (prof) {
             const auto prof_t1 = std::chrono::steady_clock::now();
             std::fprintf(stderr,
@@ -5620,6 +5706,564 @@ public:
         }
         if (pos) *pos = h.pos;
         if (bytes) *bytes = need;
+        return true;
+    }
+
+    // ---- #813 delta-edge snapshots (RAM + AEB1 v2) --------------------------------------------
+    // An edge stores only the state after a stored/restored parent: KV rows/scales, pooled indexer
+    // blocks, raw-key tail/running state and the delta token ids [from_pos, to_pos). Edges share
+    // BaseSnapshotStore ids/slots/budget/LRU with full bases and are not pinned by --base-pin.
+    bool supports_delta_snapshots() const override { return supports_base_snapshots(); }
+
+    bool delta_snapshot_save(int id, int parent_id, int* from_pos, int* to_pos, size_t* bytes,
+                             std::vector<int>* evicted, std::string* err) override {
+        auto fail = [&](const char* why) {
+            if (err) *err = why;
+            return false;
+        };
+        if (!supports_delta_snapshots()) return fail("base_unsupported");
+        if (id < 0 || parent_id < 0) return fail("bad_edge_request");
+        if (id == parent_id) return fail("edge_id_conflict");
+        if (cur_pos <= 0 || cur_pos > max_ctx) return fail("edge_failed");
+        init_state_layout();
+        ensure_base_store();
+        if (!bases) return fail("edge_failed");
+        const int from = [&]() {
+            int p = 0;
+            if (bases->entry_exists(parent_id) && bases->entry_terminal_pos(parent_id, &p)) return p;
+            if (!bases->entry_exists(parent_id) && active_snapshot_valid_ &&
+                active_snapshot_id_ == parent_id)
+                return active_snapshot_pos_;
+            return 0;
+        }();
+        const int to = cur_pos;
+        if (from <= 0 || from >= to) {
+            return fail(bases->entry_exists(parent_id) || (active_snapshot_valid_ && active_snapshot_id_ == parent_id)
+                            ? "edge_parent_mismatch" : "edge_parent_unknown");
+        }
+        if (to > max_ctx) return fail("edge_parent_mismatch");
+        std::array<uint8_t, 32> parent_key{};
+        std::vector<int32_t> parent_hist;
+        if (bases->entry_exists(parent_id)) {
+            if (!bases->entry_full_history(parent_id, &parent_hist))
+                return fail("edge_parent_mismatch");
+            std::string pkhex;
+            if (!bases->entry_key_hex(parent_id, &pkhex) ||
+                !base_detail_parse_hex32(pkhex, &parent_key))
+                return fail("edge_parent_mismatch");
+        } else {
+            if (!active_snapshot_valid_ || active_snapshot_id_ != parent_id)
+                return fail("edge_parent_unknown");
+            parent_key = active_snapshot_key_;
+            if (slot_token_history[0].size() < static_cast<size_t>(from))
+                return fail("edge_parent_mismatch");
+            parent_hist.assign(slot_token_history[0].begin(),
+                               slot_token_history[0].begin() + from);
+        }
+        if (parent_hist.size() != static_cast<size_t>(from))
+            return fail("edge_parent_mismatch");
+        if (slot_token_history[0].size() < static_cast<size_t>(to))
+            return fail("edge_parent_mismatch");
+        if (std::memcmp(parent_hist.data(), slot_token_history[0].data(),
+                        static_cast<size_t>(from) * sizeof(int32_t)) != 0)
+            return fail("edge_parent_mismatch");
+        const DeltaParentState active_parent{active_snapshot_valid_, active_snapshot_key_,
+                                             active_snapshot_pos_};
+        if (!active_parent.valid || active_parent.pos != from ||
+            active_parent.key != parent_key)
+            return fail("edge_parent_mismatch");
+
+        const size_t running_need = state_layout_.total();
+        size_t kv_need = 0, pooled_need = 0;
+        try {
+            kv_need = delta_kv_bytes(from, to);
+            pooled_need = delta_pooled_bytes(from, to);
+        } catch (const std::exception&) {
+            return fail("edge_failed");
+        }
+        const size_t delta_tokens = static_cast<size_t>(to - from);
+        const size_t payload_need = DeltaSnapshotHeader::kEncodedBytes +
+                                    delta_tokens * sizeof(int32_t) + running_need + kv_need +
+                                    pooled_need;
+        const size_t full_hist_bytes = static_cast<size_t>(to) * sizeof(int32_t);
+        const size_t reserve_need = payload_need + full_hist_bytes;
+        DeltaSnapshot d;
+        DeltaSnapshotHeader h;
+        std::vector<int32_t> full_hist;
+        std::string key_hex;
+        try {
+            d.header.resize(DeltaSnapshotHeader::kEncodedBytes);
+            d.parent_key = parent_key;
+            d.tokens.assign(slot_token_history[0].begin() + from,
+                            slot_token_history[0].begin() + to);
+            d.running.resize(running_need);
+            d.kv.resize(kv_need);
+            d.pooled.resize(pooled_need);
+            const RunningStateLayout& L = state_layout_;
+            const int tail_rows = (kpool > 1) ? (kpool - 1) : 1;
+            const size_t ple_layer_bytes = static_cast<size_t>(hc_dim) * 9u * sizeof(float);
+            const int rows = to - from;
+            for (int r = 0; r < tp; ++r) {
+                sycl::queue& q = devs[r].q;
+                RankState& rk = ranks[r];
+                q.memcpy(d.running.data() + L.conv_off(r),
+                         rk.d_conv_state_slab + static_cast<size_t>(rk.active_conv_slab) * conv_snap_stride,
+                         L.conv_bytes);
+                q.memcpy(d.running.data() + L.ssm_off(r),
+                         rk.d_ssm_state_slab + static_cast<size_t>(rk.active_ssm_slab) * ssm_snap_stride,
+                         L.ssm_bytes);
+                for (size_t j = 0; j < ckpt_ple_layers.size(); ++j) {
+                    const LayerShard& lw = rk.layers[static_cast<size_t>(ckpt_ple_layers[j])];
+                    q.memcpy(d.running.data() + L.ple_off(r) + j * ple_layer_bytes,
+                             lw.ple_conv_state + static_cast<size_t>(rk.active_ple_slab) * hc_dim * 9,
+                             ple_layer_bytes);
+                }
+                for (size_t j = 0; j < ckpt_idx_layers.size(); ++j) {
+                    const LayerShard& lw = rk.layers[static_cast<size_t>(ckpt_idx_layers[j])];
+                    uint8_t* dst = d.running.data() + L.idx_layer_off(r, static_cast<int>(j));
+                    for (int t = 0; t < tail_rows; ++t) {
+                        const int p = to - tail_rows + t;
+                        if (p < 0) continue;
+                        const int slot = ((p % raw_ring_cap) + raw_ring_cap) % raw_ring_cap;
+                        q.memcpy(dst + static_cast<size_t>(t) * static_cast<size_t>(idx_dim) * sizeof(float),
+                                 lw.idx_k_raw_ring +
+                                     static_cast<size_t>(slot) * static_cast<size_t>(idx_dim),
+                                 static_cast<size_t>(idx_dim) * sizeof(float));
+                    }
+                }
+                if (L.last_h_bytes > 0 && rk.d_last_h) {
+                    q.memcpy(d.running.data() + L.last_h_off(r), rk.d_last_h, L.last_h_bytes);
+                }
+                ensure_vmm_kv_rank(r, to);
+                const bool paged = static_cast<bool>(rk.vmm_kv);
+                uint8_t* scratch = ensure_base_scratch(r);
+                const size_t scratch_bytes = rk.base_scratch_bytes;
+                uint8_t* kv_dst = d.kv.data() + delta_kv_rank_off(r, from, to);
+                uint8_t* pool_dst = d.pooled.data() + delta_pooled_rank_off(r, from, to);
+                for (const LayerShard& lw : rk.layers) {
+                    if (!lw.k_q8 && !lw.k_f16) continue;
+                    const int kv_dim = lw.kv_heads * cfg.head_dim;
+                    const size_t k_row_bytes = static_cast<size_t>(kv_dim) *
+                                               (kv_mode == 0 ? sizeof(sycl::half) : sizeof(int8_t));
+                    const size_t v_row_bytes = (kv_mode == 0)
+                        ? static_cast<size_t>(kv_dim) * sizeof(sycl::half)
+                        : (kv_mode == 1) ? static_cast<size_t>(kv_dim) * sizeof(int8_t)
+                                         : static_cast<size_t>(kv_dim / 2);
+                    const size_t sc_row_bytes =
+                        kv_mode != 0 ? static_cast<size_t>(kv_dim / 32) * sizeof(sycl::half) : 0;
+                    auto d2h = [&](const void* dev, size_t n) {
+                        if (n == 0) return;
+                        if (paged)
+                            vmm_copy_host_dev(q, false, const_cast<void*>(dev), kv_dst, n, scratch,
+                                              scratch_bytes);
+                        else
+                            q.memcpy(kv_dst, dev, n);
+                        kv_dst += n;
+                    };
+                    if (kv_mode == 0) {
+                        d2h(lw.k_f16 + static_cast<size_t>(from) * kv_dim,
+                            static_cast<size_t>(rows) * k_row_bytes);
+                        d2h(lw.v_f16 + static_cast<size_t>(from) * kv_dim,
+                            static_cast<size_t>(rows) * k_row_bytes);
+                    } else {
+                        const int v_row_elems = (kv_mode == 2) ? (kv_dim / 2) : kv_dim;
+                        d2h(lw.k_q8 + static_cast<size_t>(from) * kv_dim,
+                            static_cast<size_t>(rows) * k_row_bytes);
+                        d2h(lw.v_q8 + static_cast<size_t>(from) * v_row_elems,
+                            static_cast<size_t>(rows) * v_row_bytes);
+                        const size_t scale_bytes = static_cast<size_t>(rows) * sc_row_bytes;
+                        d2h(lw.k_sc + static_cast<size_t>(from) * static_cast<size_t>(kv_dim / 32),
+                            scale_bytes);
+                        d2h(lw.v_sc + static_cast<size_t>(from) * static_cast<size_t>(kv_dim / 32),
+                            scale_bytes);
+                        if (kv_mode == 2) {
+                            const size_t sink_bytes = static_cast<size_t>(4) *
+                                                      static_cast<size_t>(kv_dim) *
+                                                      sizeof(uint16_t);
+                            q.memcpy(kv_dst, lw.k_sink, sink_bytes);
+                            kv_dst += sink_bytes;
+                            q.memcpy(kv_dst, lw.v_sink, sink_bytes);
+                            kv_dst += sink_bytes;
+                        }
+                    }
+                    if (lw.has_qsa &&
+                        (lw.idx_k_pooled || lw.idx_k_pooled_q || lw.idx_k_pooled_codes)) {
+                        const int nb_from = from / kpool;
+                        const int nb_to = to / kpool;
+                        const int nb = nb_to - nb_from;
+                        if (nb <= 0) continue;
+                        if (idx_pool_codec == qsa_crht2b::PoolCodec::Crht2b) {
+                            const size_t cb = static_cast<size_t>(nb) * qsa_crht2b::kCodeBytes;
+                            const size_t rb = static_cast<size_t>(nb) * sizeof(sycl::half);
+                            q.memcpy(pool_dst,
+                                     lw.idx_k_pooled_codes +
+                                         static_cast<size_t>(nb_from) * qsa_crht2b::kCodeBytes,
+                                     cb);
+                            pool_dst += cb;
+                            q.memcpy(pool_dst, lw.idx_k_pooled_rms + nb_from, rb);
+                            pool_dst += rb;
+                        } else if (idx_pool_fp8) {
+                            const size_t qb = static_cast<size_t>(nb) * static_cast<size_t>(idx_dim);
+                            const size_t sb = static_cast<size_t>(nb) * sizeof(sycl::half);
+                            q.memcpy(pool_dst,
+                                     lw.idx_k_pooled_q +
+                                         static_cast<size_t>(nb_from) * static_cast<size_t>(idx_dim),
+                                     qb);
+                            pool_dst += qb;
+                            q.memcpy(pool_dst, lw.idx_k_pooled_sc + nb_from, sb);
+                            pool_dst += sb;
+                        } else {
+                            const size_t pb = static_cast<size_t>(nb) *
+                                              static_cast<size_t>(idx_dim) * sizeof(sycl::half);
+                            q.memcpy(pool_dst,
+                                     lw.idx_k_pooled +
+                                         static_cast<size_t>(nb_from) * static_cast<size_t>(idx_dim),
+                                     pb);
+                            pool_dst += pb;
+                        }
+                    }
+                }
+                q.wait_and_throw();
+            }
+            h.from_pos = from;
+            h.to_pos = to;
+            h.max_ctx = max_ctx;
+            h.tp = tp;
+            h.kv_q8 = b70_base_snapshot_kv_tag(kv_mode);
+            h.kv_layers = base_kv_layers();
+            h.idx_layers = base_idx_layers();
+            h.idx_pool_fp8 = idx_pool_tag();
+            h.kpool = kpool;
+            h.running_bytes = running_need;
+            h.kv_bytes = kv_need;
+            h.pooled_bytes = pooled_need;
+            h.payload_crc32c = delta_snapshot_payload_crc(d);
+            const auto enc = encode_delta_snapshot_header(h);
+            d.header.assign(enc.begin(), enc.end());
+            full_hist.reserve(static_cast<size_t>(to));
+            full_hist.insert(full_hist.end(), parent_hist.begin(), parent_hist.end());
+            full_hist.insert(full_hist.end(), d.tokens.begin(), d.tokens.end());
+            key_hex = delta_snapshot_key_hex(parent_key, h, d.tokens);
+        } catch (const std::exception&) {
+            return fail("edge_failed");
+        }
+        DeltaSnapshot* slot = nullptr;
+        try {
+            slot = bases->put_delta(id, reserve_need, evicted);
+        } catch (const std::exception&) {
+            return fail("edge_failed");
+        }
+        if (!slot) return fail("base_budget");
+        try {
+            *slot = std::move(d);
+            if (!bases->bind_delta_key(id, parent_key, key_hex, full_hist, false)) {
+                bases->drop(id);
+                return fail("edge_failed");
+            }
+        } catch (const std::exception&) {
+            bases->drop(id);
+            return fail("edge_failed");
+        }
+        set_active_snapshot(id, key_hex, to);
+        if (from_pos) *from_pos = from;
+        if (to_pos) *to_pos = to;
+        if (bytes) *bytes = reserve_need;
+        return true;
+    }
+
+    bool delta_snapshot_restore(int id, int* from_pos, int* to_pos, size_t* bytes,
+                                std::string* err) override {
+        auto fail = [&](const char* why) {
+            if (err) *err = why;
+            return false;
+        };
+        if (!supports_delta_snapshots()) return fail("base_unsupported");
+        if (id < 0) return fail("bad_edge_request");
+        DeltaSnapshot* snap = bases ? bases->find_delta(id) : nullptr;
+        if (!snap) return fail("edge_unknown");
+        DeltaSnapshotHeader h;
+        std::string why;
+        if (!validate_delta_snapshot(*snap, &h, &why)) return fail("edge_bad_payload");
+        init_state_layout();
+        if (!delta_geometry_ok(h)) return fail("edge_geometry");
+        const DeltaParentState parent{active_snapshot_valid_, active_snapshot_key_,
+                                      active_snapshot_pos_};
+        if (!delta_restore_parent_ok(parent, h, snap->parent_key))
+            return fail("edge_parent_mismatch");
+        if (cur_pos != h.from_pos || mtp_pos != h.from_pos ||
+            slot_token_history[0].size() != static_cast<size_t>(h.from_pos))
+            return fail("edge_parent_mismatch");
+        std::vector<int32_t> expected_full;
+        if (!bases->entry_full_history(id, &expected_full) ||
+            expected_full.size() != static_cast<size_t>(h.to_pos) ||
+            std::memcmp(expected_full.data() + h.from_pos, snap->tokens.data(),
+                        snap->tokens.size() * sizeof(int32_t)) != 0) {
+            return fail("edge_bad_payload");
+        }
+        std::string key_hex;
+        if (!bases->entry_key_hex(id, &key_hex) || key_hex.size() != 64)
+            return fail("edge_bad_payload");
+        if (std::memcmp(slot_token_history[0].data(), expected_full.data(),
+                        static_cast<size_t>(h.from_pos) * sizeof(int32_t)) != 0)
+            return fail("edge_parent_mismatch");
+
+        const RunningStateLayout& L = state_layout_;
+        const int tail_rows = (kpool > 1) ? (kpool - 1) : 1;
+        const size_t ple_layer_bytes = static_cast<size_t>(hc_dim) * 9u * sizeof(float);
+        const int from = h.from_pos;
+        const int to = h.to_pos;
+        clear_active_snapshot();   // any device error below leaves no usable lineage
+        try {
+            for (int r = 0; r < tp; ++r) {
+                sycl::queue& q = devs[r].q;
+                RankState& rk = ranks[r];
+                ensure_vmm_kv_rank(r, to);
+                const bool paged = static_cast<bool>(rk.vmm_kv);
+                uint8_t* scratch = paged ? ensure_base_scratch(r) : nullptr;
+                const size_t scratch_bytes = paged ? rk.base_scratch_bytes : 0;
+                const uint8_t* kv_src = snap->kv.data() + delta_kv_rank_off(r, from, to);
+                const uint8_t* pool_src = snap->pooled.data() + delta_pooled_rank_off(r, from, to);
+                auto h2d = [&](void* dev, size_t n, bool vmm) {
+                    if (n == 0) return;
+                    if (vmm)
+                        vmm_copy_host_dev(q, true, dev, const_cast<uint8_t*>(kv_src), n, scratch,
+                                          scratch_bytes);
+                    else
+                        q.memcpy(dev, kv_src, n);
+                    kv_src += n;
+                };
+                auto direct_h2d = [&](void* dev, const void* src, size_t n) {
+                    if (n == 0) return;
+                    q.memcpy(dev, src, n);
+                };
+                for (const LayerShard& lw : rk.layers) {
+                    if (!lw.k_q8 && !lw.k_f16) continue;
+                    const int kv_dim = lw.kv_heads * cfg.head_dim;
+                    const size_t k_row_bytes = static_cast<size_t>(kv_dim) *
+                                               (kv_mode == 0 ? sizeof(sycl::half) : sizeof(int8_t));
+                    const size_t v_row_bytes = (kv_mode == 0)
+                        ? static_cast<size_t>(kv_dim) * sizeof(sycl::half)
+                        : (kv_mode == 1) ? static_cast<size_t>(kv_dim) * sizeof(int8_t)
+                                         : static_cast<size_t>(kv_dim / 2);
+                    const size_t rows = static_cast<size_t>(to - from);
+                    const size_t sc_row_bytes =
+                        kv_mode != 0 ? static_cast<size_t>(kv_dim / 32) * sizeof(sycl::half) : 0;
+                    if (kv_mode == 0) {
+                        h2d(lw.k_f16 + static_cast<size_t>(from) * kv_dim,
+                            rows * k_row_bytes, paged);
+                        h2d(lw.v_f16 + static_cast<size_t>(from) * kv_dim,
+                            rows * k_row_bytes, paged);
+                    } else {
+                        const int v_row_elems = (kv_mode == 2) ? (kv_dim / 2) : kv_dim;
+                        h2d(lw.k_q8 + static_cast<size_t>(from) * kv_dim,
+                            rows * k_row_bytes, paged);
+                        h2d(lw.v_q8 + static_cast<size_t>(from) * v_row_elems,
+                            rows * v_row_bytes, paged);
+                        h2d(lw.k_sc + static_cast<size_t>(from) * static_cast<size_t>(kv_dim / 32),
+                            rows * sc_row_bytes, false);
+                        h2d(lw.v_sc + static_cast<size_t>(from) * static_cast<size_t>(kv_dim / 32),
+                            rows * sc_row_bytes, false);
+                        if (kv_mode == 2) {
+                            const size_t sink_bytes = static_cast<size_t>(4) *
+                                                      static_cast<size_t>(kv_dim) *
+                                                      sizeof(uint16_t);
+                            direct_h2d(lw.k_sink, kv_src, sink_bytes);
+                            kv_src += sink_bytes;
+                            direct_h2d(lw.v_sink, kv_src, sink_bytes);
+                            kv_src += sink_bytes;
+                        }
+                    }
+                    if (lw.has_qsa &&
+                        (lw.idx_k_pooled || lw.idx_k_pooled_q || lw.idx_k_pooled_codes)) {
+                        const int nb_from = from / kpool;
+                        const int nb_to = to / kpool;
+                        const int nb = nb_to - nb_from;
+                        if (nb <= 0) continue;
+                        if (idx_pool_codec == qsa_crht2b::PoolCodec::Crht2b) {
+                            const size_t cb = static_cast<size_t>(nb) * qsa_crht2b::kCodeBytes;
+                            const size_t rb = static_cast<size_t>(nb) * sizeof(sycl::half);
+                            direct_h2d(lw.idx_k_pooled_codes +
+                                           static_cast<size_t>(nb_from) * qsa_crht2b::kCodeBytes,
+                                       pool_src, cb);
+                            pool_src += cb;
+                            direct_h2d(lw.idx_k_pooled_rms + nb_from, pool_src, rb);
+                            pool_src += rb;
+                        } else if (idx_pool_fp8) {
+                            const size_t qb = static_cast<size_t>(nb) * static_cast<size_t>(idx_dim);
+                            const size_t sb = static_cast<size_t>(nb) * sizeof(sycl::half);
+                            direct_h2d(lw.idx_k_pooled_q +
+                                           static_cast<size_t>(nb_from) * static_cast<size_t>(idx_dim),
+                                       pool_src, qb);
+                            pool_src += qb;
+                            direct_h2d(lw.idx_k_pooled_sc + nb_from, pool_src, sb);
+                            pool_src += sb;
+                        } else {
+                            const size_t pb = static_cast<size_t>(nb) *
+                                              static_cast<size_t>(idx_dim) * sizeof(sycl::half);
+                            direct_h2d(lw.idx_k_pooled +
+                                           static_cast<size_t>(nb_from) * static_cast<size_t>(idx_dim),
+                                       pool_src, pb);
+                            pool_src += pb;
+                        }
+                    }
+                }
+                direct_h2d(rk.d_conv_state_slab, snap->running.data() + L.conv_off(r),
+                           L.conv_bytes);
+                direct_h2d(rk.d_ssm_state_slab, snap->running.data() + L.ssm_off(r),
+                           L.ssm_bytes);
+                for (size_t j = 0; j < ckpt_ple_layers.size(); ++j) {
+                    const LayerShard& lw = rk.layers[static_cast<size_t>(ckpt_ple_layers[j])];
+                    direct_h2d(lw.ple_conv_state,
+                               snap->running.data() + L.ple_off(r) + j * ple_layer_bytes,
+                               ple_layer_bytes);
+                }
+                for (size_t j = 0; j < ckpt_idx_layers.size(); ++j) {
+                    const LayerShard& lw = rk.layers[static_cast<size_t>(ckpt_idx_layers[j])];
+                    const uint8_t* src = snap->running.data() + L.idx_layer_off(r, static_cast<int>(j));
+                    for (int t = 0; t < tail_rows; ++t) {
+                        const int p = to - tail_rows + t;
+                        if (p < 0) continue;
+                        const int slot = ((p % raw_ring_cap) + raw_ring_cap) % raw_ring_cap;
+                        direct_h2d(lw.idx_k_raw_ring +
+                                       static_cast<size_t>(slot) * static_cast<size_t>(idx_dim),
+                                   src + static_cast<size_t>(t) * static_cast<size_t>(idx_dim) *
+                                             sizeof(float),
+                                   static_cast<size_t>(idx_dim) * sizeof(float));
+                    }
+                }
+                if (L.last_h_bytes > 0 && rk.d_last_h) {
+                    direct_h2d(rk.d_last_h, snap->running.data() + L.last_h_off(r),
+                               L.last_h_bytes);
+                }
+                q.wait_and_throw();
+                rk.active_conv_slab = 0;
+                rk.active_ssm_slab = 0;
+                rk.active_ple_slab = 0;
+                rk.dc_used = false;
+                rk.qsa_sel_reuse_nv = -1;
+                rk.tree_active = false;
+            }
+        } catch (const std::exception&) {
+            return fail("edge_failed");
+        }
+        reset_picture_sequence();
+        cur_pos = to;
+        mtp_pos = to;
+        slot_token_history[0].resize(static_cast<size_t>(to));
+        std::memcpy(slot_token_history[0].data() + from, snap->tokens.data(),
+                    snap->tokens.size() * sizeof(int32_t));
+        for (size_t s = 1; s < slot_token_history.size(); ++s) slot_token_history[s].clear();
+        if (df2) df2->xedraft_reset_history();
+        lookup.clear();
+        mtp_lookup.clear();
+        lk_shadow.reset();
+        lk_yield = qdf2::kLookupYieldInit;
+        mtp_lk_yield = 0.0f;
+        mtp_lookup_calibrated = false;
+        mtp_yield = qdf2::kDf2YieldInit;
+        df2_yield = qdf2::kDf2YieldInit;
+        df2_widen.reset();
+        df2_sl_scanned = 0;
+        df2_shortlist_widened = false;
+        df2_ctx_lo = -1;
+        df2_depth.reset();
+        wide_state_dirty = false;
+        set_active_snapshot(id, key_hex, to);
+        bases->mark_restored(id);
+        if (from_pos) *from_pos = from;
+        if (to_pos) *to_pos = to;
+        if (bytes) *bytes = snap->ram_bytes();
+        return true;
+    }
+
+    bool delta_snapshot_drop(int id) override { return bases && bases->drop(id); }
+
+    bool delta_snapshot_write_file(int id, const std::string& path,
+                                   const std::array<uint8_t, 32>& key,
+                                   const std::array<uint8_t, 32>& fp,
+                                   size_t* bytes, std::string* err) override {
+        if (!supports_delta_snapshots() || id < 0) {
+            if (err) *err = "base_unsupported";
+            return false;
+        }
+        const DeltaSnapshot* snap = bases ? bases->peek_delta(id) : nullptr;
+        if (!snap) {
+            if (err) *err = "edge_unknown";
+            return false;
+        }
+        std::string why;
+        if (!write_delta_snapshot_aeb1(path, *snap, key, fp, &why)) {
+            if (err) *err = "edge_write_failed";
+            return false;
+        }
+        if (bytes) *bytes = snap->ram_bytes();
+        return true;
+    }
+
+    bool delta_snapshot_load_file(int id, const std::string& path, int* from_pos, int* to_pos,
+                                  size_t* bytes, std::vector<int>* evicted,
+                                  std::string* err) override {
+        if (!supports_delta_snapshots() || id < 0) {
+            if (err) *err = "base_unsupported";
+            return false;
+        }
+        init_state_layout();
+        ensure_base_store();
+        DeltaSnapshot snap;
+        Aeb1Header ah;
+        std::string why;
+        if (!read_delta_snapshot_aeb1(path, &snap, &ah, &why)) {
+            std::fprintf(stderr, "[arc-engine] delta load %d rejected: %s\n", id, why.c_str());
+            if (err) *err = "edge_bad_file";
+            return false;
+        }
+        DeltaSnapshotHeader h;
+        if (!validate_delta_snapshot(snap, &h, &why) || !delta_geometry_ok(h)) {
+            if (err) *err = "edge_bad_file";
+            return false;
+        }
+        const std::string parent_key_hex = base_detail_hex32(ah.parent_key);
+        const int parent_id = bases->find_id_by_key(parent_key_hex, h.from_pos);
+        if (parent_id < 0) {
+            if (err) *err = "edge_parent_unknown";
+            return false;
+        }
+        std::vector<int32_t> parent_hist;
+        if (!bases->entry_full_history(parent_id, &parent_hist) ||
+            parent_hist.size() != static_cast<size_t>(h.from_pos)) {
+            if (err) *err = "edge_parent_mismatch";
+            return false;
+        }
+        std::vector<int32_t> full_hist = parent_hist;
+        full_hist.insert(full_hist.end(), snap.tokens.begin(), snap.tokens.end());
+        const std::string key_hex = delta_snapshot_key_hex(ah.parent_key, h, snap.tokens);
+        const size_t reserve_need = snap.ram_bytes() + full_hist.size() * sizeof(int32_t);
+        DeltaSnapshot* slot = nullptr;
+        try {
+            slot = bases->put_delta(id, reserve_need, evicted);
+        } catch (const std::exception&) {
+            if (err) *err = "edge_failed";
+            return false;
+        }
+        if (!slot) {
+            if (err) *err = "base_budget";
+            return false;
+        }
+        try {
+            *slot = std::move(snap);
+            if (!bases->bind_delta_key(id, ah.parent_key, key_hex, full_hist, false)) {
+                bases->drop(id);
+                if (err) *err = "edge_failed";
+                return false;
+            }
+        } catch (const std::exception&) {
+            bases->drop(id);
+            if (err) *err = "edge_failed";
+            return false;
+        }
+        if (from_pos) *from_pos = h.from_pos;
+        if (to_pos) *to_pos = h.to_pos;
+        if (bytes) *bytes = reserve_need;
         return true;
     }
 
@@ -10282,6 +10926,7 @@ public:
     void forward_wide_batch(
         const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int B, int32_t* out_next_tokens
     ) override {
+        clear_active_snapshot();
         if (json_active()) throw std::invalid_argument("Qwen4 JSON output requires a single sequence");
         if (B <= 0 || B > wide_slots || B > MAX_WIDE_SLOTS) {
             throw std::runtime_error("Invalid Qwen4 wide batch size " + std::to_string(B) +
@@ -10390,6 +11035,7 @@ public:
 
     void forward_wide_prefill_chunk(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr,
                                     int R, int32_t* out_next_by_slot) override {
+        clear_active_snapshot();
         if (!wide_chunk_prefill_on) {
             throw std::runtime_error("Qwen4 wide chunk prefill requires opt-in B70_WIDE_CHUNK_PREFILL=1");
         }

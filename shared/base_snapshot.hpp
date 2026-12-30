@@ -338,11 +338,282 @@ inline bool validate_base_snapshot(const BaseSnapshot& s, BaseSnapshotHeader* hd
     return true;
 }
 
+// Delta-edge snapshots (#813). An edge stores only the state added after its parent position:
+// delta token ids [from_pos, to_pos), the running state at to_pos, KV rows/scales for
+// [from_pos, to_pos) and the QSA pooled indexer blocks completed in that range. The parent is a
+// full base snapshot or another delta edge; restore is allowed only on top of the exact restored
+// parent (matching identity and position).
+struct DeltaSnapshotHeader {
+    static constexpr uint32_t kMagic = 0x314E5344u;   // "DSN1"
+    static constexpr uint32_t kVersion = 1;
+    static constexpr std::size_t kEncodedBytes = 80;
+
+    uint32_t magic = kMagic;
+    uint32_t version = kVersion;
+    int32_t from_pos = 0;
+    int32_t to_pos = 0;
+    int32_t max_ctx = 0;
+    int32_t tp = 1;
+    int32_t kv_q8 = 0;
+    int32_t kv_layers = 0;
+    int32_t idx_layers = 0;
+    int32_t idx_pool_fp8 = 0;
+    int32_t kpool = 0;
+    uint64_t running_bytes = 0;
+    uint64_t kv_bytes = 0;       // delta KV rows/scales (+ q4v sinks) only
+    uint64_t pooled_bytes = 0;   // delta QSA pooled blocks only
+    uint32_t payload_crc32c = 0;
+    uint32_t header_crc32c = 0;
+};
+
+inline std::array<uint8_t, DeltaSnapshotHeader::kEncodedBytes> encode_delta_snapshot_header(
+        const DeltaSnapshotHeader& h) {
+    std::array<uint8_t, DeltaSnapshotHeader::kEncodedBytes> out{};
+    auto* d = out.data();
+    base_detail::put_u32(d + 0, h.magic);
+    base_detail::put_u32(d + 4, h.version);
+    base_detail::put_u32(d + 8, static_cast<uint32_t>(h.from_pos));
+    base_detail::put_u32(d + 12, static_cast<uint32_t>(h.to_pos));
+    base_detail::put_u32(d + 16, static_cast<uint32_t>(h.max_ctx));
+    base_detail::put_u32(d + 20, static_cast<uint32_t>(h.tp));
+    base_detail::put_u32(d + 24, static_cast<uint32_t>(h.kv_q8));
+    base_detail::put_u32(d + 28, static_cast<uint32_t>(h.kv_layers));
+    base_detail::put_u32(d + 32, static_cast<uint32_t>(h.idx_layers));
+    base_detail::put_u32(d + 36, static_cast<uint32_t>(h.idx_pool_fp8));
+    base_detail::put_u32(d + 40, static_cast<uint32_t>(h.kpool));
+    base_detail::put_u32(d + 44, 0);   // reserved
+    base_detail::put_u64(d + 48, h.running_bytes);
+    base_detail::put_u64(d + 56, h.kv_bytes);
+    base_detail::put_u64(d + 64, h.pooled_bytes);
+    base_detail::put_u32(d + 72, h.payload_crc32c);
+    base_detail::put_u32(d + 76, 0);
+    const uint32_t hc =
+        base_detail::crc32c_update(0, d, DeltaSnapshotHeader::kEncodedBytes - 4);
+    base_detail::put_u32(d + 76, hc);
+    return out;
+}
+
+inline bool decode_delta_snapshot_header(const uint8_t* data, std::size_t n,
+                                         DeltaSnapshotHeader* out, std::string* why = nullptr) {
+    if (n != DeltaSnapshotHeader::kEncodedBytes) {
+        if (why) *why = "bad delta header size";
+        return false;
+    }
+    const uint32_t want_crc = base_detail::get_u32(data + DeltaSnapshotHeader::kEncodedBytes - 4);
+    std::array<uint8_t, DeltaSnapshotHeader::kEncodedBytes> copy{};
+    std::memcpy(copy.data(), data, DeltaSnapshotHeader::kEncodedBytes);
+    base_detail::put_u32(copy.data() + DeltaSnapshotHeader::kEncodedBytes - 4, 0);
+    const uint32_t got_crc =
+        base_detail::crc32c_update(0, copy.data(), DeltaSnapshotHeader::kEncodedBytes - 4);
+    if (want_crc != got_crc) {
+        if (why) *why = "delta header crc mismatch";
+        return false;
+    }
+    DeltaSnapshotHeader h;
+    h.magic = base_detail::get_u32(data + 0);
+    h.version = base_detail::get_u32(data + 4);
+    h.from_pos = static_cast<int32_t>(base_detail::get_u32(data + 8));
+    h.to_pos = static_cast<int32_t>(base_detail::get_u32(data + 12));
+    h.max_ctx = static_cast<int32_t>(base_detail::get_u32(data + 16));
+    h.tp = static_cast<int32_t>(base_detail::get_u32(data + 20));
+    h.kv_q8 = static_cast<int32_t>(base_detail::get_u32(data + 24));
+    h.kv_layers = static_cast<int32_t>(base_detail::get_u32(data + 28));
+    h.idx_layers = static_cast<int32_t>(base_detail::get_u32(data + 32));
+    h.idx_pool_fp8 = static_cast<int32_t>(base_detail::get_u32(data + 36));
+    h.kpool = static_cast<int32_t>(base_detail::get_u32(data + 40));
+    h.running_bytes = base_detail::get_u64(data + 48);
+    h.kv_bytes = base_detail::get_u64(data + 56);
+    h.pooled_bytes = base_detail::get_u64(data + 64);
+    h.payload_crc32c = base_detail::get_u32(data + 72);
+    h.header_crc32c = want_crc;
+    if (h.magic != DeltaSnapshotHeader::kMagic || h.version != DeltaSnapshotHeader::kVersion) {
+        if (why) *why = "bad delta magic/version";
+        return false;
+    }
+    if (!base_idx_pool_tag_valid(h.idx_pool_fp8)) {
+        if (why) *why = "bad delta indexer pool tag";
+        return false;
+    }
+    if (h.from_pos < 0 || h.to_pos <= h.from_pos || h.max_ctx <= 0 || h.to_pos > h.max_ctx ||
+        h.tp <= 0 || h.kpool <= 0) {
+        if (why) *why = "bad delta geometry";
+        return false;
+    }
+    if (h.running_bytes > (1ull << 34) || h.kv_bytes > (1ull << 34) ||
+        h.pooled_bytes > (1ull << 34)) {
+        if (why) *why = "delta payload too large";
+        return false;
+    }
+    if (out) *out = h;
+    return true;
+}
+
+struct DeltaSnapshot {
+    std::vector<uint8_t> header;     // encoded DeltaSnapshotHeader (80 bytes)
+    std::array<uint8_t, 32> parent_key{};   // identity digest of the exact parent state
+    std::vector<int32_t> tokens;     // delta token ids [from_pos, to_pos)
+    HostBytes running;               // full running state at to_pos
+    HostBytes kv;                    // delta KV rows/scales (+ q4v sinks)
+    HostBytes pooled;                // delta pooled indexer blocks
+
+    std::size_t ram_bytes() const {
+        return header.size() + tokens.size() * sizeof(int32_t) + running.size() + kv.size() +
+               pooled.size();
+    }
+};
+
+inline uint32_t delta_snapshot_payload_crc(const DeltaSnapshot& s) {
+    uint32_t crc = 0;
+    crc = base_detail::crc32c_update(crc, s.tokens.data(), s.tokens.size() * sizeof(int32_t));
+    crc = base_detail::crc32c_update(crc, s.running.data(), s.running.size());
+    crc = base_detail::crc32c_update(crc, s.kv.data(), s.kv.size());
+    crc = base_detail::crc32c_update(crc, s.pooled.data(), s.pooled.size());
+    return crc;
+}
+
+inline bool validate_delta_snapshot_structure(const DeltaSnapshot& s,
+                                              DeltaSnapshotHeader* hdr_out = nullptr,
+                                              std::string* why = nullptr) {
+    DeltaSnapshotHeader h;
+    if (!decode_delta_snapshot_header(s.header.data(), s.header.size(), &h, why)) return false;
+    if (s.tokens.size() != static_cast<std::size_t>(h.to_pos - h.from_pos)) {
+        if (why) *why = "delta token count mismatch";
+        return false;
+    }
+    if (s.running.size() != h.running_bytes || s.kv.size() != h.kv_bytes ||
+        s.pooled.size() != h.pooled_bytes) {
+        if (why) *why = "delta payload size mismatch";
+        return false;
+    }
+    if (hdr_out) *hdr_out = h;
+    return true;
+}
+
+inline bool validate_delta_snapshot(const DeltaSnapshot& s, DeltaSnapshotHeader* hdr_out = nullptr,
+                                    std::string* why = nullptr,
+                                    const uint32_t* payload_crc = nullptr) {
+    DeltaSnapshotHeader h;
+    if (!validate_delta_snapshot_structure(s, &h, why)) return false;
+    const uint32_t got_crc = payload_crc ? *payload_crc : delta_snapshot_payload_crc(s);
+    if (got_crc != h.payload_crc32c) {
+        if (why) *why = "delta payload crc mismatch";
+        return false;
+    }
+    if (hdr_out) *hdr_out = h;
+    return true;
+}
+
+// Per-layer delta byte geometry, shared by engine save/restore and host tests.
+// q4v keeps B70_KV_SINK_POS (=4) exact sink positions; they are part of every q4v delta.
+inline std::size_t delta_kv_layer_bytes(int kv_mode, int kv_dim, int from_pos, int to_pos,
+                                        bool include_sinks = true) {
+    if (to_pos <= from_pos || kv_dim <= 0) return 0;
+    constexpr std::size_t kSinkPos = 4;
+    const std::size_t rows = static_cast<std::size_t>(to_pos - from_pos);
+    const std::size_t row_k = static_cast<std::size_t>(kv_dim) *
+                              (kv_mode == 0 ? sizeof(uint16_t) : sizeof(uint8_t));
+    const std::size_t row_v = (kv_mode == 0) ? static_cast<std::size_t>(kv_dim) * sizeof(uint16_t)
+                             : (kv_mode == 1) ? static_cast<std::size_t>(kv_dim) * sizeof(uint8_t)
+                                              : static_cast<std::size_t>(kv_dim / 2);
+    const std::size_t scales = kv_mode != 0
+        ? 2u * rows * static_cast<std::size_t>(kv_dim / 32) * sizeof(uint16_t)
+        : 0u;
+    const std::size_t sinks =
+        (kv_mode == 2 && include_sinks)
+            ? 2u * kSinkPos * static_cast<std::size_t>(kv_dim) * sizeof(uint16_t)
+            : 0u;
+    return rows * (row_k + row_v) + scales + sinks;
+}
+
+inline std::size_t delta_pooled_layer_bytes(int32_t pool_tag, int idx_dim, int kpool,
+                                            int from_pos, int to_pos) {
+    if (to_pos <= from_pos || kpool <= 0) return 0;
+    const int nb_from = from_pos / kpool;
+    const int nb_to = to_pos / kpool;
+    if (nb_to <= nb_from) return 0;
+    return static_cast<std::size_t>(nb_to - nb_from) *
+           base_idx_pool_bytes_per_block(pool_tag, idx_dim);
+}
+
+inline std::string base_detail_hex32(const std::array<uint8_t, 32>& v) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(64, '0');
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        out[2 * i] = kHex[v[i] >> 4];
+        out[2 * i + 1] = kHex[v[i] & 0x0fu];
+    }
+    return out;
+}
+
+inline bool base_detail_parse_hex32(const std::string& s, std::array<uint8_t, 32>* out) {
+    if (s.size() != 64) return false;
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::array<uint8_t, 32> v{};
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        const int hi = nib(s[2 * i]);
+        const int lo = nib(s[2 * i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        v[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    if (out) *out = v;
+    return true;
+}
+
+inline std::string delta_snapshot_key_hex(const std::array<uint8_t, 32>& parent_key,
+                                          const DeltaSnapshotHeader& h,
+                                          const std::vector<int32_t>& delta_tokens) {
+    std::vector<uint8_t> buf;
+    static constexpr char kDomain[] = "b70-delta-edge-key-v1";
+    buf.insert(buf.end(), kDomain, kDomain + sizeof(kDomain) - 1);
+    buf.insert(buf.end(), parent_key.begin(), parent_key.end());
+    auto put32 = [&](uint32_t v) {
+        buf.push_back(static_cast<uint8_t>(v));
+        buf.push_back(static_cast<uint8_t>(v >> 8));
+        buf.push_back(static_cast<uint8_t>(v >> 16));
+        buf.push_back(static_cast<uint8_t>(v >> 24));
+    };
+    put32(DeltaSnapshotHeader::kVersion);
+    put32(static_cast<uint32_t>(h.from_pos));
+    put32(static_cast<uint32_t>(h.to_pos));
+    put32(static_cast<uint32_t>(h.max_ctx));
+    put32(static_cast<uint32_t>(h.tp));
+    put32(static_cast<uint32_t>(h.kv_q8));
+    put32(static_cast<uint32_t>(h.kv_layers));
+    put32(static_cast<uint32_t>(h.idx_layers));
+    put32(static_cast<uint32_t>(h.idx_pool_fp8));
+    put32(static_cast<uint32_t>(h.kpool));
+    put32(static_cast<uint32_t>(delta_tokens.size()));
+    buf.resize(buf.size() + delta_tokens.size() * sizeof(int32_t));
+    if (!delta_tokens.empty())
+        std::memcpy(buf.data() + buf.size() - delta_tokens.size() * sizeof(int32_t),
+                    delta_tokens.data(), delta_tokens.size() * sizeof(int32_t));
+    return sha256_hex(buf.data(), buf.size());
+}
+
+// Active restored snapshot lineage used by fail-closed delta restore. An edge may be applied
+// only when the engine's active parent state has the exact parent key and position.
+struct DeltaParentState {
+    bool valid = false;
+    std::array<uint8_t, 32> key{};
+    int32_t pos = 0;
+};
+
+inline bool delta_restore_parent_ok(const DeltaParentState& parent,
+                                    const DeltaSnapshotHeader& h,
+                                    const std::array<uint8_t, 32>& expected_parent_key) {
+    return parent.valid && parent.pos == h.from_pos && parent.key == expected_parent_key;
+}
+
 // AEB1 file container (#761). Layout (little-endian, little-endian token ids in history):
-//   0   u32 magic 0x31424541 ("AEB1")     16  [32] sha256 base key (tokens+len+fingerprint)
-//   4   u32 version (1)                   48  [32] sha256 engine fingerprint string
-//   8   u32 header_bytes (512)            80  u32 token_count (= inner pos)
-//   12  u32 flags (0)                     84  u32 reserved
+//   0   u32 magic 0x31424541 ("AEB1")     16  [32] sha256 base/edge key
+//   4   u32 version (1 full, 2 delta)     48  [32] sha256 engine fingerprint string
+//   8   u32 header_bytes (512)            80  u32 token_count (= inner pos; delta = to_pos)
+//   12  u32 flags (0)                     84  u32 kind (v1=0 full, v2=1 delta)
 //                                         88  u64 created_unix
 //                                         96  u64 payload_bytes
 //                                         104 u32 payload_crc32c
@@ -350,11 +621,18 @@ inline bool validate_base_snapshot(const BaseSnapshot& s, BaseSnapshotHeader* hd
 //                                         112 u32 inner_header_bytes (80)
 //                                         116 u32 reserved
 //                                         120 u64 reserved
-//                                         128 [80] embedded BaseSnapshotHeader
-//                                         208..511 zero padding
+//                                         128 [80] embedded BaseSnapshotHeader (v1) or DeltaSnapshotHeader (v2)
+//   v2 delta:                            208 [32] parent identity hash
+//                                         240 u32 from_pos
+//                                         244 u32 to_pos
+//                                         248..511 zero padding
+// v1 full files remain byte-identical and are still read by read_base_snapshot_aeb1.
 struct Aeb1Header {
     static constexpr uint32_t kMagic = 0x31424541u;   // "AEB1"
     static constexpr uint32_t kVersion = 1;
+    static constexpr uint32_t kVersionDelta = 2;
+    static constexpr uint32_t kKindFull = 0;
+    static constexpr uint32_t kKindDelta = 1;
     static constexpr std::size_t kBytes = 512;
     static constexpr std::size_t kPayloadOff = 512;
 
@@ -365,12 +643,16 @@ struct Aeb1Header {
     std::array<uint8_t, 32> base_key{};
     std::array<uint8_t, 32> fingerprint{};
     uint32_t token_count = 0;
+    uint32_t kind = kKindFull;
     uint64_t created_unix = 0;
     uint64_t payload_bytes = 0;
     uint32_t payload_crc32c = 0;
     uint32_t header_crc32c = 0;
     uint32_t inner_header_bytes = static_cast<uint32_t>(BaseSnapshotHeader::kEncodedBytes);
     std::array<uint8_t, BaseSnapshotHeader::kEncodedBytes> inner{};
+    std::array<uint8_t, 32> parent_key{};
+    uint32_t from_pos = 0;
+    uint32_t to_pos = 0;
 };
 
 inline std::array<uint8_t, Aeb1Header::kBytes> encode_aeb1_header(const Aeb1Header& h) {
@@ -383,7 +665,7 @@ inline std::array<uint8_t, Aeb1Header::kBytes> encode_aeb1_header(const Aeb1Head
     std::memcpy(d + 16, h.base_key.data(), h.base_key.size());
     std::memcpy(d + 48, h.fingerprint.data(), h.fingerprint.size());
     base_detail::put_u32(d + 80, h.token_count);
-    base_detail::put_u32(d + 84, 0);
+    base_detail::put_u32(d + 84, h.version == Aeb1Header::kVersion ? 0u : h.kind);
     base_detail::put_u64(d + 88, h.created_unix);
     base_detail::put_u64(d + 96, h.payload_bytes);
     base_detail::put_u32(d + 104, h.payload_crc32c);
@@ -392,6 +674,11 @@ inline std::array<uint8_t, Aeb1Header::kBytes> encode_aeb1_header(const Aeb1Head
     base_detail::put_u32(d + 116, 0);
     base_detail::put_u64(d + 120, 0);
     std::memcpy(d + 128, h.inner.data(), h.inner.size());
+    if (h.version == Aeb1Header::kVersionDelta) {
+        std::memcpy(d + 208, h.parent_key.data(), h.parent_key.size());
+        base_detail::put_u32(d + 240, h.from_pos);
+        base_detail::put_u32(d + 244, h.to_pos);
+    }
     const uint32_t hc = base_detail::crc32c_update(0, d, Aeb1Header::kBytes);
     base_detail::put_u32(d + 108, hc);
     return out;
@@ -420,15 +707,35 @@ inline bool decode_aeb1_header(const uint8_t* data, std::size_t n, Aeb1Header* o
     std::memcpy(h.base_key.data(), data + 16, h.base_key.size());
     std::memcpy(h.fingerprint.data(), data + 48, h.fingerprint.size());
     h.token_count = base_detail::get_u32(data + 80);
+    h.kind = base_detail::get_u32(data + 84);
     h.created_unix = base_detail::get_u64(data + 88);
     h.payload_bytes = base_detail::get_u64(data + 96);
     h.payload_crc32c = base_detail::get_u32(data + 104);
     h.header_crc32c = want_crc;
     h.inner_header_bytes = base_detail::get_u32(data + 112);
     std::memcpy(h.inner.data(), data + 128, h.inner.size());
-    if (h.magic != Aeb1Header::kMagic || h.version != Aeb1Header::kVersion ||
-        h.header_bytes != Aeb1Header::kBytes ||
+    if (h.magic != Aeb1Header::kMagic || h.header_bytes != Aeb1Header::kBytes ||
         h.inner_header_bytes != BaseSnapshotHeader::kEncodedBytes) {
+        if (why) *why = "bad aeb1 magic/version/header";
+        return false;
+    }
+    if (h.version == Aeb1Header::kVersion) {
+        if (h.kind != Aeb1Header::kKindFull) {
+            if (why) *why = "bad aeb1 v1 kind";
+            return false;
+        }
+        h.parent_key = {};
+        h.from_pos = 0;
+        h.to_pos = 0;
+    } else if (h.version == Aeb1Header::kVersionDelta) {
+        if (h.kind != Aeb1Header::kKindDelta) {
+            if (why) *why = "bad aeb1 v2 kind";
+            return false;
+        }
+        std::memcpy(h.parent_key.data(), data + 208, h.parent_key.size());
+        h.from_pos = base_detail::get_u32(data + 240);
+        h.to_pos = base_detail::get_u32(data + 244);
+    } else {
         if (why) *why = "bad aeb1 magic/version/header";
         return false;
     }
@@ -679,6 +986,10 @@ inline bool read_base_snapshot_aeb1(const std::string& path, BaseSnapshot* out,
     }
     Aeb1Header ah;
     if (!decode_aeb1_header(raw.data(), raw.size(), &ah, why)) return false;
+    if (ah.version != Aeb1Header::kVersion || ah.kind != Aeb1Header::kKindFull) {
+        if (why) *why = "not a full AEB1 file";
+        return false;
+    }
     BaseSnapshotHeader ih;
     if (!decode_base_snapshot_header(ah.inner.data(), ah.inner.size(), &ih, why)) return false;
     if (ih.pos <= 0 || ih.max_ctx <= 0 || ih.tp <= 0) {
@@ -711,6 +1022,167 @@ inline bool read_base_snapshot_aeb1(const std::string& path, BaseSnapshot* out,
     uint32_t payload_crc = 0;
     if (!base_detail::read_payload_file(path, file_size, segs, &payload_crc, why)) return false;
     if (!validate_base_snapshot(s, &ih, why, &payload_crc)) return false;
+    if (header_out) *header_out = ah;
+    *out = std::move(s);
+    return true;
+}
+
+namespace base_detail {
+inline bool read_aeb1_file_header(const std::string& path, uint64_t* file_size,
+                                  std::array<uint8_t, Aeb1Header::kBytes>* raw,
+                                  std::string* why = nullptr) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (why) *why = "open failed";
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < static_cast<off_t>(Aeb1Header::kBytes)) {
+        ::close(fd);
+        if (why) *why = "bad file";
+        return false;
+    }
+    *file_size = static_cast<uint64_t>(st.st_size);
+    raw->fill(0);
+    std::size_t got = 0;
+    while (got < raw->size()) {
+        const ssize_t r = ::read(fd, raw->data() + got, raw->size() - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            if (why) *why = "header read failed";
+            return false;
+        }
+        if (r == 0) break;
+        got += static_cast<std::size_t>(r);
+    }
+    ::close(fd);
+    if (got != raw->size()) {
+        if (why) *why = "short header";
+        return false;
+    }
+    return true;
+}
+} // namespace base_detail
+
+// Writes one delta edge as AEB1 v2 (kind=delta, parent key, from/to positions, embedded DSN1
+// header). Same atomic tmp+fsync+rename+fsync(dir), 0600, no prompt text in header/logs.
+inline bool write_delta_snapshot_aeb1(const std::string& path, const DeltaSnapshot& s,
+                                      const std::array<uint8_t, 32>& key,
+                                      const std::array<uint8_t, 32>& fingerprint,
+                                      std::string* why = nullptr) {
+    DeltaSnapshotHeader ih;
+    if (!validate_delta_snapshot(s, &ih, why)) return false;
+    if (path.empty() || path.find('\n') != std::string::npos ||
+        path.find('\r') != std::string::npos) {
+        if (why) *why = "bad path";
+        return false;
+    }
+    const uint64_t payload_bytes = static_cast<uint64_t>(s.tokens.size()) * sizeof(int32_t) +
+                                   s.running.size() + s.kv.size() + s.pooled.size();
+    if (payload_bytes != static_cast<uint64_t>(ih.to_pos - ih.from_pos) * sizeof(int32_t) +
+                              ih.running_bytes + ih.kv_bytes + ih.pooled_bytes) {
+        if (why) *why = "delta payload size mismatch";
+        return false;
+    }
+    Aeb1Header h;
+    h.version = Aeb1Header::kVersionDelta;
+    h.kind = Aeb1Header::kKindDelta;
+    h.base_key = key;
+    h.fingerprint = fingerprint;
+    h.token_count = static_cast<uint32_t>(ih.to_pos);
+    h.created_unix = static_cast<uint64_t>(::time(nullptr));
+    h.payload_bytes = payload_bytes;
+    h.payload_crc32c = ih.payload_crc32c;
+    h.inner = encode_delta_snapshot_header(ih);
+    h.parent_key = s.parent_key;
+    h.from_pos = static_cast<uint32_t>(ih.from_pos);
+    h.to_pos = static_cast<uint32_t>(ih.to_pos);
+    const auto header = encode_aeb1_header(h);
+
+    static std::atomic<uint64_t> seq{0};
+    const std::string tmp = path + ".tmp." +
+                            std::to_string(static_cast<long long>(::getpid())) + "." +
+                            std::to_string(seq.fetch_add(1, std::memory_order_relaxed));
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        if (why) *why = "open temp failed";
+        return false;
+    }
+    (void)::fchmod(fd, 0600);
+    bool ok = base_detail::write_all_fd(fd, header.data(), header.size()) &&
+              base_detail::write_all_fd(fd, s.tokens.data(), s.tokens.size() * sizeof(int32_t)) &&
+              base_detail::write_all_fd(fd, s.running.data(), s.running.size()) &&
+              base_detail::write_all_fd(fd, s.kv.data(), s.kv.size()) &&
+              base_detail::write_all_fd(fd, s.pooled.data(), s.pooled.size()) &&
+              ::fsync(fd) == 0;
+    if (::close(fd) != 0) ok = false;
+    if (!ok) {
+        ::unlink(tmp.c_str());
+        if (why) *why = "write failed";
+        return false;
+    }
+    if (::rename(tmp.c_str(), path.c_str()) != 0) {
+        ::unlink(tmp.c_str());
+        if (why) *why = "rename failed";
+        return false;
+    }
+    base_detail::fsync_parent_dir(path);
+    return true;
+}
+
+// Reads and validates one delta AEB1 v2 file: header CRC, version/kind, embedded DSN1 header,
+// header/embedded/payload consistency, exact file length and payload CRC32C. Old v1 full AEB1
+// files are rejected here (read_base_snapshot_aeb1 remains the full-file reader).
+inline bool read_delta_snapshot_aeb1(const std::string& path, DeltaSnapshot* out,
+                                     Aeb1Header* header_out = nullptr,
+                                     std::string* why = nullptr) {
+    if (!out) return false;
+    uint64_t file_size = 0;
+    std::array<uint8_t, Aeb1Header::kBytes> raw{};
+    if (!base_detail::read_aeb1_file_header(path, &file_size, &raw, why)) return false;
+    Aeb1Header ah;
+    if (!decode_aeb1_header(raw.data(), raw.size(), &ah, why)) return false;
+    if (ah.version != Aeb1Header::kVersionDelta || ah.kind != Aeb1Header::kKindDelta) {
+        if (why) *why = "not a delta AEB1 file";
+        return false;
+    }
+    DeltaSnapshotHeader dh;
+    if (!decode_delta_snapshot_header(ah.inner.data(), ah.inner.size(), &dh, why)) return false;
+    if (static_cast<int32_t>(ah.from_pos) != dh.from_pos ||
+        static_cast<int32_t>(ah.to_pos) != dh.to_pos ||
+        ah.token_count != static_cast<uint32_t>(dh.to_pos)) {
+        if (why) *why = "delta header positions mismatch";
+        return false;
+    }
+    const uint64_t tokens_bytes =
+        static_cast<uint64_t>(dh.to_pos - dh.from_pos) * sizeof(int32_t);
+    const uint64_t payload = tokens_bytes + dh.running_bytes + dh.kv_bytes + dh.pooled_bytes;
+    if (ah.payload_bytes != payload || ah.payload_crc32c != dh.payload_crc32c ||
+        file_size != Aeb1Header::kBytes + payload) {
+        if (why) *why = "delta size/crc header mismatch";
+        return false;
+    }
+    if (dh.to_pos > (1 << 26)) {
+        if (why) *why = "delta payload too large";
+        return false;
+    }
+    DeltaSnapshot s;
+    s.header.assign(ah.inner.begin(), ah.inner.end());
+    s.parent_key = ah.parent_key;
+    s.tokens.resize(static_cast<std::size_t>(dh.to_pos - dh.from_pos));
+    s.running.resize(static_cast<std::size_t>(dh.running_bytes));
+    s.kv.resize(static_cast<std::size_t>(dh.kv_bytes));
+    s.pooled.resize(static_cast<std::size_t>(dh.pooled_bytes), 0);
+    base_detail::PayloadSegments segs;
+    segs.add(reinterpret_cast<uint8_t*>(s.tokens.data()), s.tokens.size() * sizeof(int32_t));
+    segs.add(s.running.data(), s.running.size());
+    segs.add(s.kv.data(), s.kv.size());
+    segs.add(s.pooled.data(), s.pooled.size());
+    uint32_t payload_crc = 0;
+    if (!base_detail::read_payload_file(path, file_size, segs, &payload_crc, why)) return false;
+    if (!validate_delta_snapshot(s, &dh, why, &payload_crc)) return false;
     if (header_out) *header_out = ah;
     *out = std::move(s);
     return true;
@@ -896,58 +1368,22 @@ public:
     // only when no unpinned entry is left may the oldest pinned entry be evicted. Evicted
     // caller ids (>= 0) are appended to *evicted; private preload ids are not reported.
     BaseSnapshot* put(int id, std::size_t need, std::vector<int>* evicted = nullptr) {
-        if (slots_ <= 0 || id < 0) return nullptr;
-        if (budget_ > 0 && need > budget_) return nullptr;
-        Entry* existing = find_entry(id);
-        if (existing) {
-            const std::size_t old = existing->reserved;
-            remove_key_locked(id, existing->key_hex);
-            existing->key_hex.clear();
-            existing->second_chance = false;
-            if (budget_ == 0 || bytes() - old + need <= budget_) {
-                existing->reserved = need;
-                existing->snap = BaseSnapshot{};
-                existing->used = ++clock_;
-                return &existing->snap;
-            }
-            // Replacing an entry must not keep its old size in the accounting while looking for room.
-            existing->used = ++clock_;
-            existing->reserved = 0;
-            existing->snap = BaseSnapshot{};
-            while (budget_ > 0 && bytes() + need > budget_) {
-                const int victim = pick_victim(id);
-                if (victim < 0) break;
-                drop_entry_at(static_cast<std::size_t>(victim), evicted, true);
-            }
-            if (budget_ > 0 && bytes() + need > budget_) {
-                // Only this entry remains and it still does not fit: drop it.
-                drop(id);
-                return nullptr;
-            }
-            existing = find_entry(id);
-            if (!existing) return nullptr;
-            existing->reserved = need;
-            return &existing->snap;
-        }
-        while (static_cast<int>(entries_.size()) >= slots_ ||
-               (budget_ > 0 && bytes() + need > budget_)) {
-            const int victim = pick_victim(id);
-            if (victim < 0) return nullptr;
-            drop_entry_at(static_cast<std::size_t>(victim), evicted, true);
-        }
-        entries_.push_back(Entry{});
-        Entry& e = entries_.back();
-        e.id = id;
-        e.reserved = need;
-        e.used = ++clock_;
-        return &e.snap;
+        Entry* e = reserve_entry(id, need, evicted, false);
+        return e ? &e->snap : nullptr;
     }
 
-    // Registers the hash-map index for a saved/loaded snapshot and optionally pins it.
+    // Shared slot/byte budget with base snapshots: a delta edge occupies one entry/id in the same
+    // BaseSnapshotStore, counts its bytes against the same budget and follows the same LRU/pin rules.
+    DeltaSnapshot* put_delta(int id, std::size_t need, std::vector<int>* evicted = nullptr) {
+        Entry* e = reserve_entry(id, need, evicted, true);
+        return e ? &e->delta : nullptr;
+    }
+
+    // Registers the hash-map index for a saved/loaded base snapshot and optionally pins it.
     // Called after the snapshot buffers and encoded header are complete.
     bool bind_key(int id, bool pin = false) {
         Entry* e = find_entry(id);
-        if (!e) return false;
+        if (!e || e->is_delta) return false;
         remove_key_locked(id, e->key_hex);
         e->key_hex.clear();
         BaseSnapshotHeader h;
@@ -956,6 +1392,22 @@ public:
         const std::string key = base_snapshot_key_hex(h, e->snap.history);
         e->key_hex = key;
         key_ids_[key].push_back(id);
+        if (pin) pin_entry(*e);
+        return true;
+    }
+
+    // Registers one stored delta edge: identity key, parent key and the reconstructed full history
+    // used for prefix checks by child edges. Edges share the id/byte budget but are not pinned.
+    bool bind_delta_key(int id, const std::array<uint8_t, 32>& parent_key,
+                        const std::string& key_hex,
+                        const std::vector<int32_t>& full_history, bool pin = false) {
+        Entry* e = find_entry(id);
+        if (!e || !e->is_delta || key_hex.size() != 64) return false;
+        remove_key_locked(id, e->key_hex);
+        e->key_hex = key_hex;
+        e->parent_key = parent_key;
+        e->full_history = full_history;
+        e->delta.parent_key = parent_key;
         if (pin) pin_entry(*e);
         return true;
     }
@@ -985,9 +1437,63 @@ public:
         for (Entry& e : entries_) {
             if (e.id != id) continue;
             e.used = ++clock_;
-            return &e.snap;
+            return e.is_delta ? nullptr : &e.snap;
         }
         return nullptr;
+    }
+
+    DeltaSnapshot* find_delta(int id) {
+        for (Entry& e : entries_) {
+            if (e.id != id) continue;
+            e.used = ++clock_;
+            return e.is_delta ? &e.delta : nullptr;
+        }
+        return nullptr;
+    }
+
+    // Read-only slot introspection used by the delta-edge protocol and host tests.
+    bool entry_exists(int id) const { return find_entry_const(id) != nullptr; }
+    bool entry_is_delta(int id) const {
+        const Entry* e = find_entry_const(id);
+        return e && e->is_delta;
+    }
+    bool entry_terminal_pos(int id, int* pos) const {
+        const Entry* e = find_entry_const(id);
+        if (!e || !pos) return false;
+        if (e->is_delta) {
+            DeltaSnapshotHeader h;
+            if (!decode_delta_snapshot_header(e->delta.header.data(), e->delta.header.size(), &h))
+                return false;
+            *pos = h.to_pos;
+            return true;
+        }
+        BaseSnapshotHeader h;
+        if (!decode_base_snapshot_header(e->snap.header.data(), e->snap.header.size(), &h)) return false;
+        *pos = h.pos;
+        return true;
+    }
+    bool entry_key_hex(int id, std::string* out) const {
+        const Entry* e = find_entry_const(id);
+        if (!e || !out) return false;
+        *out = e->key_hex;
+        return !e->key_hex.empty();
+    }
+    bool entry_full_history(int id, std::vector<int32_t>* out) const {
+        const Entry* e = find_entry_const(id);
+        if (!e || !out) return false;
+        *out = e->is_delta ? e->full_history : e->snap.history;
+        return true;
+    }
+    // Finds a stored base/edge entry by its identity key and terminal position.
+    int find_id_by_key(const std::string& key_hex, int pos) const {
+        if (key_hex.size() != 64) return -1;
+        for (const Entry& e : entries_) {
+            if (e.key_hex != key_hex) continue;
+            int p = 0;
+            if (!entry_terminal_pos(e.id, &p) || p != pos) continue;
+            return e.id;
+        }
+        return -1;
     }
 
     // Marks a stored entry as restored (one-bit second chance). Inert unless the store was
@@ -1008,7 +1514,14 @@ public:
 
     const BaseSnapshot* peek(int id) const {
         for (const Entry& e : entries_) {
-            if (e.id == id) return &e.snap;
+            if (e.id == id) return e.is_delta ? nullptr : &e.snap;
+        }
+        return nullptr;
+    }
+
+    const DeltaSnapshot* peek_delta(int id) const {
+        for (const Entry& e : entries_) {
+            if (e.id == id) return e.is_delta ? &e.delta : nullptr;
         }
         return nullptr;
     }
@@ -1143,12 +1656,74 @@ private:
         bool pinned = false;
         bool preloaded = false;
         bool second_chance = false;
+        bool is_delta = false;
         std::string path;
         std::string key_hex;
         base_detail::BaseSnapshotFileIdentity ident;
         Aeb1Header header;
         BaseSnapshot snap;
+        DeltaSnapshot delta;
+        std::vector<int32_t> full_history;
+        std::array<uint8_t, 32> parent_key{};
     };
+
+    void reset_entry_payload(Entry& e, bool delta) {
+        remove_key_locked(e.id, e.key_hex);
+        e.key_hex.clear();
+        e.second_chance = false;
+        e.preloaded = false;
+        e.path.clear();
+        e.ident = {};
+        e.header = Aeb1Header{};
+        e.snap = BaseSnapshot{};
+        e.delta = DeltaSnapshot{};
+        e.full_history.clear();
+        e.parent_key = {};
+        e.is_delta = delta;
+    }
+
+    Entry* reserve_entry(int id, std::size_t need, std::vector<int>* evicted, bool delta) {
+        if (slots_ <= 0 || id < 0) return nullptr;
+        if (budget_ > 0 && need > budget_) return nullptr;
+        Entry* existing = find_entry(id);
+        if (existing) {
+            const std::size_t old = existing->reserved;
+            reset_entry_payload(*existing, delta);
+            if (budget_ == 0 || bytes() - old + need <= budget_) {
+                existing->reserved = need;
+                existing->used = ++clock_;
+                return existing;
+            }
+            existing->used = ++clock_;
+            existing->reserved = 0;
+            while (budget_ > 0 && bytes() + need > budget_) {
+                const int victim = pick_victim(id);
+                if (victim < 0) break;
+                drop_entry_at(static_cast<std::size_t>(victim), evicted, true);
+            }
+            if (budget_ > 0 && bytes() + need > budget_) {
+                drop(id);
+                return nullptr;
+            }
+            existing = find_entry(id);
+            if (!existing) return nullptr;
+            existing->reserved = need;
+            return existing;
+        }
+        while (static_cast<int>(entries_.size()) >= slots_ ||
+               (budget_ > 0 && bytes() + need > budget_)) {
+            const int victim = pick_victim(id);
+            if (victim < 0) return nullptr;
+            drop_entry_at(static_cast<std::size_t>(victim), evicted, true);
+        }
+        entries_.push_back(Entry{});
+        Entry& e = entries_.back();
+        e.id = id;
+        e.reserved = need;
+        e.used = ++clock_;
+        e.is_delta = delta;
+        return &e;
+    }
 
     Entry* find_entry(int id) {
         for (Entry& e : entries_) {
