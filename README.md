@@ -18,8 +18,8 @@ enough for Qwen4-35B: fast speculative decode on natural text, dense IQ weights
 when the context has to be long, and a native `--serve` that can resume a session
 without prefilling it again.
 
-Latest release: **[v0.9.0](https://github.com/eSlider/arc-engine/releases/tag/v0.9.0)**
-(AOT G21, **55.3 MiB**).
+Latest release: **[v0.48.0](https://github.com/eSlider/arc-engine/releases/tag/v0.48.0)**
+(AOT G21, no JIT fallback).
 
 ## Model formats
 
@@ -136,7 +136,7 @@ Linux x86-64, an Arc B580 visible as `/dev/dri`, glibc ≥ 2.43.
 docker run --rm -it --device /dev/dri \
   -v "$PWD/models:/models" \
   -e ARC_ENGINE_CARDS=0 \
-  ghcr.io/eslider/arc-engine:v0.9.0
+  ghcr.io/eslider/arc-engine:v0.48.0
 ```
 
 No model in `/models` downloads Qwen2.5-3B Q4_K_M. Point
