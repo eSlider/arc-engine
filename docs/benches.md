@@ -6,7 +6,7 @@ performance claims. Unmeasured cells say `not measured`.
 
 Tables below are the historical greedy regime (UD-IQ4_XS, 2026-12-06/07); the live serving regime is faster — see Live serving regime.
 
-Unless noted: Qwen4-35B-A3B, TP=2, AOT **v0.9.0** (`55.3 MiB`, 17×
+Unless noted: Qwen4-35B-A3B, TP=2, AOT **v0.48.0** (kernels precompiled for
 `intel_gpu_bmg_g21`). Dates: 2026-12-06 / 12-07.
 
 ## Decode — natural English (`UD-IQ4_XS`, ctx 4096, f16)
