@@ -4,6 +4,8 @@ Natural / agent text only. An earlier repeating 766-token prompt pushed DFlash2
 acceptance ~96% and overstated throughput by ~2× — those peaks are **not**
 performance claims. Unmeasured cells say `not measured`.
 
+Tables below are the historical greedy regime (UD-IQ4_XS, 2026-12-06/07); the live serving regime is faster — see Live serving regime.
+
 Unless noted: Qwen4-35B-A3B, TP=2, AOT **v0.9.0** (`55.3 MiB`, 17×
 `intel_gpu_bmg_g21`). Dates: 2026-12-06 / 12-07.
 
@@ -218,3 +220,23 @@ Checkpoints (`--ckpt-slots`, default 4; `--ckpt-budget-mb` default **1536**):
 
 Grouped MoE prefill: 0/30720 act + 0/20480 out diffs vs scalar (7 IQ types).
 `UD-IQ2_XXS` needs `B70_MEM_RESERVE_MB=128`, ctx ≤ 1K; `--kv` only `f16`/`q8_0`.
+
+## Live serving regime (2026-12-31)
+
+Serve: Qwen4-35B-A3B XeBit3, PLE ngram int8 row128, vision mmproj F16 (RAM),
+cards 0,1, ctx 262144, kv q8_0, mode balanced, mtp 4 adaptive (tau 0.9,
+depth-decay 0.95, tau-cum 0.1), ckpt-slots 4 (1536 MB), base-slots 8
+(3072 MB, pin 4), cvec nht layers 1,39.
+
+Decode anchors (README, XeBit3 on 2x B580, lossless): 127-130 tok/s MTP0,
+167/215 MTP2, 78-106 MTP7; prefill 3476 tok/s @4K.
+
+End-to-end observed from opencode sessions (output tokens / message duration):
+arc/qwen3-30b-a3b n=17 mean 29.8 / p50 35.9 / max 47.6 tok/s; cloud contrast:
+deepseek-flash n=1426 mean 57.1 / p50 41.7; deepseek-v4-flash n=516 mean 51.5 /
+p50 44.3; mimo-v2.5-free n=58 mean 29.5 / p50 21.5. End-to-end includes
+prefill/queue/tool time, hence below decode-only benches. Per-message timings
+for the current model (qwen4-35b-a3b): pending.
+
+Same-regime cross-check on B580 vs xe-serve: 59.2 tok/s (118.7K ctx) / 69.4
+(shallow), see docs/xe-serve-review.md.

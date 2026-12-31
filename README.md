@@ -44,7 +44,7 @@ Details: [docs/device-isa-audit.md](docs/device-isa-audit.md).
 | 128K–262K on 2×12 GB | fits on `IQ3_S` with `q8_0` KV. 64K fits `IQ4_XS` |
 | Compaction without paying prefill again | checkpoint restore **8 ms** vs **65 s** cold, in one measured session |
 
-All of those are measured on natural or agent text, 2026-12-06 / 12-07.
+All of those are measured on natural or agent text, 2026-12-06 / 12-07. (greedy regime, UD-IQ4_XS). Live serving regime is faster — see below.
 Repeat-prompt peaks are about 2× too optimistic and are not used as claims.
 The full tables live in [docs/benches.md](docs/benches.md).
 
@@ -52,6 +52,12 @@ Arc A770M (DG2) is a different GPU. These Xe2 kernels do not run there. The
 working path is llama.cpp Vulkan: **26–31 tok/s** decode, **400–435 tok/s**
 prefill on Qwen4 `IQ2_S` at 128K. See
 [docs/llama-sycl-dg2.md](docs/llama-sycl-dg2.md).
+
+## Live serving (2026-12-31)
+
+XeBit3 + MTP4 adaptive + cvec + ckpt-slots on 2x B580, ctx 262144, kv q8_0:
+decode 127-130 tok/s MTP0 / 167-215 MTP2 / 78-106 MTP7, prefill 3476 tok/s @4K.
+End-to-end session rates and the full table: docs/benches.md#live-serving-regime.
 
 ## How it works
 
