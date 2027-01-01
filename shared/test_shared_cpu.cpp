@@ -3321,9 +3321,9 @@ static void test_xebit3_and_lm4_ple() {
     // 3. Live XeBit3 checkpoint (read-only): 1702 tensors, MoE routed experts 3-bit, everything else 4-bit,
     //    and the on-disk LM4 PLE table (format 3) is accepted through --ple.
     const std::string live_dir = "/mnt/2TB/xe-serve/Qwen4-35B-A3B-XeBit3";
-    if (b70::is_safetensors_dir(live_dir)) {
-        const std::string ple = "/mnt/2TB/xe-serve/Qwen4-35B-A3B-PLE/ngram_lm4_row128.bin";
-        b70::SafetensorsSet sf(live_dir, std::filesystem::is_regular_file(ple) ? ple : std::string());
+    const std::string ple = "/mnt/2TB/xe-serve/Qwen4-35B-A3B-PLE/ngram_lm4_row128.bin";
+    if (b70::is_safetensors_dir(live_dir) && std::filesystem::is_regular_file(ple)) {
+        b70::SafetensorsSet sf(live_dir, ple);
         assert(sf.tensors.size() == 1702u);
         assert(sf.cfg.is_xebit4_hf);
         const auto& gu = sf.require("model.language_model.layers.0.mlp.experts.gate_up_proj.q_pack");
