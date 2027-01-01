@@ -489,6 +489,453 @@ inline int xebit_tensor_bits(int64_t q_rows, int64_t u_rows) {
 }
 
 // -----------------------------------------------------------------------------
+// 3b. Host-only XeBit Qwen4 format inventory and fail-closed compatibility audit
+//
+// Contract reference (public xe-serve format): xebit_qwen4/1 checkpoints carry either
+//   - legacy packed XeBit weights: <module>.q_pack I32 + .u_pack U16 + .d_row F32
+//     (2D dense/shared or 3D routed experts), or
+//   - W8A16 INT8 weights: <module>.i8_weight I8 + .i8_scale F32, tier declared in
+//     quantization_config.int8 (default) or quantization_config.quantized_modules[module].
+//     int8_had128: scale [N] (dense/shared), weights FWHT-128 rotated;
+//     int8_g128:   scale [N, K/128] (dense/shared) or [E, N, K/128] (routed experts).
+// This audit inspects metadata only (no host_ptr / GPU access). It returns blockers for
+// valid formats the current engine cannot execute yet, and errors for malformed or
+// contradictory metadata/config (fail-closed).
+// -----------------------------------------------------------------------------
+struct XebitTensorMeta {
+    std::string name;
+    std::string dtype;
+    std::vector<int64_t> shape;
+    size_t nbytes = 0;
+};
+
+struct XebitFormatAudit {
+    bool valid = true;
+    bool compatible = false;
+    bool requires_xebit3_flag = false;
+    bool needs_dense_int8_had128 = false;
+    bool needs_dense_int8_g128 = false;
+    bool needs_moe_int8_g128 = false;
+    bool needs_moe_mixed_tiers = false;
+    std::map<std::string, int> qpack_bits; // module prefix -> packed 3/4 bit tier
+    std::vector<std::string> blockers;
+    std::vector<std::string> errors;
+
+    std::string describe() const {
+        std::string out;
+        auto append = [&](const char* tag, const std::vector<std::string>& v) {
+            if (v.empty()) return;
+            if (!out.empty()) out += "; ";
+            out += tag;
+            out += ": ";
+            for (size_t i = 0; i < v.size(); ++i) {
+                if (i) out += "; ";
+                out += v[i];
+            }
+        };
+        append("errors", errors);
+        append("unsupported", blockers);
+        if (out.empty()) out = compatible ? "compatible" : "incompatible";
+        return out;
+    }
+};
+
+inline XebitFormatAudit audit_xebit_qwen4_format(const JsonVal& qc,
+                                                 const std::vector<XebitTensorMeta>& tensors) {
+    XebitFormatAudit audit;
+    auto add_error = [&](const std::string& msg) {
+        if (std::find(audit.errors.begin(), audit.errors.end(), msg) == audit.errors.end())
+            audit.errors.push_back(msg);
+    };
+    auto add_blocker = [&](const std::string& msg) {
+        if (std::find(audit.blockers.begin(), audit.blockers.end(), msg) == audit.blockers.end())
+            audit.blockers.push_back(msg);
+    };
+    auto numel = [](const std::vector<int64_t>& shape) -> int64_t {
+        int64_t n = 1;
+        for (int64_t d : shape) {
+            if (d < 0 || d > std::numeric_limits<int>::max()) return -1;
+            if (d && n > std::numeric_limits<int64_t>::max() / d) return -1;
+            n *= d;
+        }
+        return n;
+    };
+    auto bytes_ok = [&](const XebitTensorMeta& t, int64_t elem_bytes) -> bool {
+        const int64_t n = numel(t.shape);
+        if (n < 0) return false;
+        if (n > std::numeric_limits<int64_t>::max() / elem_bytes) return false;
+        return t.nbytes == 0 || t.nbytes == static_cast<size_t>(n * elem_bytes);
+    };
+    auto shape_eq = [](const std::vector<int64_t>& a, std::initializer_list<int64_t> b) {
+        return std::equal(a.begin(), a.end(), b.begin(), b.end());
+    };
+
+    if (!qc.is_obj()) {
+        add_error("quantization_config is not an object");
+        audit.valid = false;
+        return audit;
+    }
+    const JsonVal* fmt = qc.find("format_version");
+    if (!fmt || fmt->as_str() != "xebit_qwen4/1") {
+        add_error("quantization_config.format_version must be xebit_qwen4/1 (got '" +
+                  (fmt ? fmt->as_str() : std::string()) + "')");
+    }
+    const JsonVal* sha_map = qc.find("hadamard_sign_sha256");
+    if (!sha_map || !sha_map->is_obj() || sha_map->obj.empty())
+        add_error("quantization_config.hadamard_sign_sha256 is missing or empty");
+
+    struct I8Decl { int group_size = -1; int had_block = -1; };
+    I8Decl default_decl;
+    bool has_default = false;
+    std::map<std::string, I8Decl> module_decls;
+    std::map<std::string, int64_t> other_bits;
+
+    auto parse_i8_meta = [&](const JsonVal& o, const std::string& where, I8Decl& out) -> bool {
+        if (!o.is_obj()) {
+            add_error(where + " must be an object");
+            return false;
+        }
+        const JsonVal* gs = o.find("group_size");
+        const JsonVal* hb = o.find("had_block");
+        if (!gs || !gs->is_int() || !hb || !hb->is_int()) {
+            add_error(where + " needs integer group_size and had_block");
+            return false;
+        }
+        const int64_t g = gs->as_int(), h = hb->as_int();
+        if (g < 0 || g > 4096 || h < 0 || h > 4096) {
+            add_error(where + " has out-of-range INT8 tier fields");
+            return false;
+        }
+        if (!((g == 128 && h == 0) || (g == 0 && h == 128))) {
+            add_error(where + " declares unsupported INT8 tier (group_size=" + std::to_string(g) +
+                      ", had_block=" + std::to_string(h) +
+                      "); expected int8_g128 (128/0) or int8_had128 (0/128)");
+            return false;
+        }
+        out.group_size = static_cast<int>(g);
+        out.had_block = static_cast<int>(h);
+        return true;
+    };
+
+    if (const JsonVal* i8 = qc.find("int8")) {
+        if (parse_i8_meta(*i8, "quantization_config.int8", default_decl)) has_default = true;
+    }
+    if (const JsonVal* qm = qc.find("quantized_modules")) {
+        if (!qm->is_obj()) {
+            add_error("quantization_config.quantized_modules must be an object");
+        } else {
+            for (const auto& [mod, val] : qm->obj) {
+                const std::string where = "quantization_config.quantized_modules[\"" + mod + "\"]";
+                if (!val.is_obj()) {
+                    add_error(where + " must be an object");
+                    continue;
+                }
+                const JsonVal* bits = val.find("bits");
+                if (!bits) continue; // non-INT8 module entries are allowed
+                if (!bits->is_int()) {
+                    add_error(where + ".bits must be an integer");
+                    continue;
+                }
+                if (bits->as_int() == 8) {
+                    I8Decl d;
+                    if (parse_i8_meta(val, where, d)) module_decls[mod] = d;
+                } else {
+                    other_bits[mod] = bits->as_int();
+                }
+            }
+        }
+    }
+
+    auto resolve_i8 = [&](const std::string& mod, I8Decl& out) -> bool {
+        auto it = module_decls.find(mod);
+        if (it != module_decls.end()) { out = it->second; return true; }
+        auto ob = other_bits.find(mod);
+        if (ob != other_bits.end()) {
+            add_error("Fail-closed: " + mod + " carries .i8_weight but quantization_config declares bits=" +
+                      std::to_string(ob->second));
+            return false;
+        }
+        if (has_default) { out = default_decl; return true; }
+        add_error("Fail-closed: " + mod + " carries .i8_weight but quantization_config does not declare its "
+                  "INT8 tier (set quantization_config.int8 or quantized_modules[\"" + mod + "\"])");
+        return false;
+    };
+
+    // Group tensor metadata by module prefix.
+    std::map<std::string, std::map<std::string, const XebitTensorMeta*>> mods;
+    const std::array<const char*, 7> leaves = {
+        ".i8_weight", ".i8_scale", ".q_pack", ".u_pack", ".d_row", ".bias_corr", ".weight"};
+    for (const auto& t : tensors) {
+        for (const char* leaf : leaves) {
+            const std::string_view sv(leaf);
+            if (t.name.size() > sv.size() &&
+                std::string_view(t.name).substr(t.name.size() - sv.size()) == sv) {
+                const std::string prefix = t.name.substr(0, t.name.size() - sv.size());
+                mods[prefix][std::string(sv.substr(1))] = &t;
+                break;
+            }
+        }
+    }
+
+    auto is_moe_experts = [](const std::string& p) { return p.find(".mlp.experts.") != std::string::npos; };
+
+    struct LayerTier { int gate_up = -1; int down = -1; };
+    std::map<std::string, LayerTier> layers;
+    auto register_expert = [&](const std::string& prefix, int bits) {
+        const std::string marker = ".mlp.experts.";
+        const size_t pos = prefix.find(marker);
+        if (pos == std::string::npos) return;
+        const std::string layer = prefix.substr(0, pos);
+        const std::string tail = prefix.substr(pos + marker.size());
+        if (tail == "gate_up_proj") layers[layer].gate_up = bits;
+        else if (tail == "down_proj") layers[layer].down = bits;
+        else add_error("Unexpected routed-expert quantized module: " + prefix);
+    };
+
+    for (const auto& [prefix, fields] : mods) {
+        auto has = [&](const char* leaf) { return fields.find(leaf) != fields.end(); };
+        auto get = [&](const char* leaf) -> const XebitTensorMeta& { return *fields.at(leaf); };
+        const bool has_q = has("q_pack");
+        const bool has_u = has("u_pack");
+        const bool has_d = has("d_row");
+        const bool has_i8w = has("i8_weight");
+        const bool has_i8s = has("i8_scale");
+
+        if (has_i8w || has_i8s) {
+            if (!has_i8w || !has_i8s) {
+                add_error(prefix + " must ship both .i8_weight and .i8_scale");
+                continue;
+            }
+            for (const char* side : {"weight", "q_pack", "u_pack", "d_row", "bias_corr"}) {
+                if (has(side)) {
+                    add_error(prefix + ".i8_weight conflicts with " + prefix + "." + side +
+                              " (an INT8 module ships .i8_weight + .i8_scale only)");
+                }
+            }
+            I8Decl decl;
+            if (!resolve_i8(prefix, decl)) continue;
+            const XebitTensorMeta& w = get("i8_weight");
+            const XebitTensorMeta& s = get("i8_scale");
+            if (w.dtype != "I8") add_error(prefix + ".i8_weight dtype must be I8 (got " + w.dtype + ")");
+            if (s.dtype != "F32") add_error(prefix + ".i8_scale dtype must be F32 (got " + s.dtype + ")");
+            const bool g128 = decl.group_size == 128 && decl.had_block == 0;
+            const bool had128 = decl.group_size == 0 && decl.had_block == 128;
+            const bool moe = is_moe_experts(prefix);
+            bool ok = w.dtype == "I8" && s.dtype == "F32";
+            if (moe) {
+                if (!g128) {
+                    add_error(prefix + ": routed experts support int8_g128 only (declared int8_had128)");
+                    ok = false;
+                }
+                if (w.shape.size() != 3 || s.shape.size() != 3) {
+                    add_error(prefix + ": routed-expert INT8 weight/scale must be 3D");
+                    ok = false;
+                } else {
+                    const int64_t E = w.shape[0], N = w.shape[1], K = w.shape[2];
+                    if (E <= 0 || N <= 0 || K <= 0 || K % 128 != 0 || N % 16 != 0) {
+                        add_error(prefix + ": invalid INT8 routed-expert geometry [E,N,K]");
+                        ok = false;
+                    }
+                    if (s.shape[0] != E || s.shape[1] != N || s.shape[2] != K / 128) {
+                        add_error(prefix + ": int8_scale shape must be [E, N, K/128] for int8_g128");
+                        ok = false;
+                    }
+                }
+                if (ok) {
+                    if (!bytes_ok(w, 1) || !bytes_ok(s, 4)) {
+                        add_error(prefix + ": INT8 tensor byte count does not match shape");
+                        ok = false;
+                    }
+                }
+                if (ok) {
+                    audit.needs_moe_int8_g128 = true;
+                    add_blocker("int8_g128 routed-expert weights (load-time dequant or int8 DPAS MoE kernels not implemented)");
+                    register_expert(prefix, 8);
+                }
+            } else {
+                if (w.shape.size() != 2) {
+                    add_error(prefix + ": dense INT8 weight must be 2D [N, K]");
+                    ok = false;
+                } else {
+                    const int64_t N = w.shape[0], K = w.shape[1];
+                    if (N <= 0 || K <= 0 || K % 128 != 0 || N % 16 != 0) {
+                        add_error(prefix + ": invalid INT8 dense geometry [N,K]");
+                        ok = false;
+                    }
+                    if (had128) {
+                        if (!shape_eq(s.shape, {N})) {
+                            add_error(prefix + ": int8_scale shape must be [N] for int8_had128");
+                            ok = false;
+                        }
+                    } else if (g128) {
+                        if (s.shape.size() != 2 || s.shape[0] != N || s.shape[1] != K / 128) {
+                            add_error(prefix + ": int8_scale shape must be [N, K/128] for int8_g128");
+                            ok = false;
+                        }
+                    }
+                }
+                if (ok && (!bytes_ok(w, 1) || !bytes_ok(s, 4))) {
+                    add_error(prefix + ": INT8 tensor byte count does not match shape");
+                    ok = false;
+                }
+                if (ok) {
+                    if (had128) {
+                        audit.needs_dense_int8_had128 = true;
+                        add_blocker("int8_had128 dense/shared weights (W8A16/W8A8 loader and GEMM not implemented)");
+                    } else {
+                        audit.needs_dense_int8_g128 = true;
+                        add_blocker("int8_g128 dense/shared weights (W8A16/W8A8 loader and GEMM not implemented)");
+                    }
+                }
+            }
+            continue;
+        }
+
+        if (has_q || has_u || has_d) {
+            if (!has_q || !has_u || !has_d) {
+                add_error(prefix + " must ship all of .q_pack, .u_pack and .d_row");
+                continue;
+            }
+            const XebitTensorMeta& q = get("q_pack");
+            const XebitTensorMeta& u = get("u_pack");
+            const XebitTensorMeta& d = get("d_row");
+            const size_t rank = q.shape.size();
+            if ((rank != 2 && rank != 3) || q.dtype != "I32" || u.dtype != "U16" || d.dtype != "F32") {
+                add_error(prefix + ": invalid XeBit component rank or dtype");
+                continue;
+            }
+            if (u.shape.size() != rank || d.shape.size() + 1 != rank) {
+                add_error(prefix + ": invalid XeBit component rank");
+                continue;
+            }
+            const int64_t q_rows = q.shape[rank - 2];
+            const int64_t u_rows = u.shape[rank - 2];
+            if (q_rows <= 0 || u_rows <= 0 || u_rows > std::numeric_limits<int64_t>::max() / 64) {
+                add_error(prefix + ": invalid XeBit dimensions");
+                continue;
+            }
+            if (q.shape.back() <= 0 || (rank == 3 && q.shape.front() <= 0)) {
+                add_error(prefix + ": invalid XeBit dimensions");
+                continue;
+            }
+            const int64_t K = u_rows * 64;
+            if (K > std::numeric_limits<int>::max()) {
+                add_error(prefix + ": XeBit K out of range");
+                continue;
+            }
+            if ((q_rows * 32) % K != 0) {
+                add_error(prefix + ": XeBit q_pack rows are not a whole 3/4-bit packing");
+                continue;
+            }
+            const int64_t bits64 = (q_rows * 32) / K;
+            if (bits64 != 3 && bits64 != 4) {
+                add_error(prefix + ": unsupported XeBit packing (" + std::to_string(bits64) + "-bit)");
+                continue;
+            }
+            const int bits = static_cast<int>(bits64);
+            if (bits == 3 && !is_moe_experts(prefix)) {
+                add_error("XeBit3 packing is only supported for MoE expert weights: " + prefix);
+                continue;
+            }
+            auto expected_u = q.shape;
+            expected_u[rank - 2] = u_rows;
+            auto expected_d = expected_u;
+            expected_d.erase(expected_d.end() - 2);
+            if (u.shape != expected_u) {
+                add_error(prefix + ": XeBit U shape mismatch");
+                continue;
+            }
+            if (d.shape != expected_d) {
+                add_error(prefix + ": XeBit D shape mismatch");
+                continue;
+            }
+            if (!bytes_ok(q, 4) || !bytes_ok(u, 2) || !bytes_ok(d, 4)) {
+                add_error(prefix + ": XeBit tensor byte count does not match shape");
+                continue;
+            }
+            if (!sha_map || !sha_map->is_obj() || !sha_map->find(std::to_string(K))) {
+                add_error("Missing hadamard_sign_sha256 for K=" + std::to_string(K) + " on " + prefix);
+            }
+            audit.qpack_bits[prefix] = bits;
+            if (bits == 3) audit.requires_xebit3_flag = true;
+            if (is_moe_experts(prefix)) register_expert(prefix, bits);
+        }
+    }
+
+    // Routed-expert tier checks: current kernels dispatch per layer and require gate_up == down.
+    std::map<std::string, std::string> mixed_seen;
+    for (const auto& [layer, tier] : layers) {
+        if (tier.gate_up < 0 || tier.down < 0) {
+            add_error(layer + ": incomplete routed-expert tier (need both gate_up_proj and down_proj)");
+            continue;
+        }
+        if (tier.gate_up != tier.down) {
+            audit.needs_moe_mixed_tiers = true;
+            const std::string pair = std::to_string(tier.gate_up) + "/" + std::to_string(tier.down);
+            mixed_seen.emplace(pair, layer);
+        }
+    }
+    for (const auto& [pair, layer] : mixed_seen) {
+        add_blocker("mixed routed-expert tiers gate_up/down=" + pair + " (e.g. " + layer +
+                    "; per-tensor dispatch not implemented)");
+    }
+
+    auto parse_bit_decl = [&](const JsonVal& v, const std::string& where, int& out) -> bool {
+        if (!v.is_int()) {
+            add_error(where + " must be an integer");
+            return false;
+        }
+        const int64_t b = v.as_int();
+        if (b != 3 && b != 4 && b != 8) {
+            add_error(where + " has unsupported bits=" + std::to_string(b));
+            return false;
+        }
+        out = static_cast<int>(b);
+        return true;
+    };
+
+    if (const JsonVal* mb = qc.find("moe_bits")) {
+        if (!mb->is_obj()) {
+            add_error("quantization_config.moe_bits must be an object {gate_up, down}");
+        } else {
+            int dg = -1, dd = -1;
+            const bool ok_g = mb->find("gate_up") && parse_bit_decl(*mb->find("gate_up"), "moe_bits.gate_up", dg);
+            const bool ok_d = mb->find("down") && parse_bit_decl(*mb->find("down"), "moe_bits.down", dd);
+            if (!mb->find("gate_up")) add_error("moe_bits.gate_up is missing");
+            if (!mb->find("down")) add_error("moe_bits.down is missing");
+            if (ok_g && ok_d) {
+                for (const auto& [layer, tier] : layers) {
+                    if (layer.rfind("mtp.", 0) == 0) continue;
+                    if (tier.gate_up != dg || tier.down != dd) {
+                        add_error("moe_bits declares gate_up=" + std::to_string(dg) + ", down=" + std::to_string(dd) +
+                                  " but " + layer + " stores " + std::to_string(tier.gate_up) + "/" +
+                                  std::to_string(tier.down));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (const JsonVal* mtp = qc.find("mtp_moe_bits")) {
+        int b = -1;
+        if (parse_bit_decl(*mtp, "mtp_moe_bits", b)) {
+            for (const auto& [layer, tier] : layers) {
+                if (layer.rfind("mtp.", 0) != 0) continue;
+                if (tier.gate_up != b || tier.down != b) {
+                    add_error("mtp_moe_bits declares " + std::to_string(b) + " but " + layer + " stores " +
+                              std::to_string(tier.gate_up) + "/" + std::to_string(tier.down));
+                    break;
+                }
+            }
+        }
+    }
+
+    audit.valid = audit.errors.empty();
+    audit.compatible = audit.valid && audit.blockers.empty();
+    return audit;
+}
+
+// -----------------------------------------------------------------------------
 // 4. PLE ngram_int8_row128.bin / ngram_lm4_row128.bin (XE4NGR1) Header Parser
 // -----------------------------------------------------------------------------
 struct PleNgramBinHeader {
@@ -681,7 +1128,7 @@ public:
         bool is_xebit4 = false;
         int had_blk = 128;
         int had_sd = 101;
-        const JsonVal* sha_map = nullptr;
+        const JsonVal* qc_ptr = nullptr;
         if (const JsonVal* qc = root_cfg.find("quantization_config"); qc && qc->is_obj()) {
             const std::string fmt_ver = qc->find("format_version") ? qc->find("format_version")->as_str() : "";
             if (fmt_ver != "xebit_qwen4/1") {
@@ -698,7 +1145,7 @@ public:
                 throw std::runtime_error("SafetensorsSet: unsupported had_block=" + std::to_string(had_blk));
             }
             // Fail-closed verify EVERY hadamard_sign_sha256 entry!
-            sha_map = qc->find("hadamard_sign_sha256");
+            const JsonVal* sha_map = qc->find("hadamard_sign_sha256");
             if (!sha_map || !sha_map->is_obj() || sha_map->obj.empty()) {
                 throw std::runtime_error("SafetensorsSet: missing hadamard_sign_sha256 in quantization_config");
             }
@@ -713,49 +1160,32 @@ public:
                                              " (expected " + exp_v.as_str() + ", got " + got + ")");
                 }
             }
+            qc_ptr = qc;
             is_xebit4 = true;
         }
 
         // 2. Discover and mmap safetensors shards (mark PLE-containing shards MADV_RANDOM to avoid 41GB page-cache thrash)
         map_shards(root);
         if (is_xebit4) {
-            // Bit-width is derived from the packed geometry (never from config): q_pack rows * 32 == K * bits,
-            // with K = u_pack rows * 64. XeBit4 => q_rows = K/8, XeBit3 => q_rows = 3K/32.
+            // Inventory + fail-closed compatibility audit before any weight upload. Also derives the packed
+            // XeBit bit-width from q/u geometry (never from config) and rejects formats that need the new
+            // int8_had128/int8_g128/mixed-tier loaders and kernels instead of failing later with a missing tensor.
+            std::vector<XebitTensorMeta> metas;
+            metas.reserve(tensors.size());
+            for (const auto& [name, ti] : tensors)
+                metas.push_back(XebitTensorMeta{name, ti.dtype, ti.shape, ti.nbytes});
+            const XebitFormatAudit audit = audit_xebit_qwen4_format(*qc_ptr, metas);
+            if (!audit.errors.empty())
+                throw std::runtime_error("SafetensorsSet: invalid xebit_qwen4/1 format: " + audit.describe());
+            if (!audit.compatible)
+                throw std::runtime_error("SafetensorsSet: unsupported xebit_qwen4/1 format: " + audit.describe());
             for (auto& [name, q] : tensors) {
                 if (!name.ends_with(".q_pack")) continue;
                 const std::string prefix = name.substr(0, name.size() - 7);
-                const auto& u = require(prefix + ".u_pack");
-                const auto& d = require(prefix + ".d_row");
-                const size_t rank = q.shape.size();
-                if ((rank != 2 && rank != 3) || q.dtype != "I32" ||
-                    u.dtype != "U16" || d.dtype != "F32")
-                    throw std::runtime_error("Invalid XeBit4 component rank or dtype: " + prefix);
-                if (u.shape.size() != rank || d.shape.size() + 1 != rank)
-                    throw std::runtime_error("Invalid XeBit4 component rank: " + prefix);
-                const int64_t q_rows = q.shape[rank - 2];
-                const int64_t u_rows = u.shape[rank - 2];
-                if (q_rows <= 0 || u_rows <= 0 || u_rows > std::numeric_limits<int64_t>::max() / 64)
-                    throw std::runtime_error("Invalid XeBit4 dimensions: " + prefix);
-                if (q.shape.back() <= 0 || (rank == 3 && q.shape.front() <= 0))
-                    throw std::runtime_error("Invalid XeBit4 dimensions: " + prefix);
-                const int64_t K = u_rows * 64;
-                if (K > std::numeric_limits<int>::max())
-                    throw std::runtime_error("XeBit4 K out of range: " + prefix);
-                if ((q_rows * 32) % K != 0)
-                    throw std::runtime_error("XeBit4 q_pack rows are not a whole 3/4-bit packing: " + prefix);
-                const int64_t bits = (q_rows * 32) / K;
-                if (bits != 3 && bits != 4)
-                    throw std::runtime_error("Unsupported XeBit packing (" + std::to_string(bits) + "-bit): " + prefix);
-                if (bits == 3 && name.find(".mlp.experts.") == std::string::npos)
-                    throw std::runtime_error("XeBit3 packing is only supported for MoE expert weights: " + prefix);
-                auto expected = q.shape;
-                expected[rank - 2] = u_rows;
-                if (u.shape != expected) throw std::runtime_error("XeBit4 U shape mismatch: " + prefix);
-                expected.erase(expected.end() - 2);
-                if (d.shape != expected) throw std::runtime_error("XeBit4 D shape mismatch: " + prefix);
-                if (!sha_map->find(std::to_string(K)))
-                    throw std::runtime_error("Missing hadamard_sign_sha256 for " + prefix);
-                q.xebit_bits = static_cast<int>(bits);
+                auto it = audit.qpack_bits.find(prefix);
+                if (it == audit.qpack_bits.end())
+                    throw std::runtime_error("SafetensorsSet: missing audited XeBit tier for " + prefix);
+                q.xebit_bits = it->second;
             }
         }
 

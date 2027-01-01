@@ -4364,6 +4364,291 @@ static void test_xebit3_and_lm4_ple() {
     std::printf("[PASS] XeBit3 (3-bit q_pack geometry -> 4-bit nibble expansion, CPU dequant) + XE4NGR1 format 3 LM4 PLE\n");
 }
 
+static b70::JsonVal xebit_audit_qc(const std::string& extra = "") {
+    std::string s = R"({"format_version":"xebit_qwen4/1","group_size":16,"had_block":128,"had_seed":101,)"
+                    R"("hadamard_sign_sha256":{)"
+                    R"("256":"3c4275e613bba1463b856798772f2de6a44bb3b3e1d46f743d3ebf71c3f8a457",)"
+                    R"("512":"9656c7da1b7e56512dd48f540de6737f19ed24e8013638709865094ac54ee0df",)"
+                    R"("2048":"9dcf7a8262048c3dc65e6c63b7ebee90b9e49a39ed1c58da0708b633f74d385e",)"
+                    R"("4096":"f651fbbb9dd239d1d7a128b71d19383975a5062ea32629d0c90f243f2fa4d7c9",)"
+                    R"("8192":"b200609873c48faab4558a694328b1cccb1483531d410e5bbece991d783417ab"}})";
+    if (!extra.empty()) {
+        assert(s.back() == '}');
+        s.pop_back();
+        s += ",";
+        s += extra;
+        s += "}";
+    }
+    b70::JsonVal v = b70::parse_json(s);
+    b70::JsonVal h;
+    h.kind = b70::JsonVal::String;
+    h.s = b70::xebit4_sign_sha256(128, 101);
+    v.obj.at("hadamard_sign_sha256").obj["128"] = std::move(h);
+    return v;
+}
+
+static void xebit_audit_add(std::vector<b70::XebitTensorMeta>& v, const std::string& name,
+                            const char* dtype, std::vector<int64_t> shape, size_t elem_bytes) {
+    size_t n = 1;
+    for (int64_t d : shape) n *= static_cast<size_t>(d);
+    v.push_back({name, dtype, std::move(shape), n * elem_bytes});
+}
+
+static void xebit_audit_qpack(std::vector<b70::XebitTensorMeta>& v, const std::string& prefix,
+                              int64_t N, int64_t K, int bits) {
+    const int64_t q_rows = K * bits / 32;
+    const int64_t u_rows = K / 64;
+    xebit_audit_add(v, prefix + ".q_pack", "I32", {q_rows, N}, 4);
+    xebit_audit_add(v, prefix + ".u_pack", "U16", {u_rows, N}, 2);
+    xebit_audit_add(v, prefix + ".d_row", "F32", {N}, 4);
+}
+
+static void xebit_audit_qpack_moe(std::vector<b70::XebitTensorMeta>& v, const std::string& prefix,
+                                  int64_t E, int64_t N, int64_t K, int bits) {
+    const int64_t q_rows = K * bits / 32;
+    const int64_t u_rows = K / 64;
+    xebit_audit_add(v, prefix + ".q_pack", "I32", {E, q_rows, N}, 4);
+    xebit_audit_add(v, prefix + ".u_pack", "U16", {E, u_rows, N}, 2);
+    xebit_audit_add(v, prefix + ".d_row", "F32", {E, N}, 4);
+}
+
+static void xebit_audit_i8_dense(std::vector<b70::XebitTensorMeta>& v, const std::string& prefix,
+                                 int64_t N, int64_t K, bool had128) {
+    xebit_audit_add(v, prefix + ".i8_weight", "I8", {N, K}, 1);
+    if (had128) xebit_audit_add(v, prefix + ".i8_scale", "F32", {N}, 4);
+    else        xebit_audit_add(v, prefix + ".i8_scale", "F32", {N, K / 128}, 4);
+}
+
+static void xebit_audit_i8_moe(std::vector<b70::XebitTensorMeta>& v, const std::string& prefix,
+                               int64_t E, int64_t N, int64_t K) {
+    xebit_audit_add(v, prefix + ".i8_weight", "I8", {E, N, K}, 1);
+    xebit_audit_add(v, prefix + ".i8_scale", "F32", {E, N, K / 128}, 4);
+}
+
+static bool xebit_audit_has(const std::vector<std::string>& v, const std::string& needle) {
+    for (const auto& s : v) if (s.find(needle) != std::string::npos) return true;
+    return false;
+}
+
+static void test_xebit_qwen4_format_audit() {
+    const std::string dense = "model.language_model.layers.0.linear_attn.in_proj_qkv";
+    const std::string gate = "model.language_model.layers.0.mlp.experts.gate_up_proj";
+    const std::string down = "model.language_model.layers.0.mlp.experts.down_proj";
+    const std::string mtp_gate = "mtp.layers.0.mlp.experts.gate_up_proj";
+    const std::string mtp_down = "mtp.layers.0.mlp.experts.down_proj";
+
+    // 1. Legacy XeBit4 and XeBit3: current loader-compatible (XeBit3 still needs B70_XEBIT3 at run time).
+    {
+        std::vector<b70::XebitTensorMeta> m;
+        xebit_audit_qpack(m, dense, 16, 128, 4);
+        xebit_audit_qpack(m, "model.language_model.layers.0.mlp.shared_expert.gate_proj", 16, 128, 4);
+        xebit_audit_qpack_moe(m, gate, 2, 16, 128, 4);
+        xebit_audit_qpack_moe(m, down, 2, 16, 128, 4);
+        xebit_audit_qpack_moe(m, mtp_gate, 2, 16, 128, 4);
+        xebit_audit_qpack_moe(m, mtp_down, 2, 16, 128, 4);
+        auto a = b70::audit_xebit_qwen4_format(
+            xebit_audit_qc(R"("moe_bits":{"gate_up":4,"down":4},"mtp_moe_bits":4)"), m);
+        assert(a.valid && a.compatible && a.errors.empty() && a.blockers.empty());
+        assert(!a.requires_xebit3_flag && !a.needs_dense_int8_had128 && !a.needs_moe_mixed_tiers);
+        assert(a.qpack_bits.at(dense) == 4 && a.qpack_bits.at(gate) == 4);
+    }
+    {
+        std::vector<b70::XebitTensorMeta> m;
+        xebit_audit_qpack(m, dense, 16, 128, 4);
+        xebit_audit_qpack_moe(m, gate, 2, 16, 128, 3);
+        xebit_audit_qpack_moe(m, down, 2, 16, 128, 3);
+        xebit_audit_qpack_moe(m, mtp_gate, 2, 16, 128, 3);
+        xebit_audit_qpack_moe(m, mtp_down, 2, 16, 128, 3);
+        auto a = b70::audit_xebit_qwen4_format(
+            xebit_audit_qc(R"("moe_bits":{"gate_up":3,"down":3},"mtp_moe_bits":3)"), m);
+        assert(a.valid && a.compatible && a.requires_xebit3_flag);
+    }
+
+    // 2. XeBit3.6m: mixed gate_up=3/down=4 already exists in the legacy format; Qwen4Graph rejects it.
+    {
+        std::vector<b70::XebitTensorMeta> m;
+        xebit_audit_qpack(m, dense, 16, 128, 4);
+        xebit_audit_qpack_moe(m, gate, 2, 16, 128, 3);
+        xebit_audit_qpack_moe(m, down, 2, 16, 128, 4);
+        xebit_audit_qpack_moe(m, mtp_gate, 2, 16, 128, 3);
+        xebit_audit_qpack_moe(m, mtp_down, 2, 16, 128, 3);
+        auto a = b70::audit_xebit_qwen4_format(
+            xebit_audit_qc(R"("moe_bits":{"gate_up":3,"down":4},"mtp_moe_bits":3)"), m);
+        assert(a.valid && !a.compatible && a.needs_moe_mixed_tiers && a.requires_xebit3_flag);
+        assert(!a.needs_dense_int8_had128 && xebit_audit_has(a.blockers, "mixed routed-expert tiers"));
+    }
+
+    // 3. XeBit4.3: int8_had128 dense/shared + mixed trunk MoE (3/4), MTP stays XeBit4 (4/4).
+    {
+        std::vector<b70::XebitTensorMeta> m;
+        xebit_audit_i8_dense(m, dense, 16, 128, true);
+        xebit_audit_i8_dense(m, "model.language_model.layers.0.mlp.shared_expert.gate_proj", 16, 128, true);
+        xebit_audit_qpack_moe(m, gate, 2, 16, 128, 3);
+        xebit_audit_qpack_moe(m, down, 2, 16, 128, 4);
+        xebit_audit_qpack_moe(m, mtp_gate, 2, 16, 128, 4);
+        xebit_audit_qpack_moe(m, mtp_down, 2, 16, 128, 4);
+        auto a = b70::audit_xebit_qwen4_format(
+            xebit_audit_qc(R"("int8":{"group_size":0,"had_block":128},)"
+                           R"("moe_bits":{"gate_up":3,"down":4},"mtp_moe_bits":4)"), m);
+        assert(a.valid && !a.compatible && a.needs_dense_int8_had128 && a.needs_moe_mixed_tiers);
+        assert(!a.needs_moe_int8_g128 && a.requires_xebit3_flag);
+        assert(xebit_audit_has(a.blockers, "int8_had128 dense/shared"));
+    }
+
+    // 4. XeBit4.9: int8_had128 dense/shared + XeBit4 routed experts (4/4), MTP XeBit4.
+    {
+        std::vector<b70::XebitTensorMeta> m;
+        xebit_audit_i8_dense(m, dense, 16, 128, true);
+        xebit_audit_i8_dense(m, "model.language_model.layers.0.mlp.shared_expert.gate_proj", 16, 128, true);
+        xebit_audit_qpack_moe(m, gate, 2, 16, 128, 4);
+        xebit_audit_qpack_moe(m, down, 2, 16, 128, 4);
+        xebit_audit_qpack_moe(m, mtp_gate, 2, 16, 128, 4);
+        xebit_audit_qpack_moe(m, mtp_down, 2, 16, 128, 4);
+        auto a = b70::audit_xebit_qwen4_format(
+            xebit_audit_qc(R"("int8":{"group_size":0,"had_block":128},)"
+                           R"("moe_bits":{"gate_up":4,"down":4},"mtp_moe_bits":4)"), m);
+        assert(a.valid && !a.compatible && a.needs_dense_int8_had128);
+        assert(!a.needs_moe_mixed_tiers && !a.needs_moe_int8_g128 && !a.requires_xebit3_flag);
+        assert(xebit_audit_has(a.blockers, "int8_had128 dense/shared"));
+    }
+
+    // 5. XeBit6.1: int8_had128 dense + XeBit4 gate_up + int8_g128 down, MTP XeBit4.
+    {
+        std::vector<b70::XebitTensorMeta> m;
+        xebit_audit_i8_dense(m, dense, 16, 128, true);
+        xebit_audit_i8_dense(m, "model.language_model.layers.0.mlp.shared_expert.gate_proj", 16, 128, true);
+        xebit_audit_qpack_moe(m, gate, 2, 16, 128, 4);
+        xebit_audit_i8_moe(m, down, 2, 16, 128);
+        xebit_audit_qpack_moe(m, mtp_gate, 2, 16, 128, 4);
+        xebit_audit_qpack_moe(m, mtp_down, 2, 16, 128, 4);
+        const std::string extra =
+            "\"int8\":{\"group_size\":0,\"had_block\":128},"
+            "\"moe_bits\":{\"gate_up\":4,\"down\":8},\"mtp_moe_bits\":4,"
+            "\"quantized_modules\":{\"model.language_model.layers.0.mlp.experts.down_proj\":"
+            "{\"bits\":8,\"group_size\":128,\"had_block\":0}}";
+        auto a = b70::audit_xebit_qwen4_format(xebit_audit_qc(extra), m);
+        assert(a.valid && !a.compatible && a.needs_dense_int8_had128 && a.needs_moe_int8_g128);
+        assert(a.needs_moe_mixed_tiers && xebit_audit_has(a.blockers, "int8_g128 routed-expert"));
+    }
+
+    // 6. XeBit8.6: int8_had128 dense + int8_g128 routed experts on both gate_up and down, MTP XeBit4.
+    {
+        std::vector<b70::XebitTensorMeta> m;
+        xebit_audit_i8_dense(m, dense, 16, 128, true);
+        xebit_audit_i8_dense(m, "model.language_model.layers.0.mlp.shared_expert.gate_proj", 16, 128, true);
+        xebit_audit_i8_moe(m, gate, 2, 16, 128);
+        xebit_audit_i8_moe(m, down, 2, 16, 128);
+        xebit_audit_qpack_moe(m, mtp_gate, 2, 16, 128, 4);
+        xebit_audit_qpack_moe(m, mtp_down, 2, 16, 128, 4);
+        const std::string extra =
+            "\"int8\":{\"group_size\":0,\"had_block\":128},"
+            "\"moe_bits\":{\"gate_up\":8,\"down\":8},\"mtp_moe_bits\":4,"
+            "\"quantized_modules\":{"
+            "\"model.language_model.layers.0.mlp.experts.gate_up_proj\":{\"bits\":8,\"group_size\":128,\"had_block\":0},"
+            "\"model.language_model.layers.0.mlp.experts.down_proj\":{\"bits\":8,\"group_size\":128,\"had_block\":0}}";
+        auto a = b70::audit_xebit_qwen4_format(xebit_audit_qc(extra), m);
+        assert(a.valid && !a.compatible && a.needs_dense_int8_had128 && a.needs_moe_int8_g128);
+        assert(!a.needs_moe_mixed_tiers);
+    }
+
+    // 7. Fail-closed negatives: malformed formats/config contradictions are errors, not silent blockers.
+    {
+        // Missing i8_scale.
+        std::vector<b70::XebitTensorMeta> m;
+        xebit_audit_add(m, dense + ".i8_weight", "I8", {16, 128}, 1);
+        auto a = b70::audit_xebit_qwen4_format(
+            xebit_audit_qc(R"("int8":{"group_size":0,"had_block":128})"), m);
+        assert(!a.valid && xebit_audit_has(a.errors, "must ship both"));
+    }
+    {
+        // i8_weight sidecar conflicts with q_pack.
+        std::vector<b70::XebitTensorMeta> m;
+        xebit_audit_i8_dense(m, dense, 16, 128, true);
+        xebit_audit_add(m, dense + ".q_pack", "I32", {16, 16}, 4);
+        auto a = b70::audit_xebit_qwen4_format(
+            xebit_audit_qc(R"("int8":{"group_size":0,"had_block":128})"), m);
+        assert(!a.valid && xebit_audit_has(a.errors, "conflicts"));
+    }
+    {
+        // Undeclared INT8 tier: no int8 default and no per-module entry.
+        std::vector<b70::XebitTensorMeta> m;
+        xebit_audit_i8_dense(m, dense, 16, 128, true);
+        auto a = b70::audit_xebit_qwen4_format(xebit_audit_qc(), m);
+        assert(!a.valid && xebit_audit_has(a.errors, "does not declare its INT8 tier"));
+    }
+    {
+        // Unsupported INT8 declaration.
+        std::vector<b70::XebitTensorMeta> m;
+        xebit_audit_i8_dense(m, dense, 16, 128, true);
+        auto a = b70::audit_xebit_qwen4_format(
+            xebit_audit_qc(R"("int8":{"group_size":64,"had_block":0})"), m);
+        assert(!a.valid && xebit_audit_has(a.errors, "unsupported INT8 tier"));
+    }
+    {
+        // Routed experts reject int8_had128 (contract allows int8_g128 only).
+        std::vector<b70::XebitTensorMeta> m;
+        xebit_audit_i8_dense(m, gate, 16, 128, true);
+        auto a = b70::audit_xebit_qwen4_format(
+            xebit_audit_qc(R"("int8":{"group_size":0,"had_block":128})"), m);
+        assert(!a.valid && xebit_audit_has(a.errors, "support int8_g128 only"));
+    }
+    {
+        // Config/tensor contradiction: moe_bits says 4/4 but tensors store 3/4.
+        std::vector<b70::XebitTensorMeta> m;
+        xebit_audit_qpack_moe(m, gate, 2, 16, 128, 3);
+        xebit_audit_qpack_moe(m, down, 2, 16, 128, 4);
+        auto a = b70::audit_xebit_qwen4_format(
+            xebit_audit_qc(R"("moe_bits":{"gate_up":4,"down":4},"mtp_moe_bits":4)"), m);
+        assert(!a.valid && xebit_audit_has(a.errors, "moe_bits declares"));
+    }
+    {
+        // Dense 3-bit q_pack is rejected (XeBit3 packing is routed-expert only).
+        std::vector<b70::XebitTensorMeta> m;
+        xebit_audit_qpack(m, dense, 16, 128, 3);
+        auto a = b70::audit_xebit_qwen4_format(xebit_audit_qc(), m);
+        assert(!a.valid && xebit_audit_has(a.errors, "only supported for MoE expert weights"));
+    }
+
+    // 8. SafetensorsSet fails closed with a clear format error on a synthetic i8_had128 checkpoint.
+    {
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() / ("arc-xebit-audit-" + std::to_string(::getpid()));
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        fs::create_directories(dir);
+        write_text_file(dir / "config.json",
+                        R"({"quantization_config":{"format_version":"xebit_qwen4/1","group_size":16,)"
+                        R"("had_block":128,"had_seed":101,"int8":{"group_size":0,"had_block":128},)"
+                        R"("hadamard_sign_sha256":{"256":)"
+                        R"("3c4275e613bba1463b856798772f2de6a44bb3b3e1d46f743d3ebf71c3f8a457"}}})");
+        const std::string hdr =
+            R"({"model.language_model.layers.0.linear_attn.in_proj_qkv.i8_weight":{"dtype":"I8","shape":[16,128],"data_offsets":[0,2048]},)"
+            R"("model.language_model.layers.0.linear_attn.in_proj_qkv.i8_scale":{"dtype":"F32","shape":[16],"data_offsets":[2048,2112]}})";
+        std::ofstream f(dir / "model.safetensors", std::ios::binary | std::ios::trunc);
+        const uint64_t hlen = hdr.size();
+        f.write(reinterpret_cast<const char*>(&hlen), 8);
+        f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        std::vector<char> zeros(2112, 0);
+        f.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+        assert(f.good());
+        f.close();
+        bool threw = false;
+        try {
+            b70::SafetensorsSet sf(dir.string());
+        } catch (const std::exception& e) {
+            threw = true;
+            const std::string msg = e.what();
+            assert(msg.find("unsupported xebit_qwen4/1 format") != std::string::npos);
+            assert(msg.find("int8_had128 dense/shared") != std::string::npos);
+        }
+        assert(threw);
+        fs::remove_all(dir, ec);
+    }
+
+    std::printf("[PASS] XeBit Qwen4 format audit (legacy XeBit3/4, mixed XeBit3.6m/4.3, int8_had128 4.9, "
+                "int8_g128 6.1/8.6, fail-closed negatives, SafetensorsSet rejection)\n");
+}
+
 static void test_dflash2_and_verify_scope() {
     namespace fs = std::filesystem;
     namespace q = b70::qdf2;
@@ -14682,6 +14967,7 @@ int main() {
     test_adaptive_mtp_cost_policy();
     test_xebit4_format_and_safetensors();
     test_xebit3_and_lm4_ple();
+    test_xebit_qwen4_format_audit();
     test_dflash2_and_verify_scope();
     test_xedraft_glimpse_loader_and_host();
     test_xedraft_ar32_contract();
