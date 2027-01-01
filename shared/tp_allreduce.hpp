@@ -105,6 +105,15 @@ inline void reduce_sum_f32_4_scalar(float* __restrict__ dst,
 }
 
 #ifdef B70_TP_X86_SIMD
+// Separate mul and add must not contract into FMA: the scalar and AVX-512 paths are
+// required to be bit-identical (0-ULP parity).
+__attribute__((target("avx512f"), always_inline))
+inline __m512 b70_avx512_mul_ps_nc(__m512 a, __m512 b) noexcept {
+    __m512 p = _mm512_mul_ps(a, b);
+    __asm__("" : "+v"(p));
+    return p;
+}
+
 __attribute__((target("avx2")))
 inline void reduce_sum_f32_2_avx2(float* __restrict__ dst,
                                   const float* __restrict__ p0,
@@ -260,6 +269,16 @@ inline void tp_partition_range_64(size_t total, int rank, int world, size_t& lo,
     hi = (rank + 1 == world) ? total : std::min(total, b_hi * TP_CACHELINE_FLOATS);
 }
 
+// Multiply without FMA contraction so scalar and AVX-512 reductions stay bit-identical
+// regardless of whether the translation unit is built with FMA/baseline ISA flags.
+inline float b70_mul_f32_nc(float a, float b) noexcept {
+    float p = a * b;
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__("" : "+x"(p));
+#endif
+    return p;
+}
+
 // ---- Q16_64 Block-Scaled INT16 Prefill AllReduce Transport (15-bit mantissa, 51.6% of FP32 bytes) ----
 // Contiguous layout for `count` floats (multiple of 64):
 //   [0, 2 * count)                           : int16_t q[count]
@@ -296,7 +315,8 @@ inline void reduce_q16_blocks_scalar(uint8_t* __restrict__ dst_buf,
             const int16_t* q0 = sq[0] + base;
             const int16_t* q1 = sq[1] + base;
             for (size_t k = 0; k < TP_Q16_BLK; ++k) {
-                const float v = static_cast<float>(q0[k]) * s0 + static_cast<float>(q1[k]) * s1;
+                const float v = b70_mul_f32_nc(static_cast<float>(q0[k]), s0) +
+                                b70_mul_f32_nc(static_cast<float>(q1[k]), s1);
                 if (out_f32) dst_f[base + k] = v;
                 else {
                     tmp[k] = std::isfinite(v) ? v : 0.0f;
@@ -310,8 +330,10 @@ inline void reduce_q16_blocks_scalar(uint8_t* __restrict__ dst_buf,
             const int16_t* q2 = sq[2] + base;
             const int16_t* q3 = sq[3] + base;
             for (size_t k = 0; k < TP_Q16_BLK; ++k) {
-                const float v01 = static_cast<float>(q0[k]) * s0 + static_cast<float>(q1[k]) * s1;
-                const float v23 = static_cast<float>(q2[k]) * s2 + static_cast<float>(q3[k]) * s3;
+                const float v01 = b70_mul_f32_nc(static_cast<float>(q0[k]), s0) +
+                                  b70_mul_f32_nc(static_cast<float>(q1[k]), s1);
+                const float v23 = b70_mul_f32_nc(static_cast<float>(q2[k]), s2) +
+                                  b70_mul_f32_nc(static_cast<float>(q3[k]), s3);
                 const float v = v01 + v23;
                 if (out_f32) dst_f[base + k] = v;
                 else {
@@ -322,7 +344,7 @@ inline void reduce_q16_blocks_scalar(uint8_t* __restrict__ dst_buf,
         } else {
             for (size_t k = 0; k < TP_Q16_BLK; ++k) {
                 float v = 0.0f;
-                for (int r = 0; r < tp; ++r) v += static_cast<float>(sq[r][base + k]) * ss[r][b];
+                for (int r = 0; r < tp; ++r) v += b70_mul_f32_nc(static_cast<float>(sq[r][base + k]), ss[r][b]);
                 if (out_f32) dst_f[base + k] = v;
                 else {
                     tmp[k] = std::isfinite(v) ? v : 0.0f;
@@ -358,7 +380,7 @@ inline void reduce_q16_blocks_avx512(uint8_t* __restrict__ dst_buf,
     const __m512 v_hi = _mm512_set1_ps(32767.0f);
 
     #define B70_Q16_LOAD16(ptr, vs) \
-        _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi16_epi32( \
+        b70_avx512_mul_ps_nc(_mm512_cvtepi32_ps(_mm512_cvtepi16_epi32( \
             _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr)))), (vs))
     #define B70_Q16_PACK16(rv, vinv, outp) do { \
         const __m512 _scaled = _mm512_mul_ps((rv), (vinv)); \
@@ -510,7 +532,7 @@ inline void reduce_q12_to_f32_scalar(float* __restrict__ dst_f,
     }
     auto dec = [](uint8_t lo_b, uint8_t nib, float sc) noexcept -> float {
         const int q = (static_cast<int>(lo_b) | (static_cast<int>(nib) << 8)) - 2048;
-        return static_cast<float>(q) * sc;
+        return b70_mul_f32_nc(static_cast<float>(q), sc);
     };
     for (size_t b = blk_lo; b < blk_hi; ++b) {
         const size_t base = b * TP_Q12_BLK;
@@ -567,10 +589,10 @@ inline void reduce_q12_to_f32_avx512(float* __restrict__ dst_f,
         const __m512i _l1  = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>((lo_p) + 16))); \
         const __m512i _l2  = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>((lo_p) + 32))); \
         const __m512i _l3  = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>((lo_p) + 48))); \
-        o0 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_or_si512(_l0, _mm512_slli_epi32(_mm512_and_si512(_hx0, v_0f), 8)), v_2048)), (vs)); \
-        o1 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_or_si512(_l1, _mm512_slli_epi32(_mm512_and_si512(_hx1, v_0f), 8)), v_2048)), (vs)); \
-        o2 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_or_si512(_l2, _mm512_slli_epi32(_mm512_srli_epi32(_hx0, 4),    8)), v_2048)), (vs)); \
-        o3 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_or_si512(_l3, _mm512_slli_epi32(_mm512_srli_epi32(_hx1, 4),    8)), v_2048)), (vs)); \
+        o0 = b70_avx512_mul_ps_nc(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_or_si512(_l0, _mm512_slli_epi32(_mm512_and_si512(_hx0, v_0f), 8)), v_2048)), (vs)); \
+        o1 = b70_avx512_mul_ps_nc(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_or_si512(_l1, _mm512_slli_epi32(_mm512_and_si512(_hx1, v_0f), 8)), v_2048)), (vs)); \
+        o2 = b70_avx512_mul_ps_nc(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_or_si512(_l2, _mm512_slli_epi32(_mm512_srli_epi32(_hx0, 4),    8)), v_2048)), (vs)); \
+        o3 = b70_avx512_mul_ps_nc(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_or_si512(_l3, _mm512_slli_epi32(_mm512_srli_epi32(_hx1, 4),    8)), v_2048)), (vs)); \
     } while (0)
 
     if (tp == 2) {
