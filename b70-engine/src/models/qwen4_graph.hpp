@@ -5643,7 +5643,15 @@ public:
         if (!supports_base_snapshots() || id < 0) return false;
         const BaseSnapshot* snap = bases ? bases->peek(id) : nullptr;
         if (!snap) return false;
-        if (!write_base_snapshot_aeb1(path, *snap, key, fp, nullptr)) return false;
+        if (env_flag("B70_BASE_SKIP_UNCHANGED", false)) {
+            bool skipped = false;
+            if (!write_base_snapshot_aeb1_if_changed(path, *snap, key, fp, &skipped, nullptr))
+                return false;
+            if (skipped)
+                std::fprintf(stderr, "[b70_engine] base write %d unchanged: skipped rewrite\n", id);
+        } else if (!write_base_snapshot_aeb1(path, *snap, key, fp, nullptr)) {
+            return false;
+        }
         if (bytes) *bytes = snap->ram_bytes();
         return true;
     }

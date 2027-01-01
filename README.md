@@ -18,7 +18,7 @@ Qwen4-35B-A3B with MTP4 adaptive decoding, 262,144-token context, TP=2 and
 optional vision input, and resumes long sessions from host checkpoints without
 prefilling the shared prefix again.
 
-Latest release: **[v0.45.26](https://github.com/eSlider/arc-engine/releases/tag/v0.45.26)**
+Latest release: **[v0.48.0](https://github.com/eSlider/arc-engine/releases/tag/v0.48.0)**
 (AOT G21 · Linux x86-64).
 
 ## What's new in v0.45.26
@@ -107,7 +107,13 @@ prefill on Qwen4 `IQ2_S` at 128K. See
 - **Serve with memory.** `--serve` keeps Qwen4 running state in host RAM
   (`--ckpt-slots`, `--ckpt-budget-mb`) and supports system-prefix base snapshots
   (`--base-slots`, `--base-budget-mb`, optional `--base-dir` preload). A session
-  switch restores state instead of replaying the prompt.
+  switch restores state instead of replaying the prompt. Bases persist as AEB1
+  files (`BP`/`BR`), and delta-edge snapshots add AEB1 v2 session-tree edges
+  with async persistence ([docs/serve-delta-snapshots.md](docs/serve-delta-snapshots.md)).
+  Opt-in `B70_BASE_SKIP_UNCHANGED=1` (default off) skips rewriting a full AEB1
+  base file when its validated header identity, size and payload CRC metadata
+  already match the snapshot; changed/missing/symlinked/corrupt headers fall
+  back to the atomic write.
 
 ```mermaid
 graph LR
@@ -216,6 +222,11 @@ GGUF or XeBit safetensors. `*.gguf` is gitignored.
 [launch overhead](docs/launch-overhead.md) ·
 [device ISA audit](docs/device-isa-audit.md) ·
 [DG2 / A770M](docs/llama-sycl-dg2.md) ·
+[runtime image / deploy](docs/llama-runtime-image.md) ·
+[xe-serve review](docs/xe-serve-review.md) ·
+[QSA indexer papers](docs/qsa-indexer-papers-20261231.md) ·
+[serve delta snapshots](docs/serve-delta-snapshots.md) ·
+[vision](docs/vision.md) ·
 [perf summary](docs/llama-perf-summary.md) ·
 [control vectors](docs/control-vector.md) ·
 [contributing](CONTRIBUTING.md) ·
