@@ -31,6 +31,8 @@ jobs:
     container: docker.gitea.com/runner-images:ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Shell syntax
         run: bash -n scripts/*.sh b70-engine/scripts/*.sh docker/entrypoint.sh
@@ -79,13 +81,38 @@ jobs:
 
       - name: Changelog determinism
         run: |
-          set -eu
+          set -euo pipefail
           chmod +x scripts/changelog.sh scripts/next-version.sh
           a=$(scripts/changelog.sh v0.1.0 v0.2.0)
           b=$(scripts/changelog.sh v0.1.0 v0.2.0)
+          [ -n "$a" ] || { echo "changelog output is empty" >&2; exit 1; }
+          printf '%s\n' "$a" | grep -q '^- ' || { echo "changelog has no commit lines" >&2; exit 1; }
           [ "$a" = "$b" ] || { echo "changelog not deterministic" >&2; exit 1; }
-          scripts/next-version.sh >/tmp/ver.txt || true
-          echo "next-version probe: $(cat /tmp/ver.txt)"
+
+          # Exercise next-version.sh against synthetic tags so the check does not
+          # depend on which release tags exist on the remote.
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          git init -q "$d"
+          git -C "$d" config user.email ci@example.invalid
+          git -C "$d" config user.name CI
+          mkdir -p "$d/scripts"
+          cp scripts/changelog.sh scripts/next-version.sh "$d/scripts/"
+          chmod +x "$d/scripts/changelog.sh" "$d/scripts/next-version.sh"
+          printf 'one\n' >"$d/file"
+          git -C "$d" add file
+          git -C "$d" commit -qm 'feat: first feature'
+          git -C "$d" tag v0.1.0
+          printf 'two\n' >"$d/file"
+          git -C "$d" commit -qam 'fix: second fix'
+          git -C "$d" tag v0.2.0
+          printf 'three\n' >"$d/file"
+          git -C "$d" commit -qam 'fix: third fix'
+          ver=$("$d/scripts/next-version.sh")
+          [ "$ver" = "v0.2.1" ] || { echo "unexpected next version: $ver" >&2; exit 1; }
+          c=$("$d/scripts/changelog.sh" v0.1.0 v0.2.0)
+          printf '%s\n' "$c" | grep -q 'fix: second fix' || { echo "synthetic changelog missing commit" >&2; exit 1; }
+          echo "changelog deterministic; next-version=$ver"
 
       - name: No committed build artifacts, models or binaries
         run: |
