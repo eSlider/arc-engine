@@ -89,6 +89,10 @@ exact medians in [docs/benches.md](docs/benches.md)).
   KV+indexer+running state of the leading system block so A→B→A restores
   without a cold prefill (#760) and survives a restart from an AEB1 file
   (header/fingerprint CRC32C, atomic write, O_DIRECT/fallback read, #761).
+  Opt-in `B70_BASE_SKIP_UNCHANGED=1` (default off) skips rewriting an AEB1
+  file when its validated header identity, size and payload CRC metadata
+  already match the snapshot; changed/missing/symlinked/corrupt headers fall
+  back to the atomic write.
 - **Optional sampling (#607).** Greedy is the default and leaves the
   bit-identical argmax path untouched. `--temperature`, `--top-p`, `--top-k`,
   `--seed` (or the serve command `K <temperature> <top_p> <top_k> <seed>`,

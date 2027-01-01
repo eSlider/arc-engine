@@ -240,3 +240,39 @@ for the current model (qwen4-35b-a3b): pending.
 
 Same-regime cross-check on B580 vs xe-serve: 59.2 tok/s (118.7K ctx) / 69.4
 (shallow), see docs/xe-serve-review.md.
+
+## Host AEB1 unchanged-write skip (xe-serve #688 transfer, 2027-01-01)
+
+Host-only synthetic benchmark of `shared/base_snapshot.hpp` AEB1 writes; no
+GPU window, no default/prod config change. x86_64 host, SSE4.2 CRC32C active,
+medians of 5 runs. Snapshot payloads match the 4K q8_0 (120.0 MiB payload,
+125.8 MB file) and 60K q8_0 (891.3 MiB payload, 934.6 MB file) shapes from the
+base-snapshot measurements: `write` = atomic temp+fsync+rename+dir-fsync;
+`skip header` = default `write_base_snapshot_aeb1_if_changed` (validates the
+in-memory snapshot CRC, reads/validates the 512-byte header, exact size and
+payload CRC metadata; no rewrite); `skip deep CRC` = opt-in
+`Aeb1SkipPolicy{verify_payload_crc=true}` that also streams and CRCs the
+existing file; `read` = `read_base_snapshot_aeb1` (read + payload CRC).
+Reproduce with `g++ -std=c++20 -O2 -DB70_SHARED_HOST_ONLY -Ishared
+b70-engine/tests/aeb1_skip_bench.cpp -o /tmp/aeb1_skip_bench` and
+`/tmp/aeb1_skip_bench <scratch-dir>`.
+
+| payload | storage | write ms | skip header ms | skip deep CRC ms | read ms |
+|---|---|---:|---:|---:|---:|
+| 120.0 MiB | host tmpfs | 50.86 | **8.81** | 32.43 | 69.35 |
+| 891.3 MiB | host tmpfs | 392.63 | **65.23** | 222.39 | 487.03 |
+| 120.0 MiB | host NVMe ext4 | 45.69 | **9.40** | 64.97 | 105.75 |
+| 891.3 MiB | host NVMe ext4 | 319.89 | **69.53** | 428.23 | 698.73 |
+
+Header identity skips the rewrite for **4.6–5.4×** lower latency in both
+filesystems (most remaining time is the mandatory in-memory snapshot CRC32C
+validation). Deep payload-CRC verification is slower than a rewrite on NVMe
+(65.0 vs 45.7 ms at 120 MiB; 428.2 vs 319.9 ms at 891 MiB), so it stays an
+opt-in repair policy: the default identity trusts the on-disk header/size/CRC
+metadata like xe-serve #688's unchanged-entry check, and `read`/`BR` still
+reject any corrupt payload whole (fail-closed). Engine opt-in
+`B70_BASE_SKIP_UNCHANGED=1` (default off) routes `BP` through the helper; the
+default write path is unchanged. Semantics are covered by host CPU test
+`test_base_snapshot_aeb1_unchanged_skip` (header/key/fingerprint/created_unix
+identity, unchanged inode/mtime on skip, changed/corrupt/truncated/symlink
+rewrite, invalid snapshot fail-closed).

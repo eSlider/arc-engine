@@ -4742,6 +4742,205 @@ static void test_base_snapshot_aeb1_file() {
     std::printf("[PASS] AEB1 container header/payload CRC, atomic 0600 write, O_DIRECT/fallback read and corruption rejection\n");
 }
 
+// #688 transfer: skip rewriting an AEB1 file when its validated header/size identity already
+// matches the snapshot (same key, fingerprint, inner header, payload size and CRC32C).
+static void test_base_snapshot_aeb1_unchanged_skip() {
+    auto make_snap = [](int pos, uint8_t seed) {
+        b70::BaseSnapshot s;
+        s.history.resize(static_cast<std::size_t>(pos));
+        for (int i = 0; i < pos; ++i) s.history[static_cast<std::size_t>(i)] = 7000 + i;
+        s.running.assign(321, 9);
+        s.kv.assign(8195, seed);
+        s.pooled.assign(47, static_cast<uint8_t>(seed + 5));
+        b70::BaseSnapshotHeader h;
+        h.pos = pos;
+        h.max_ctx = 8192;
+        h.tp = 2;
+        h.kv_q8 = 1;
+        h.kv_layers = 11;
+        h.idx_layers = 11;
+        h.idx_pool_fp8 = 0;
+        h.kpool = 4;
+        h.running_bytes = s.running.size();
+        h.kv_bytes = s.kv.size();
+        h.pooled_bytes = s.pooled.size();
+        h.payload_crc32c = b70::base_snapshot_payload_crc(s);
+        const auto enc = b70::encode_base_snapshot_header(h);
+        s.header.assign(enc.begin(), enc.end());
+        return s;
+    };
+    auto read_file = [](const std::string& p) {
+        std::ifstream in(p, std::ios::binary);
+        return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    auto write_file = [](const std::string& p, const std::vector<uint8_t>& b) {
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+        out.close();
+        ::chmod(p.c_str(), 0600);
+    };
+    auto stat_ok = [](const std::string& p, struct stat* st) { return ::stat(p.c_str(), st) == 0; };
+
+    std::array<uint8_t, 32> key{}, fp{};
+    for (size_t i = 0; i < 32; ++i) {
+        key[i] = static_cast<uint8_t>(0xC0 + i);
+        fp[i] = static_cast<uint8_t>(0x20 + i);
+    }
+    const std::string base = "/tmp/b70_aeb1_skip_" + std::to_string(static_cast<long long>(::getpid()));
+    const std::string path = base + ".aeb1";
+    const std::string link = base + ".link";
+    const std::string broken = base + ".broken";
+    ::unlink(path.c_str());
+    ::unlink(link.c_str());
+    ::unlink(broken.c_str());
+    std::string why;
+    auto snap = make_snap(257, 0x5A);
+
+    // Missing file never matches; first write publishes a valid file.
+    assert(!b70::base_snapshot_aeb1_matches(path, snap, key, fp, &why));
+    bool skipped = true;
+    assert(b70::write_base_snapshot_aeb1_if_changed(path, snap, key, fp, &skipped, &why));
+    assert(!skipped);
+    assert(b70::base_snapshot_aeb1_matches(path, snap, key, fp, &why));
+
+    // A second identical save skips the rewrite: file identity (inode/mtime/size) and bytes stay
+    // byte-identical and no temp file is created.
+    struct stat st1{}, st2{};
+    assert(stat_ok(path, &st1));
+    const auto bytes1 = read_file(path);
+    skipped = false;
+    assert(b70::write_base_snapshot_aeb1_if_changed(path, snap, key, fp, &skipped, &why));
+    assert(skipped);
+    assert(stat_ok(path, &st2));
+    assert(st1.st_ino == st2.st_ino && st1.st_size == st2.st_size &&
+           st1.st_mtim.tv_sec == st2.st_mtim.tv_sec &&
+           st1.st_mtim.tv_nsec == st2.st_mtim.tv_nsec);
+    assert(read_file(path) == bytes1);
+
+    // created_unix is provenance metadata, not identity: a valid header differing only in the
+    // timestamp still matches and is not rewritten.
+    b70::Aeb1Header ah;
+    assert(b70::decode_aeb1_header(bytes1.data(), b70::Aeb1Header::kBytes, &ah, &why));
+    ah.created_unix += 12345;
+    const auto reencoded = b70::encode_aeb1_header(ah);
+    std::vector<uint8_t> ts_file(reencoded.begin(), reencoded.end());
+    ts_file.insert(ts_file.end(), bytes1.begin() + b70::Aeb1Header::kBytes, bytes1.end());
+    write_file(path, ts_file);
+    const auto bytes_ts = read_file(path);
+    assert(b70::base_snapshot_aeb1_matches(path, snap, key, fp, &why));
+    skipped = false;
+    assert(b70::write_base_snapshot_aeb1_if_changed(path, snap, key, fp, &skipped, &why));
+    assert(skipped && read_file(path) == bytes_ts);
+
+    // Changed payload (even one byte), key or fingerprint forces a real rewrite.
+    auto snap2 = make_snap(257, 0x5A);
+    snap2.kv[123] ^= 0x01;
+    {
+        b70::BaseSnapshotHeader h;
+        assert(b70::decode_base_snapshot_header(snap2.header.data(), snap2.header.size(), &h, &why));
+        h.payload_crc32c = b70::base_snapshot_payload_crc(snap2);
+        const auto enc = b70::encode_base_snapshot_header(h);
+        snap2.header.assign(enc.begin(), enc.end());
+    }
+    assert(!b70::base_snapshot_aeb1_matches(path, snap2, key, fp, &why));
+    skipped = true;
+    assert(b70::write_base_snapshot_aeb1_if_changed(path, snap2, key, fp, &skipped, &why));
+    assert(!skipped);
+    b70::BaseSnapshot loaded;
+    b70::Aeb1Header ah2;
+    assert(b70::read_base_snapshot_aeb1(path, &loaded, &ah2, &why));
+    assert(loaded.kv == snap2.kv && ah2.base_key == key && ah2.fingerprint == fp);
+    assert(b70::base_snapshot_aeb1_matches(path, snap2, key, fp, &why));
+    assert(!b70::base_snapshot_aeb1_matches(path, snap, key, fp, &why));
+
+    auto key2 = key;
+    key2[7] ^= 0x80;
+    assert(!b70::base_snapshot_aeb1_matches(path, snap2, key2, fp, &why));
+    skipped = true;
+    assert(b70::write_base_snapshot_aeb1_if_changed(path, snap2, key2, fp, &skipped, &why));
+    assert(!skipped);
+    assert(b70::read_base_snapshot_aeb1(path, &loaded, &ah2, &why));
+    assert(ah2.base_key == key2);
+    assert(b70::base_snapshot_aeb1_matches(path, snap2, key2, fp, &why));
+    assert(b70::base_snapshot_aeb1_matches(path, snap2, key2, fp, &why, b70::Aeb1SkipPolicy{true}));
+
+    // Corrupt header, corrupt payload byte and trailing garbage fail identity and are repaired by
+    // an atomic rewrite (fail-closed: never skip over an unreadable/changed file).
+    const auto good = read_file(path);
+    auto bad = good;
+    bad[0] ^= 0x01;
+    write_file(path, bad);
+    assert(!b70::base_snapshot_aeb1_matches(path, snap2, key2, fp, &why));
+    skipped = true;
+    assert(b70::write_base_snapshot_aeb1_if_changed(path, snap2, key2, fp, &skipped, &why));
+    assert(!skipped);
+    assert(b70::base_snapshot_aeb1_matches(path, snap2, key2, fp, &why));
+
+    // Default identity is header/size only (xe-serve #688 unchanged-entry model): a corrupt payload
+    // byte with an intact valid header is not re-read, but read/BR still rejects the file whole.
+    auto corrupt_payload = good;
+    corrupt_payload[corrupt_payload.size() - 3] ^= 0x40;
+    write_file(path, corrupt_payload);
+    assert(b70::base_snapshot_aeb1_matches(path, snap2, key2, fp, &why));
+    assert(!b70::read_base_snapshot_aeb1(path, &loaded, nullptr, &why));
+    // The opt-in payload-CRC policy detects it fail-closed and rewrites the file.
+    b70::Aeb1SkipPolicy deep{true};
+    assert(!b70::base_snapshot_aeb1_matches(path, snap2, key2, fp, &why, deep));
+    skipped = true;
+    assert(b70::write_base_snapshot_aeb1_if_changed(path, snap2, key2, fp, &skipped, &why, deep));
+    assert(!skipped);
+    assert(b70::read_base_snapshot_aeb1(path, &loaded, nullptr, &why));
+    assert(b70::base_snapshot_aeb1_matches(path, snap2, key2, fp, &why, deep));
+
+    auto trailing = good;
+    trailing.push_back(0x00);
+    write_file(path, trailing);
+    assert(!b70::base_snapshot_aeb1_matches(path, snap2, key2, fp, &why));
+    skipped = true;
+    assert(b70::write_base_snapshot_aeb1_if_changed(path, snap2, key2, fp, &skipped, &why));
+    assert(!skipped);
+    assert(b70::read_base_snapshot_aeb1(path, &loaded, nullptr, &why));
+
+    auto truncated = good;
+    truncated.pop_back();
+    write_file(path, truncated);
+    assert(!b70::base_snapshot_aeb1_matches(path, snap2, key2, fp, &why));
+    skipped = true;
+    assert(b70::write_base_snapshot_aeb1_if_changed(path, snap2, key2, fp, &skipped, &why));
+    assert(!skipped);
+    assert(b70::read_base_snapshot_aeb1(path, &loaded, nullptr, &why));
+
+    // Symlinks are refused for identity checks (O_NOFOLLOW); the rewrite replaces the link itself
+    // and never writes through to the target.
+    assert(b70::write_base_snapshot_aeb1_if_changed(broken, snap2, key2, fp, &skipped, &why));
+    const auto target_before = read_file(broken);
+    assert(::symlink(broken.c_str(), link.c_str()) == 0);
+    assert(!b70::base_snapshot_aeb1_matches(link, snap2, key2, fp, &why));
+    skipped = true;
+    assert(b70::write_base_snapshot_aeb1_if_changed(link, snap2, key2, fp, &skipped, &why));
+    assert(!skipped);
+    struct stat link_st{};
+    assert(::lstat(link.c_str(), &link_st) == 0 && S_ISREG(link_st.st_mode));
+    assert(read_file(broken) == target_before);
+    assert(b70::base_snapshot_aeb1_matches(link, snap2, key2, fp, &why));
+
+    // Malformed snapshot/path inputs fail closed without touching the file.
+    auto invalid = snap2;
+    invalid.kv.pop_back();
+    const auto before_invalid = read_file(path);
+    assert(!b70::base_snapshot_aeb1_matches(path, invalid, key2, fp, &why));
+    skipped = false;
+    assert(!b70::write_base_snapshot_aeb1_if_changed(path, invalid, key2, fp, &skipped, &why));
+    assert(!skipped && read_file(path) == before_invalid);
+    assert(!b70::base_snapshot_aeb1_matches("", snap2, key2, fp, &why));
+    assert(!b70::write_base_snapshot_aeb1_if_changed("bad\npath", snap2, key2, fp, &skipped, &why));
+
+    ::unlink(path.c_str());
+    ::unlink(link.c_str());
+    ::unlink(broken.c_str());
+    std::printf("[PASS] AEB1 unchanged-write skip: header/payload identity, skip preserves inode, changed/corrupt/symlink rewrite fail-closed\n");
+}
+
 static int lookup_brute_force(const std::vector<int32_t>& hist, int len, int32_t cur, int n, int max_out,
                               int32_t* out) {
     if (n <= 0 || max_out <= 0 || len < n - 1) return 0;
@@ -7030,6 +7229,7 @@ int main() {
     test_checkpoint_store_and_layout();
     test_base_snapshot_store_and_integrity();
     test_base_snapshot_aeb1_file();
+    test_base_snapshot_aeb1_unchanged_skip();
     test_moe_router_determinism();
     test_moe_grouping_tile_bounds();
     test_qwen4_ple_ngram_hash();
