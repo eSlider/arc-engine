@@ -3492,6 +3492,86 @@ next section. Semantics are covered by host CPU test
 identity, unchanged inode/mtime on skip, changed/corrupt/truncated/symlink
 rewrite, invalid snapshot fail-closed).
 
+## TP prefill QSA row-shard host staging profile + pinned-staging probe — clean negative
+
+Part of epic #101 (cycle 4, prio:p1). Fresh profile-driven pass on public
+`gh/main` `48edb4d` (v0.48.1 line) with the same-binary A/B on `b131802`
+(which only adds the mixed XeBit MoE tier dispatch #217) plus the production
+profile: 2× Arc B580, AOT G21, Qwen4-35B-A3B XeBit3 + int8 PLE, TP=2,
+ctx 262144, `q8_0`, balanced, MTP4 adaptive (tau 0.9, cum 0.10, decay 0.95),
+cvec layers `1 39`, production `B70_*` environment. No engine, default,
+configuration, unit, snapshot, protocol or dist change is shipped.
+
+### Fresh `B70_PROF=1` profile (4K / 60K / 262K)
+
+`tools/mtp-depth-audit` deterministic `agent` prompts, one process per size;
+the profile disables the BCS prefill pipeline and reports the TP allreduce
+sync-pair buckets as profiler artifacts (see `launch-overhead.md`), so use
+bucket times/launches and the unprofiled A/B below for wall time.
+
+| metric | 4K | 60K | 262K |
+|---|---:|---:|---:|
+| prompt tokens | 4,028 | 60,031 | 262,056 |
+| prefill steps (2048-token chunks) | 2 | 30 | 128 |
+| profiled prefill wall ms/step | 819.425 | 773.024 | 809.623 |
+| prefilled `gpu_busy` ms/step | 359.912 | 334.298 | 371.193 |
+| launches/step | 6,015.5 | 6,058.4 | 6,168.6 |
+| `qsa_idx_gather` host ms/step (calls/step) | — (<6144 blocks) | 43.458 (23.7) | 95.724 (36.3) |
+| `qsa_idx_gather` us/call | — | 1,836.27 | 2,634.98 |
+| `qsa_idx_topk` ms/step | 2.118 | 11.446 | 29.312 |
+| `qsa_idx_score` ms/step | 0.797 | 4.540 | 14.947 |
+| `qsa_attn` ms/step | 53.231 | 20.876 | 23.094 |
+| `moe_gate_up` + `moe_down` + `moe_router` ms/step | 107.2 | 99.3 | 101.3 |
+| `hc_up` + `hc_combine` + `hc_down_gemm` ms/step | 95.3 | 96.8 | 99.5 |
+| `gdn_qkv_gate` + `gdn_conv1d` + `gdn_step` + `gdn_out` ms/step | 43.1 | 42.3 | 43.2 |
+
+Decode at 4K/60K/262K remains dominated by MoE/HC/GDN/QSA indexer (262K
+`qsa_indexer` 3.014, `qsa_attn` 1.058, `moe_gate_up` 1.265, `lm_head` 0.618
+ms/step); the existing #178/#204 decode-indexer and #151 decode-attention
+negatives already cover the bounded small-M paths, so no decode hypothesis
+below the 2% bar was carried forward.
+
+### Prototype: per-rank pinned host staging for the row-shard exchange
+
+The only fresh non-overlapped prefill cost is the TP QSA row-shard host
+staging (`h_qsa_top_blocks`, ordinary pageable `PageAlignedBuffer`): each
+rank D2H-copies its owned sparse rows, both ranks barrier, each rank
+H2D-copies the full sparse row set, then a second barrier. A temporary
+default-off prototype (`B70_QSA_SHARD_PIN`) allocated per-rank pinned host
+buffers (`sycl::malloc_host`), D2H-copied owned rows, copied each peer's
+sparse slice into the local pinned buffer between barriers, and issued the
+full sparse H2D without a blocking wait; allocation failure falls back to the
+pageable buffer. The host-only exchange-plan test covers exact own/peer
+slice coverage on TP=1/2/4, odd `M` and clipped `first_sparse`.
+
+Same-binary production-profile A/B (greedy adaptive4, 64 generated tokens,
+`tools/mtp-depth-audit`, medians of two interleaved forward/reverse runs;
+4K control is one run per arm because the shard threshold is inactive):
+
+| cell | arm 0 prefill ms (runs) | arm 1 prefill ms (runs) | delta | token md5 both |
+|---|---:|---:|---:|---|
+| agent 4K | 759.46 | 754.71 | −0.6% (noise, path inactive) | `b06c146aa5` |
+| agent 60K | 10,884.49 / 10,921.40 (median 10,902.95) | 10,757.46 / 10,842.77 (median 10,800.12) | **+0.94%** | `48dd83cb58` |
+| agent 262K | 52,175.30 / 52,136.75 (median 52,156.03) | 51,222.21 / 51,134.54 (median 51,178.38) | **+1.87%** | `4c0b1a467a` |
+
+All cells produced bit-identical token md5 and acceptance between arms;
+decode/ITL is unchanged (kernels untouched); AOT G21 spill gate stays 19
+images / 2,020 kernels / 2 pre-existing Fa2 spills / 62,336 B (0 new spills),
+`scripts/verify-aot.sh` PASS, host CPU suite and Go `tools` `go test -race`
++ `vet` PASS. The gain is ~3.4 ms/step at 60K and ~7.6 ms/step at 262K —
+the isolated transport portion of the `qsa_idx_gather` bucket; the rest of
+that host bucket is blocked wait for the preceding top-k kernel and the peer
+barrier, which a host-memory backing change cannot remove.
+
+**Verdict: clean negative; no flag shipped.** The pinned prototype is
+bit-exact and removes ~1–2% of prefill/TTFT (262K 1.87%, 60K 0.94%), below
+the ≥2% production A/B keep gate at both sizes, so the temporary flag and
+wiring were removed. Reopen only if a bounded shared pinned double-buffered
+exchange (removing the peer CPU copy and second barrier), row-shard attention,
+or a changed QSA/indexer schedule clears ≥2% prefill/TTFT at both 60K and
+262K with identical md5, 0 new spills and the full host/CI gate; do not retry
+the host-backing-only change alone.
+
 ## Host AEB1 v2 delta unchanged-write skip (2027-01-02)
 
 Host-only synthetic benchmark of the AEB1 v2 delta-edge unchanged-write skip
