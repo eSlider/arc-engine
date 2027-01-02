@@ -3328,11 +3328,12 @@ public:
 
                 const int64_t gu_K = gu_u.shape[1] * 64;
                 const int64_t dn_K = dn_u.shape[1] * 64;
-                if (gu_q.xebit_bits != 3 && gu_q.xebit_bits != 4)
-                    throw std::runtime_error("Qwen4 XeBit MoE gate_up_proj has an unset packing tier");
-                if (dn_q.xebit_bits != gu_q.xebit_bits)
-                    throw std::runtime_error("Qwen4 XeBit MoE gate_up/down packing tiers differ");
-                if (gu_q.xebit_bits == 3 && !env_flag("B70_XEBIT3", false) && !env_flag("B70_XEBIT3_EXPAND", false))
+                const XebitMoeTierPolicy moe_tier = xebit_moe_tier_policy(gu_q.xebit_bits, dn_q.xebit_bits);
+                if (!moe_tier.supported)
+                    throw std::runtime_error("Qwen4 XeBit MoE gate_up_proj/down_proj packing tiers must both be 3 or 4 bits");
+                if (is_mtp_l && moe_tier.mixed)
+                    throw std::runtime_error("Qwen4 XeBit MoE mixed MTP packing tiers are unsupported");
+                if (moe_tier.requires_3bit_flag && !env_flag("B70_XEBIT3", false) && !env_flag("B70_XEBIT3_EXPAND", false))
                     throw std::runtime_error("Qwen4 XeBit3 MoE weights found; set B70_XEBIT3=1 (native 3-bit kernels) "
                                              "or B70_XEBIT3_EXPAND=1 (3->4-bit expansion fallback) to load the 3-bit tier");
                 gu_q.expect("I32", {cfg.expert_count, gu_K * gu_q.xebit_bits / 32, 2LL * cfg.expert_ff_len});
@@ -8955,13 +8956,15 @@ private:
                 // hit L2 — don't retry row reuse without changing down occupancy.
                 bool moe_act_rot = false;
                 bool moe_w8g_grouped = false;  // Wave-8G grouped M = 6..8 gate-up ran; down must use the grouped path
-                const int xb = xebit_bits_of(lw.w_gate_exps.type);
+                const int xb_gu = xebit_bits_of(lw.w_gate_exps.type);
+                const int xb_dn = xebit_bits_of(lw.w_down_exps.type);
                 static const bool moe_decode_exact = env_flag("B70_MOE_DECODE_EXACT", false);
-                const int x3_mode = (xb == 3 && moe_decode_exact) ? 1 : 0;
-                if (xb > 0 && lw.w_down_exps.type == lw.w_gate_exps.type && lw.fused_moe_gu) {
+                const int x3_mode_gu = (xb_gu == 3 && moe_decode_exact) ? 1 : 0;
+                const int x3_mode_dn = (xb_dn == 3 && moe_decode_exact) ? 1 : 0;
+                if (xb_gu > 0 && xb_dn > 0 && lw.fused_moe_gu) {
                     ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
-                    // Wave-8G grouped gate-up is 4-bit only; native 3-bit rows run the per-pair kernels.
-                    if (xb == 4 && (cfg.n_embd % 32) == 0 && (l_ff / 64) >= 4) {
+                    // Wave-8G grouped gate-up/down is 4-bit only; native 3-bit rows run the per-pair kernels.
+                    if (xb_gu == 4 && xb_dn == 4 && (cfg.n_embd % 32) == 0 && (l_ff / 64) >= 4) {
                         moe_w8g_grouped = try_launch_xebit4_moe_grouped_gu_w8g(
                             q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
                             M, eff_top_k, l_ff, cfg.n_embd, cfg.n_embd, e_lo, e_hi,
@@ -8971,13 +8974,13 @@ private:
                         moe_act_rot = launch_xebit4_moe_gate_up_act_fwht_esimd(
                             q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
                             M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi,
-                            /*reuse_rot=*/cur_pack == CurPack::xebit_rotated, xb);
+                            /*reuse_rot=*/cur_pack == CurPack::xebit_rotated, xb_gu);
                     }
                     if (!moe_w8g_grouped && !moe_act_rot) {
                         launch_xebit4_moe_gate_up_act_esimd(
                             q, lw.w_gate_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
                             M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi,
-                            /*reuse_rot=*/cur_pack == CurPack::xebit_rotated, xb, x3_mode);
+                            /*reuse_rot=*/cur_pack == CurPack::xebit_rotated, xb_gu, x3_mode_gu);
                     }
                 } else {
                     ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
@@ -8988,7 +8991,7 @@ private:
                 }
                 // For XeBit M<=7: run fused shared-expert Gate+Up+SwiGLU immediately while x_rot_f32 holds FWHT(d_cur)!
                 if (!shexp_gu_done && lw.has_shexp && lw.fused_shexp_gu &&
-                    xb > 0 && lw.w_gate_shexp.type == GGML_XEBIT4) {
+                    xb_gu > 0 && lw.w_gate_shexp.type == GGML_XEBIT4) {
                     const int sff = lw.w_gate_shexp.N / 2;
                     ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_gate_shexp.nbytes));
                     launch_xebit4_shexp_gate_up_swiglu(q, lw.w_gate_shexp.ptr, rk.d_cur, rk.d_act,
@@ -9001,10 +9004,10 @@ private:
                         launch_xebit4_moe_grouped_down_w8g(
                             q, lw.w_down_exps.ptr, rk.d_moe_act, rk.d_exp_wts, p_out,
                             M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi);
-                    } else if (xb > 0) {
+                    } else if (xb_dn > 0) {
                         launch_xebit4_moe_down_reduce_esimd(
                             q, lw.w_down_exps.ptr, rk.d_moe_act, rk.d_exp_ids, rk.d_exp_wts, p_out,
-                            M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi, /*act_already_rot=*/moe_act_rot, xb, x3_mode);
+                            M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi, /*act_already_rot=*/moe_act_rot, xb_dn, x3_mode_dn);
                     } else {
                         launch_moe_down_reduce(q, lw.w_down_exps.type, lw.w_down_exps.ptr,
                                                rk.d_moe_act, rk.d_exp_ids, rk.d_exp_wts, p_out,

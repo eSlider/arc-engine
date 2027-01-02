@@ -12381,7 +12381,8 @@ inline void launch_moe_ffn_xebit4_xmx(
     int exp_lo = 0, int exp_hi = 1 << 30,
     int n_exp_total = 0,
     bool reuse_rot_f16 = false,
-    int bits = 4
+    int bits_gu = 4,
+    int bits_dn = 4
 ) {
     const int n_exp_local = (exp_hi > exp_lo && (exp_hi - exp_lo) <= B70_MOE_MAX_EXP) ? (exp_hi - exp_lo) : 128;
     const int n_exp_est = (n_exp_total > 0) ? n_exp_total : n_exp_local;
@@ -12419,8 +12420,8 @@ inline void launch_moe_ffn_xebit4_xmx(
         static_cast<double>(exp_hi - exp_lo),
         static_cast<double>(M) * static_cast<double>(top_k)
     );
-    const double gu_b = active_exp_est * static_cast<double>(xebit_expert_bytes(2 * FF_exp, E, bits));
-    const double dn_b = active_exp_est * static_cast<double>(xebit_expert_bytes(E, FF_exp, bits));
+    const double gu_b = active_exp_est * static_cast<double>(xebit_expert_bytes(2 * FF_exp, E, bits_gu));
+    const double dn_b = active_exp_est * static_cast<double>(xebit_expert_bytes(E, FF_exp, bits_dn));
 
     prof_set_sub_phase("moe_gate_up", gu_b);
     launch_moe_group_plan(q, exp_ids, M, top_k, exp_lo, exp_hi, m_tile, plan);
@@ -12435,7 +12436,7 @@ inline void launch_moe_ffn_xebit4_xmx(
         launch_xmx_split_x_gathered<1>(q, d_x_rot, plan.d_sorted_tok, plan.d_num_tiles, dP, nullptr, Mpad, E);
     }
 
-    auto run_grouped = [&](const uint8_t* W, int N_w, int K_w) {
+    auto run_grouped = [&](const uint8_t* W, int N_w, int K_w, int bits) {
         const size_t eb = xebit_expert_bytes(N_w, K_w, bits);
         const size_t uo = xebit_u_offset(N_w, K_w, bits);
         const size_t doff = xebit_d_offset(N_w, K_w, bits);
@@ -12480,7 +12481,7 @@ inline void launch_moe_ffn_xebit4_xmx(
         else              launch_mt(std::integral_constant<int, 1>{});
     };
 
-    run_grouped(W_gu, 2 * FF_exp, E);
+    run_grouped(W_gu, 2 * FF_exp, E, bits_gu);
 
     // Fused SwiGLU + Block-128/64 Signed FWHT + FP16 directly into dPh!
     {
@@ -12506,7 +12507,7 @@ inline void launch_moe_ffn_xebit4_xmx(
     }
 
     prof_set_sub_phase("moe_down", dn_b);
-    run_grouped(W_down, E, FF_exp);
+    run_grouped(W_down, E, FF_exp, bits_dn);
 
     launch_moe_weighted_reduce(q, d_work, plan.d_slot_to_pos, exp_wts, out, M, top_k, E, add_to_out);
 }
@@ -14999,12 +15000,12 @@ inline void launch_moe_ffn(
 ) {
     static const bool use_xmx       = env_flag("B70_XMX_PREFILL", true);
     static const bool use_moe_xmx   = env_flag("B70_MOE_XMX", true);
-    if ((w_gu_type == GGML_XEBIT4 || w_gu_type == GGML_XEBIT3) && w_down_type == w_gu_type &&
-        !use_geglu && W_up == nullptr) {
-        const int bits = xebit_bits_of(w_gu_type);
+    const int bits_gu = xebit_bits_of(w_gu_type);
+    const int bits_dn = xebit_bits_of(w_down_type);
+    if (bits_gu > 0 && bits_dn > 0 && !use_geglu && W_up == nullptr) {
         if constexpr (B70_HAS_XMX) {
         static const bool w3a8_prefill = env_flag("B70_MOE_W3A8_PREFILL", false);
-        if (w3a8_prefill && use_xmx && use_moe_xmx && !exact_fp32 && bits == 3 &&
+        if (w3a8_prefill && use_xmx && use_moe_xmx && !exact_fp32 && bits_gu == 3 && bits_dn == 3 &&
             ::b70::dispatch_m(M) >= 64 && FF_exp <= 256 &&
             (FF_exp % 128 == 0) && (E % 128 == 0) && (E % 64 == 0) && (FF_exp % 64 == 0)) {
             const XeBit4PtrMeta mg = XeBit4MetaRegistry::instance().get(W_gate, E);
@@ -15016,12 +15017,12 @@ inline void launch_moe_ffn(
             }
         }
         if (use_xmx && use_moe_xmx && !exact_fp32 && ::b70::dispatch_m(M) >= 8 && (FF_exp % 64 == 0) && (E % 64 == 0)) {
-            launch_moe_ffn_xebit4_xmx(q, W_gate, W_down, X, exp_ids, exp_wts, out, M, top_k, FF_exp, E, add_to_out, exp_lo, exp_hi, n_exp_total, reuse_rot_f16, bits);
+            launch_moe_ffn_xebit4_xmx(q, W_gate, W_down, X, exp_ids, exp_wts, out, M, top_k, FF_exp, E, add_to_out, exp_lo, exp_hi, n_exp_total, reuse_rot_f16, bits_gu, bits_dn);
             return;
         }
         }  // B70_HAS_XMX
-        launch_xebit4_moe_gate_up_act_esimd(q, W_gate, X, exp_ids, d_moe_act_scratch, M, top_k, FF_exp, E, exp_lo, exp_hi, /*reuse_rot=*/false, bits);
-        launch_xebit4_moe_down_reduce_esimd(q, W_down, d_moe_act_scratch, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi, /*act_already_rot=*/false, bits);
+        launch_xebit4_moe_gate_up_act_esimd(q, W_gate, X, exp_ids, d_moe_act_scratch, M, top_k, FF_exp, E, exp_lo, exp_hi, /*reuse_rot=*/false, bits_gu);
+        launch_xebit4_moe_down_reduce_esimd(q, W_down, d_moe_act_scratch, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi, /*act_already_rot=*/false, bits_dn);
         return;
     }
     static const int small_m_max    = env_int("B70_MOE_SMALL_M_MAX", 32);

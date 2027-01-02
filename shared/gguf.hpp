@@ -97,6 +97,22 @@ inline int xebit_bits_of(uint32_t type) {
     return (type == GGML_XEBIT3) ? 3 : ((type == GGML_XEBIT4) ? 4 : 0);
 }
 
+struct XebitMoeTierPolicy {
+    bool supported = false;        // both gate_up and down are packed XeBit 3/4-bit
+    bool mixed = false;            // gate_up and down use different bit widths
+    bool requires_3bit_flag = false; // at least one side needs B70_XEBIT3 or B70_XEBIT3_EXPAND
+};
+
+inline XebitMoeTierPolicy xebit_moe_tier_policy(int gu_bits, int dn_bits) {
+    XebitMoeTierPolicy p;
+    const bool gu_ok = (gu_bits == 3 || gu_bits == 4);
+    const bool dn_ok = (dn_bits == 3 || dn_bits == 4);
+    p.supported = gu_ok && dn_ok;
+    p.mixed = p.supported && gu_bits != dn_bits;
+    p.requires_3bit_flag = p.supported && (gu_bits == 3 || dn_bits == 3);
+    return p;
+}
+
 inline size_t ggml_block_elems(uint32_t t) {
     switch (t) {
         case GGML_F32:    return 1;

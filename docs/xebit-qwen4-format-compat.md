@@ -75,8 +75,8 @@ Public xe-serve format contract for the W8A16 INT8 tiers:
 |---|---|---|
 | XeBit3 (q_pack dense 4, experts 3/3, MTP 3/3) | **Supported** | `B70_XEBIT3=1` (native 3-bit kernels) or `B70_XEBIT3_EXPAND=1` (load-time 3->4 expansion) |
 | XeBit4 (q_pack dense 4, experts 4/4, MTP 4/4) | **Supported** | Existing XeBit4 loader/kernels |
-| XeBit3.6m (experts 3/4, MTP 3/3) | **Rejected (host gate)** | `Qwen4Graph` rejects `gate_up`/`down` packing tiers that differ |
-| XeBit4.3 (`int8_had128` dense/shared, experts 3/4, MTP 4/4) | **Rejected (loader + gate)** | No `int8_had128` dense/shared loader/GEMM; mixed MoE gate |
+| XeBit3.6m (experts 3/4, MTP 3/3) | **Supported** | Per-tensor mixed MoE dispatch (`B70_XEBIT3=1` native or `B70_XEBIT3_EXPAND=1` expansion); MTP stays 3/3 |
+| XeBit4.3 (`int8_had128` dense/shared, experts 3/4, MTP 4/4) | **Rejected (dense loader)** | Mixed MoE gate is supported; still blocked by missing `int8_had128` dense/shared loader and GEMM |
 | XeBit4.9 + Swift 4.9 (`int8_had128` dense/shared, experts 4/4, MTP 4/4) | **Rejected (loader)** | No `int8_had128` dense/shared loader/GEMM; MoE/MTP q_pack 4 path is reusable |
 | XeBit6.1 (`int8_had128` dense/shared, gate_up 4, down `int8_g128` 3D, MTP 4/4) | **Rejected (loader)** | No `int8_had128` dense, no `int8_g128` routed-expert loader/kernels, mixed 4/8 |
 | XeBit8.6 (`int8_had128` dense/shared, both experts `int8_g128` 3D, MTP 4/4) | **Rejected (loader)** | No `int8_had128` dense, no `int8_g128` routed-expert loader/kernels |
@@ -188,13 +188,15 @@ Conclusions for a pair of 12 GiB B580s:
 
 1. **Host format audit + tests + docs (this slice)**: done; no GPU/kernel
    changes, no production defaults.
-2. **Mixed MoE tier gate (XeBit3.6m, XeBit4.3 trunk)**: small graph/loader fix:
-   remove the strict gate_up/down equality rejection, require `B70_XEBIT3` (or
-   expansion) if either side is 3-bit, fix decode down dispatch to use the down
-   tensor's bit-width/flag, and choose a per-tensor prefill path (mixed XMX
-   kernel for performance; scalar fallback is functionally possible but slow).
-   Estimate ~1-2 engineer-days including GPU correctness/parity; risk
-   medium-low, touches MoE dispatch.
+2. **Mixed MoE tier gate (XeBit3.6m, XeBit4.3 trunk)**: done in the
+   mixed-tier follow-up. The host format audit accepts legacy XeBit 3/4 mixed
+   pairs, keeps 6.1/8.6 blocked and rejects mixed MTP tiers fail-closed; the
+   graph loader requires `B70_XEBIT3`/`B70_XEBIT3_EXPAND` when either side is
+   3-bit; decode/prefill dispatch uses each tensor's own bit-width (XMX kernel
+   `bits_gu`/`bits_dn`, W3A8 gated to 3/3, Wave-8G gated to 4/4); MTP mixed
+   tiers are rejected because `mtp_moe_bits` is a single scalar tier.
+   Host/AOT gates cover the loader/dispatch policy and code generation; real
+   3.6m weight load and logit parity remain an open validation gap.
 3. **Dense `int8_had128` loader + W8A16/W8A8 GEMM (4.3/4.9/6.1/8.6)**:
    - Loader: validate against the host audit, upload `[N,K]` I8 +
      per-row scale (VNNI-packed `[N/16,K/32,8,16]` or lossless load-time
@@ -238,8 +240,9 @@ Conclusions for a pair of 12 GiB B580s:
 - **Inference**: deduction from format contract and source; induction from
   public metadata snapshots and synthetic tests.
 - **Gaps**: OPEN-1 no real new-tier weight load or logit/quality parity yet;
-  OPEN-2 no W8A16/W8A8 dense kernel perf data; OPEN-3 no mixed-tier MoE kernel;
-  OPEN-4 external PLE table path for new public repos.
+  OPEN-2 no W8A16/W8A8 dense kernel perf data; OPEN-3 mixed-tier MoE dispatch
+  landed (3/4 legacy pairs; AOT+host verified) but no real 3.6m GPU parity run
+  yet; OPEN-4 external PLE table path for new public repos.
 - **Counter**: 4.3 fits 128K on 2xB580 and most of the new format is shared
   (`int8_had128` dense + XeBit4 MoE/MTP), so an incremental mixed-gate +
   `int8_had128` path could unlock 4.3/4.9; however 6.1/8.6 exceed 2xB580 VRAM
@@ -248,3 +251,25 @@ Conclusions for a pair of 12 GiB B580s:
   Recommend PO treat the host validator as landed and schedule a bounded
   mixed-tier gate + `int8_had128` W8A16 correctness slice only if 4.3/4.9 on
   2xB580 is a target; defer 6.1/8.6 to 2x32 GiB/offload work.
+
+## 8. Mixed MoE tier support (follow-up)
+
+Legacy `xebit_qwen4/1` mixed routed-expert tiers are now supported for
+`gate_up`/`down` bit-width pairs 3/4 and 4/3:
+
+- `shared/gguf.hpp` exposes `xebit_moe_tier_policy(gu_bits, dn_bits)` for the
+  loader/audit gate; host tests cover all valid/invalid pairs.
+- `shared/safetensors.hpp` accepts 3/4 and 4/3 legacy pairs, keeps non-legacy
+  mixed pairs blocked, and rejects mixed MTP tiers fail-closed (even if
+  `mtp_moe_bits` is omitted).
+- `b70-engine/src/models/qwen4_graph.hpp` validates both tensors, requires
+  `B70_XEBIT3=1` or `B70_XEBIT3_EXPAND=1` when either side is 3-bit, rejects
+  mixed MTP layers, and dispatches decode with separate `gate_up`/`down`
+  bit-widths (Wave-8G stays 4-bit-only; shared-expert fusion uses the
+  gate-up bit-width).
+- `shared/xe2_gemv.hpp` passes separate `bits_gu`/`bits_dn` through the XMX
+  prefill path and the decode fallback; W3A8 prefill remains gated to 3/3.
+- Validation: host CPU test suite (O0/O2/O3), G21 AOT build with zero-spill
+  gate, and CI. Real XeBit3.6m weights are not downloaded or run in this
+  slice; logit/quality parity remains OPEN-1. XeBit4.3 remains blocked only by
+  `int8_had128` dense/shared (section 6 item 3).
