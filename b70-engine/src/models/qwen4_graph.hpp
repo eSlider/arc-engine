@@ -3870,6 +3870,82 @@ private:
             kPlanSegments * (sizeof(BaseScatterSegDev) + sizeof(uint64_t)));
     }
 
+    struct CoalescedRestoreResult {
+        long copies = 0;
+        long launches = 0;
+        long batches = 0;
+    };
+
+    // Shared by base restore (#121) and delta restore fast path: bounded coalesced staging uploads
+    // scattered by one kernel per batch into the exact destination segments.
+    CoalescedRestoreResult apply_coalesced_restore(int r, sycl::queue& q, RankState& rk,
+                                                   const std::vector<BaseRestoreSegment>& segs) {
+        ensure_base_stage(r);
+        const auto batches = plan_base_restore_batches(segs, rk.base_stage_bytes);
+        size_t total_places = 0;
+        for (const auto& b : batches) total_places += b.placements.size();
+        if (total_places > rk.base_plan_segments)
+            throw std::runtime_error("base restore scatter plan overflow");
+        std::vector<uint8_t> pack;
+        if (total_places > 0)
+            pack.resize(total_places * (sizeof(BaseScatterSegDev) + sizeof(uint64_t)));
+        struct BatchMeta {
+            size_t plan_off = 0;
+            uint32_t nseg = 0;
+            uint64_t units = 0;
+            uint32_t unit = 1;
+        };
+        std::vector<BatchMeta> metas(batches.size());
+        size_t cursor = 0;
+        for (size_t bi = 0; bi < batches.size(); ++bi) {
+            const auto& b = batches[bi];
+            const size_t nseg = b.placements.size();
+            bool word_ok = true;
+            for (const auto& pl : b.placements) {
+                const auto so = reinterpret_cast<uintptr_t>(rk.d_base_stage) + pl.src_off;
+                const auto dp = reinterpret_cast<uintptr_t>(pl.dst);
+                if ((so & 3u) || (dp & 3u) || (pl.bytes & 3u)) {
+                    word_ok = false;
+                    break;
+                }
+            }
+            const uint32_t unit = word_ok ? 4u : 1u;
+            uint64_t acc = 0;
+            auto* dsegs = reinterpret_cast<BaseScatterSegDev*>(pack.data() + cursor);
+            auto* prefix = reinterpret_cast<uint64_t*>(
+                pack.data() + cursor + nseg * sizeof(BaseScatterSegDev));
+            for (size_t i = 0; i < nseg; ++i) {
+                const auto& pl = b.placements[i];
+                dsegs[i].src = rk.d_base_stage + pl.src_off;
+                dsegs[i].dst = static_cast<uint8_t*>(pl.dst);
+                dsegs[i].bytes = pl.bytes;
+                acc += pl.bytes / unit;
+                prefix[i] = acc;
+            }
+            metas[bi] = BatchMeta{cursor, static_cast<uint32_t>(nseg), acc, unit};
+            cursor += nseg * (sizeof(BaseScatterSegDev) + sizeof(uint64_t));
+        }
+        CoalescedRestoreResult res;
+        if (cursor > 0) {
+            q.memcpy(rk.d_base_plan, pack.data(), cursor);
+            ++res.copies;
+        }
+        for (size_t bi = 0; bi < batches.size(); ++bi) {
+            const auto& b = batches[bi];
+            const auto& m = metas[bi];
+            if (b.bytes == 0 || m.nseg == 0) continue;
+            q.memcpy(rk.d_base_stage, b.host, b.bytes);
+            ++res.copies;
+            const size_t glob = std::min<size_t>(
+                262144, std::max<size_t>(256, ((m.units + 255) / 256) * 256));
+            q.parallel_for(sycl::nd_range<1>{glob, 256},
+                           BaseScatterKernel{rk.d_base_plan + m.plan_off, m.nseg, m.units, m.unit});
+            ++res.launches;
+            ++res.batches;
+        }
+        return res;
+    }
+
     // Wave-8I: the drafter scores the compact MTP shortlist head and may widen off it (membership table present).
     bool df2_mtp_widenable() const noexcept { return !mtp_shortlist_in_vocab.empty(); }
 
@@ -5574,68 +5650,11 @@ public:
                 direct_h2d(rk.d_last_h, snap->running.data() + L.last_h_off(r), L.last_h_bytes);
             }
             if (coalesce) {
-                const auto batches = plan_base_restore_batches(segs, rk.base_stage_bytes);
-                size_t total_places = 0;
-                for (const auto& b : batches) total_places += b.placements.size();
-                if (total_places > rk.base_plan_segments)
-                    throw std::runtime_error("base restore scatter plan overflow");
-                std::vector<uint8_t> pack;
-                if (total_places > 0)
-                    pack.resize(total_places * (sizeof(BaseScatterSegDev) + sizeof(uint64_t)));
-                struct BatchMeta {
-                    size_t plan_off = 0;
-                    uint32_t nseg = 0;
-                    uint64_t units = 0;
-                    uint32_t unit = 1;
-                };
-                std::vector<BatchMeta> metas(batches.size());
-                size_t cursor = 0;
-                for (size_t bi = 0; bi < batches.size(); ++bi) {
-                    const auto& b = batches[bi];
-                    const size_t nseg = b.placements.size();
-                    bool word_ok = true;
-                    for (const auto& pl : b.placements) {
-                        const auto so = reinterpret_cast<uintptr_t>(rk.d_base_stage) + pl.src_off;
-                        const auto dp = reinterpret_cast<uintptr_t>(pl.dst);
-                        if ((so & 3u) || (dp & 3u) || (pl.bytes & 3u)) {
-                            word_ok = false;
-                            break;
-                        }
-                    }
-                    const uint32_t unit = word_ok ? 4u : 1u;
-                    uint64_t acc = 0;
-                    auto* dsegs = reinterpret_cast<BaseScatterSegDev*>(pack.data() + cursor);
-                    auto* prefix = reinterpret_cast<uint64_t*>(
-                        pack.data() + cursor + nseg * sizeof(BaseScatterSegDev));
-                    for (size_t i = 0; i < nseg; ++i) {
-                        const auto& pl = b.placements[i];
-                        dsegs[i].src = rk.d_base_stage + pl.src_off;
-                        dsegs[i].dst = static_cast<uint8_t*>(pl.dst);
-                        dsegs[i].bytes = pl.bytes;
-                        acc += pl.bytes / unit;
-                        prefix[i] = acc;
-                    }
-                    metas[bi] = BatchMeta{cursor, static_cast<uint32_t>(nseg), acc, unit};
-                    cursor += nseg * (sizeof(BaseScatterSegDev) + sizeof(uint64_t));
-                }
-                if (cursor > 0) {
-                    q.memcpy(rk.d_base_plan, pack.data(), cursor);
-                    if (prof) ++prof_copies;
-                }
-                for (size_t bi = 0; bi < batches.size(); ++bi) {
-                    const auto& b = batches[bi];
-                    const auto& m = metas[bi];
-                    if (b.bytes == 0 || m.nseg == 0) continue;
-                    q.memcpy(rk.d_base_stage, b.host, b.bytes);
-                    if (prof) ++prof_copies;
-                    const size_t glob = std::min<size_t>(
-                        262144, std::max<size_t>(256, ((m.units + 255) / 256) * 256));
-                    q.parallel_for(sycl::nd_range<1>{glob, 256},
-                                   BaseScatterKernel{rk.d_base_plan + m.plan_off, m.nseg, m.units, m.unit});
-                    if (prof) {
-                        ++prof_launches;
-                        ++prof_batches;
-                    }
+                const auto st = apply_coalesced_restore(r, q, rk, segs);
+                if (prof) {
+                    prof_copies += st.copies;
+                    prof_launches += st.launches;
+                    prof_batches += st.batches;
                 }
             }
             const auto prof_r_submit = std::chrono::steady_clock::now();
@@ -6191,6 +6210,13 @@ public:
 
     bool delta_snapshot_restore(int id, int* from_pos, int* to_pos, size_t* bytes,
                                 std::string* err) override {
+        const bool fast = env_flag("B70_DELTA_RESTORE_FAST", false);
+        const bool prof = std::getenv("B70_DELTA_PROFILE") != nullptr;
+        const auto prof_t0 = std::chrono::steady_clock::now();
+        auto prof_ms = [](std::chrono::steady_clock::time_point a,
+                          std::chrono::steady_clock::time_point b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
         auto fail = [&](const char* why) {
             if (err) *err = why;
             return false;
@@ -6201,7 +6227,16 @@ public:
         if (!snap) return fail("edge_unknown");
         DeltaSnapshotHeader h;
         std::string why;
-        if (!validate_delta_snapshot(*snap, &h, &why)) return fail("edge_bad_payload");
+        double crc_ms = 0.0;
+        if (fast) {
+            const auto c0 = std::chrono::steady_clock::now();
+            const uint32_t crc = delta_snapshot_payload_crc_fast(*snap);
+            crc_ms = prof_ms(c0, std::chrono::steady_clock::now());
+            if (!validate_delta_snapshot(*snap, &h, &why, &crc)) return fail("edge_bad_payload");
+        } else {
+            if (!validate_delta_snapshot(*snap, &h, &why)) return fail("edge_bad_payload");
+        }
+        const auto prof_t_validate = std::chrono::steady_clock::now();
         init_state_layout();
         if (!delta_geometry_ok(h)) return fail("edge_geometry");
         const DeltaParentState parent{active_snapshot_valid_, active_snapshot_key_,
@@ -6231,28 +6266,37 @@ public:
         const int from = h.from_pos;
         const int to = h.to_pos;
         clear_active_snapshot();   // any device error below leaves no usable lineage
+        const auto prof_t_copy0 = std::chrono::steady_clock::now();
         try {
-            for (int r = 0; r < tp; ++r) {
+            auto restore_rank = [&](int r) {
                 sycl::queue& q = devs[r].q;
                 RankState& rk = ranks[r];
                 ensure_vmm_kv_rank(r, to);
                 const bool paged = static_cast<bool>(rk.vmm_kv);
-                uint8_t* scratch = paged ? ensure_base_scratch(r) : nullptr;
-                const size_t scratch_bytes = paged ? rk.base_scratch_bytes : 0;
+                uint8_t* scratch = (!fast && paged) ? ensure_base_scratch(r) : nullptr;
+                const size_t scratch_bytes = scratch ? rk.base_scratch_bytes : 0;
                 const uint8_t* kv_src = snap->kv.data() + delta_kv_rank_off(r, from, to);
                 const uint8_t* pool_src = snap->pooled.data() + delta_pooled_rank_off(r, from, to);
+                std::vector<BaseRestoreSegment> segs;
+                if (fast) segs.reserve(256);
                 auto h2d = [&](void* dev, size_t n, bool vmm) {
                     if (n == 0) return;
-                    if (vmm)
+                    if (fast) {
+                        segs.push_back(BaseRestoreSegment{kv_src, dev, n});
+                    } else if (vmm) {
                         vmm_copy_host_dev(q, true, dev, const_cast<uint8_t*>(kv_src), n, scratch,
                                           scratch_bytes);
-                    else
+                    } else {
                         q.memcpy(dev, kv_src, n);
+                    }
                     kv_src += n;
                 };
                 auto direct_h2d = [&](void* dev, const void* src, size_t n) {
                     if (n == 0) return;
-                    q.memcpy(dev, src, n);
+                    if (fast)
+                        segs.push_back(BaseRestoreSegment{static_cast<const uint8_t*>(src), dev, n});
+                    else
+                        q.memcpy(dev, src, n);
                 };
                 for (const LayerShard& lw : rk.layers) {
                     if (!lw.k_q8 && !lw.k_f16) continue;
@@ -6353,6 +6397,16 @@ public:
                     direct_h2d(rk.d_last_h, snap->running.data() + L.last_h_off(r),
                                L.last_h_bytes);
                 }
+                if (fast) {
+                    const auto st = apply_coalesced_restore(r, q, rk, segs);
+                    if (prof) {
+                        std::fprintf(stderr,
+                                     "[delta-restore] r=%d paged=%d segments=%zu batches=%ld "
+                                     "copies=%ld launches=%ld\n",
+                                     r, paged ? 1 : 0, segs.size(), st.batches, st.copies,
+                                     st.launches);
+                    }
+                }
                 q.wait_and_throw();
                 rk.active_conv_slab = 0;
                 rk.active_ssm_slab = 0;
@@ -6360,10 +6414,31 @@ public:
                 rk.dc_used = false;
                 rk.qsa_sel_reuse_nv = -1;
                 rk.tree_active = false;
+            };
+            if (fast && tp > 1) {
+                std::vector<std::thread> workers;
+                workers.reserve(static_cast<size_t>(tp));
+                std::exception_ptr eptr;
+                std::mutex emu;
+                for (int r = 0; r < tp; ++r) {
+                    workers.emplace_back([&, r]() {
+                        try {
+                            restore_rank(r);
+                        } catch (...) {
+                            std::lock_guard<std::mutex> lk(emu);
+                            if (!eptr) eptr = std::current_exception();
+                        }
+                    });
+                }
+                for (auto& w : workers) w.join();
+                if (eptr) std::rethrow_exception(eptr);
+            } else {
+                for (int r = 0; r < tp; ++r) restore_rank(r);
             }
         } catch (const std::exception&) {
             return fail("edge_failed");
         }
+        const auto prof_t_copy1 = std::chrono::steady_clock::now();
         reset_picture_sequence();
         cur_pos = to;
         mtp_pos = to;
@@ -6388,6 +6463,14 @@ public:
         wide_state_dirty = false;
         set_active_snapshot(id, key_hex, to);
         bases->mark_restored(id);
+        if (prof) {
+            const auto prof_t1 = std::chrono::steady_clock::now();
+            std::fprintf(stderr,
+                         "[delta-restore] total_ms=%.2f validate_ms=%.2f crc_ms=%.2f copy_ms=%.2f "
+                         "payload=%zu fast=%d\n",
+                         prof_ms(prof_t0, prof_t1), prof_ms(prof_t0, prof_t_validate), crc_ms,
+                         prof_ms(prof_t_copy0, prof_t_copy1), snap->ram_bytes(), fast ? 1 : 0);
+        }
         if (from_pos) *from_pos = from;
         if (to_pos) *to_pos = to;
         if (bytes) *bytes = snap->ram_bytes();
@@ -6455,6 +6538,13 @@ public:
     bool delta_snapshot_load_file(int id, const std::string& path, int* from_pos, int* to_pos,
                                   size_t* bytes, std::vector<int>* evicted,
                                   std::string* err) override {
+        const bool fast = env_flag("B70_DELTA_RESTORE_FAST", false);
+        const bool prof = std::getenv("B70_DELTA_PROFILE") != nullptr;
+        const auto prof_t0 = std::chrono::steady_clock::now();
+        auto prof_ms = [](std::chrono::steady_clock::time_point a,
+                          std::chrono::steady_clock::time_point b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
         if (!supports_delta_snapshots() || id < 0) {
             if (err) *err = "base_unsupported";
             return false;
@@ -6464,16 +6554,23 @@ public:
         DeltaSnapshot snap;
         Aeb1Header ah;
         std::string why;
-        if (!read_delta_snapshot_aeb1(path, &snap, &ah, &why)) {
+        if (!read_delta_snapshot_aeb1(path, &snap, &ah, &why, fast)) {
             std::fprintf(stderr, "[arc-engine] delta load %d rejected: %s\n", id, why.c_str());
             if (err) *err = "edge_bad_file";
             return false;
         }
+        const auto prof_t_read = std::chrono::steady_clock::now();
         DeltaSnapshotHeader h;
-        if (!validate_delta_snapshot(snap, &h, &why) || !delta_geometry_ok(h)) {
+        // read_delta_snapshot_aeb1 already validated the payload CRC32C during the file read; the
+        // fast path reuses that exact value instead of hashing the whole payload a second time.
+        const bool validated =
+            fast ? validate_delta_snapshot(snap, &h, &why, &ah.payload_crc32c)
+                 : validate_delta_snapshot(snap, &h, &why);
+        if (!validated || !delta_geometry_ok(h)) {
             if (err) *err = "edge_bad_file";
             return false;
         }
+        const auto prof_t_validate = std::chrono::steady_clock::now();
         const std::string parent_key_hex = base_detail_hex32(ah.parent_key);
         const int parent_id = bases->find_id_by_key(parent_key_hex, h.from_pos);
         if (parent_id < 0) {
@@ -6489,7 +6586,8 @@ public:
         std::vector<int32_t> full_hist = parent_hist;
         full_hist.insert(full_hist.end(), snap.tokens.begin(), snap.tokens.end());
         const std::string key_hex = delta_snapshot_key_hex(ah.parent_key, h, snap.tokens);
-        const size_t reserve_need = snap.ram_bytes() + full_hist.size() * sizeof(int32_t);
+        const size_t snap_payload_bytes = snap.ram_bytes();
+        const size_t reserve_need = snap_payload_bytes + full_hist.size() * sizeof(int32_t);
         DeltaSnapshot* slot = nullptr;
         try {
             slot = bases->put_delta(id, reserve_need, evicted);
@@ -6512,6 +6610,14 @@ public:
             bases->drop(id);
             if (err) *err = "edge_failed";
             return false;
+        }
+        if (prof) {
+            const auto prof_t1 = std::chrono::steady_clock::now();
+            std::fprintf(stderr,
+                         "[delta-load] total_ms=%.2f read_ms=%.2f validate_ms=%.2f payload=%zu "
+                         "fast=%d\n",
+                         prof_ms(prof_t0, prof_t1), prof_ms(prof_t0, prof_t_read),
+                         prof_ms(prof_t_read, prof_t_validate), snap_payload_bytes, fast ? 1 : 0);
         }
         if (from_pos) *from_pos = h.from_pos;
         if (to_pos) *to_pos = h.to_pos;

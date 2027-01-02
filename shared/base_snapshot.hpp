@@ -578,6 +578,19 @@ inline uint32_t crc32c_slices(const std::vector<Crc32cSlice>& slices, bool paral
     return crc;
 }
 
+// Parallel form of delta_snapshot_payload_crc (same slice order/combine as the fast save path).
+// Bit-identical to the sequential pass; used by the opt-in delta restore fast path before any
+// device write.
+inline uint32_t delta_snapshot_payload_crc_fast(const DeltaSnapshot& s) {
+    const std::vector<Crc32cSlice> slices{
+        {reinterpret_cast<const uint8_t*>(s.tokens.data()), s.tokens.size() * sizeof(int32_t)},
+        {s.running.data(), s.running.size()},
+        {s.kv.data(), s.kv.size()},
+        {s.pooled.data(), s.pooled.size()},
+    };
+    return crc32c_slices(slices, true, 4);
+}
+
 inline bool validate_delta_snapshot_structure(const DeltaSnapshot& s,
                                               DeltaSnapshotHeader* hdr_out = nullptr,
                                               std::string* why = nullptr) {
@@ -1471,7 +1484,8 @@ inline bool write_delta_snapshot_aeb1_if_changed(const std::string& path, const 
 // files are rejected here (read_base_snapshot_aeb1 remains the full-file reader).
 inline bool read_delta_snapshot_aeb1(const std::string& path, DeltaSnapshot* out,
                                      Aeb1Header* header_out = nullptr,
-                                     std::string* why = nullptr) {
+                                     std::string* why = nullptr,
+                                     bool lazy_alloc = false) {
     if (!out) return false;
     uint64_t file_size = 0;
     std::array<uint8_t, Aeb1Header::kBytes> raw{};
@@ -1506,9 +1520,17 @@ inline bool read_delta_snapshot_aeb1(const std::string& path, DeltaSnapshot* out
     s.header.assign(ah.inner.begin(), ah.inner.end());
     s.parent_key = ah.parent_key;
     s.tokens.resize(static_cast<std::size_t>(dh.to_pos - dh.from_pos));
-    s.running.resize(static_cast<std::size_t>(dh.running_bytes));
-    s.kv.resize(static_cast<std::size_t>(dh.kv_bytes));
-    s.pooled.resize(static_cast<std::size_t>(dh.pooled_bytes), 0);
+    if (lazy_alloc) {
+        // Opt-in fast restore: read_payload_file overwrites every payload byte before the CRC is
+        // validated, so skip the redundant zero pass and allow lazy/THP-backed mmap storage.
+        s.running.resize_uninitialized(static_cast<std::size_t>(dh.running_bytes), true);
+        s.kv.resize_uninitialized(static_cast<std::size_t>(dh.kv_bytes), true);
+        s.pooled.resize_uninitialized(static_cast<std::size_t>(dh.pooled_bytes), true);
+    } else {
+        s.running.resize(static_cast<std::size_t>(dh.running_bytes));
+        s.kv.resize(static_cast<std::size_t>(dh.kv_bytes));
+        s.pooled.resize(static_cast<std::size_t>(dh.pooled_bytes), 0);
+    }
     base_detail::PayloadSegments segs;
     segs.add(reinterpret_cast<uint8_t*>(s.tokens.data()), s.tokens.size() * sizeof(int32_t));
     segs.add(s.running.data(), s.running.size());

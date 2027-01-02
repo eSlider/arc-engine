@@ -521,6 +521,88 @@ but the gain is ~17-20 % rather than ~70 %. The live facade switch TTFT was
 not re-measured with the flag (estimate derived from the recorded sync-save
 share); delta restore (`DL`) is unchanged.
 
+### Opt-in fast delta-edge restore / AEB1 disk load
+
+`DL <id>` (RAM edge) and `DR <id> <path>` (AEB1 v2 load) are on the
+session-switch and restart critical path. `B70_DELTA_RESTORE_FAST=1`
+(opt-in, default off) removes redundant work without changing payload bytes,
+byte order, DSN1/AEB1 v1-v2 format, validation order or the fail-closed
+contract:
+
+- **In-memory `DL`:** the payload CRC32C is validated over 16 MiB+ slices on
+  up to 4 threads and combined in payload order with `crc32c_combine`
+  (bit-identical to the sequential pass). Validation still completes
+  **before any device write**, so corrupt/wrong-parent edges still fail
+  closed before device state changes. Device restore reuses the bounded
+  coalesced staging/scatter plan from #121 (`plan_base_restore_batches`,
+  16 MiB stage by default, `B70_BASE_STAGE_MB` override): delta segments
+  (KV rows/scales/sinks, pooled indexer blocks, running state) are packed
+  into bounded batches, uploaded once per batch into the per-rank staging
+  buffer and scattered by one kernel into the exact destinations instead of
+  one pageable/VMM-bounce copy per layer; TP>1 ranks overlap. VMM page commit
+  preparation and exact byte placement are unchanged; no payload/header/CRC
+  changes.
+- **AEB1 v2 `DR`:** the fully overwritten `running`/`kv`/`pooled` host
+  payload buffers use `HostBytes::resize_uninitialized(n,
+  prefer_hugepage=true)` (lazy mmap with `MADV_HUGEPAGE`, no zero pass, clean
+  fallback to ordinary storage on mmap/madvise failure). `delta_snapshot_load_file`
+  reuses the payload CRC32C already validated during the O_DIRECT/buffered
+  file read (`read_delta_snapshot_aeb1`) instead of hashing the whole payload
+  a second time; structure, geometry, parent identity, chain history and
+  corrupt/truncated file rejection are unchanged.
+- `B70_DELTA_PROFILE=1` (diagnostic, default off) also prints `[delta-restore]`
+  (`total`/`validate`/`crc`/`copy`/`fast`, per-rank `segments`/`batches`/
+  `copies`/`launches`) and `[delta-load]` (`total`/`read`/`validate`/`fast`)
+  breakdown lines. The default (`fast=0`) path is unchanged; production
+  config/defaults/units are not touched.
+
+#### Measurements
+
+Host-only benchmark `b70-engine/tests/delta_restore_bench.cpp` on a
+production-sized 414,595,552 B (395.4 MiB) AEB1 v2 delta edge (7 iterations,
+host CPU): baseline `DR` load **272.8 ms** (read/zeroed alloc ~238.3 ms +
+duplicate payload CRC validation 34.5 ms) vs fast **113.6 ms (-58%)**;
+sequential payload CRC 35.2 ms vs parallel 12.1 ms.
+
+GPU window (`arc-window.sh --tag loop6-dl-restore`, Qwen4-35B-A3B XeBit3
+TP=2, q8_0, ctx 262144, prod env, AOT G21) on an 8,499 -> 32,555-token edge
+(payload 414,595,120 B, 5 reps per arm; `B70_DELTA_PROFILE=1`):
+
+| item | baseline median (ms) | fast median (ms) | delta | breakdown |
+|---|---:|---:|---:|---|
+| `DL` RAM edge restore | 80.26 (78.96-80.60) | **41.12 (40.94-41.55)** | **-48.8%** | baseline validate/CRC ~30.0 + copy ~50.3; fast CRC 9.4 + copy 31.5 (92 segments/rank -> 17 batches, 17 launches + plan copy) |
+| `DR` AEB1 v2 disk load | 240.31 (235.85-243.83) | **90.15 (86.90-97.13 steady; first rep 181.61)** | **-62.5%** | baseline read ~210 + duplicate CRC ~30; fast read+CRC only, duplicate validation skipped |
+| `DR` then `DL` (disk chain) | 80.44 | 40.59 | -49.6% | fast edge restore after disk load |
+
+Both arms reached the same estimated edge payload (414,595,120 B) and
+`@@DLOADED`/`@@DRLOADED` byte counts; the edge was saved through the existing
+DSN1/AEB1 v2 path (`B70_DELTA_SAVE_FAST=1`). Production config was not
+modified; the window stopped/restored prod via `arc-window.sh` and
+`/health` was `ok` (`vision:true`, `restarts:0`) after the window.
+
+Gates: host CPU suite (`g++ -std=c++20 -O0/-O2/-O3
+-DB70_SHARED_HOST_ONLY shared/test_shared_cpu.cpp`) PASS including
+`test_delta_restore_helpers` (parallel CRC equals sequential, lazy THP AEB1
+read byte-exact, corrupt/truncated fail-closed); `serve_control_cpu_test`
+PASS; Go tools `go test -race ./...` + `go vet ./...` PASS; AOT G21
+`scripts/build.sh` + `verify-aot.sh` PASS; spill-gate unchanged (19 images,
+2020 kernels, 2 spilling, 62,336 B, 0 new spills); `serve-determinism
+-delta-gate` with `B70_DELTA_RESTORE_FAST=1` and `B70_BASE_COALESCE=1`
+passed all 14 cases (24/24 greedy tokens: repeat, A->B->A, checkpoint/base,
+delta chain/fork/disk/fallback, async disk chain/evict, cancel; short-edge
+delta disk load 16.50 ms).
+
+Limitations: the GPU window measured engine-side `DL`/`DR` reply times on a
+synthetic production-sized edge; live facade switch TTFT was not
+re-measured (a -39 ms per-edge `DL` reduction implies roughly -78 ms for a
+two-edge chain and ~-117 ms for three edge restores, excluding base/facade
+overhead). `DR` fast uses lazy THP-advised host storage; on a fragmented host
+the semantic gain (skipping the zero pass and duplicate CRC) remains, but
+page-fault cost can vary like the #220 save path. The fast restore allocates
+the shared 16 MiB/rank staging + 256 KiB plan buffers on first use when base
+coalescing is not already enabled (~32.5 MiB VRAM at TP=2, same bound as
+#121).
+
 Known limits / caller-owned behavior:
 
 - No automatic tree scheduler or chain resolution in the engine: the client

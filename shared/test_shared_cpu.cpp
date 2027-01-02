@@ -14291,6 +14291,115 @@ static void test_delta_save_helpers() {
     std::printf("[PASS] delta-save helpers: uninitialized THP/lazy HostBytes + CRC32C combine/parallel slices equal sequential\n");
 }
 
+// Delta-restore fast path helpers: parallel payload CRC equals sequential, lazy AEB1 v2 read
+// keeps exact bytes/CRC and corrupt/truncated files still reject fail-closed.
+static void test_delta_restore_helpers() {
+    using namespace b70;
+    auto make_delta = [&](std::size_t run, std::size_t kv, std::size_t pool, uint8_t seed) {
+        DeltaSnapshot d;
+        d.tokens.resize(4096);
+        for (std::size_t i = 0; i < d.tokens.size(); ++i)
+            d.tokens[i] = static_cast<int32_t>(1000 + i * 3);
+        d.running.assign(run, seed);
+        d.kv.assign(kv, static_cast<uint8_t>(seed + 1));
+        d.pooled.assign(pool, static_cast<uint8_t>(seed + 2));
+        for (int i = 0; i < 32; ++i)
+            d.parent_key[static_cast<std::size_t>(i)] = static_cast<uint8_t>(0x50 + i);
+        DeltaSnapshotHeader h;
+        h.from_pos = 100;
+        h.to_pos = 100 + static_cast<int>(d.tokens.size());
+        h.max_ctx = 262144;
+        h.tp = 2;
+        h.kv_q8 = 1;
+        h.kv_layers = 11;
+        h.idx_layers = 11;
+        h.idx_pool_fp8 = 0;
+        h.kpool = 4;
+        h.running_bytes = d.running.size();
+        h.kv_bytes = d.kv.size();
+        h.pooled_bytes = d.pooled.size();
+        h.payload_crc32c = delta_snapshot_payload_crc(d);
+        const auto enc = encode_delta_snapshot_header(h);
+        d.header.assign(enc.begin(), enc.end());
+        return d;
+    };
+    {
+        DeltaSnapshot small = make_delta(64, 128, 32, 0x11);
+        assert(delta_snapshot_payload_crc_fast(small) == delta_snapshot_payload_crc(small));
+        DeltaSnapshot big = make_delta(4u * 1024u * 1024u + 13, 34u * 1024u * 1024u + 777,
+                                       2u * 1024u * 1024u + 9, 0x22);
+        const uint32_t want = delta_snapshot_payload_crc(big);
+        assert(delta_snapshot_payload_crc_fast(big) == want);
+        DeltaSnapshotHeader h;
+        std::string why;
+        assert(validate_delta_snapshot(big, &h, &why, &want));
+        DeltaSnapshot corrupt = big;
+        corrupt.kv[corrupt.kv.size() / 2] ^= 0x5a;
+        const uint32_t corrupt_crc = delta_snapshot_payload_crc_fast(corrupt);
+        assert(corrupt_crc != want);
+        assert(!validate_delta_snapshot(corrupt, nullptr, &why, &corrupt_crc));
+        assert(!validate_delta_snapshot(corrupt, nullptr, &why));
+    }
+    const uint64_t live_before = host_buffer_detail::test_state().mapped_live.load();
+    {
+        const std::string path =
+            "/tmp/b70_delta_restore_fast_" + std::to_string(static_cast<long long>(::getpid())) + ".aeb1";
+        ::unlink(path.c_str());
+        std::array<uint8_t, 32> key{}, fp{};
+        for (std::size_t i = 0; i < 32; ++i) {
+            key[i] = static_cast<uint8_t>(0x90 + i);
+            fp[i] = static_cast<uint8_t>(0x20 + i);
+        }
+        DeltaSnapshot big = make_delta(4u * 1024u * 1024u + 13, 34u * 1024u * 1024u + 777,
+                                       2u * 1024u * 1024u + 9, 0x33);
+        std::string why;
+        assert(write_delta_snapshot_aeb1(path, big, key, fp, &why));
+        DeltaSnapshot base, lazy;
+        Aeb1Header ah0, ah1;
+        assert(read_delta_snapshot_aeb1(path, &base, &ah0, &why));
+        assert(read_delta_snapshot_aeb1(path, &lazy, &ah1, &why, /*lazy_alloc=*/true));
+        assert(ah0.version == ah1.version && ah0.kind == ah1.kind &&
+               ah0.parent_key == ah1.parent_key && ah0.from_pos == ah1.from_pos &&
+               ah0.to_pos == ah1.to_pos && ah0.payload_crc32c == ah1.payload_crc32c);
+        assert(lazy.tokens == base.tokens && lazy.running == base.running && lazy.kv == base.kv &&
+               lazy.pooled == base.pooled && lazy.parent_key == base.parent_key &&
+               lazy.header == base.header);
+        assert(lazy.running.size() == big.running.size() && lazy.kv.size() == big.kv.size() &&
+               lazy.pooled.size() == big.pooled.size());
+#if defined(__linux__)
+        assert(lazy.kv.mapped_backed() && lazy.kv.hugepage_backed());
+        assert((reinterpret_cast<uintptr_t>(lazy.kv.data()) % host_buffer_detail::kHugePageBytes) == 0);
+#endif
+        DeltaSnapshotHeader h;
+        assert(validate_delta_snapshot(lazy, &h, &why, &ah1.payload_crc32c));
+        const auto read_file = [](const std::string& p) {
+            std::ifstream in(p, std::ios::binary);
+            return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)),
+                                        std::istreambuf_iterator<char>());
+        };
+        const auto write_file = [](const std::string& p, const std::vector<uint8_t>& b) {
+            std::ofstream out(p, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(b.data()),
+                      static_cast<std::streamsize>(b.size()));
+        };
+        const auto good = read_file(path);
+        const std::string pbad = path + ".bad";
+        auto bad = good;
+        bad[bad.size() - 2] ^= 0x40;
+        write_file(pbad, bad);
+        DeltaSnapshot rejected;
+        assert(!read_delta_snapshot_aeb1(pbad, &rejected, nullptr, &why, true));
+        bad = good;
+        bad.pop_back();
+        write_file(pbad, bad);
+        assert(!read_delta_snapshot_aeb1(pbad, &rejected, nullptr, &why, true));
+        ::unlink(pbad.c_str());
+        ::unlink(path.c_str());
+    }
+    assert(host_buffer_detail::test_state().mapped_live.load() == live_before);
+    std::printf("[PASS] delta-restore helpers: parallel CRC equals sequential, lazy THP AEB1 read byte-exact, corrupt/truncated fail-closed\n");
+}
+
 // #143: byte/CRC/AEB1/checkpoint equivalence with hugepage payloads on versus off.
 static void test_host_buffer_snapshot_roundtrip() {
     using namespace b70;
@@ -15324,6 +15433,7 @@ int main() {
     test_delta_snapshot_aeb1_unchanged_skip();
     test_host_buffer_thp();
     test_delta_save_helpers();
+    test_delta_restore_helpers();
     test_host_buffer_snapshot_roundtrip();
     test_host_buffer_concurrent_preload();
     test_session_snapshot_file_and_validation();

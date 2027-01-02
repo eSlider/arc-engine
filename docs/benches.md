@@ -3713,3 +3713,34 @@ baseline reps; on a 522.3 MB edge with THP available the same path measured
 80.7-81.8 ms vs baseline median 303.8 ms (-73 %), with a THP-fallback rep at
 244.1 ms (-20 %). Payload SHA-256 was identical across all arms; full details,
 gates and limitations are in [serve-delta-snapshots.md](serve-delta-snapshots.md).
+
+## Delta-edge restore / AEB1 disk load fast path (#233, 2027-01-02)
+
+Part of epic #101. Profile of the remaining session-switch/restart path on
+the same production-like 414.6 MB q8_0 delta edge (8,499 -> 32,555 tokens,
+TP=2, ctx 262144, prod env, AOT G21). Baseline `DL` restore median **80.26 ms**
+= payload CRC validation ~30.0 ms + per-layer H2D/VMM-bounce copies ~50.3 ms
+(92 segments/rank, sequential ranks). Baseline AEB1 v2 `DR` disk load median
+**240.31 ms** = zeroed host allocation + O_DIRECT read/CRC ~210 ms + duplicate
+full payload CRC validation ~30 ms. Opt-in `B70_DELTA_RESTORE_FAST=1`
+(default off) adds deterministic 4-thread pre-write payload CRC validation,
+reuses the #121 bounded coalesced staging/scatter plan for delta segments
+with TP rank overlap, lazy/THP host allocation for the fully overwritten DR
+payload buffers, and skips the duplicate DR payload CRC pass. Results (5 reps
+per arm, `B70_DELTA_PROFILE=1`):
+
+| item | baseline median ms | fast median ms | delta |
+|---|---:|---:|---:|
+| `DL` RAM edge restore | 80.26 | **41.12** | **-48.8 %** |
+| `DR` AEB1 v2 disk load | 240.31 | **90.15** (first rep 181.61) | **-62.5 %** |
+| `DR` then `DL` | 80.44 | 40.59 | -49.6 % |
+
+Fast `DL` breakdown: CRC 9.4 ms (parallel) + copy 31.5 ms; byte counts
+identical (414,595,120 B payload). Host-only bench
+`b70-engine/tests/delta_restore_bench.cpp` on the same 395.4 MiB edge: 272.8
+-> 113.6 ms (-58 %); sequential CRC 35.2 vs parallel 12.1 ms. Gates: host
+CPU O0/O2/O3 PASS incl. `test_delta_restore_helpers`; Go tools race/vet PASS;
+AOT G21 build/verify PASS; spill-gate 19 images, 2020 kernels, 2 spilling,
+62,336 B (0 new spills); `serve-determinism -delta-gate` with fast flag PASS
+(14/14 cases, 24/24 greedy tokens); prod healthy after the window. Defaults/prod config unchanged; details and
+limitations in [serve-delta-snapshots.md](serve-delta-snapshots.md).
