@@ -142,6 +142,47 @@ inline uint32_t crc32c_update(uint32_t crc, const void* data, std::size_t n) {
 #endif
     return crc32c_update_software(crc, data, n);
 }
+
+inline uint32_t gf2_matrix_times(const uint32_t* mat, uint32_t vec) {
+    uint32_t sum = 0;
+    while (vec != 0) {
+        if (vec & 1u) sum ^= *mat;
+        vec >>= 1;
+        ++mat;
+    }
+    return sum;
+}
+
+inline void gf2_matrix_square(uint32_t* square, const uint32_t* mat) {
+    for (int n = 0; n < 32; ++n) square[n] = gf2_matrix_times(mat, mat[n]);
+}
+
+// Combines two finalized CRC32C values: crc32c_combine(crc(A), crc(B), len(B)) == crc(A || B).
+// Standard GF(2) matrix exponentiation (zlib crc32_combine) with the Castagnoli polynomial.
+inline uint32_t crc32c_combine(uint32_t crc1, uint32_t crc2, std::size_t len2) {
+    if (len2 == 0) return crc1;
+    uint32_t odd[32];
+    uint32_t even[32];
+    odd[0] = 0x82F63B78u;
+    uint32_t row = 1u;
+    for (int n = 1; n < 32; ++n) {
+        odd[n] = row;
+        row <<= 1;
+    }
+    gf2_matrix_square(even, odd);
+    gf2_matrix_square(odd, even);
+    for (;;) {
+        gf2_matrix_square(even, odd);
+        if (len2 & 1u) crc1 = gf2_matrix_times(even, crc1);
+        len2 >>= 1;
+        if (len2 == 0) break;
+        gf2_matrix_square(odd, even);
+        if (len2 & 1u) crc1 = gf2_matrix_times(odd, crc1);
+        len2 >>= 1;
+        if (len2 == 0) break;
+    }
+    return crc1 ^ crc2;
+}
 inline void put_u32(uint8_t* d, uint32_t v) {
     d[0] = static_cast<uint8_t>(v);
     d[1] = static_cast<uint8_t>(v >> 8);
@@ -468,6 +509,72 @@ inline uint32_t delta_snapshot_payload_crc(const DeltaSnapshot& s) {
     crc = base_detail::crc32c_update(crc, s.running.data(), s.running.size());
     crc = base_detail::crc32c_update(crc, s.kv.data(), s.kv.size());
     crc = base_detail::crc32c_update(crc, s.pooled.data(), s.pooled.size());
+    return crc;
+}
+
+struct Crc32cSlice {
+    const uint8_t* data = nullptr;
+    std::size_t len = 0;
+};
+
+// Deterministic CRC32C over a concatenation of memory slices. With parallel=true the slices are
+// split into bounded contiguous tasks (at least 16 MiB each, at most 4 threads) whose CRCs are
+// computed concurrently and combined in the original slice order via crc32c_combine. The result
+// is bit-identical to the sequential pass; no slice bytes are copied.
+inline uint32_t crc32c_slices(const std::vector<Crc32cSlice>& slices, bool parallel = false,
+                              int max_threads = 4) {
+    std::vector<Crc32cSlice> tasks;
+    std::size_t total = 0;
+    for (const auto& s : slices) {
+        if (s.data == nullptr || s.len == 0) continue;
+        total += s.len;
+    }
+    if (total == 0) return 0;
+    constexpr std::size_t kMinChunk = 16u * 1024u * 1024u;
+    const int threads = std::max(1, std::min(max_threads, 4));
+    if (!parallel || total < 2u * kMinChunk || threads <= 1) {
+        uint32_t crc = 0;
+        for (const auto& s : slices)
+            if (s.data != nullptr && s.len != 0)
+                crc = base_detail::crc32c_update(crc, s.data, s.len);
+        return crc;
+    }
+    const std::size_t target_chunk =
+        std::max(kMinChunk, (total + static_cast<std::size_t>(threads) - 1) /
+                                static_cast<std::size_t>(threads));
+    for (const auto& s : slices) {
+        if (s.data == nullptr || s.len == 0) continue;
+        std::size_t off = 0;
+        while (off < s.len) {
+            const std::size_t take = std::min(s.len - off, target_chunk);
+            tasks.push_back(Crc32cSlice{s.data + off, take});
+            off += take;
+        }
+    }
+    if (tasks.size() <= 1) {
+        uint32_t crc = 0;
+        for (const auto& t : tasks) crc = base_detail::crc32c_update(crc, t.data, t.len);
+        return crc;
+    }
+    std::vector<uint32_t> task_crc(tasks.size(), 0);
+    const int nthreads =
+        static_cast<int>(std::min<std::size_t>(tasks.size(), static_cast<std::size_t>(threads)));
+    std::atomic<std::size_t> next{0};
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<std::size_t>(nthreads));
+    for (int t = 0; t < nthreads; ++t) {
+        workers.emplace_back([&]() {
+            for (;;) {
+                const std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                if (i >= tasks.size()) break;
+                task_crc[i] = base_detail::crc32c_update(0, tasks[i].data, tasks[i].len);
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+    uint32_t crc = 0;
+    for (std::size_t i = 0; i < tasks.size(); ++i)
+        crc = base_detail::crc32c_combine(crc, task_crc[i], tasks[i].len);
     return crc;
 }
 

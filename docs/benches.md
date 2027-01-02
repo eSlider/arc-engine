@@ -3530,3 +3530,18 @@ unchanged. Semantics are covered by host CPU test
 rewrite, corrupt/truncated/trailing/symlink rewrite, v1/delta cross-kind
 rejection, deep payload-CRC repair, invalid snapshot fail-closed, opt-in
 async writer skip).
+
+## Delta-edge synchronous capture fast path (#220, 2027-01-02)
+
+Part of epic #101. Profile of sync `DS` on a production-like 414.6 MB q8_0
+edge (24,056 tokens, TP=2, ctx 262144, prod env): baseline `DS` median 239.2 ms
+= alloc/page-faults ~130 ms + D2H copies 79.8 ms (rank0 ~30 + rank1 ~50,
+sequential) + payload CRC32C 29.1 ms + bookkeeping 0.23 ms. Opt-in
+`B70_DELTA_SAVE_FAST=1` (default off) adds lazy/THP-zero-skip host payload
+allocation, concurrent per-rank capture and deterministic 4-thread CRC32C
+combine; `B70_DELTA_PROFILE=1` prints the breakdown. Fast median 198.5 ms
+(-17 %; THP mostly unavailable on the test host), all 4 fast reps beat all
+baseline reps; on a 522.3 MB edge with THP available the same path measured
+80.7-81.8 ms vs baseline median 303.8 ms (-73 %), with a THP-fallback rep at
+244.1 ms (-20 %). Payload SHA-256 was identical across all arms; full details,
+gates and limitations are in [serve-delta-snapshots.md](serve-delta-snapshots.md).

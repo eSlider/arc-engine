@@ -450,6 +450,77 @@ session-tree win (FACT-114: ~0.264 s sync save vs ~16.87 s saved prefill)
 still depends on the facade async integration (#823) and remains covered by
 the #814 measurements.
 
+### Opt-in fast synchronous capture (#220)
+
+`DS` still has to capture the edge before the KV/state is overwritten, but its
+host-side cost can be reduced without changing the payload, byte order, CRC,
+header, validation or fail-closed contract:
+
+- `B70_DELTA_PROFILE=1` (diagnostic, default off) prints one `[delta-save]`
+  stderr line per successful save with `total_ms`, `validate_ms`, `alloc_ms`,
+  `copy_ms`, `crc_ms`, `book_ms`, `fast`, payload component sizes and one
+  per-rank line (`paged`, `prep_ms`, `submit_ms`, `wait_ms`, `calls`).
+- `B70_DELTA_SAVE_FAST=1` (opt-in, default off) enables three bounded changes:
+  1. the fully overwritten `running`/`kv`/`pooled` host payload buffers use
+     `HostBytes::resize_uninitialized(n, prefer_hugepage=true)`: lazy mmap with
+     `MADV_HUGEPAGE`, no zero pass, and clean fallback to ordinary storage on
+     mmap/madvise failure;
+  2. in TP>1 the per-rank D2H capture runs concurrently (one thread per rank,
+     disjoint host slices and per-rank queues, exceptions joined and reported
+     as `edge_failed` before the store is touched);
+  3. the payload CRC32C is computed over 16 MiB+ contiguous slices on up to 4
+     threads and combined in payload order with `crc32c_combine`; the result is
+     bit-identical to the sequential pass.
+
+  Validation still runs before any copy; the complete `DeltaSnapshot` is built
+  locally before `put_delta`, so any allocation/copy failure leaves the shared
+  store and active lineage untouched. The default (`fast=0`) path and the DSN1/
+  AEB1 v2 bytes are unchanged; the flag enables THP-advised allocation for the
+  delta payload even when `B70_SNAP_HUGEPAGE` is not set.
+
+#### GPU windows (Qwen4-35B-A3B XeBit3 TP=2, q8_0, ctx 262144, prod env)
+
+Production-sized edge (8,499 -> 32,555 tokens, payload 414,595,120 B, same
+size class as the recorded ~0.235 s live save), 4 reps per arm; `DS` reply ms:
+
+| arm | reps (ms) | median | alloc | copy | crc | book |
+|---|---:|---:|---:|---:|---:|---:|
+| baseline | 234.95 / 315.04 / 238.39 / 240.08 | 239.2 | ~130 | 79.8 | 29.1 | 0.23 |
+| `fast=1` | 222.99 / 183.88 / 213.09 / 168.55 | **198.5 (-17 %)** | 0.05 | 158-213* | 9.3-10.0 | 0.28 |
+
+`*` with fast=1 lazy pages are faulted during the copies; on this host THP was
+mostly unavailable during that window. All four fast reps beat all baseline
+reps, and the median save dropped by ~41 ms (the live ~0.965 s session-switch
+TTFT recorded in #814/#824 includes a ~0.235 s sync save, i.e. about -4 % even
+in this fragmented-THP case). Payload SHA-256 was identical across all
+baseline/fast reps (`03ed5890…`).
+
+Longer edge (13,991 -> 45,493 tokens, payload 522,326,664 B), 4 reps: baseline
+median 303.8 ms (293.4-306.9; breakdown alloc 160-173, copy 97.0 sequential,
+crc 36.3). With `fast=1` three reps took 80.65 / 80.97 / 81.83 ms (median
+81.4 ms, **-73 %**; alloc 0.05, copy 68.3-68.8 with overlapped ranks, crc
+11.6-12.8) and one THP-fallback rep took 244.12 ms (copy 231.75 with 4 KiB
+faults during copy; still -20 %). Payload SHA-256 was identical across baseline,
+`B70_SNAP_HUGEPAGE=1` and `fast=1` (`9110ab1b…`).
+
+Gates: host CPU suite (`g++ -std=c++20 -O2 -DB70_SHARED_HOST_ONLY
+shared/test_shared_cpu.cpp`) PASS including new `test_delta_save_helpers`
+(uninitialized lazy/THP HostBytes, mmap fallback, prefix preservation,
+CRC32C combine/parallel slices equal sequential); Go tools `go test -race
+./...` + `go vet ./...` PASS; AOT G21 `scripts/build.sh` + `verify-aot.sh`
+PASS; spill-gate unchanged (19 images, 2020 kernels, 2 spilling, 62,336 B,
+0 new spills); `serve-determinism -delta-gate` with `B70_DELTA_SAVE_FAST=1`
+passed all 14 cases (24/24 greedy tokens: repeat, A->B->A, checkpoint/base,
+delta chain/fork/disk/fallback, async disk chain/evict, cancel). Production
+config/defaults/unit were not changed; after each window `/health` was `ok`,
+`vision:true`, `restarts:0`.
+
+Limitations: THP availability varies with host memory fragmentation; when
+THP falls back the save still improves via overlapped ranks and parallel CRC,
+but the gain is ~17-20 % rather than ~70 %. The live facade switch TTFT was
+not re-measured with the flag (estimate derived from the recorded sync-save
+share); delta restore (`DL`) is unchanged.
+
 Known limits / caller-owned behavior:
 
 - No automatic tree scheduler or chain resolution in the engine: the client

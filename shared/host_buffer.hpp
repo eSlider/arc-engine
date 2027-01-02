@@ -76,7 +76,8 @@ inline std::size_t round_up_page(std::size_t n) {
 // at a 2 MiB boundary (required for THP) and is released with one munmap(data, span). The
 // temporary over-map is bounded by kHugePageBytes of address space and is never touched.
 inline bool try_allocate_mapped(std::size_t n, void** base_out, std::size_t* span_out,
-                                uint8_t** data_out, std::size_t* cap_out) {
+                                uint8_t** data_out, std::size_t* cap_out,
+                                bool advise_hugepage = true) {
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
     if (n == 0 || n < kHugePageBytes) return false;
     TestState& st = test_state();
@@ -115,12 +116,14 @@ inline bool try_allocate_mapped(std::size_t n, void** base_out, std::size_t* spa
         st.mmap_failures.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    bool advised = st.fail_mode.load(std::memory_order_relaxed) != 2;
-    if (advised && ::madvise(data, need, MADV_HUGEPAGE) != 0) advised = false;
-    if (!advised) {
-        st.madvise_failures.fetch_add(1, std::memory_order_relaxed);
-        ::munmap(data, need);
-        return false;
+    if (advise_hugepage) {
+        bool advised = st.fail_mode.load(std::memory_order_relaxed) != 2;
+        if (advised && ::madvise(data, need, MADV_HUGEPAGE) != 0) advised = false;
+        if (!advised) {
+            st.madvise_failures.fetch_add(1, std::memory_order_relaxed);
+            ::munmap(data, need);
+            return false;
+        }
     }
     st.mapped_allocs.fetch_add(1, std::memory_order_relaxed);
     st.mapped_live.fetch_add(1, std::memory_order_relaxed);
@@ -203,7 +206,8 @@ public:
     std::size_t size() const { return mapped_ ? map_size_ : heap_.size(); }
     bool empty() const { return size() == 0; }
     std::size_t capacity() const { return mapped_ ? map_cap_ : heap_.capacity(); }
-    bool hugepage_backed() const { return mapped_; }
+    bool hugepage_backed() const { return mapped_ && map_huge_; }
+    bool mapped_backed() const { return mapped_; }
     std::size_t mapped_span_bytes() const { return mapped_ ? map_span_ : 0; }
 
     iterator begin() { return data(); }
@@ -225,6 +229,39 @@ public:
 
     void resize(std::size_t n) { resize_impl(n, false, 0); }
     void resize(std::size_t n, uint8_t value) { resize_impl(n, true, value); }
+    // Like resize(n), but newly exposed bytes are left unspecified instead of zero-filled.
+    // Large buffers use the lazy mmap path (optionally with MADV_HUGEPAGE when prefer_hugepage
+    // is set) so callers that overwrite the whole buffer avoid a redundant zeroing pass.
+    // Falls back to the ordinary zero-initialized allocation on mmap/madvise failure.
+    void resize_uninitialized(std::size_t n, bool prefer_hugepage = false) {
+        if (n <= capacity()) {
+            if (mapped_) map_size_ = n;
+            else heap_.resize(n);
+            return;
+        }
+        const bool advise = host_buffer_detail::hugepage_requested() || prefer_hugepage;
+        if (n >= host_buffer_detail::kHugePageBytes) {
+            void* base = nullptr;
+            std::size_t span = 0;
+            uint8_t* ptr = nullptr;
+            std::size_t cap = 0;
+            if (host_buffer_detail::try_allocate_mapped(n, &base, &span, &ptr, &cap, advise)) {
+                const std::size_t old_size = size();
+                if (old_size > 0 && old_size <= n) std::memcpy(ptr, data(), old_size);
+                release_storage();
+                mapped_ = true;
+                map_huge_ = advise;
+                map_base_ = base;
+                map_span_ = span;
+                map_data_ = ptr;
+                map_cap_ = cap;
+                map_size_ = n;
+                return;
+            }
+            host_buffer_detail::test_state().fallbacks.fetch_add(1, std::memory_order_relaxed);
+        }
+        resize_impl(n, false, 0);
+    }
 
     void assign(std::size_t n, uint8_t value) {
         if (n == 0) {
@@ -284,6 +321,7 @@ public:
 
 private:
     bool mapped_ = false;
+    bool map_huge_ = false;
     void* map_base_ = nullptr;
     std::size_t map_span_ = 0;
     uint8_t* map_data_ = nullptr;
@@ -296,6 +334,7 @@ inline void HostBytes::release_storage() {
     if (mapped_) {
         host_buffer_detail::release_mapped(map_base_, map_span_);
         mapped_ = false;
+        map_huge_ = false;
         map_base_ = nullptr;
         map_span_ = 0;
         map_data_ = nullptr;
@@ -308,6 +347,7 @@ inline void HostBytes::release_storage() {
 
 inline void HostBytes::take_from(HostBytes& other) noexcept {
     mapped_ = other.mapped_;
+    map_huge_ = other.map_huge_;
     map_base_ = other.map_base_;
     map_span_ = other.map_span_;
     map_data_ = other.map_data_;
@@ -315,6 +355,7 @@ inline void HostBytes::take_from(HostBytes& other) noexcept {
     map_size_ = other.map_size_;
     heap_ = std::move(other.heap_);
     other.mapped_ = false;
+    other.map_huge_ = false;
     other.map_base_ = nullptr;
     other.map_span_ = 0;
     other.map_data_ = nullptr;
@@ -355,6 +396,7 @@ inline void HostBytes::assign_copy(const uint8_t* src, std::size_t n) {
             if (src != nullptr) std::memcpy(ptr, src, n);
             release_storage();
             mapped_ = true;
+            map_huge_ = true;
             map_base_ = base;
             map_span_ = span;
             map_data_ = ptr;
@@ -368,6 +410,7 @@ inline void HostBytes::assign_copy(const uint8_t* src, std::size_t n) {
     release_storage();
     heap_.swap(next);
     mapped_ = false;
+    map_huge_ = false;
 }
 
 // Allocates room for n bytes, preserving the first copy_bytes bytes and filling the rest
@@ -389,6 +432,7 @@ inline void HostBytes::reallocate(std::size_t n, std::size_t copy_bytes, bool fi
             if (fill && n > copy_bytes) std::memset(ptr + copy_bytes, value, n - copy_bytes);
             release_storage();
             mapped_ = true;
+            map_huge_ = true;
             map_base_ = base;
             map_span_ = span;
             map_data_ = ptr;
@@ -405,6 +449,7 @@ inline void HostBytes::reallocate(std::size_t n, std::size_t copy_bytes, bool fi
     release_storage();
     heap_.swap(next);
     mapped_ = false;
+    map_huge_ = false;
 }
 
 } // namespace b70

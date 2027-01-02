@@ -5730,6 +5730,13 @@ public:
             if (err) *err = why;
             return false;
         };
+        const bool prof = std::getenv("B70_DELTA_PROFILE") != nullptr;
+        const bool fast = env_flag("B70_DELTA_SAVE_FAST", false);
+        const auto prof_t0 = std::chrono::steady_clock::now();
+        auto prof_ms = [](std::chrono::steady_clock::time_point a,
+                          std::chrono::steady_clock::time_point b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
         if (!supports_delta_snapshots()) return fail("base_unsupported");
         if (id < 0 || parent_id < 0) return fail("bad_edge_request");
         if (id == parent_id) return fail("edge_id_conflict");
@@ -5782,6 +5789,7 @@ public:
             active_parent.key != parent_key)
             return fail("edge_parent_mismatch");
 
+        const auto prof_t_validate = std::chrono::steady_clock::now();
         const size_t running_need = state_layout_.total();
         size_t kv_need = 0, pooled_need = 0;
         try {
@@ -5800,19 +5808,39 @@ public:
         DeltaSnapshotHeader h;
         std::vector<int32_t> full_hist;
         std::string key_hex;
+        std::vector<double> rank_prep_ms(static_cast<size_t>(tp), 0.0);
+        std::vector<double> rank_submit_ms(static_cast<size_t>(tp), 0.0);
+        std::vector<double> rank_wait_ms(static_cast<size_t>(tp), 0.0);
+        std::vector<long> rank_calls(static_cast<size_t>(tp), 0);
+        std::vector<int> rank_paged(static_cast<size_t>(tp), 0);
+        double prof_alloc_ms = 0.0;
+        double prof_copy_ms = 0.0;
+        double prof_crc_ms = 0.0;
+        std::chrono::steady_clock::time_point prof_t_crc{};
         try {
             d.header.resize(DeltaSnapshotHeader::kEncodedBytes);
             d.parent_key = parent_key;
             d.tokens.assign(slot_token_history[0].begin() + from,
                             slot_token_history[0].begin() + to);
-            d.running.resize(running_need);
-            d.kv.resize(kv_need);
-            d.pooled.resize(pooled_need);
+            if (fast) {
+                // #220: the payload bytes are fully overwritten by the device copies below; skip
+                // the redundant zero pass and use lazy/hugepage-backed mmap for large buffers.
+                d.running.resize_uninitialized(running_need, true);
+                d.kv.resize_uninitialized(kv_need, true);
+                d.pooled.resize_uninitialized(pooled_need, true);
+            } else {
+                d.running.resize(running_need);
+                d.kv.resize(kv_need);
+                d.pooled.resize(pooled_need);
+            }
+            const auto prof_t_alloc = std::chrono::steady_clock::now();
+            prof_alloc_ms = prof_ms(prof_t_validate, prof_t_alloc);
             const RunningStateLayout& L = state_layout_;
             const int tail_rows = (kpool > 1) ? (kpool - 1) : 1;
             const size_t ple_layer_bytes = static_cast<size_t>(hc_dim) * 9u * sizeof(float);
             const int rows = to - from;
-            for (int r = 0; r < tp; ++r) {
+            auto capture_rank = [&](int r) {
+                const auto r_t0 = std::chrono::steady_clock::now();
                 sycl::queue& q = devs[r].q;
                 RankState& rk = ranks[r];
                 q.memcpy(d.running.data() + L.conv_off(r),
@@ -5845,10 +5873,12 @@ public:
                 }
                 ensure_vmm_kv_rank(r, to);
                 const bool paged = static_cast<bool>(rk.vmm_kv);
+                const auto r_prep = std::chrono::steady_clock::now();
                 uint8_t* scratch = ensure_base_scratch(r);
                 const size_t scratch_bytes = rk.base_scratch_bytes;
                 uint8_t* kv_dst = d.kv.data() + delta_kv_rank_off(r, from, to);
                 uint8_t* pool_dst = d.pooled.data() + delta_pooled_rank_off(r, from, to);
+                long calls = 0;
                 for (const LayerShard& lw : rk.layers) {
                     if (!lw.k_q8 && !lw.k_f16) continue;
                     const int kv_dim = lw.kv_heads * cfg.head_dim;
@@ -5862,11 +5892,14 @@ public:
                         kv_mode != 0 ? static_cast<size_t>(kv_dim / 32) * sizeof(sycl::half) : 0;
                     auto d2h = [&](const void* dev, size_t n) {
                         if (n == 0) return;
-                        if (paged)
+                        if (paged) {
+                            calls += static_cast<long>((n + scratch_bytes - 1) / scratch_bytes);
                             vmm_copy_host_dev(q, false, const_cast<void*>(dev), kv_dst, n, scratch,
                                               scratch_bytes);
-                        else
+                        } else {
+                            ++calls;
                             q.memcpy(kv_dst, dev, n);
+                        }
                         kv_dst += n;
                     };
                     if (kv_mode == 0) {
@@ -5889,8 +5922,10 @@ public:
                             const size_t sink_bytes = static_cast<size_t>(4) *
                                                       static_cast<size_t>(kv_dim) *
                                                       sizeof(uint16_t);
+                            ++calls;
                             q.memcpy(kv_dst, lw.k_sink, sink_bytes);
                             kv_dst += sink_bytes;
+                            ++calls;
                             q.memcpy(kv_dst, lw.v_sink, sink_bytes);
                             kv_dst += sink_bytes;
                         }
@@ -5904,6 +5939,7 @@ public:
                         if (idx_pool_codec == qsa_crht2b::PoolCodec::Crht2b) {
                             const size_t cb = static_cast<size_t>(nb) * qsa_crht2b::kCodeBytes;
                             const size_t rb = static_cast<size_t>(nb) * sizeof(sycl::half);
+                            calls += 2;
                             q.memcpy(pool_dst,
                                      lw.idx_k_pooled_codes +
                                          static_cast<size_t>(nb_from) * qsa_crht2b::kCodeBytes,
@@ -5914,6 +5950,7 @@ public:
                         } else if (idx_pool_fp8) {
                             const size_t qb = static_cast<size_t>(nb) * static_cast<size_t>(idx_dim);
                             const size_t sb = static_cast<size_t>(nb) * sizeof(sycl::half);
+                            calls += 2;
                             q.memcpy(pool_dst,
                                      lw.idx_k_pooled_q +
                                          static_cast<size_t>(nb_from) * static_cast<size_t>(idx_dim),
@@ -5924,6 +5961,7 @@ public:
                         } else {
                             const size_t pb = static_cast<size_t>(nb) *
                                               static_cast<size_t>(idx_dim) * sizeof(sycl::half);
+                            ++calls;
                             q.memcpy(pool_dst,
                                      lw.idx_k_pooled +
                                          static_cast<size_t>(nb_from) * static_cast<size_t>(idx_dim),
@@ -5932,8 +5970,37 @@ public:
                         }
                     }
                 }
+                const auto r_submit = std::chrono::steady_clock::now();
                 q.wait_and_throw();
+                const auto r_end = std::chrono::steady_clock::now();
+                rank_prep_ms[static_cast<size_t>(r)] = prof_ms(r_t0, r_prep);
+                rank_submit_ms[static_cast<size_t>(r)] = prof_ms(r_prep, r_submit);
+                rank_wait_ms[static_cast<size_t>(r)] = prof_ms(r_submit, r_end);
+                rank_calls[static_cast<size_t>(r)] = calls;
+                rank_paged[static_cast<size_t>(r)] = paged ? 1 : 0;
+            };
+            if (fast && tp > 1) {
+                std::vector<std::thread> workers;
+                workers.reserve(static_cast<size_t>(tp));
+                std::exception_ptr eptr;
+                std::mutex emu;
+                for (int r = 0; r < tp; ++r) {
+                    workers.emplace_back([&, r]() {
+                        try {
+                            capture_rank(r);
+                        } catch (...) {
+                            std::lock_guard<std::mutex> lk(emu);
+                            if (!eptr) eptr = std::current_exception();
+                        }
+                    });
+                }
+                for (auto& w : workers) w.join();
+                if (eptr) std::rethrow_exception(eptr);
+            } else {
+                for (int r = 0; r < tp; ++r) capture_rank(r);
             }
+            const auto prof_t_copy = std::chrono::steady_clock::now();
+            prof_copy_ms = prof_ms(prof_t_alloc, prof_t_copy);
             h.from_pos = from;
             h.to_pos = to;
             h.max_ctx = max_ctx;
@@ -5946,7 +6013,20 @@ public:
             h.running_bytes = running_need;
             h.kv_bytes = kv_need;
             h.pooled_bytes = pooled_need;
-            h.payload_crc32c = delta_snapshot_payload_crc(d);
+            if (fast) {
+                std::vector<Crc32cSlice> slices;
+                slices.reserve(4);
+                slices.push_back(Crc32cSlice{reinterpret_cast<const uint8_t*>(d.tokens.data()),
+                                             d.tokens.size() * sizeof(int32_t)});
+                slices.push_back(Crc32cSlice{d.running.data(), d.running.size()});
+                slices.push_back(Crc32cSlice{d.kv.data(), d.kv.size()});
+                slices.push_back(Crc32cSlice{d.pooled.data(), d.pooled.size()});
+                h.payload_crc32c = crc32c_slices(slices, true, 4);
+            } else {
+                h.payload_crc32c = delta_snapshot_payload_crc(d);
+            }
+            prof_t_crc = std::chrono::steady_clock::now();
+            prof_crc_ms = prof_ms(prof_t_copy, prof_t_crc);
             const auto enc = encode_delta_snapshot_header(h);
             d.header.assign(enc.begin(), enc.end());
             full_hist.reserve(static_cast<size_t>(to));
@@ -5974,6 +6054,27 @@ public:
             return fail("edge_failed");
         }
         set_active_snapshot(id, key_hex, to);
+        if (prof) {
+            const auto prof_t_end = std::chrono::steady_clock::now();
+            std::fprintf(stderr,
+                         "[delta-save] total_ms=%.2f validate_ms=%.2f alloc_ms=%.2f copy_ms=%.2f "
+                         "crc_ms=%.2f book_ms=%.2f fast=%d payload=%zu running=%zu kv=%zu pooled=%zu "
+                         "tokens=%zu\n",
+                         prof_ms(prof_t0, prof_t_end), prof_ms(prof_t0, prof_t_validate),
+                         prof_alloc_ms, prof_copy_ms, prof_crc_ms,
+                         prof_ms(prof_t_crc, prof_t_end), fast ? 1 : 0, payload_need,
+                         running_need, kv_need, pooled_need, delta_tokens * sizeof(int32_t));
+            for (int r = 0; r < tp; ++r) {
+                std::fprintf(stderr,
+                             "[delta-save] rank=%d paged=%d prep_ms=%.2f submit_ms=%.2f wait_ms=%.2f "
+                             "calls=%ld\n",
+                             r, rank_paged[static_cast<size_t>(r)],
+                             rank_prep_ms[static_cast<size_t>(r)],
+                             rank_submit_ms[static_cast<size_t>(r)],
+                             rank_wait_ms[static_cast<size_t>(r)],
+                             rank_calls[static_cast<size_t>(r)]);
+            }
+        }
         if (from_pos) *from_pos = from;
         if (to_pos) *to_pos = to;
         if (bytes) *bytes = reserve_need;
