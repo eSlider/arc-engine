@@ -76,13 +76,19 @@ repository keeps only what the engine needs to build:
    split and exception/BCS hardening ported from upstream `644070b10`. The
    constructor prewarm keeps its `B70_PREWARM` (default on) gate so existing
    defaults do not change; see `docs/prefill-warmup.md`.
-8. `shared/xe2_vit_ops.hpp` / `shared/vit_pack.hpp` /
+9. `shared/xe2_vit_ops.hpp` / `shared/vit_pack.hpp` /
    `b70-engine/src/models/qwen35_vision.hpp` — opt-in `B70_VIT_PREPACK`
    (default `0`, **rejected negative**): one-time 16-bit ViT weight prepack to
    DPAS B layout; bit-exact but 3.8–5.7 % slower encode and +0.23 s load, so
    the raw hardware-transpose path stays the default. Opt-in
    `B70_VIT_PROF=1` (with `B70_PROF=1`) reports encode phase timings; see
    `docs/vision-vit-prepack.md`.
+10. `shared/gguf.hpp` / `b70-engine/src/engine.hpp` — fail-closed GGUF guards
+    backported from upstream `b64a87099`/`8ee2efeea` and `6c027b53e`/`6db478aa6`:
+    reject mixed split MoE `ffn_gate_exps`/`ffn_up_exps` tensor types or shapes
+    (full mixed kernels are P3), and warn/reject invalid `qwen4exp`
+    `rope.section_order` when `rope.dimension_sections` is present; see
+    `docs/gguf-fail-closed-guards.md`.
 
 Vendored sources otherwise track the pinned commit; the items above are local
 extensions on top of that snapshot.

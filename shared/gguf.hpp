@@ -20,6 +20,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -1024,6 +1025,60 @@ struct TensorInfo {
     const MappedFile* file_ptr = nullptr;
 };
 
+// Split MoE experts (ffn_gate_exps.weight / ffn_up_exps.weight) are read by kernels that take one
+// type for both tensors. Fail closed instead of misreading an up tensor with the gate type.
+inline void require_matching_split_moe_gate_up(const TensorInfo& gate, const TensorInfo& up) {
+    const bool same_shape = gate.n_dims == up.n_dims && gate.ne[0] == up.ne[0] &&
+                            gate.ne[1] == up.ne[1] && gate.ne[2] == up.ne[2] && gate.ne[3] == up.ne[3];
+    if (!same_shape)
+        throw std::runtime_error("Mismatched split MoE gate/up tensor shape: " + gate.name + " vs " + up.name);
+    if (gate.type != up.type)
+        throw std::runtime_error("Unsupported mixed split MoE gate/up tensor types: " + gate.name + " (" +
+                                 ggml_type_name(gate.type) + ") vs " + up.name + " (" +
+                                 ggml_type_name(up.type) + "); both must use the same GGML type");
+}
+
+enum class RopeSectionOrderStatus { Ok, WarnDefaultZyxt, Conflict, InvalidString };
+
+struct RopeSectionOrderCheck {
+    RopeSectionOrderStatus status = RopeSectionOrderStatus::Ok;
+    std::string message;
+};
+
+// M-RoPE `<arch>.rope.section_order` policy (llama.cpp#35686). Only checked for qwen4exp, the graph
+// that consumes `rope.dimension_sections` (vision M-RoPE); missing values default to "zyxt".
+inline bool is_mrope_section_order_arch(std::string_view arch) noexcept {
+    return arch == "qwen4exp";
+}
+
+inline bool is_valid_rope_section_order_ident(std::string_view s) noexcept {
+    if (s.empty() || s.size() > 64) return false;
+    for (char ch : s) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+inline RopeSectionOrderCheck check_mrope_section_order(
+    std::string_view arch, const std::vector<int>& rope_sections,
+    const std::unordered_map<std::string, std::string>& meta_s) {
+    if (rope_sections.empty() || !is_mrope_section_order_arch(arch)) return {};
+    const std::string key = std::string(arch) + ".rope.section_order";
+    const auto it = meta_s.find(key);
+    if (it == meta_s.end())
+        return {RopeSectionOrderStatus::WarnDefaultZyxt,
+                key + " missing with rope.dimension_sections present; defaulting to zyxt"};
+    if (!is_valid_rope_section_order_ident(it->second))
+        return {RopeSectionOrderStatus::InvalidString,
+                key + " has invalid section_order string (len=" + std::to_string(it->second.size()) + ")"};
+    if (it->second == "zyxt") return {};
+    return {RopeSectionOrderStatus::Conflict,
+            key + " expected zyxt with rope.dimension_sections, got '" + it->second + "'"};
+}
+
 struct ModelConfig {
     std::string arch;
     std::string name;
@@ -1497,6 +1552,18 @@ private:
         }
     }
 
+    void validate_split_moe_gate_up() const {
+        static constexpr std::string_view kGateSuffix = "ffn_gate_exps.weight";
+        for (const auto& kv : tensors) {
+            const std::string& name = kv.first;
+            if (name.size() < kGateSuffix.size() ||
+                name.compare(name.size() - kGateSuffix.size(), kGateSuffix.size(), kGateSuffix) != 0)
+                continue;
+            const std::string up_name = name.substr(0, name.size() - kGateSuffix.size()) + "ffn_up_exps.weight";
+            if (const TensorInfo* up = find(up_name)) require_matching_split_moe_gate_up(kv.second, *up);
+        }
+    }
+
     void finalize_config() {
         cfg.arch = meta_s.count("general.architecture") ? meta_s["general.architecture"] : "llama";
         cfg.name = meta_s.count("general.name") ? meta_s["general.name"] : cfg.arch;
@@ -1649,6 +1716,7 @@ private:
         if (meta_i.count("tokenizer.ggml.eos_token_id")) cfg.eos_id = static_cast<int>(meta_i["tokenizer.ggml.eos_token_id"]);
         if (meta_i.count("tokenizer.ggml.eot_token_id")) cfg.eot_id = static_cast<int>(meta_i["tokenizer.ggml.eot_token_id"]);
         cfg.control_token_ids = control_token_ids_;
+        validate_split_moe_gate_up();
     }
 };
 

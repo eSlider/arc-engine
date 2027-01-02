@@ -160,6 +160,15 @@ public:
             }
         } else {
             GGUFFile gguf(gguf_path, ple_path);
+            {
+                const auto rope_order = check_mrope_section_order(gguf.cfg.arch, gguf.cfg.rope_sections, gguf.meta_s);
+                if (rope_order.status == RopeSectionOrderStatus::WarnDefaultZyxt) {
+                    std::fprintf(stderr, "[arc-engine] WARN: %s\n", rope_order.message.c_str());
+                } else if (rope_order.status == RopeSectionOrderStatus::Conflict ||
+                           rope_order.status == RopeSectionOrderStatus::InvalidString) {
+                    throw std::runtime_error("Invalid M-RoPE rope.section_order: " + rope_order.message);
+                }
+            }
             cfg = gguf.cfg;
             if (!mtp_head_path.empty()) {
                 if (cfg.arch != "qwen4exp")
