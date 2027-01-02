@@ -70,6 +70,12 @@ repository keeps only what the engine needs to build:
    IQ MoE gate-up/down kernels keep two output rows per subgroup in flight
    (four / two weight rows). Bit-identical to the scalar path; see
    `docs/moe-prefetch.md`.
+8. `shared/prefill_warmup.hpp`, `b70-engine/src/models/qwen4_graph.hpp`,
+   `engine.hpp`, `model_graph.hpp` — opt-in `B70_PREFILL_WARMUP` (default `0`):
+   post-load prefill rewarm for non-Lossless/DFlash2 payloads, `prof_prefill_first`
+   split and exception/BCS hardening ported from upstream `644070b10`. The
+   constructor prewarm keeps its `B70_PREWARM` (default on) gate so existing
+   defaults do not change; see `docs/prefill-warmup.md`.
 8. `shared/xe2_vit_ops.hpp` / `shared/vit_pack.hpp` /
    `b70-engine/src/models/qwen35_vision.hpp` — opt-in `B70_VIT_PREPACK`
    (default `0`, **rejected negative**): one-time 16-bit ViT weight prepack to
