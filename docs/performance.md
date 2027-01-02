@@ -18,6 +18,10 @@ opt-in accelerations (listed below and mirrored in
 [`../docker-compose.yml`](../docker-compose.yml)); historical A/B rows keep
 their original conditions so before/after deltas stay comparable.
 
+Opt-in load-time prefill rewarm (#228, `B70_PREFILL_WARMUP=1`, default off) was
+a clean negative on 2× B580: cold 4K Req-1 -9.6 ms (within noise) for
+~105 ms extra load work. See [prefill-warmup.md](prefill-warmup.md).
+
 ## Best verified results
 
 | Metric | Best verified result | Conditions |

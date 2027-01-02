@@ -256,6 +256,7 @@ public:
             }
         }
 
+        graph->finalize_load();
         total_vram_bytes = graph->total_vram_bytes();
         auto t1 = std::chrono::steady_clock::now();
         double load_s = std::chrono::duration<double>(t1 - t0).count();

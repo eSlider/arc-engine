@@ -37,6 +37,7 @@
 #include "../../../shared/deadwork.hpp"
 #include "../../../shared/vision_card.hpp"
 #include "../../../shared/vmm_kv.hpp"
+#include "../../../shared/prefill_warmup.hpp"
 
 #include <algorithm>
 #include <array>
@@ -48,6 +49,7 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -55,6 +57,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #if defined(__linux__)
 #include <fcntl.h>
@@ -1385,8 +1388,10 @@ public:
     std::unique_ptr<wide_prefix::WidePrefixSnapshotStore> wide_prefixes;
 
     bool prof_on = false;
-    ProfAccum prof_prefill;
+    ProfAccum prof_prefill;   // without the first M > 1 chunk after a reset, which may still be cold
     ProfAccum prof_decode;
+    ProfAccum prof_prefill_first{"prefill_first", prof_on};
+    bool prof_prefill_first_done = false;
     ProfAccum* active_prof = nullptr;
 
     Qwen4Graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit, int use_kv_mode,
@@ -1402,7 +1407,8 @@ public:
           base_budget_bytes(req_base_budget_mb > 0 ? static_cast<size_t>(req_base_budget_mb) << 20 : 0),
           prof_on(b70_prof_enabled()),
           prof_prefill("prefill", prof_on),
-          prof_decode("decode", prof_on) {
+          prof_decode("decode", prof_on),
+          prof_prefill_first("prefill_first", prof_on) {
         if (tp != 1 && tp != 2 && tp != 4) {
             throw std::runtime_error("Qwen4Graph supports TP of 1, 2, or 4 (got " + std::to_string(tp) + ")");
         }
@@ -2543,7 +2549,8 @@ public:
           base_budget_bytes(req_base_budget_mb > 0 ? static_cast<size_t>(req_base_budget_mb) << 20 : 0),
           prof_on(b70_prof_enabled()),
           prof_prefill("prefill", prof_on),
-          prof_decode("decode", prof_on) {
+          prof_decode("decode", prof_on),
+          prof_prefill_first("prefill_first", prof_on) {
         const bool is_xe = cfg.is_xebit4_hf;
         if (kv_mode < 0 || kv_mode > 2)
             throw std::runtime_error("Qwen4Graph KV mode must be 0 (f16), 1 (q8_0) or 2 (q4v)");
@@ -4275,28 +4282,128 @@ private:
             }
         }
         reset();
-        // Pre-load AOT device modules & pre-allocate XMX/MoE scratch pools across all TP ranks
-        // so the very first prompt does not pay serialized multi-card zeModuleCreate startup latency!
-        if (wide_slots == 1 && max_ctx >= 64 && env_flag("B70_PREWARM", true)) {
-            const bool saved_prof = prof_on;
-            const bool saved_diag = allreduce.diag_on;
-            prof_on = false;
-            allreduce.diag_on = false;
-            // Prewarm M=512 pipelined (2x256 on TP>1) or M=256 (TP=1) so BCS pipe, Q16 pack kernel,
-            // and full-256 XMX/MoE scratch pools are already resident before the first P256/P512/P1024 prompt!
-            const int wm = (tp > 1 && pipelined_prefill_enabled)
-                ? std::min({512, max_ctx, prefill_chunk_cap})
-                : std::min(MAX_PREFILL_CHUNK, max_ctx);
-            std::vector<int32_t> dummy_toks(static_cast<size_t>(wm), (cfg.bos_id >= 0 && cfg.bos_id < cfg.vocab_size) ? cfg.bos_id : 0);
-            (void)forward_chunk(dummy_toks.data(), wm, true);
-            for (int r = 0; r < tp; ++r) {
-                devs[r].q.wait();
-                if (r < static_cast<int>(q_copy.size())) q_copy[r].wait();
-            }
-            prof_on = saved_prof;
-            allreduce.diag_on = saved_diag;
-            reset();
+        try {
+            warmup_prefill_kernels();
+        } catch (...) {
+            // If this throws, C++ skips ~Qwen4Graph(); drain every queue and close P2P imports
+            // before member destruction frees devs[] so no peer read outlives its backing allocation.
+            try { ple_pool.wait_async(); } catch (...) {}
+            try { ple_uring.drain_discard(); } catch (...) { ple_uring.shutdown(); }
+            for (auto& qc : q_copy) { try { qc.wait(); } catch (...) {} }
+            for (auto& d : devs) { try { d.q.wait(); } catch (...) {} }
+            sync_and_release_bcs_pipe(false);
+            allreduce.release_p2p();
+            allreduce.release_l0();
+            throw;
         }
+    }
+
+    void sync_and_release_bcs_pipe(bool interrupted = false) noexcept {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (!bcs_pipe.ready()) return;
+        const auto& api = L0FastApi::get();
+        bool all_synced = true;
+        if (api.ok && api.cl_sync) {
+            constexpr uint64_t kSyncTimeoutNs = 5'000'000'000ULL;
+            for (int r = 0; r < TP_MAX_RANKS; ++r) {
+                if (bcs_pipe.cl_bcs[r] && api.cl_sync(bcs_pipe.cl_bcs[r], kSyncTimeoutNs) != ZE_RESULT_SUCCESS) all_synced = false;
+                if (bcs_pipe.cl_ccs[r] && api.cl_sync(bcs_pipe.cl_ccs[r], kSyncTimeoutNs) != ZE_RESULT_SUCCESS) all_synced = false;
+            }
+        } else if (interrupted) {
+            all_synced = false;
+        }
+        if (!all_synced) {
+            std::fprintf(stderr, "[Qwen4] FATAL: raw BCS pipe sync incomplete; terminating immediately to avoid freeing live DMA buffers\n");
+            std::fflush(stderr);
+            std::_Exit(1);
+        }
+        bcs_pipe.release();
+#else
+        (void)interrupted;
+#endif
+    }
+
+    // ---- Load-time prefill warmup (#228, ported from upstream 644070b10).
+    // The constructor's pass runs the Lossless kernels, the mode every graph starts in,
+    // without a drafter. rewarm_prefill_kernels() optionally repeats it once at the end
+    // of the load (B70_PREFILL_WARMUP=1, default off) when the prompts will take other
+    // kernels (non-Lossless quality mode) or a DFlash-2/XeDraft drafter is attached.
+    // B70_PREWARM=0 still disables both the constructor pass and the rewarm.
+    bool prefill_warmup_ok = false, prefill_rewarm_done = false;
+
+    void rewarm_prefill_kernels() {
+        const bool flag_on = env_flag("B70_PREFILL_WARMUP", false);
+        const bool needed = prefill_rewarm_needed(quality_mode != QualityMode::Lossless, df2 != nullptr,
+                                                   /*ple_in_vram=*/false);
+        if (!prefill_rewarm_attempt(prefill_rewarm_done, prefill_warmup_ok, flag_on, needed)) return;
+        warmup_prefill_kernels();
+    }
+
+    void warmup_prefill_kernels() {
+        prefill_warmup_ok = false;
+        const PrefillWarmupGate gate = prefill_warmup_gate(
+            env_flag("B70_PREWARM", true), wide_slots, max_ctx, cur_pos,
+            wide_state_dirty, active_prof != nullptr, json_active());
+        if (gate == PrefillWarmupGate::Disabled) return;
+        if (gate == PrefillWarmupGate::WideSlots) {
+            std::fprintf(stderr, "[Qwen4] prefill warmup SKIPPED: --slots %d\n", wide_slots);
+            return;
+        }
+        if (gate != PrefillWarmupGate::Run) return;
+        // Warm M=512 pipelined (2x256 on TP>1) or M=256 (TP=1) so BCS pipe, Q16 pack kernel,
+        // and full-256 XMX/MoE scratch pools are already resident before the first P256/P512/P1024 prompt.
+        const int wm = (tp > 1 && pipelined_prefill_enabled)
+            ? std::min({512, max_ctx, prefill_chunk_cap})
+            : std::min(MAX_PREFILL_CHUNK, max_ctx);
+        const int32_t bos = (cfg.bos_id >= 0 && cfg.bos_id < cfg.vocab_size) ? cfg.bos_id : 0;
+        const std::vector<int32_t> dummy_toks(static_cast<size_t>(wm), bos);
+        // Establish a throwing barrier before entering recoverable warmup so pre-existing async
+        // load errors propagate instead of being swallowed by the warmup catch block.
+        ple_pool.wait_async();
+        ple_uring.drain_discard();
+        for (auto& qc : q_copy) qc.wait_and_throw();
+        for (auto& d : devs) d.q.wait_and_throw();
+        const double t0 = now_s();
+        const bool saved_prof = prof_on;
+        const bool saved_diag = allreduce.diag_on;
+        std::exception_ptr warmup_err;
+        prof_on = false;
+        allreduce.diag_on = false;
+        try {
+            (void)forward_chunk(dummy_toks.data(), wm, true);
+            for (auto& qc : q_copy) qc.wait_and_throw();
+            for (auto& d : devs) d.q.wait_and_throw();
+            prefill_warmup_ok = true;
+        } catch (const std::exception& e) {
+            warmup_err = std::current_exception();
+            std::fprintf(stderr, "[Qwen4] WARN: prefill warmup failed (%s); the first prompt will be slower\n", e.what());
+        } catch (...) {
+            warmup_err = std::current_exception();
+            std::fprintf(stderr, "[Qwen4] WARN: prefill warmup failed; the first prompt will be slower\n");
+        }
+        prof_on = saved_prof;
+        allreduce.diag_on = saved_diag;
+        if (!prefill_warmup_ok) {   // drain every queue and take its late errors here, so that reset() sees only its own
+            try { ple_pool.wait_async(); } catch (...) {}
+            try { ple_uring.drain_discard(); } catch (...) { ple_uring.shutdown(); }
+            for (auto& qc : q_copy) { try { qc.wait_and_throw(); } catch (...) {} }
+            for (auto& d : devs) { try { d.q.wait_and_throw(); } catch (...) {} }
+#if defined(B70_HAS_L0_BCS_INTEROP)
+            // An interrupted raw BCS pipeline can leave outstanding signals that reset() does not clear; sync and
+            // release safely, then fail loudly instead of continuing with unknown BCS state.
+            const bool had_bcs = bcs_pipe.ready();
+            sync_and_release_bcs_pipe(true);
+            if (had_bcs && warmup_err) std::rethrow_exception(warmup_err);
+#endif
+            (void)warmup_err;
+        }
+        // Slot 0 as the constructor left it: position, histories, checkpoints, slab 0 zeroed and active, P2P phase 0,
+        // MTP and DFlash-2 windows. Outside the try: if this throws, the state is unknown and the load has to fail.
+        reset();
+        for (auto& d : devs) d.q.wait_and_throw();
+        if (prefill_warmup_ok)
+            std::fprintf(stderr, "[Qwen4] prefill warmup (%s kernels): %d rows, %.1f ms\n",
+                         quality_mode_name(quality_mode), wm, (now_s() - t0) * 1e3);
     }
 
 public:
@@ -4313,11 +4420,10 @@ public:
         if (vision_card_dev_) {
             try { vision_card_dev_->q.wait(); } catch (...) {}
         }
-#if defined(B70_HAS_L0_BCS_INTEROP)
-        bcs_pipe.release();
-#endif
+        sync_and_release_bcs_pipe(false);
         allreduce.release_l0();
         if (prof_on) {
+            prof_prefill_first.report(stderr);
             prof_prefill.report(stderr);
             prof_decode.report(stderr);
         }
@@ -4332,6 +4438,8 @@ public:
         reset_picture_sequence();
         for (auto& h : slot_token_history) h.clear();
         if (prof_on) {
+            prof_prefill_first.reset_all();
+            prof_prefill_first_done = false;
             prof_prefill.reset_all();
             prof_decode.reset_all();
         }
@@ -6896,6 +7004,8 @@ public:
         }
         return false;
     }
+    void finalize_load() override { rewarm_prefill_kernels(); }
+
     bool set_quality_mode(int mode, int topk_cfg, float delta_cfg) override {
         if (mode < 0 || mode > 2) return false;
         // Lossless needs FP16 KV (and, Wave-8G, no explicit BF16 decode wire); a mode change needs an empty
@@ -10841,10 +10951,28 @@ public:
 
         const bool own_prof = prof_on && (active_prof == nullptr);
         double step_t0 = 0.0;
+        std::map<std::string, ProfAccum::HostRow> saved_host_rows;
         if (own_prof) {
-            active_prof = (M > 1) ? &prof_prefill : &prof_decode;
+            const PrefillProfBucket bucket = forward_chunk_prof_bucket(M, prof_prefill_first_done);
+            ProfAccum* next_prof = (bucket == PrefillProfBucket::Decode) ? &prof_decode
+                                 : (bucket == PrefillProfBucket::PrefillFirst) ? &prof_prefill_first
+                                                                               : &prof_prefill;
+            saved_host_rows = next_prof->host_rows;
             step_t0 = now_s();
+            active_prof = next_prof;
         }
+        struct ActiveProfGuard {
+            ProfAccum*& slot;
+            bool active;
+            std::map<std::string, ProfAccum::HostRow>& saved_host;
+            ~ActiveProfGuard() noexcept {
+                if (active && slot) {
+                    slot->host_rows = std::move(saved_host);
+                    slot->pending.clear();
+                    slot = nullptr;
+                }
+            }
+        } active_prof_guard{active_prof, own_prof, saved_host_rows};
         // Wave-8G: keep prompt prefill (M > 1, or any non-logit chunk, or pos0 == 0) on exact FP32 allreduce so
         // short prompts and tail prefill chunks never get BF16-rounded by the decode wire.
         struct PrefillWireGuard {
@@ -10866,6 +10994,7 @@ public:
             if (own_prof) {
                 for (auto& d : devs) d.q.wait_and_throw();
                 active_prof->collect((now_s() - step_t0) * 1e3, M);
+                if (active_prof == &prof_prefill_first) prof_prefill_first_done = true;
                 active_prof = nullptr;
             }
             return last;
@@ -11061,6 +11190,7 @@ public:
         if (own_prof) {
             for (int r = 0; r < tp; ++r) devs[r].q.wait();
             active_prof->collect((now_s() - step_t0) * 1e3, M);
+            if (active_prof == &prof_prefill_first) prof_prefill_first_done = true;
             active_prof = nullptr;
         }
         return next_tok;

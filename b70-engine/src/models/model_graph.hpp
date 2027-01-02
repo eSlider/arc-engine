@@ -197,6 +197,10 @@ public:
     virtual std::string mtp_stats_desc() const { return {}; }
     virtual std::string mtp_trace_desc() const { return {}; }
     virtual bool set_runtime_option(const std::string& /*key*/, int /*val*/) { return false; }
+    // Called once by UniversalEngine after the load-time configuration (quality mode,
+    // decode wire, attached encoders) is final, before the first request. Optional.
+    virtual void finalize_load() {}
+
     // Wave-8E quality/speed mode (0 lossless, 1 balanced, 2 speed; see shared/dispatch_m.hpp).
     // speed_topk / speed_delta are the speed-mode settings (< 0 keeps the stored value; speed_topk 0 =
     // every expert); they become active only in mode 2. The KV format is fixed at allocation, so graphs
