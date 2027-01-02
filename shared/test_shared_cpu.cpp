@@ -14927,6 +14927,300 @@ static void test_delta_async_persist_queue_writer() {
     std::printf("[PASS] delta async persist: bounded queue, background success/error, tmp cleanup, shared payload across eviction/drop/replace, close drain\n");
 }
 
+// #688 transfer for delta edges: skip rewriting an AEB1 v2 file when its validated header/size
+// identity already matches the snapshot (same key, fingerprint, DSN1/parent/from/to header,
+// payload size and CRC32C). Changed/corrupt/symlink/missing files rewrite atomically; default-off
+// deep payload-CRC policy repairs corrupt payload bytes while read/DR remains fail-closed.
+static void test_delta_snapshot_aeb1_unchanged_skip() {
+    using namespace b70;
+    using namespace b70::serve;
+    auto read_file = [](const std::string& p) {
+        std::ifstream in(p, std::ios::binary);
+        return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)),
+                                    std::istreambuf_iterator<char>());
+    };
+    auto write_file = [](const std::string& p, const std::vector<uint8_t>& b) {
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+        out.close();
+        ::chmod(p.c_str(), 0600);
+    };
+    auto reseal = [](DeltaSnapshot& d) {
+        DeltaSnapshotHeader h;
+        assert(validate_delta_snapshot_structure(d, &h));
+        h.payload_crc32c = delta_snapshot_payload_crc(d);
+        const auto enc = encode_delta_snapshot_header(h);
+        d.header.assign(enc.begin(), enc.end());
+    };
+    std::array<uint8_t, 32> key{}, fp{};
+    for (size_t i = 0; i < 32; ++i) {
+        key[i] = static_cast<uint8_t>(0x30 + i);
+        fp[i] = static_cast<uint8_t>(0x80 + i);
+    }
+    const std::string base =
+        "/tmp/b70_delta_aeb1_skip_" + std::to_string(static_cast<long long>(::getpid()));
+    const std::string path = base + ".aeb1";
+    const std::string link = base + ".link";
+    const std::string broken = base + ".broken";
+    const std::string async_path = base + ".async.aeb1";
+    ::unlink(path.c_str());
+    ::unlink(link.c_str());
+    ::unlink(broken.c_str());
+    ::unlink(async_path.c_str());
+    std::string why;
+    DeltaSnapshot d = make_async_test_delta(4, 9, 0x21);
+
+    // Missing file never matches; first write publishes a valid 0600 file.
+    assert(!delta_snapshot_aeb1_matches(path, d, key, fp, &why));
+    bool skipped = true;
+    assert(write_delta_snapshot_aeb1_if_changed(path, d, key, fp, &skipped, &why));
+    assert(!skipped);
+    assert(delta_snapshot_aeb1_matches(path, d, key, fp, &why));
+    struct stat st1{}, st2{};
+    assert(::stat(path.c_str(), &st1) == 0 && S_ISREG(st1.st_mode));
+    assert((st1.st_mode & 0777) == 0600);
+
+    // Second identical save skips the rewrite: inode/mtime/size and bytes stay unchanged.
+    const auto bytes1 = read_file(path);
+    skipped = false;
+    assert(write_delta_snapshot_aeb1_if_changed(path, d, key, fp, &skipped, &why));
+    assert(skipped);
+    assert(::stat(path.c_str(), &st2) == 0);
+    assert(st1.st_ino == st2.st_ino && st1.st_size == st2.st_size &&
+           st1.st_mtim.tv_sec == st2.st_mtim.tv_sec &&
+           st1.st_mtim.tv_nsec == st2.st_mtim.tv_nsec);
+    assert(read_file(path) == bytes1);
+
+    // created_unix is provenance metadata, not identity.
+    Aeb1Header ah;
+    assert(decode_aeb1_header(bytes1.data(), Aeb1Header::kBytes, &ah, &why));
+    ah.created_unix += 12345;
+    const auto reencoded = encode_aeb1_header(ah);
+    std::vector<uint8_t> ts_file(reencoded.begin(), reencoded.end());
+    ts_file.insert(ts_file.end(), bytes1.begin() + Aeb1Header::kBytes, bytes1.end());
+    write_file(path, ts_file);
+    const auto bytes_ts = read_file(path);
+    assert(delta_snapshot_aeb1_matches(path, d, key, fp, &why));
+    skipped = false;
+    assert(write_delta_snapshot_aeb1_if_changed(path, d, key, fp, &skipped, &why));
+    assert(skipped && read_file(path) == bytes_ts);
+
+    // Changed payload forces a real rewrite and the new file reads back exactly.
+    DeltaSnapshot d2 = make_async_test_delta(4, 9, 0x21);
+    d2.kv[3] ^= 0x01;
+    reseal(d2);
+    assert(!delta_snapshot_aeb1_matches(path, d2, key, fp, &why));
+    skipped = true;
+    assert(write_delta_snapshot_aeb1_if_changed(path, d2, key, fp, &skipped, &why));
+    assert(!skipped);
+    {
+        DeltaSnapshot loaded;
+        Aeb1Header lah;
+        assert(read_delta_snapshot_aeb1(path, &loaded, &lah, &why));
+        assert(loaded.kv == d2.kv && lah.base_key == key && lah.fingerprint == fp);
+    }
+    assert(delta_snapshot_aeb1_matches(path, d2, key, fp, &why));
+    assert(!delta_snapshot_aeb1_matches(path, d, key, fp, &why));
+
+    // Changed key/fingerprint/parent/from-to all fail identity and rewrite atomically.
+    auto key2 = key;
+    key2[5] ^= 0x40;
+    assert(!delta_snapshot_aeb1_matches(path, d2, key2, fp, &why));
+    skipped = true;
+    assert(write_delta_snapshot_aeb1_if_changed(path, d2, key2, fp, &skipped, &why));
+    assert(!skipped);
+    assert(delta_snapshot_aeb1_matches(path, d2, key2, fp, &why));
+    {
+        DeltaSnapshot loaded;
+        Aeb1Header lah;
+        assert(read_delta_snapshot_aeb1(path, &loaded, &lah, &why));
+        assert(lah.base_key == key2 && lah.fingerprint == fp);
+    }
+    auto fp2 = fp;
+    fp2[9] ^= 0x20;
+    assert(!delta_snapshot_aeb1_matches(path, d2, key2, fp2, &why));
+    skipped = true;
+    assert(write_delta_snapshot_aeb1_if_changed(path, d2, key2, fp2, &skipped, &why));
+    assert(!skipped);
+    assert(delta_snapshot_aeb1_matches(path, d2, key2, fp2, &why));
+    DeltaSnapshot d_parent = d2;
+    d_parent.parent_key[0] ^= 0x01;
+    assert(!delta_snapshot_aeb1_matches(path, d_parent, key2, fp2, &why));
+    skipped = true;
+    assert(write_delta_snapshot_aeb1_if_changed(path, d_parent, key2, fp2, &skipped, &why));
+    assert(!skipped);
+    {
+        DeltaSnapshot loaded;
+        Aeb1Header lah;
+        assert(read_delta_snapshot_aeb1(path, &loaded, &lah, &why));
+        assert(loaded.parent_key == d_parent.parent_key &&
+               lah.parent_key == d_parent.parent_key);
+    }
+    DeltaSnapshot d_range = make_async_test_delta(5, 9, 0x21);
+    assert(!delta_snapshot_aeb1_matches(path, d_range, key2, fp2, &why));
+    skipped = true;
+    assert(write_delta_snapshot_aeb1_if_changed(path, d_range, key2, fp2, &skipped, &why));
+    assert(!skipped);
+    assert(delta_snapshot_aeb1_matches(path, d_range, key2, fp2, &why));
+
+    // Corrupt header, corrupt payload and trailing/truncated bytes fail identity and rewrite.
+    const auto good = read_file(path);
+    auto bad_header = good;
+    bad_header[0] ^= 0x01;
+    write_file(path, bad_header);
+    assert(!delta_snapshot_aeb1_matches(path, d_range, key2, fp2, &why));
+    skipped = true;
+    assert(write_delta_snapshot_aeb1_if_changed(path, d_range, key2, fp2, &skipped, &why));
+    assert(!skipped);
+    assert(delta_snapshot_aeb1_matches(path, d_range, key2, fp2, &why));
+
+    // Default identity is header/size only (xe-serve #688 model): a corrupt payload byte with an
+    // intact valid header is not re-read, but read/DR rejects the file whole. Deep policy repairs.
+    const auto good2 = read_file(path);
+    auto corrupt_payload = good2;
+    corrupt_payload[corrupt_payload.size() - 3] ^= 0x40;
+    write_file(path, corrupt_payload);
+    assert(delta_snapshot_aeb1_matches(path, d_range, key2, fp2, &why));
+    {
+        DeltaSnapshot loaded;
+        assert(!read_delta_snapshot_aeb1(path, &loaded, nullptr, &why));
+    }
+    Aeb1SkipPolicy deep{true};
+    assert(!delta_snapshot_aeb1_matches(path, d_range, key2, fp2, &why, deep));
+    skipped = true;
+    assert(write_delta_snapshot_aeb1_if_changed(path, d_range, key2, fp2, &skipped, &why, deep));
+    assert(!skipped);
+    {
+        DeltaSnapshot loaded;
+        assert(read_delta_snapshot_aeb1(path, &loaded, nullptr, &why));
+    }
+    assert(delta_snapshot_aeb1_matches(path, d_range, key2, fp2, &why, deep));
+
+    auto trailing = good2;
+    trailing.push_back(0x00);
+    write_file(path, trailing);
+    assert(!delta_snapshot_aeb1_matches(path, d_range, key2, fp2, &why));
+    skipped = true;
+    assert(write_delta_snapshot_aeb1_if_changed(path, d_range, key2, fp2, &skipped, &why));
+    assert(!skipped);
+    auto truncated = good2;
+    truncated.pop_back();
+    write_file(path, truncated);
+    assert(!delta_snapshot_aeb1_matches(path, d_range, key2, fp2, &why));
+    skipped = true;
+    assert(write_delta_snapshot_aeb1_if_changed(path, d_range, key2, fp2, &skipped, &why));
+    assert(!skipped);
+
+    // Symlinks are refused for identity checks (O_NOFOLLOW); the rewrite replaces the link itself
+    // and never writes through to the target.
+    skipped = false;
+    assert(write_delta_snapshot_aeb1_if_changed(broken, d_range, key2, fp2, &skipped, &why));
+    assert(!skipped);
+    const auto target_before = read_file(broken);
+    assert(::symlink(broken.c_str(), link.c_str()) == 0);
+    assert(!delta_snapshot_aeb1_matches(link, d_range, key2, fp2, &why));
+    skipped = true;
+    assert(write_delta_snapshot_aeb1_if_changed(link, d_range, key2, fp2, &skipped, &why));
+    assert(!skipped);
+    struct stat link_st{};
+    assert(::lstat(link.c_str(), &link_st) == 0 && S_ISREG(link_st.st_mode));
+    assert(read_file(broken) == target_before);
+    assert(delta_snapshot_aeb1_matches(link, d_range, key2, fp2, &why));
+
+    // Cross-kind containers never match: v1 full AEB1 is not a delta identity and vice versa.
+    {
+        BaseSnapshot b;
+        b.history = {1, 2, 3, 4};
+        b.running.assign(8, 0x11);
+        b.kv.assign(12, 0x22);
+        b.pooled.assign(6, 0x33);
+        BaseSnapshotHeader bh;
+        bh.pos = 4;
+        bh.max_ctx = 16;
+        bh.tp = 2;
+        bh.kv_q8 = 1;
+        bh.kv_layers = 3;
+        bh.idx_layers = 2;
+        bh.idx_pool_fp8 = 1;
+        bh.kpool = 4;
+        bh.running_bytes = b.running.size();
+        bh.kv_bytes = b.kv.size();
+        bh.pooled_bytes = b.pooled.size();
+        bh.payload_crc32c = base_snapshot_payload_crc(b);
+        const auto benc = encode_base_snapshot_header(bh);
+        b.header.assign(benc.begin(), benc.end());
+        const std::string pfull = base + ".full.aeb1";
+        ::unlink(pfull.c_str());
+        assert(write_base_snapshot_aeb1(pfull, b, key2, fp2, &why));
+        assert(!delta_snapshot_aeb1_matches(pfull, d_range, key2, fp2, &why));
+        skipped = true;
+        assert(write_delta_snapshot_aeb1_if_changed(pfull, d_range, key2, fp2, &skipped, &why));
+        assert(!skipped);
+        assert(!base_snapshot_aeb1_matches(pfull, b, key2, fp2, &why));
+        skipped = true;
+        assert(write_base_snapshot_aeb1_if_changed(pfull, b, key2, fp2, &skipped, &why));
+        assert(!skipped);
+        assert(base_snapshot_aeb1_matches(pfull, b, key2, fp2, &why));
+        ::unlink(pfull.c_str());
+    }
+
+    // Malformed snapshot/path inputs fail closed without touching the file.
+    const auto before_invalid = read_file(path);
+    auto invalid = d_range;
+    invalid.tokens.pop_back();
+    assert(!delta_snapshot_aeb1_matches(path, invalid, key2, fp2, &why));
+    skipped = false;
+    assert(!write_delta_snapshot_aeb1_if_changed(path, invalid, key2, fp2, &skipped, &why));
+    assert(!skipped && read_file(path) == before_invalid);
+    assert(!delta_snapshot_aeb1_matches("", d_range, key2, fp2, &why));
+    assert(!write_delta_snapshot_aeb1_if_changed("bad\npath", d_range, key2, fp2, &skipped, &why));
+
+    // Async default writer honors the same opt-in env: a repeated unchanged DPA emits @@DWRITTEN
+    // with the normal ram_bytes and skips the rewrite (inode/mtime preserved). Restore the env.
+    const char* old_env = std::getenv("B70_BASE_SKIP_UNCHANGED");
+    const std::string old_env_val = old_env ? old_env : "";
+    const bool had_old_env = old_env != nullptr;
+    skipped = true;
+    assert(write_delta_snapshot_aeb1_if_changed(async_path, d_range, key2, fp2, &skipped, &why));
+    assert(!skipped);
+    struct stat ast1{}, ast2{};
+    assert(::stat(async_path.c_str(), &ast1) == 0);
+    assert(::setenv("B70_BASE_SKIP_UNCHANGED", "1", 1) == 0);
+    {
+        std::mutex ev_mu;
+        std::vector<std::string> events;
+        AsyncDeltaPersister p(
+            [&](const std::string& line) {
+                std::lock_guard<std::mutex> lk(ev_mu);
+                events.push_back(line);
+            },
+            1);
+        std::string err;
+        assert(p.enqueue(AsyncDeltaTask{9, std::make_shared<DeltaSnapshot>(d_range), key2, fp2,
+                                        async_path},
+                         &err));
+        p.close();
+        assert(events.size() == 1);
+        assert(events[0].rfind("@@DWRITTEN 9 " + std::to_string(d_range.ram_bytes()) + " ", 0) ==
+               0);
+    }
+    assert(::stat(async_path.c_str(), &ast2) == 0);
+    assert(ast1.st_ino == ast2.st_ino && ast1.st_size == ast2.st_size &&
+           ast1.st_mtim.tv_sec == ast2.st_mtim.tv_sec &&
+           ast1.st_mtim.tv_nsec == ast2.st_mtim.tv_nsec);
+    if (had_old_env) {
+        assert(::setenv("B70_BASE_SKIP_UNCHANGED", old_env_val.c_str(), 1) == 0);
+    } else {
+        assert(::unsetenv("B70_BASE_SKIP_UNCHANGED") == 0);
+    }
+
+    ::unlink(path.c_str());
+    ::unlink(link.c_str());
+    ::unlink(broken.c_str());
+    ::unlink(async_path.c_str());
+    std::printf("[PASS] delta AEB1 v2 unchanged-write skip: header/parent/payload identity, skip preserves inode, changed/corrupt/symlink rewrite fail-closed, async opt-in\n");
+}
+
 int main() {
     test_kv_q4_codec_and_roundtrip();
     test_kv_q4_rotation_sinks_snapshot();
@@ -14961,6 +15255,7 @@ int main() {
     test_base_snapshot_pinned_map_and_preload();
     test_delta_snapshot_edge_format_store_aeb1();
     test_delta_async_persist_queue_writer();
+    test_delta_snapshot_aeb1_unchanged_skip();
     test_host_buffer_thp();
     test_host_buffer_snapshot_roundtrip();
     test_host_buffer_concurrent_preload();

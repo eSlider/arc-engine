@@ -44,8 +44,17 @@ inline bool async_delta_write_default(const AsyncDeltaTask& task, size_t* bytes,
         if (why) *why = "missing snapshot";
         return false;
     }
-    if (!write_delta_snapshot_aeb1(task.path, *task.snapshot, task.key, task.fp, why))
+    if (env_flag("B70_BASE_SKIP_UNCHANGED", false)) {
+        bool skipped = false;
+        if (!write_delta_snapshot_aeb1_if_changed(task.path, *task.snapshot, task.key, task.fp,
+                                                  &skipped, why))
+            return false;
+        if (skipped)
+            write_line_locked(stderr, "[b70_engine] delta write " + std::to_string(task.id) +
+                                          " unchanged: skipped rewrite\n");
+    } else if (!write_delta_snapshot_aeb1(task.path, *task.snapshot, task.key, task.fp, why)) {
         return false;
+    }
     if (bytes) *bytes = task.snapshot->ram_bytes();
     return true;
 }

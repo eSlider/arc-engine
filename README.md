@@ -110,10 +110,11 @@ prefill on Qwen4 `IQ2_S` at 128K. See
   switch restores state instead of replaying the prompt. Bases persist as AEB1
   files (`BP`/`BR`), and delta-edge snapshots add AEB1 v2 session-tree edges
   with async persistence ([docs/serve-delta-snapshots.md](docs/serve-delta-snapshots.md)).
-  Opt-in `B70_BASE_SKIP_UNCHANGED=1` (default off) skips rewriting a full AEB1
-  base file when its validated header identity, size and payload CRC metadata
-  already match the snapshot; changed/missing/symlinked/corrupt headers fall
-  back to the atomic write.
+  Opt-in `B70_BASE_SKIP_UNCHANGED=1` (default off) skips rewriting an AEB1
+  v1 full-base or v2 delta-edge file (sync `BP`/`DP` and async `DPA`) when its
+  validated header identity, size and payload CRC metadata already match the
+  snapshot; changed/missing/symlinked/corrupt headers fall back to the atomic
+  write.
 
 ```mermaid
 graph LR

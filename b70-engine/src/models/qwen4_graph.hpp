@@ -6227,7 +6227,15 @@ public:
             return false;
         }
         std::string why;
-        if (!write_delta_snapshot_aeb1(path, *snap, key, fp, &why)) {
+        if (env_flag("B70_BASE_SKIP_UNCHANGED", false)) {
+            bool skipped = false;
+            if (!write_delta_snapshot_aeb1_if_changed(path, *snap, key, fp, &skipped, &why)) {
+                if (err) *err = "edge_write_failed";
+                return false;
+            }
+            if (skipped)
+                std::fprintf(stderr, "[b70_engine] delta write %d unchanged: skipped rewrite\n", id);
+        } else if (!write_delta_snapshot_aeb1(path, *snap, key, fp, &why)) {
             if (err) *err = "edge_write_failed";
             return false;
         }
