@@ -37,6 +37,39 @@ func TestParsePolicies(t *testing.T) {
 	}
 }
 
+func TestPlanForSize(t *testing.T) {
+	cases := []struct {
+		size   string
+		target int
+		reps   int
+		wantOK bool
+	}{
+		{"4k", 4000, 2, true},
+		{"40k", 40000, 2, true},
+		{"60k", 60000, 1, true},
+		{"180k", 184000, 1, true},
+		{"184k", 184000, 1, true},
+		{"30k", 0, 0, false},
+	}
+	for _, tc := range cases {
+		plan, ok := planForSize(tc.size, 4000, 40000, 60000, 184000, 2, 1, 1)
+		if ok != tc.wantOK {
+			t.Errorf("planForSize(%q) ok=%v want %v", tc.size, ok, tc.wantOK)
+			continue
+		}
+		if !ok {
+			continue
+		}
+		if plan.target != tc.target || plan.reps != tc.reps {
+			t.Errorf("planForSize(%q) = %+v, want target=%d reps=%d", tc.size, plan, tc.target, tc.reps)
+		}
+	}
+	plan, _ := planForSize("180k", 4000, 40000, 60000, 180000, 2, 1, 1)
+	if plan.target != 180000 {
+		t.Fatalf("180k target override not honored: %+v", plan)
+	}
+}
+
 func TestBuildPromptClasses(t *testing.T) {
 	for _, class := range []string{"code", "prose", "agent", "verbatim", "needle"} {
 		text := buildPrompt(class, 4000)

@@ -112,6 +112,54 @@ the generated token stream.
   did not shorten output. Decode speed stayed within run-to-run/acceptance
   variation (host penalty cost is not visible in tok/s on this smoke).
 
+## Opt-in lossless top-k sampler fast path (`B70_SAMPLER_TOPK_FAST`)
+
+Default off; `B70_SAMPLER_TOPK_FAST=1` enables a single-pass, k-element heap for
+the common sampled case `0 < top_k <= 1024 && top_k < vocab`, replacing the
+full-vocabulary candidate vector plus `std::nth_element`. Greedy, `top_k=1`,
+top-p-only and `top_k > 1024` keep the existing path. Both paths use the same
+`(logit desc, id asc)` total order, so every seed/position emits bit-identical
+tokens.
+
+On the benchmark host, an isolated loop over 248,320 logits (`top_k=20`,
+`top_p=0.95`, `T=1.0`, 200 calls) measured **1.92 ms -> 0.213 ms** per sample
+(median of three runs). This host work executes once per sampled emitted token
+between verify and the next step, so it is directly on the sampled decode
+critical path; the GPU A/B below is the shipping gate.
+
+Production-profile A/B on sampled agent tool-call prompts
+(`T=1.0, top_p=0.95, top_k=20, seed=12345`, adaptive MTP4, 2x Arc B580,
+Qwen4-35B-A3B XeBit3 TP=2, ctx 262144, `q8_0` balanced). Rows are
+per-invocation medians (2 repeats per 40K/60K invocation):
+
+| Prompt | Off tok/s | On tok/s | Delta | Off ITL ms | On ITL ms |
+|---|---:|---:|---:|---:|---:|
+| agent 40K | 163.45, 164.54 | 182.94, 182.58 | **+11.4%** | 6.10 | 5.47 |
+| agent 60K | 162.79, 162.41 | 181.73, 181.74 | **+11.8%** | 6.15 | 5.50 |
+| agent 180K | 140.66, 139.38, 138.99 | 150.68, 149.15 | **+7.6%** | 7.18 | 6.67 |
+
+40K/60K runs and the canonical 180K runs matched token-id md5, acceptance and
+depth histograms exactly between off and on. One first fast 180K arm produced a
+different stream (152.71 tok/s, accept 63.5%, token md5 `051be6cfdc`); it did
+not reproduce in two immediate fast repeats (150.68 / 149.15 tok/s, canonical
+md5 `6e71a26a24` identical to off/baseline and all off repeats).
+
+Parity and gates (same binary, off vs on):
+
+- lossless f16 (`ctx 8192`, sampled and greedy, `adaptive4/fixed1/fixed2`,
+  code/prose/agent): identical token md5 per class/policy across both modes;
+- balanced `q8_0` 4K short sampled/greedy repeats: identical md5 and
+  acceptance/depth histograms; 60K needle sampled: 100% token match and
+  identical md5;
+- `shared/test_shared_cpu.cpp` adds `test_sampler_topk_fast_parity` covering
+  random/tie/NaN/inf logits, `top_k=1..5000`, `top_p`, temperature and active
+  penalties (bit-identical legacy vs fast); suite passes with the flag unset
+  and `=1`;
+- Go `go test -race ./...` and `go vet ./...` pass; AOT G21 build and
+  `verify-aot.sh` pass; spill gate unchanged at 19 images / 2,020 kernels /
+  2 pre-existing prefill spills / 62,336 B (0 new spills, no device kernel
+  changed).
+
 ## CPU coverage
 
 The host-only suite `shared/test_shared_cpu.cpp` covers:
@@ -125,4 +173,20 @@ The host-only suite `shared/test_shared_cpu.cpp` covers:
 - invalid parameters failing closed;
 - seeded determinism and bounded-window isolation;
 - serial versus speculative verify bit-exactness (chain, full rows, lazy rows,
-  mismatch handling, penalized greedy).
+  mismatch handling, penalized greedy);
+- opt-in top-k heap fast path bit-identical to the legacy candidate sort across
+  ties/NaN/inf, `top_k`, `top_p`, temperature and penalties.
+
+## Reproduce the A/B
+
+```sh
+# Build AOT G21 with the slice, then run the same binary with B70_SAMPLER_TOPK_FAST=1
+# added to the production env file, sampled agent 40K/60K/180K:
+go run ./mtp-depth-audit -bin <arc-engine> -model <XeBit3 dir> \
+  -ple <ngram_int8_row128.bin> -cvec <cvec.gguf>:1.0 -cvec-layers "1 39" \
+  -cards 0,1 -ctx 262144 -kv q8_0 -mode balanced -mtp 4 -mtp-adaptive \
+  -policies adaptive4 -classes agent -sizes 40k,60k,180k -gen 128 \
+  -reps 2 -long-reps 2 -xlong-reps 1 -xlong-tokens 180000 \
+  -temperature 1.0 -top-p 0.95 -top-k 20 -seed 12345 \
+  -env-file <production.env> -out <dir>
+```

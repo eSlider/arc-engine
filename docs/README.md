@@ -35,7 +35,7 @@ Reference material for `arc-engine`. Start with
 - [spec-boundaries.md](spec-boundaries.md) — speculative stop/EOS commit and
   prefix-base boundaries.
 - [sampling-penalties.md](sampling-penalties.md) — temperature/top-k/top-p,
-  deterministic sampling and opt-in penalties.
+  deterministic sampling, opt-in penalties and top-k fast path.
 - [control-vector.md](control-vector.md) — control-vector support.
 - [mtp-head.md](mtp-head.md) — donor GGUF MTP head refresh (`--mtp-head`).
 - [vision-picture-cache.md](vision-picture-cache.md) — Qwen4 vision picture
