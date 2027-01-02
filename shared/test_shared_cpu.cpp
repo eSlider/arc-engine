@@ -14225,6 +14225,72 @@ static void test_host_buffer_thp() {
     std::printf("[PASS] #143 opt-in THP host buffer: 2 MiB alignment/overhead, vector semantics, mmap/madvise fallback, munmap release\n");
 }
 
+// Delta-save fast path helpers: uninitialized HostBytes allocation + parallel CRC combine.
+static void test_delta_save_helpers() {
+    using b70::HostBytes;
+    namespace hb = b70::host_buffer_detail;
+    const char* kEnv = "B70_SNAP_HUGEPAGE";
+    const size_t big = hb::kHugePageBytes + 7777;
+
+    // resize_uninitialized: lazy mmap without THP when not requested; THP when requested;
+    // ordinary fallback on mmap failure; old prefix preserved when growing; storage released.
+    hb::reset_test_state();
+    {
+        thp_test::EnvGuard env(kEnv, nullptr);
+        HostBytes b;
+        b.resize_uninitialized(big, false);
+        assert(b.size() == big && b.mapped_backed() && !b.hugepage_backed());
+        assert(b.mapped_span_bytes() >= big);
+        for (size_t i = 0; i < big; i += 997) b[i] = static_cast<uint8_t>(i / 997);
+        b.resize_uninitialized(4096, false);
+        assert(b.size() == 4096 && b.mapped_backed());
+        b.resize_uninitialized(big + hb::kHugePageBytes, true);
+        assert(b.size() == big + hb::kHugePageBytes && b.mapped_backed() && b.hugepage_backed());
+        for (size_t i = 0; i < 4096; i += 997)
+            assert(b[i] == static_cast<uint8_t>(i / 997));
+
+        HostBytes small;
+        small.resize(64, 0x5A);
+        small.resize_uninitialized(big, true);
+        assert(small.size() == big && small.hugepage_backed());
+        assert(small[0] == 0x5A && small[63] == 0x5A);
+        hb::test_state().fail_mode.store(1);
+        HostBytes fallback;
+        fallback.resize(32, 0x11);
+        fallback.resize_uninitialized(big, true);
+        assert(!fallback.mapped_backed() && fallback.size() == big);
+        assert(fallback[0] == 0x11 && fallback[31] == 0x11);
+        assert(hb::test_state().mmap_failures.load() == 1);
+        hb::test_state().fail_mode.store(0);
+    }
+    assert(hb::test_state().mapped_live.load() == 0);
+
+    // CRC32C combine + deterministic parallel slices equal the sequential pass for edge sizes.
+    std::vector<uint8_t> data(33u * 1024u * 1024u + 12345u);
+    for (size_t i = 0; i < data.size(); ++i)
+        data[i] = static_cast<uint8_t>((i * 131u + 17u) ^ (i >> 9));
+    const uint32_t want = b70::base_detail::crc32c_update(0, data.data(), data.size());
+    for (size_t cut : {size_t{0}, size_t{1}, size_t{7}, size_t{4096},
+                       size_t{16u * 1024u * 1024u + 3u}, data.size() - 1}) {
+        if (cut > data.size()) continue;
+        const uint32_t a = b70::base_detail::crc32c_update(0, data.data(), cut);
+        const uint32_t b = b70::base_detail::crc32c_update(0, data.data() + cut, data.size() - cut);
+        assert((b70::base_detail::crc32c_combine(a, b, data.size() - cut)) == want);
+    }
+    std::vector<b70::Crc32cSlice> slices{
+        {data.data(), 1234567},
+        {nullptr, 0},
+        {data.data() + 1234567, 9u * 1024u * 1024u + 11},
+        {data.data() + 1234567 + 9u * 1024u * 1024u + 11,
+         data.size() - 1234567 - 9u * 1024u * 1024u - 11},
+    };
+    assert(b70::crc32c_slices(slices, false, 4) == want);
+    assert(b70::crc32c_slices(slices, true, 4) == want);
+    assert(b70::crc32c_slices(slices, true, 1) == want);
+    assert(b70::crc32c_slices({}, true, 4) == 0);
+    std::printf("[PASS] delta-save helpers: uninitialized THP/lazy HostBytes + CRC32C combine/parallel slices equal sequential\n");
+}
+
 // #143: byte/CRC/AEB1/checkpoint equivalence with hugepage payloads on versus off.
 static void test_host_buffer_snapshot_roundtrip() {
     using namespace b70;
@@ -15257,6 +15323,7 @@ int main() {
     test_delta_async_persist_queue_writer();
     test_delta_snapshot_aeb1_unchanged_skip();
     test_host_buffer_thp();
+    test_delta_save_helpers();
     test_host_buffer_snapshot_roundtrip();
     test_host_buffer_concurrent_preload();
     test_session_snapshot_file_and_validation();
