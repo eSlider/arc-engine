@@ -41,6 +41,26 @@ type policy struct {
 	Cost     bool
 }
 
+type sizePlan struct {
+	target int
+	reps   int
+}
+
+func planForSize(size string, shortTarget, midTarget, longTarget, xlongTarget, reps, longReps, xlongReps int) (sizePlan, bool) {
+	switch size {
+	case "4k":
+		return sizePlan{target: shortTarget, reps: reps}, true
+	case "40k":
+		return sizePlan{target: midTarget, reps: reps}, true
+	case "60k":
+		return sizePlan{target: longTarget, reps: longReps}, true
+	case "180k", "184k":
+		return sizePlan{target: xlongTarget, reps: xlongReps}, true
+	default:
+		return sizePlan{}, false
+	}
+}
+
 func parsePolicies(raw string) ([]policy, error) {
 	var out []policy
 	for _, item := range strings.Split(raw, ",") {
@@ -527,14 +547,15 @@ func main() {
 	mtpDecay := flag.Float64("mtp-depth-decay", 0.95, "adaptive depth decay")
 	policiesRaw := flag.String("policies", "adaptive4,fixed1,fixed2,fixed3,fixed4", "comma-separated adaptiveN/fixedN policies")
 	classesRaw := flag.String("classes", "code,prose,agent", "comma-separated prompt classes")
-	sizesRaw := flag.String("sizes", "4k,60k", "comma-separated sizes (4k,60k)")
+	sizesRaw := flag.String("sizes", "4k,60k", "comma-separated sizes (4k,40k,60k,180k,184k)")
 	gen := flag.Int("gen", 128, "generated tokens per request")
-	reps := flag.Int("reps", 2, "repeats per policy for 4k prompts")
+	reps := flag.Int("reps", 2, "repeats per policy for 4k/40k prompts")
 	longReps := flag.Int("long-reps", 1, "repeats per policy for 60k prompts")
 	shortTarget := flag.Int("short-tokens", 4000, "4k prompt token target")
+	midTarget := flag.Int("mid-tokens", 40000, "40k prompt token target")
 	longTarget := flag.Int("long-tokens", 60000, "60k prompt token target")
-	veryLongTarget := flag.Int("xlong-tokens", 184000, "184k prompt token target")
-	xlongReps := flag.Int("xlong-reps", 1, "repeats per policy for 184k prompts")
+	veryLongTarget := flag.Int("xlong-tokens", 184000, "180k/184k prompt token target")
+	xlongReps := flag.Int("xlong-reps", 1, "repeats per policy for 180k/184k prompts")
 	temp := flag.Float64("temperature", 0, "sampling temperature (0 = greedy)")
 	topP := flag.Float64("top-p", 1.0, "sampling top-p")
 	topK := flag.Int("top-k", 0, "sampling top-k")
@@ -705,15 +726,13 @@ func main() {
 	cellIndex := 0
 	globalRun := 0
 	for _, size := range sizes {
-		target := *shortTarget
-		repCount := *reps
-		if size == "60k" {
-			target = *longTarget
-			repCount = *longReps
-		} else if size == "184k" {
-			target = *veryLongTarget
-			repCount = *xlongReps
+		plan, ok := planForSize(size, *shortTarget, *midTarget, *longTarget, *veryLongTarget, *reps, *longReps, *xlongReps)
+		if !ok {
+			fmt.Fprintf(os.Stderr, "mtp-depth-audit: unknown size %q\n", size)
+			os.Exit(2)
 		}
+		target := plan.target
+		repCount := plan.reps
 		for _, class := range classes {
 			toks, err := getPrompt(class, target)
 			if err != nil {

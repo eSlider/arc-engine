@@ -996,3 +996,58 @@ go run ./mtp-depth-audit ... --mode lossless --kv f16 --ctx 8192 \
   -policies mtp0,adaptive4,cost4,fixed1,fixed2 \
   -classes code,prose,agent,verbatim -sizes 4k -gen 128 -reps 1 -out <dir>
 ```
+
+## #236 — agent sampled/long-context profile and opt-in host top-k fast path (2027-01-02)
+
+Part of epic #101. Baseline public `main` `5617384`, production profile (2x
+Arc B580, Qwen4-35B-A3B XeBit3 + int8 PLE, TP=2, ctx 262144, `q8_0` balanced,
+MTP4 adaptive tau 0.90, cvec layers `1 39`, production `B70_*` env), agent
+tool-call prompts at 4K/60K/180K actual 40,027 / 60,031 / 180,052 tokens.
+`tools/mtp-depth-audit` gained `40k` and `180k` size aliases for this audit.
+Greedy and sampled (`T=1.0, top_p=0.95, top_k=20, seed=12345`) were separate
+windows; 40K/60K are medians of 2 repeats and 180K is a single repeat.
+
+### Policy matrix (`tok/s`)
+
+| Mode | Size | adaptive4 | fixed1 | fixed2 | fixed3 | fixed4 |
+|---|---|---:|---:|---:|---:|---:|
+| greedy | 40K | **201.30** | 192.06 | 194.18 | 177.88 | 165.53 |
+| greedy | 60K | **202.90** | 198.99 | 174.42 | 165.70 | 173.53 |
+| greedy | 180K | **160.98** | 157.44 | 158.48 | 147.12 | 136.93 |
+| sampled | 40K | **160.23** | 153.99 | 146.57 | 143.44 | 135.14 |
+| sampled | 60K | **159.17** | 158.06 | 145.78 | 141.38 | 127.84 |
+| sampled | 180K | 133.67 | 130.18 | **136.16** | 131.41 | 126.82 |
+
+Adaptive4 acceptance / avg_nd / tok/step: greedy 40K 71.0% / 1.53 / 2.08,
+60K 70.1% / 1.64 / 2.15, 180K 65.6% / 1.39 / 1.91; sampled 40K 69.4% / 1.44 /
+2.00, 60K 60.9% / 1.83 / 2.12, 180K 60.6% / 1.48 / 1.90. Adaptive remains best
+or within noise at every greedy cell and sampled 40K/60K; sampled 180K has a
+single-repeat fixed2 lead of +1.9% with lower acceptance (58.6%) and higher
+verify width, not a repeatable policy win. No MTP depth/tau default change is
+recommended.
+
+### `B70_PROF` baseline buckets (adaptive4, profiled single request, 64 tok)
+
+Profiler wall is inflated by per-launch events; compare bucket ms/step and
+launch counts (docs/launch-overhead.md). `qsa_indexer` grows from 0.87–0.89
+ms/step at 60K to 2.14 ms/step at 180K (4.1–4.6% -> 10.1% of profiled wall);
+MTP draft passes stay small (`mtp_layer` 0.43–0.55 ms/step, `mtp_lm_head`
+0.19–0.23 ms/step) and verify launches are unchanged (~1063–1079 launches/step
+total). Sampled vs greedy is not an MTP-depth regression: acceptance is lower
+under sampling as expected, adaptive already trims depth, and the actionable
+overhead is the host top-k sampler on the sampled verify path.
+
+### Candidate: `B70_SAMPLER_TOPK_FAST=1` (opt-in, default off)
+
+The sampled verify chain calls the host `TokenSampler` once per emitted token;
+the legacy top-k path materializes all finite logits and runs
+`std::nth_element` (~1.92 ms per 248,320-logit sample in an isolated host loop).
+Replacing it with a single-pass k-element heap cuts that to ~0.213 ms with
+bit-identical candidate ordering (`logit desc, id asc`). Same-binary sampled
+agent A/B: **40K 163.5 -> 182.8 tok/s (+11.4%)**, **60K 162.6 -> 181.7
+(+11.8%)**, **180K 139.4 -> 149.9 (+7.6%)** (ITL -10.3% / -10.5% / -7.0%);
+lossless f16 sampled/greedy, balanced `q8_0` short/needle parity and host/Go
+gates pass with identical tokens. Details, equivalence tests and reproduce
+commands are in [sampling-penalties.md](sampling-penalties.md). Production
+defaults/config are unchanged; the flag stays opt-in default off for PO
+decision.

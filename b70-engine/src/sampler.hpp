@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -46,6 +47,15 @@ struct SamplingParams {
 };
 
 inline constexpr int kMaxPenaltyLastN = 4096;
+
+// Opt-in lossless top-k sampler fast path (B70_SAMPLER_TOPK_FAST=1, default off):
+// keeps the exact same top-k set and descending order with a single vocabulary
+// pass plus a k-element heap instead of materializing all candidates and running
+// std::nth_element. Output tokens are bit-identical for every seed/position.
+inline bool sampler_topk_fast_enabled() {
+    const char* v = std::getenv("B70_SAMPLER_TOPK_FAST");
+    return v && std::atoi(v) != 0;
+}
 
 // Validate sampling parameters. Returns an empty string when valid.
 inline std::string sampling_validation_error(const SamplingParams& p) {
@@ -132,6 +142,9 @@ inline double sampler_uniform01(uint64_t seed, uint64_t counter) noexcept {
 
 class TokenSampler {
 public:
+    TokenSampler() : fast_topk_(sampler_topk_fast_enabled()) {}
+    explicit TokenSampler(bool fast_topk) : fast_topk_(fast_topk) {}
+
     struct Cand {
         float logit;
         int32_t id;
@@ -183,18 +196,17 @@ public:
             return greedy(std::vector<float>(use_logits, use_logits + n));
         if (p.top_k == 1) return greedy(std::vector<float>(use_logits, use_logits + n));
 
-        float max_logit = -std::numeric_limits<float>::infinity();
-        for (size_t i = 0; i < n; ++i) {
-            const float v = use_logits[i];
-            if (std::isfinite(v) && v > max_logit) max_logit = v;
-        }
-        if (!std::isfinite(max_logit)) throw std::runtime_error("sampler: no finite logits");
-
         const double inv_t = 1.0 / static_cast<double>(p.temperature);
         const double u = sampler_uniform01(p.seed, counter);
 
         const bool need_candidates = (p.top_k > 0) || (p.top_p < 1.0f);
         if (!need_candidates) {
+            float max_logit = -std::numeric_limits<float>::infinity();
+            for (size_t i = 0; i < n; ++i) {
+                const float v = use_logits[i];
+                if (std::isfinite(v) && v > max_logit) max_logit = v;
+            }
+            if (!std::isfinite(max_logit)) throw std::runtime_error("sampler: no finite logits");
             double sum = 0.0;
             for (size_t i = 0; i < n; ++i) {
                 const float v = use_logits[i];
@@ -215,27 +227,57 @@ public:
             return last; // rounding fallback: last finite token
         }
 
+        const size_t top_k_n = p.top_k > 0 ? static_cast<size_t>(p.top_k) : 0;
+        const bool heap_topk = fast_topk_ && top_k_n > 0 && top_k_n < n &&
+                               top_k_n <= 1024 && top_k_n < cand_.max_size();
         cand_.clear();
-        for (size_t i = 0; i < n; ++i) {
-            const float v = use_logits[i];
-            if (!std::isfinite(v)) continue;
-            cand_.push_back(Cand{v, static_cast<int32_t>(i)});
-        }
-        if (cand_.empty()) throw std::runtime_error("sampler: no finite logits");
-
+        float max_logit = -std::numeric_limits<float>::infinity();
         bool sorted = false;
-        if (p.top_k > 0 && static_cast<size_t>(p.top_k) < cand_.size()) {
-            const size_t k = static_cast<size_t>(p.top_k);
-            std::nth_element(cand_.begin(), cand_.begin() + static_cast<std::ptrdiff_t>(k),
-                             cand_.end(), better);
-            cand_.resize(k);
+        if (heap_topk) {
+            cand_.reserve(top_k_n);
+            for (size_t i = 0; i < n; ++i) {
+                const float v = use_logits[i];
+                if (!std::isfinite(v)) continue;
+                if (v > max_logit) max_logit = v;
+                const Cand c{v, static_cast<int32_t>(i)};
+                if (cand_.size() < top_k_n) {
+                    cand_.push_back(c);
+                    std::push_heap(cand_.begin(), cand_.end(), better);
+                } else if (better(c, cand_.front())) {
+                    std::pop_heap(cand_.begin(), cand_.end(), better);
+                    cand_.back() = c;
+                    std::push_heap(cand_.begin(), cand_.end(), better);
+                }
+            }
+            if (cand_.empty() || !std::isfinite(max_logit))
+                throw std::runtime_error("sampler: no finite logits");
             std::sort(cand_.begin(), cand_.end(), better);
             sorted = true;
-        }
-        // Nucleus filtering needs descending order; without top_k this sorts
-        // the whole vocabulary (the common top-k=20 path only sorts 20).
-        if (p.top_p < 1.0f && !sorted) {
-            std::sort(cand_.begin(), cand_.end(), better);
+        } else {
+            for (size_t i = 0; i < n; ++i) {
+                const float v = use_logits[i];
+                if (std::isfinite(v) && v > max_logit) max_logit = v;
+            }
+            if (!std::isfinite(max_logit)) throw std::runtime_error("sampler: no finite logits");
+            for (size_t i = 0; i < n; ++i) {
+                const float v = use_logits[i];
+                if (!std::isfinite(v)) continue;
+                cand_.push_back(Cand{v, static_cast<int32_t>(i)});
+            }
+            if (cand_.empty()) throw std::runtime_error("sampler: no finite logits");
+            if (p.top_k > 0 && static_cast<size_t>(p.top_k) < cand_.size()) {
+                const size_t k = static_cast<size_t>(p.top_k);
+                std::nth_element(cand_.begin(), cand_.begin() + static_cast<std::ptrdiff_t>(k),
+                                 cand_.end(), better);
+                cand_.resize(k);
+                std::sort(cand_.begin(), cand_.end(), better);
+                sorted = true;
+            }
+            // Nucleus filtering needs descending order; without top_k this sorts
+            // the whole vocabulary (the common top-k=20 path only sorts 20).
+            if (p.top_p < 1.0f && !sorted) {
+                std::sort(cand_.begin(), cand_.end(), better);
+            }
         }
 
         weights_.resize(cand_.size());
@@ -276,6 +318,7 @@ public:
     }
 
 private:
+    bool fast_topk_ = false;
     std::vector<Cand> cand_;
     std::vector<double> weights_;
     std::vector<float> penalty_logits_;

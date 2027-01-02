@@ -9733,6 +9733,74 @@ static void test_sampler_seeded_contract() {
     std::printf("[PASS] seeded sampler: greedy ties, top_k, top_p, temperature, position-determinism, masks\n");
 }
 
+static void test_sampler_topk_fast_parity() {
+    using b70::SamplingParams;
+    using b70::TokenSampler;
+    const size_t n = 4096;
+    std::vector<float> logits(n);
+    uint64_t s = 0x123456789abcdefULL;
+    for (size_t i = 0; i < n; ++i) {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        const float u = static_cast<float>(s & 0xffffffULL) / static_cast<float>(0x1000000ULL);
+        logits[i] = static_cast<float>(i % 37) * 0.015f + u * 4.0f - 2.0f;
+    }
+    logits[3] = 9.5f;
+    logits[77] = 9.5f;
+    logits[1500] = 9.5f;
+    logits[4095] = 8.25f;
+    logits[12] = std::numeric_limits<float>::quiet_NaN();
+    logits[13] = std::numeric_limits<float>::infinity();
+    logits[14] = -std::numeric_limits<float>::infinity();
+
+    TokenSampler legacy(false), fast(true);
+    const int top_ks[] = {1, 2, 20, 100, 1024, 5000};
+    const float top_ps[] = {0.85f, 0.95f, 1.0f};
+    const float temps[] = {0.7f, 1.0f, 1.4f};
+    for (int k : top_ks) {
+        for (float tp : top_ps) {
+            for (float temp : temps) {
+                SamplingParams p;
+                p.temperature = temp;
+                p.top_p = tp;
+                p.top_k = k;
+                p.seed = 12345u + static_cast<uint64_t>(k);
+                for (uint64_t c = 0; c < 16; ++c) {
+                    const int32_t a = legacy.sample(logits.data(), logits.size(), p, 1000 + c);
+                    const int32_t b = fast.sample(logits.data(), logits.size(), p, 1000 + c);
+                    assert(a == b);
+                }
+            }
+        }
+    }
+    // Penalized sampling uses the same ranked candidate list; both modes must match.
+    const int32_t history[] = {3, 7, 11, 3, 77, 20, 20, 1500};
+    SamplingParams penalized;
+    penalized.temperature = 1.0f;
+    penalized.top_p = 0.95f;
+    penalized.top_k = 20;
+    penalized.seed = 99;
+    penalized.repetition_penalty = 1.1f;
+    penalized.frequency_penalty = 0.2f;
+    penalized.presence_penalty = 0.1f;
+    penalized.penalty_last_n = 8;
+    for (uint64_t c = 0; c < 32; ++c) {
+        const int32_t a = legacy.sample(logits.data(), logits.size(), penalized, 2000 + c,
+                                        history, sizeof(history) / sizeof(history[0]));
+        const int32_t b = fast.sample(logits.data(), logits.size(), penalized, 2000 + c,
+                                      history, sizeof(history) / sizeof(history[0]));
+        assert(a == b);
+    }
+    // top_p=1 without top_k stays on the non-candidate path in both modes.
+    SamplingParams full;
+    full.temperature = 1.0f;
+    for (uint64_t c = 0; c < 8; ++c)
+        assert(legacy.sample(logits.data(), logits.size(), full, 3000 + c) ==
+               fast.sample(logits.data(), logits.size(), full, 3000 + c));
+    std::printf("[PASS] sampler top-k fast path: bit-identical top-k/top-p/penalty outputs\n");
+}
+
 static void test_sampler_penalty_contract() {
     using b70::SamplingParams;
     using b70::TokenSampler;
@@ -15401,6 +15469,7 @@ int main() {
     test_kv_q4_rotation_sinks_snapshot();
     test_base_snapshot_crc32c();
     test_sampler_seeded_contract();
+    test_sampler_topk_fast_parity();
     test_sampler_penalty_contract();
     test_spec_sampled_contract();
     test_spec_stop_eos_commit_boundary();
