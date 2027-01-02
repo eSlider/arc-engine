@@ -862,7 +862,9 @@ inline XebitFormatAudit audit_xebit_qwen4_format(const JsonVal& qc,
         }
     }
 
-    // Routed-expert tier checks: current kernels dispatch per layer and require gate_up == down.
+    // Routed-expert tier checks: per-tensor dispatch supports legacy XeBit 3/4 pairs,
+    // including mixed gate_up/down (3/4 or 4/3). MTP remains fail-closed because the
+    // checkpoint format declares a single scalar mtp_moe_bits.
     std::map<std::string, std::string> mixed_seen;
     for (const auto& [layer, tier] : layers) {
         if (tier.gate_up < 0 || tier.down < 0) {
@@ -871,13 +873,22 @@ inline XebitFormatAudit audit_xebit_qwen4_format(const JsonVal& qc,
         }
         if (tier.gate_up != tier.down) {
             audit.needs_moe_mixed_tiers = true;
-            const std::string pair = std::to_string(tier.gate_up) + "/" + std::to_string(tier.down);
-            mixed_seen.emplace(pair, layer);
+            if (layer.rfind("mtp.", 0) == 0) {
+                add_error(layer + ": mixed MTP routed-expert tiers gate_up/down=" +
+                          std::to_string(tier.gate_up) + "/" + std::to_string(tier.down) +
+                          " are unsupported (mtp_moe_bits is a single tier)");
+                continue;
+            }
+            const auto pol = xebit_moe_tier_policy(tier.gate_up, tier.down);
+            if (!pol.supported) {
+                const std::string pair = std::to_string(tier.gate_up) + "/" + std::to_string(tier.down);
+                mixed_seen.emplace(pair, layer);
+            }
         }
     }
     for (const auto& [pair, layer] : mixed_seen) {
         add_blocker("mixed routed-expert tiers gate_up/down=" + pair + " (e.g. " + layer +
-                    "; per-tensor dispatch not implemented)");
+                    "; only XeBit 3/4 pairs have per-tensor dispatch)");
     }
 
     auto parse_bit_decl = [&](const JsonVal& v, const std::string& where, int& out) -> bool {

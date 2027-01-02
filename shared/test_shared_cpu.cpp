@@ -4464,7 +4464,7 @@ static void test_xebit_qwen4_format_audit() {
         assert(a.valid && a.compatible && a.requires_xebit3_flag);
     }
 
-    // 2. XeBit3.6m: mixed gate_up=3/down=4 already exists in the legacy format; Qwen4Graph rejects it.
+    // 2. XeBit3.6m: mixed gate_up=3/down=4 legacy format is accepted by the loader gate.
     {
         std::vector<b70::XebitTensorMeta> m;
         xebit_audit_qpack(m, dense, 16, 128, 4);
@@ -4474,8 +4474,25 @@ static void test_xebit_qwen4_format_audit() {
         xebit_audit_qpack_moe(m, mtp_down, 2, 16, 128, 3);
         auto a = b70::audit_xebit_qwen4_format(
             xebit_audit_qc(R"("moe_bits":{"gate_up":3,"down":4},"mtp_moe_bits":3)"), m);
-        assert(a.valid && !a.compatible && a.needs_moe_mixed_tiers && a.requires_xebit3_flag);
-        assert(!a.needs_dense_int8_had128 && xebit_audit_has(a.blockers, "mixed routed-expert tiers"));
+        assert(a.valid && a.compatible && a.needs_moe_mixed_tiers && a.requires_xebit3_flag);
+        assert(!a.needs_dense_int8_had128 && a.blockers.empty());
+        assert(a.qpack_bits.at(gate) == 3 && a.qpack_bits.at(down) == 4);
+        assert(a.qpack_bits.at(mtp_gate) == 3 && a.qpack_bits.at(mtp_down) == 3);
+    }
+    // 2b. Mixed tier policy: 3/4 and 4/3 supported, invalid tiers rejected, 3-bit flag required if either side is 3.
+    {
+        const auto p34 = b70::xebit_moe_tier_policy(3, 4);
+        assert(p34.supported && p34.mixed && p34.requires_3bit_flag);
+        const auto p43 = b70::xebit_moe_tier_policy(4, 3);
+        assert(p43.supported && p43.mixed && p43.requires_3bit_flag);
+        const auto p44 = b70::xebit_moe_tier_policy(4, 4);
+        assert(p44.supported && !p44.mixed && !p44.requires_3bit_flag);
+        const auto p33 = b70::xebit_moe_tier_policy(3, 3);
+        assert(p33.supported && !p33.mixed && p33.requires_3bit_flag);
+        for (const auto& bad : {std::pair{0, 4}, {4, 0}, {3, 8}, {8, 4}, {2, 4}}) {
+            const auto p = b70::xebit_moe_tier_policy(bad.first, bad.second);
+            assert(!p.supported && !p.mixed && !p.requires_3bit_flag);
+        }
     }
 
     // 3. XeBit4.3: int8_had128 dense/shared + mixed trunk MoE (3/4), MTP stays XeBit4 (4/4).
@@ -4493,6 +4510,7 @@ static void test_xebit_qwen4_format_audit() {
         assert(a.valid && !a.compatible && a.needs_dense_int8_had128 && a.needs_moe_mixed_tiers);
         assert(!a.needs_moe_int8_g128 && a.requires_xebit3_flag);
         assert(xebit_audit_has(a.blockers, "int8_had128 dense/shared"));
+        assert(!xebit_audit_has(a.blockers, "mixed routed-expert tiers"));
     }
 
     // 4. XeBit4.9: int8_had128 dense/shared + XeBit4 routed experts (4/4), MTP XeBit4.
@@ -4600,6 +4618,28 @@ static void test_xebit_qwen4_format_audit() {
         auto a = b70::audit_xebit_qwen4_format(
             xebit_audit_qc(R"("moe_bits":{"gate_up":4,"down":4},"mtp_moe_bits":4)"), m);
         assert(!a.valid && xebit_audit_has(a.errors, "moe_bits declares"));
+    }
+    {
+        // Mixed MTP tiers are fail-closed: mtp_moe_bits is a single scalar tier.
+        std::vector<b70::XebitTensorMeta> m;
+        xebit_audit_qpack_moe(m, gate, 2, 16, 128, 3);
+        xebit_audit_qpack_moe(m, down, 2, 16, 128, 4);
+        xebit_audit_qpack_moe(m, mtp_gate, 2, 16, 128, 3);
+        xebit_audit_qpack_moe(m, mtp_down, 2, 16, 128, 4);
+        auto a = b70::audit_xebit_qwen4_format(
+            xebit_audit_qc(R"("moe_bits":{"gate_up":3,"down":4},"mtp_moe_bits":4)"), m);
+        assert(!a.valid && xebit_audit_has(a.errors, "mixed MTP routed-expert tiers"));
+        assert(!a.compatible);
+    }
+    {
+        // Mixed MTP rejected even when mtp_moe_bits is omitted from config.
+        std::vector<b70::XebitTensorMeta> m;
+        xebit_audit_qpack_moe(m, gate, 2, 16, 128, 3);
+        xebit_audit_qpack_moe(m, down, 2, 16, 128, 4);
+        xebit_audit_qpack_moe(m, mtp_gate, 2, 16, 128, 4);
+        xebit_audit_qpack_moe(m, mtp_down, 2, 16, 128, 3);
+        auto a = b70::audit_xebit_qwen4_format(xebit_audit_qc(R"("moe_bits":{"gate_up":3,"down":4})"), m);
+        assert(!a.valid && xebit_audit_has(a.errors, "mixed MTP routed-expert tiers"));
     }
     {
         // Dense 3-bit q_pack is rejected (XeBit3 packing is routed-expert only).
