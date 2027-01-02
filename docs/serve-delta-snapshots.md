@@ -303,6 +303,22 @@ opt-in private directory (`0700` directory, `0600` files, TTL/LRU/quota owned
 by the server). `--base-dir` preloading scans v1 full bases only; v2 delta
 files are loaded explicitly with `DR`.
 
+Opt-in `B70_BASE_SKIP_UNCHANGED=1` (default off) routes sync `DP` and the
+async `DPA` background writer through
+`write_delta_snapshot_aeb1_if_changed`: when `path` is a regular non-symlink
+AEB1 v2 file with the exact validated key/fingerprint/DSN1 header/parent
+key/from-to/payload size and payload CRC metadata already matching the
+snapshot, the existing file is left untouched (no temp file, fsync, rename or
+rewrite) and `@@DWRITTEN` still reports the normal delta RAM bytes. Missing,
+changed, truncated, corrupt-header or symlinked paths fall back to the normal
+atomic write; `created_unix` is provenance and not identity. Default identity
+trusts the on-disk header/size/CRC metadata like the full-base skip; `DR`
+still validates the whole payload CRC and rejects corrupt files fail-closed.
+`Aeb1SkipPolicy{verify_payload_crc=true}` is the opt-in deep verification
+policy for callers that want to repair corrupt payload bytes on save. Delta
+chain, slot/eviction, async queue/drain and shutdown semantics are unchanged;
+a skipped write still emits its normal completion event.
+
 ## Bit-exact/chunk-shape contract
 
 The edge stores the exact device bytes captured after the parent-boundary

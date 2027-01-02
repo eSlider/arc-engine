@@ -3485,9 +3485,48 @@ opt-in repair policy: the default identity trusts the on-disk header/size/CRC
 metadata like xe-serve #688's unchanged-entry check, and `read`/`BR` still
 reject any corrupt payload whole (fail-closed). Engine opt-in
 `B70_BASE_SKIP_UNCHANGED=1` (default off) routes `BP` through the helper; the
-default write path is unchanged. The helper covers the AEB1 v1 full-base
-container; delta-edge AEB1 v2 files and the async delta persist queue keep
-their own writer. Semantics are covered by host CPU test
+default write path is unchanged. This helper covers the AEB1 v1 full-base
+container; the delta-edge AEB1 v2 sync/async writers are covered by the
+next section. Semantics are covered by host CPU test
 `test_base_snapshot_aeb1_unchanged_skip` (header/key/fingerprint/created_unix
 identity, unchanged inode/mtime on skip, changed/corrupt/truncated/symlink
 rewrite, invalid snapshot fail-closed).
+
+## Host AEB1 v2 delta unchanged-write skip (2027-01-02)
+
+Host-only synthetic benchmark of the AEB1 v2 delta-edge unchanged-write skip
+in `shared/base_snapshot.hpp`; no GPU window, no default/prod config change.
+x86_64 host, SSE4.2 CRC32C active, tempspace tmpfs, medians of 5 runs
+(`b70-engine/tests/aeb1_skip_bench.cpp`, which now also prints the delta
+line). The delta payload matches a representative production session-tree
+edge shape: 24,056 delta tokens (`from=8499`, `to=32555`), 66,552,832 B full
+running state and delta KV for 414,595,552 B total RAM payload (~395.4 MiB /
+414.6 MB), file ~414.6 MB + 432 B container overhead. `write` = atomic
+temp+fsync+rename+dir-fsync; `skip header` = default
+`write_delta_snapshot_aeb1_if_changed` (validates the in-memory snapshot
+CRC32C and the existing 512-byte AEB1/DSN1 header identity, exact size and
+payload CRC metadata; no rewrite); `skip deep CRC` = opt-in
+`Aeb1SkipPolicy{verify_payload_crc=true}` (streams and CRCs the existing
+payload); `read` = `read_delta_snapshot_aeb1` (read + payload CRC). Reproduce
+with `g++ -std=c++20 -O2 -DB70_SHARED_HOST_ONLY -Ishared
+b70-engine/tests/aeb1_skip_bench.cpp -o /tmp/aeb1_skip_bench` and
+`/tmp/aeb1_skip_bench <scratch-dir>`.
+
+| payload | write ms | skip header ms | skip deep CRC ms | read ms |
+|---|---:|---:|---:|---:|
+| 395.4 MiB delta edge (414,595,552 B) | 186.60 | **31.07** | 104.80 | 266.53 |
+
+Header identity skips the delta rewrite for **6.0×** lower latency (most
+remaining time is the mandatory in-memory snapshot CRC32C validation), with
+`match_header` 30.45 ms. Deep payload-CRC verification is slower than a write
+on this payload, so it stays an opt-in repair policy; `read`/`DR` still
+rejects corrupt payloads whole (fail-closed). Engine opt-in
+`B70_BASE_SKIP_UNCHANGED=1` (default off) routes sync `DP` and async `DPA`
+through the same helper; the async default writer emits `@@DWRITTEN` with
+the normal delta RAM bytes on a skip, and the default write path is
+unchanged. Semantics are covered by host CPU test
+`test_delta_snapshot_aeb1_unchanged_skip` (missing/unchanged inode/mtime,
+`created_unix` provenance, changed payload/key/fingerprint/parent/from-to
+rewrite, corrupt/truncated/trailing/symlink rewrite, v1/delta cross-kind
+rejection, deep payload-CRC repair, invalid snapshot fail-closed, opt-in
+async writer skip).

@@ -1105,7 +1105,7 @@ inline bool read_base_snapshot_aeb1(const std::string& path, BaseSnapshot* out,
 // With `verify_payload_crc=true` the helper also streams the existing payload and verifies its
 // CRC32C before skipping, repairing corrupt files at the cost of a full read (measured slower than
 // a rewrite for large snapshots on NVMe, see docs/benches.md).
-// Applies to the AEB1 v1 full base container only; delta-edge v2 files keep their existing writer.
+// Applies to the AEB1 v1 full base container and the AEB1 v2 delta-edge container.
 struct Aeb1SkipPolicy {
     bool verify_payload_crc = false;
 };
@@ -1171,12 +1171,11 @@ inline bool write_base_snapshot_aeb1_if_changed(const std::string& path, const B
                                                          payload_bytes, why);
 }
 
-// Writes one delta edge as AEB1 v2 (kind=delta, parent key, from/to positions, embedded DSN1
-// header). Same atomic tmp+fsync+rename+fsync(dir), 0600, no prompt text in header/logs.
-inline bool write_delta_snapshot_aeb1(const std::string& path, const DeltaSnapshot& s,
-                                      const std::array<uint8_t, 32>& key,
-                                      const std::array<uint8_t, 32>& fingerprint,
-                                      std::string* why = nullptr) {
+// Validates one in-memory delta snapshot and reserves the payload/header metadata for an AEB1 v2
+// write. Shared by the atomic writer and the unchanged-write skip helper.
+inline bool prepare_delta_snapshot_aeb1(const std::string& path, const DeltaSnapshot& s,
+                                        DeltaSnapshotHeader* ih_out, uint64_t* payload_out,
+                                        std::string* why = nullptr) {
     DeltaSnapshotHeader ih;
     if (!validate_delta_snapshot(s, &ih, why)) return false;
     if (path.empty() || path.find('\n') != std::string::npos ||
@@ -1191,6 +1190,41 @@ inline bool write_delta_snapshot_aeb1(const std::string& path, const DeltaSnapsh
         if (why) *why = "delta payload size mismatch";
         return false;
     }
+    if (ih_out) *ih_out = ih;
+    if (payload_out) *payload_out = payload_bytes;
+    return true;
+}
+
+namespace base_detail {
+inline bool aeb1_delta_header_matches_expected(const Aeb1Header& disk,
+                                               const DeltaSnapshotHeader& ih,
+                                               uint64_t payload_bytes,
+                                               const std::array<uint8_t, 32>& key,
+                                               const std::array<uint8_t, 32>& fingerprint,
+                                               const std::array<uint8_t, 32>& parent_key,
+                                               std::string* why = nullptr) {
+    const auto expected_inner = encode_delta_snapshot_header(ih);
+    if (disk.magic != Aeb1Header::kMagic || disk.version != Aeb1Header::kVersionDelta ||
+        disk.kind != Aeb1Header::kKindDelta || disk.header_bytes != Aeb1Header::kBytes ||
+        disk.flags != 0 || disk.base_key != key || disk.fingerprint != fingerprint ||
+        disk.token_count != static_cast<uint32_t>(ih.to_pos) ||
+        disk.payload_bytes != payload_bytes || disk.payload_crc32c != ih.payload_crc32c ||
+        disk.inner_header_bytes != DeltaSnapshotHeader::kEncodedBytes ||
+        disk.inner != expected_inner || disk.parent_key != parent_key ||
+        static_cast<int32_t>(disk.from_pos) != ih.from_pos ||
+        static_cast<int32_t>(disk.to_pos) != ih.to_pos) {
+        if (why) *why = "delta header identity differs";
+        return false;
+    }
+    return true;
+}
+
+inline bool write_delta_snapshot_aeb1_prepared(const std::string& path, const DeltaSnapshot& s,
+                                              const std::array<uint8_t, 32>& key,
+                                              const std::array<uint8_t, 32>& fingerprint,
+                                              const DeltaSnapshotHeader& ih,
+                                              uint64_t payload_bytes,
+                                              std::string* why = nullptr) {
     Aeb1Header h;
     h.version = Aeb1Header::kVersionDelta;
     h.kind = Aeb1Header::kKindDelta;
@@ -1216,11 +1250,11 @@ inline bool write_delta_snapshot_aeb1(const std::string& path, const DeltaSnapsh
         return false;
     }
     (void)::fchmod(fd, 0600);
-    bool ok = base_detail::write_all_fd(fd, header.data(), header.size()) &&
-              base_detail::write_all_fd(fd, s.tokens.data(), s.tokens.size() * sizeof(int32_t)) &&
-              base_detail::write_all_fd(fd, s.running.data(), s.running.size()) &&
-              base_detail::write_all_fd(fd, s.kv.data(), s.kv.size()) &&
-              base_detail::write_all_fd(fd, s.pooled.data(), s.pooled.size()) &&
+    bool ok = write_all_fd(fd, header.data(), header.size()) &&
+              write_all_fd(fd, s.tokens.data(), s.tokens.size() * sizeof(int32_t)) &&
+              write_all_fd(fd, s.running.data(), s.running.size()) &&
+              write_all_fd(fd, s.kv.data(), s.kv.size()) &&
+              write_all_fd(fd, s.pooled.data(), s.pooled.size()) &&
               ::fsync(fd) == 0;
     if (::close(fd) != 0) ok = false;
     if (!ok) {
@@ -1233,8 +1267,96 @@ inline bool write_delta_snapshot_aeb1(const std::string& path, const DeltaSnapsh
         if (why) *why = "rename failed";
         return false;
     }
-    base_detail::fsync_parent_dir(path);
+    fsync_parent_dir(path);
     return true;
+}
+} // namespace base_detail
+
+// Writes one delta edge as AEB1 v2 (kind=delta, parent key, from/to positions, embedded DSN1
+// header). Same atomic tmp+fsync+rename+fsync(dir), 0600, no prompt text in header/logs.
+inline bool write_delta_snapshot_aeb1(const std::string& path, const DeltaSnapshot& s,
+                                      const std::array<uint8_t, 32>& key,
+                                      const std::array<uint8_t, 32>& fingerprint,
+                                      std::string* why = nullptr) {
+    DeltaSnapshotHeader ih;
+    uint64_t payload_bytes = 0;
+    if (!prepare_delta_snapshot_aeb1(path, s, &ih, &payload_bytes, why)) return false;
+    return base_detail::write_delta_snapshot_aeb1_prepared(path, s, key, fingerprint, ih,
+                                                           payload_bytes, why);
+}
+
+// True when `path` is a regular non-symlink AEB1 v2 delta-edge file whose validated header
+// identity (key, fingerprint, embedded DSN1 header, parent key, from/to positions, payload
+// bytes/CRC32C) and exact size already match `s`. `created_unix` is provenance and not identity.
+// `policy.verify_payload_crc` adds a full payload CRC32C check.
+inline bool delta_snapshot_aeb1_matches(const std::string& path, const DeltaSnapshot& s,
+                                        const std::array<uint8_t, 32>& key,
+                                        const std::array<uint8_t, 32>& fingerprint,
+                                        std::string* why = nullptr, Aeb1SkipPolicy policy = {}) {
+    DeltaSnapshotHeader ih;
+    uint64_t payload_bytes = 0;
+    if (!prepare_delta_snapshot_aeb1(path, s, &ih, &payload_bytes, why)) return false;
+    uint64_t file_size = 0;
+    std::array<uint8_t, Aeb1Header::kBytes> raw{};
+    if (!base_detail::read_aeb1_file_header(path, &file_size, &raw, why)) return false;
+    Aeb1Header ah;
+    if (!decode_aeb1_header(raw.data(), raw.size(), &ah, why)) return false;
+    if (file_size < Aeb1Header::kBytes || file_size - Aeb1Header::kBytes != payload_bytes) {
+        if (why) *why = "delta file size differs";
+        return false;
+    }
+    if (!base_detail::aeb1_delta_header_matches_expected(ah, ih, payload_bytes, key, fingerprint,
+                                                         s.parent_key, why))
+        return false;
+    if (policy.verify_payload_crc) {
+        base_detail::PayloadSegments empty;
+        uint32_t payload_crc = 0;
+        if (!base_detail::read_payload_file(path, file_size, empty, &payload_crc, why)) return false;
+        if (payload_crc != ih.payload_crc32c) {
+            if (why) *why = "delta payload crc mismatch";
+            return false;
+        }
+    }
+    return true;
+}
+
+// Writes `s` as an AEB1 v2 delta file only when an unchanged file is not already present at
+// `path`. On a match the existing file is left untouched (no temp file, rename, fsync or rewrite)
+// and `*skipped` is set true. On mismatch/corruption/symlink/missing file it falls back to the
+// normal atomic write. Returns false (and leaves the path untouched) when the snapshot is invalid.
+inline bool write_delta_snapshot_aeb1_if_changed(const std::string& path, const DeltaSnapshot& s,
+                                                 const std::array<uint8_t, 32>& key,
+                                                 const std::array<uint8_t, 32>& fingerprint,
+                                                 bool* skipped = nullptr,
+                                                 std::string* why = nullptr,
+                                                 Aeb1SkipPolicy policy = {}) {
+    if (skipped) *skipped = false;
+    DeltaSnapshotHeader ih;
+    uint64_t payload_bytes = 0;
+    if (!prepare_delta_snapshot_aeb1(path, s, &ih, &payload_bytes, why)) return false;
+    uint64_t file_size = 0;
+    std::array<uint8_t, Aeb1Header::kBytes> raw{};
+    if (base_detail::read_aeb1_file_header(path, &file_size, &raw, nullptr) &&
+        file_size >= Aeb1Header::kBytes && file_size - Aeb1Header::kBytes == payload_bytes) {
+        Aeb1Header ah;
+        if (decode_aeb1_header(raw.data(), raw.size(), &ah, nullptr) &&
+            base_detail::aeb1_delta_header_matches_expected(ah, ih, payload_bytes, key, fingerprint,
+                                                            s.parent_key, nullptr)) {
+            if (!policy.verify_payload_crc) {
+                if (skipped) *skipped = true;
+                return true;
+            }
+            base_detail::PayloadSegments empty;
+            uint32_t payload_crc = 0;
+            if (base_detail::read_payload_file(path, file_size, empty, &payload_crc, nullptr) &&
+                payload_crc == ih.payload_crc32c) {
+                if (skipped) *skipped = true;
+                return true;
+            }
+        }
+    }
+    return base_detail::write_delta_snapshot_aeb1_prepared(path, s, key, fingerprint, ih,
+                                                           payload_bytes, why);
 }
 
 // Reads and validates one delta AEB1 v2 file: header CRC, version/kind, embedded DSN1 header,
