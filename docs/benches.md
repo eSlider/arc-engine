@@ -3454,6 +3454,94 @@ activation error fails the near-lossless PPL/KL and greedy-parity/
 agent-quality gate. Wave-26S/26X were not attempted; no production defaults,
 config, unit, container, dist, snapshot or protocol changed.
 
+## Dense XeBit4 int8 XMX prefill probe — clean negative (#182)
+
+Part of epic #101 (H5). Baseline public main `489e915`, AOT G21
+(`intel_gpu_bmg_g21`), 2x Arc B580 TP=2. Isolated probe and temporary
+default-off `B70_DENSE_INT8_PREFILL` balanced flat-prefill wiring (removed
+before merge) for a dense XeBit4 W8A8 prefill GEMM: per-row int8 quantisation of
+the already FWHT-128-rotated FP16 `P_rot` plane plus an INT8 DPAS kernel with
+exact int8 VNNI weight unpack `(q - 8) * (u + 1) in [-128, 112]`.
+
+Inventory and headroom on production `Qwen4-35B-A3B-XeBit3`: dense GDN/QSA
+projections are 4-bit XeBit4 and there is no dense int8/W3A8 prefill path. The
+production profile (#182 cycle 4) put the dense GDN/QSA projection buckets at
+41.465 ms/step (4K) and 40.534 ms/step (60K), 10.95 % / 11.16 % of the
+unprofiled balanced prefill wall. Dense projection shapes used here: GDN
+QKV+gate `N=6144, K=2048` (TP=2 rank-local), plus QSA QKV / gate-out and
+GDN out `N=2048` or smaller.
+
+### Probe artifacts and AOT occupancy
+
+Probe artifacts (not wired into the engine):
+`shared/xe2_xebit4_dense_int8.hpp` and
+`b70-engine/tests/xebit4_dense_int8_probe_gpu_test.cpp`.
+
+AOT G21 `.ze_info` on the standalone probe: `RotF16QuantKernel` and
+`XeBit4DenseInt8XmxKernel` are GRF=128, SIMD=1, DPAS yes (GEMM), 4,096 B SLM on
+the GEMM, 0 B spill/private/scratch. The standalone probe binary spill gate is
+18 images / 1,736 kernels / 0 spilling. Temporary full-engine wiring gave
+19 images / 2,022 kernels (+2) / the same 2 pre-existing Fa2 spills / 62,336 B /
+0 new spills; `scripts/verify-aot.sh` PASS. Final tree has no wiring and the
+baseline engine spill gate (19 / 2,020 / 2 / 62,336 B).
+
+### Isolated one-B580 probe (GDN QKV+gate shape)
+
+Exact FP16 XMX `launch_xebit4_gemm(reuse_rot=true)` vs quant + int8 DPAS,
+8 rotating weight copies (cold-ish L2), batch 16, 10 interleaved reps, median
+ms/call:
+
+| M | exact gemm | int8 gemm | quant | cand total | gain gemm | gain with quant | rel-L2 vs exact | max_abs |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 64 | 0.0497 | 0.0344 | 0.0049 | 0.0395 | 30.67 % | 20.40 % | 0.836 % | 0.0990 |
+| 128 | 0.0564 | 0.0399 | 0.0049 | 0.0455 | 29.27 % | 19.35 % | 0.823 % | 0.0965 |
+| 512 | 0.1849 | 0.1227 | 0.0056 | 0.1337 | 33.66 % | 27.69 % | 0.828 % | 0.0999 |
+
+All outputs finite and deterministic (repeat bit-identical); the isolated
+>=10 % gate passes. The ~0.83 % rel-L2 is per-row activation int8 quantisation
+error (~20-45x the near-lossless rel-L2 of accepted opt-ins).
+
+### Same-binary production-profile A/B (2x B580 TP=2)
+
+Production env: XeBit3 + int8 PLE, ctx 262144, q8_0 balanced, MTP4 adaptive,
+cvec layers 1 39; temporary switch differed only by
+`B70_DENSE_INT8_PREFILL=0/1` (GDN QKV+gate/out and QSA QKV/gate-out, balanced
+flat prefill only). Prompt classes from `tools/mtp-depth-audit` (agent/needle),
+4K reps=2, 60K reps=1, greedy; arm process order reversed in the second pass
+(0/1 then 1/0). Feed ms means:
+
+| cell | prompt tok | feed ms 0 -> 1 | prefill delta | token md5 0 / 1 | needle |
+|---|---:|---:|---:|---|---:|
+| agent 4K | 4,065 | 758.6 -> 763.2 | **-0.60 %** | `58256a731e` / `e07830b4e7` | — |
+| needle 4K | 4,114 | 808.9 -> 787.8 | +2.60 % | `8b20349478` both | 100 % both |
+| agent 60K | 60,059 | 10,909.1 -> 10,635.1 | **+2.51 %** | `1a5dc56df6` / `f3c95bf25a` | — |
+| needle 60K | 60,438 | 10,955.5 -> 10,705.3 | +2.28 % | `8b20349478` both | 100 % both |
+
+Pooled 4K gain is +1.05 % (agent regresses) and 60K is +2.40 %; the 4K >=2 %
+gate is not met repeatably. Needle token streams are identical and decode
+kernels are untouched; greedy agent streams diverge.
+
+### Quality gates and verdict
+
+PPL/KL (`docs/qsa-decode-pipeline.md`, prefill 4,096, 512 scored rows, ctx
+8192, q8_0 balanced, MTP0): PPL 5.7680 -> 5.7756; PPL point **+0.1323 %**,
+upper95 **+1.2117 %**, mean KL 0.006239, max KL 0.105588, top-1 481/512
+(93.945 %). The upper95 exceeds the +1.0 % suggested gate, and mean KL/top-1
+are worse than accepted #183/#189 (0.00365/0.00492, 96.1 %/95.1 %); greedy
+agent streams change while needle stays 100 %. JSON/lossless/agent-quality GPU
+gates were not run after the 4K performance and PPL/greedy gates failed; the
+final tree has no production wiring, so lossless and output paths are
+unchanged.
+
+**Verdict: clean negative; temporary wiring removed.** Isolated dense int8
+XMX prefill is fast (+20-28 % per projection including quant), but the full
+dense GDN/QSA opt-in gives <2 % repeatable 4K gain and degrades PPL/KL
+margin/greedy parity. No flag, engine kernel, production default, config, unit,
+snapshot or dist change ships; only the standalone probe artifacts and this
+evidence are kept. Recommendation: close/park #182; a future dense W8A8 attempt
+needs a more accurate activation scheme (finer scales or higher-precision
+activations) before a production A/B.
+
 ## Host AEB1 unchanged-write skip (xe-serve #688 transfer, 2027-01-01)
 
 Host-only synthetic benchmark of `shared/base_snapshot.hpp` AEB1 writes; no
