@@ -156,6 +156,17 @@ Not guaranteed:
   (point +0.71 %, upper95 +2.01 %, mean KL 0.00834, top-1 92.6 %) and changed
   greedy agent token streams; needle stayed 100 %. No flag or kernel change
   ships; see [hc-chain.md](hc-chain.md).
+- **rejected probe: dense XeBit4 W8A8 prefill (`#182`).** A per-row int8
+  activation quant + INT8 DPAS dense XeBit4 probe (`shared/xe2_xebit4_dense_int8.hpp`,
+  `b70-engine/tests/xebit4_dense_int8_probe_gpu_test.cpp`) was evaluated behind
+  a temporary default-off balanced flat-prefill switch and removed. Isolated
+  GDN QKV+gate `M=64/128/512` projection gain was +20.4-27.7 % including quant
+  (0-spill, 128 GRF, 4 KiB SLM), but rel-L2 vs exact XMX was ~0.83 %. The
+  same-binary production A/B gave 60K +2.3-2.5 % and 4K pooled +1.05 % (agent
+  4K -0.6 %), with PPL point +0.132 %, upper95 +1.212 %, mean KL 0.006239,
+  top-1 93.945 % and divergent greedy agent streams (needle 100 %). The 4K
+  performance and PPL/KL/greedy gates were not met; no flag or kernel change
+  ships. See [benches.md](benches.md#dense-xebit4-int8-xmx-prefill-probe--clean-negative-182).
 - **opt-in `--kv q4v`.** The V cache is block-32 4-bit with revision 1 (K stays
   q8_0; V is rotated with orthonormal FWHT-256 before quantisation and the
   attention output is un-rotated; exact BF16 attention sinks are kept for

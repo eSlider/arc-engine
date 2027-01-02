@@ -59,3 +59,15 @@ Gate (AOT G21, prod flags + `B70_HC_TRAFFIC=1`, base vs `OPT=1`):
 - `B70_W3A8_PROF_SPLIT=1` splits the profiler rows into `moe_gu_plan`,
   `moe_gu_actq8`, `moe_gu_tile`, `moe_gu_silu`, `moe_dn_tile`, `moe_dn_reduce`
   (default off keeps the `moe_gate_up` / `moe_down` aggregate rows).
+
+## Dense XeBit4 int8 probe (clean negative, #182)
+
+The W3A8 actq8 + int8 DPAS pattern was also evaluated for dense XeBit4
+GDN/QSA projections (weights `(q-8)*(u+1)` are exact int8, activation is the
+already FWHT-128-rotated `P_rot` rounded to per-row int8). Isolated GDN QKV+gate
+projections were 20.4-27.7 % faster including quant (0 spills, 128 GRF, 4 KiB
+SLM), but ~0.83 % activation-quant rel-L2 and production A/B gave only 60K
++2.3-2.5 % / 4K pooled +1.05 % with PPL upper95 +1.21 % and divergent greedy
+agent streams. The temporary balanced-only wiring was removed and no dense
+W8A8 flag ships; see
+[benches.md](benches.md#dense-xebit4-int8-xmx-prefill-probe--clean-negative-182).
