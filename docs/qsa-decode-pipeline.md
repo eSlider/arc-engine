@@ -754,3 +754,19 @@ same-binary prefill/TTFT gate (+19.5-23.1% at 60K/262K, +4.5-5.5% at 4K,
 repeatable in reversed order), and the JSON/needle/PPL/agent/vision/
 determinism/lossless gates. Production configs, defaults, units and dist are
 unchanged.
+
+## TP prefill row-shard staging profile and pinned-staging probe (clean negative)
+
+Fresh `B70_PROF=1` on the production profile (4K/60K/262K `agent` prompts)
+shows the TP row-shard `qsa_idx_gather` host bucket at 43.458 ms/step
+(23.7 calls/step) at 60K and 95.724 ms/step (36.3 calls/step) at 262K; 4K
+is below the 6144-block shard threshold. Most of that bucket is blocked wait
+for the preceding top-k kernel and the peer barrier.
+
+A temporary default-off per-rank pinned host staging prototype
+(`sycl::malloc_host`, peer CPU slice copy between barriers, non-blocking H2D)
+was bit-exact on all cells (identical token md5) and improved production
+prefill/TTFT by **+0.94%** at 60K and **+1.87%** at 262K (AOT G21 spill gate
+unchanged, 0 new spills, host CPU/Go tests pass), below the ≥2% keep gate.
+The prototype was removed; no flag ships. Full profile/A/B tables and reopen
+criteria are in [benches.md](benches.md#tp-prefill-qsa-row-shard-host-staging-profile--pinned-staging-probe--clean-negative).
